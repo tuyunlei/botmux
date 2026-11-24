@@ -125,7 +125,7 @@ const turnDuration: Row = { type: 'system', subtype: 'turn_duration', uuid: 'd1'
  *  - [answer, duration] is the positive control: a normally finished turn whose
  *    terminal must carry NO boundary label.
  */
-function startWorker(opts: { beforePrompt: Row[] }) {
+function startWorker(opts: { beforePrompt: Row[]; replyDelivery?: 'send' | 'transcript' }) {
   root = mkdtempSync(join(tmpdir(), 'botmux-unobserved-boundary-'));
   const workDir = join(root, 'work');
   const dataDir = join(root, 'data');
@@ -183,6 +183,7 @@ process.stdin.on('data', chunk => {
     type: 'init', sessionId: sid, chatId: 'oc_test', rootMessageId: 'om_root',
     workingDir: workDir, cliId: 'claude-code', cliPathOverride: fakeClaude, cliSessionId,
     backendType: 'pty', prompt: '', resume: true, larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh',
+    ...(opts.replyDelivery ? { replyDelivery: opts.replyDelivery } : {}),
   } satisfies DaemonToWorker);
   return { sid, transcript, messages, logs };
 }
@@ -372,7 +373,7 @@ process.stdin.on('data', chunk => {
 
 describe('claude bridge terminal at a screen-idle boundary without transcript terminal (real worker)', () => {
   it('labels the no-terminal pop boundary_unobserved and emits no final_output', async () => {
-    const w = startWorker({ beforePrompt: [] });
+    const w = startWorker({ beforePrompt: [], replyDelivery: 'transcript' });
     const turnId = 'om_unobserved';
     const messages = await runTurn(w, turnId);
 
@@ -382,6 +383,12 @@ describe('claude bridge terminal at a screen-idle boundary without transcript te
       outputDisposition: 'boundary_unobserved',
     })]);
     expect(messages.filter(msg => msg.type === 'final_output' && msg.turnId === turnId)).toEqual([]);
+    expect(messages.filter(msg => msg.type === 'user_notify' && msg.turnId === turnId)).toEqual([
+      expect.objectContaining({
+        kind: 'structured_turn_not_collected',
+        message: expect.stringContaining('Web 终端'),
+      }),
+    ]);
 
     // End-to-end: the daemon settles a still-pending async trigger fail-closed
     // with the precise terminal code and persists it across restarts.
