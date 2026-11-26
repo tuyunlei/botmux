@@ -375,6 +375,8 @@ export interface GlobalConfig {
   maintenance?: MaintenanceConfig;
   /** Optional local project whiteboard. Disabled unless explicitly enabled. */
   whiteboard?: WhiteboardConfig;
+  /** Plugin event delivery and proposal policy; see core/plugins/events/policy.ts. */
+  pluginEvents?: { proposalTtlMs?: number; maxAttempts?: number; retryBaseMs?: number };
   /** Codex App/CLI 独立任务完成通知。机器级、默认关闭，由 Dashboard 管理。 */
   codexNotifier?: CodexNotifierGlobalConfig;
   /** 机器过载告警。机器级、默认关闭，由 Dashboard 管理;走所选「通知 Bot」发送。 */
@@ -892,6 +894,17 @@ function readWhiteboard(raw: unknown): WhiteboardConfig | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function readPluginEvents(raw: unknown): GlobalConfig['pluginEvents'] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const out: NonNullable<GlobalConfig['pluginEvents']> = {};
+  const positive = (n: unknown, max: number): n is number => Number.isSafeInteger(n) && (n as number) > 0 && (n as number) <= max;
+  if (positive(value.proposalTtlMs, 7 * 86_400_000)) out.proposalTtlMs = value.proposalTtlMs;
+  if (positive(value.maxAttempts, 100)) out.maxAttempts = value.maxAttempts;
+  if (positive(value.retryBaseMs, 3_600_000)) out.retryBaseMs = value.retryBaseMs;
+  return Object.keys(out).length ? out : undefined;
+}
+
 function readCodexNotifier(raw: unknown): CodexNotifierGlobalConfig | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const value = raw as Record<string, unknown>;
@@ -1167,6 +1180,8 @@ export function readGlobalConfig(opts: { fresh?: boolean } = {}): GlobalConfig {
   if (maintenance) out.maintenance = maintenance;
   const whiteboard = readWhiteboard(raw.whiteboard);
   if (whiteboard) out.whiteboard = whiteboard;
+  const pluginEvents = readPluginEvents(raw.pluginEvents);
+  if (pluginEvents) out.pluginEvents = pluginEvents;
   const codexNotifier = readCodexNotifier(raw.codexNotifier);
   if (codexNotifier) out.codexNotifier = codexNotifier;
   const hostOverloadAlert = readHostOverloadAlert(raw.hostOverloadAlert);

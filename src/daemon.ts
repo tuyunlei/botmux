@@ -6,6 +6,11 @@ import { createdGroupWorkingDir } from './services/created-groups-store.js';
 import { configuredCliExecutionMode, delegatedCliExecutionAllowed } from './core/cli-execution-mode.js';
 import { advancePendingStreamingCardTurn } from './core/streaming-card-post-slot.js';
 import { resolveNativeScheduledControlActor } from './core/scheduled-control-actor.js';
+import { startBotEventObservers } from './core/plugins/events/runtime.js';
+import { feishuProposalAction } from './core/plugins/events/feishu-actions.js';
+import { proposalTurnId } from './core/plugins/events/proposal-contract.js';
+import { publishTurnLifecycle } from './core/plugins/events/lifecycle.js';
+import { acceptHostEventRequest, claimEventJournal, HOST_EVENT_ROUTE } from './core/plugins/events/publisher.js';
 import { admitDelegatedSlashTurn, queuedOpeningHasTail, sessionDelegatedSlashCommands } from './core/remote-runner-slash.js';
 import { sandboxWithholdsBotSecret } from './adapters/cli/sandbox-mode.js';
 import { renderCrossChatReplyHint, renderInboundMessageLocation, type InboundMessageLocation } from './core/reply-message.js';
@@ -5841,11 +5846,16 @@ async function sessionReply(
     scope: ds.scope,
     anchor: sessionAnchorId(ds),
   } : undefined;
-  const outboundOptions = opts?.suppressHook || ds?.session.vcMeetingReceiver || opts?.beforeWrite || opts?.groupContextAuthorOrigin
+  // Delivery receipts carry their turn only for bots with plugin grants: the
+  // event journal is inert otherwise, and outbound calls keep their old shape.
+  const receiptCorrelation = ds && turnId && getBot(ds.larkAppId)?.config.pluginGrants ? { sessionId: ds.session.sessionId, turnId,
+    ...(turnId.startsWith('om_') ? { sourceMessageId: turnId } : {}) } : undefined;
+  const outboundOptions = receiptCorrelation || opts?.suppressHook || ds?.session.vcMeetingReceiver || opts?.beforeWrite || opts?.groupContextAuthorOrigin
     ? {
         ...(opts?.suppressHook || ds?.session.vcMeetingReceiver ? { suppressHook: true } : {}),
         ...(opts?.beforeWrite ? { beforeWrite: opts.beforeWrite } : {}),
         ...(opts?.groupContextAuthorOrigin ? { groupContextAuthorOrigin: opts.groupContextAuthorOrigin } : {}),
+        ...(receiptCorrelation ? { receiptCorrelation } : {}),
       }
     : undefined;
   const persistPrincipalLaneOutbound = (messageId: string): string => {
@@ -10109,6 +10119,26 @@ async function freezeV3RevisionArtifacts(
     cardMessageIds: proposal.cardMessageIds,
   }).catch((): V3VoidedCardOutcome => 'failed')));
 }
+
+// ─── plugin event journal: host events from other processes ────────────────
+//
+// This daemon is the single writer of its bot's event journal. `botmux send`
+// and the dashboard hand their host events (delivery receipts, webhook
+// ingress) to it here instead of opening the SQLite file themselves.
+const HOST_EVENT_MAX_BYTES = 256 * 1024;
+ipcRoute('POST', HOST_EVENT_ROUTE, async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'host_event_unauthorized' });
+  let raw: unknown;
+  try {
+    raw = await readJsonBody<unknown>(req, HOST_EVENT_MAX_BYTES);
+  } catch (error) {
+    return jsonRes(res, error instanceof JsonBodyTooLargeError ? 413 : 400, {
+      ok: false, error: error instanceof JsonBodyTooLargeError ? 'body_too_large' : 'bad_json',
+    });
+  }
+  const { status, body } = acceptHostEventRequest(raw);
+  return jsonRes(res, status, body);
+});
 
 // ─── report session relay：隔离 CLI 的 dispatch 完成回注 ──────────────────
 //
@@ -35953,6 +35983,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     cfg = reloadExactDaemonBotConfig(idx, selectedAppId, loadBotConfigAtIndex);
   }
   registerBot(cfg);
+  // Before any turn or delivery can publish a host event for this bot.
+  claimEventJournal(cfg.larkAppId, config.session.dataDir);
+  const transportlessObservers = cfg.apiOnly ? startBotEventObservers(cfg.larkAppId, config.session.dataDir) : undefined;
   selfDaemonLarkAppId = cfg.larkAppId;
   // per-user talk 授权（chatGrants / globalGrants / 额度 / 有效期）住在 <dataDir>/grants.sqlite：
   // 把本 bot 在 bots.json 上残留的授权字段并入并删除，再灌入内存缓存。必须先于任何事件处理；
@@ -36744,6 +36777,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           || !durablePrimaryRuntimeByApp.has(ds.larkAppId)) return;
       if (ds.session.workerGeneration !== context.workerGeneration) return;
       recordDurablePrimaryInputCommit(ds, receipt, context.workerGeneration);
+      publishTurnLifecycle(ds, 'committed', receipt);
     },
     onNativeInputConsumed(ds, receipt, context) {
       // The worker proved this exact input entered its native conversation.
@@ -37873,6 +37907,43 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     setInputCaptureRuntime(cfg.larkAppId, inputCapture);
     inputCapture.start();
     const botEventHandlers: EventHandlers = {
+      pluginProposals: {
+        ready: () => sessionsRestored,
+        canStart: event => event.scope.kind === 'chat' && event.actor?.kind === 'user'
+          && evaluateTalk(cfg.larkAppId, event.scope.id, event.actor.openId, undefined, event.actor.unionId, 'group').allowed,
+        start: async (intent, event, id, plugin, quiet, authorized) => {
+          if (event.scope.kind !== 'chat' || !event.subject || !authorized()) return;
+          const chatId = event.scope.id;
+          const reaction = event.kind === 'reaction.created';
+          const data = event.data as { rootId?: string; target?: { rootId?: string }; messageId?: string };
+          const rootId = reaction ? data.target?.rootId : data.rootId;
+          const messageId = reaction ? data.messageId : event.subject.id;
+          if (!messageId) return;
+          const sourceRoot = event.scope.threadId ? rootId ?? messageId : undefined;
+          const { sessionId, rootMessageId } = intent.target;
+          const target = sessionId ? findActiveBySessionId(sessionId) : undefined;
+          if (sessionId && (!target || target.chatId !== chatId || target.larkAppId !== cfg.larkAppId)) return;
+          const root = rootMessageId ?? sourceRoot;
+          const replyRootId = sourceRoot ?? messageId;
+          const result = await triggerSessionTurn({
+            // The plugin writes the whole input; the host adds no wording of its own.
+            source: { type: 'plugin', connectorId: plugin, requestId: event.id },
+            target: { kind: 'turn', chatId, ...(sessionId ? { sessionId } : { rootMessageId: root }) },
+            envelope: { format: 'text', sourceName: plugin, trusted: false, payload: intent.input },
+            presentation: { topicMessage: null, ...(quiet ? { thinking: 'hidden' } : {}) },
+            ...(quiet ? { options: { suppressFinalOutput: true } } : {}),
+          }, { larkAppId: cfg.larkAppId, activeSessions }, {
+            stableTurnId: proposalTurnId(id), atMostOnce: true, queueAfterActiveTurn: true,
+            delegatedMessage: { messageId, replyRootId, quoteOnly: !sourceRoot },
+            validateBeforeDispatch: () => { if (!authorized()) throw new Error('event_proposal_grant_revoked'); },
+          });
+          if (result.ok && result.action !== 'ignored' && result.triggerId && result.target?.sessionId) {
+            return { turnId: result.triggerId, sessionId: result.target.sessionId, chatId };
+          }
+          if (result.errorCode === 'trigger_failed' || result.errorCode === 'no_output') throw new Error('event_proposal_dispatch_unconfirmed');
+        },
+        action: feishuProposalAction(cfg.larkAppId),
+      },
       captureHumanInput: data => captureInboundText(data, inputCapture,
         id => isKnownPeerBot(config.session.dataDir, cfg.larkAppId, id),
         // Same fold as decideRouting: p2p chat mode keeps DM replies in the chat session unless the root seeded a /t topic.
@@ -40284,6 +40355,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     await feedbackWebhookDispatcher?.stop(remainingBudget());
     setTurnResultRuntime(undefined);
     for (const runtime of durablePrimaryEventRuntimes) runtime.close();
+    void transportlessObservers?.close();
     closeLinkRefRuntime();
     for (const runtime of durablePrimaryRuntimes) {
       const stopped = await runtime.stop(remainingBudget());
@@ -40387,6 +40459,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     setDurableSessionListHandler(null);
     setDurableConfigCoordinator(undefined);
     for (const runtime of durablePrimaryEventRuntimes) runtime.close();
+    void transportlessObservers?.close();
     for (const runtime of durablePrimaryRuntimes) runtime.terminate();
     durableInboxShadowConsumer?.terminate();
     durableSessionFacade?.terminate();

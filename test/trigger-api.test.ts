@@ -6,7 +6,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 vi.mock('../src/services/trigger-log-store.js', () => ({ appendTriggerLog: vi.fn() }));
 
 import { buildUntrustedEventPrompt } from '../src/core/trigger-session.js';
-import { validateTriggerRequest, TRIGGER_SOURCE_TYPES, type TriggerRequest } from '../src/services/trigger-types.js';
+import { validateTriggerRequest, TRIGGER_SOURCE_TYPES, HOST_ONLY_TRIGGER_SOURCE_TYPES, type TriggerRequest } from '../src/services/trigger-types.js';
 import { dispatchTriggerRequest, handleDashboardTriggerApi, queryTriggerResult, rejectActorOnDeniedTrigger } from '../src/dashboard/trigger-api.js';
 import { resolveDashboardRequestGate } from '../src/dashboard/request-identity.js';
 import { appendTriggerLog } from '../src/services/trigger-log-store.js';
@@ -290,12 +290,13 @@ describe('trigger request contract', () => {
   });
 
   it('accepts every known connector source type and rejects unknown ones', () => {
-    for (const type of TRIGGER_SOURCE_TYPES) {
+    for (const type of TRIGGER_SOURCE_TYPES.filter(type => !HOST_ONLY_TRIGGER_SOURCE_TYPES.includes(type))) {
       const req = request();
       req.source = { ...req.source, type };
       expect(validateTriggerRequest(req).ok, type).toBe(true);
     }
-    for (const badType of ['email', 'EMAIL', '', 'webhoox', 42, undefined]) {
+    // Host-only kinds (plugin proposals) are never accepted from the edge.
+    for (const badType of ['email', 'EMAIL', '', 'webhoox', 42, undefined, ...HOST_ONLY_TRIGGER_SOURCE_TYPES]) {
       const bad = request() as any;
       bad.source = { ...bad.source, type: badType };
       const v = validateTriggerRequest(bad);

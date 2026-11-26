@@ -252,7 +252,8 @@ export async function updateTurnReplyCard(
       card = prepareLocalAddressContent(card, 'interactive', localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
       await patchReplyCardWithAuditRedaction(ds.larkAppId, card, `${event.kind} turn=${turnId.substring(0, 8)}`,
         body => patchPublishedGroupCard(ds.larkAppId, ds.chatId, messageId, body, sessionAnchorId(ds),
-          groupContextAuthorOrigin, beforeEffect));
+          groupContextAuthorOrigin, beforeEffect, { sessionId: ds.session.sessionId,
+            turnId, dispatchAttempt: options.dispatchAttempt }));
       acknowledged.set(messageId, 'primary'); indexOncall(messageId, card);
     },
     isWithdrawn: error => error instanceof MessageWithdrawnError,

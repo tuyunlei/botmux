@@ -1,4 +1,5 @@
 import { assertValidPluginId, isValidPluginId } from './ids.js';
+import { readEventSubscriptions } from './events/contract.js';
 import type {
   BotmuxPluginManifest,
   PluginPackageManifest,
@@ -46,6 +47,7 @@ export function parseBotmuxManifest(raw: unknown): BotmuxPluginManifest {
   const audience = optionalString(record.audience);
   const dependencies = readDependencies(record.dependencies);
   const service = readService(record.service);
+  const events = readEventSubscriptions(record.events);
   if (record.prerequisites !== undefined && record.prerequisites !== true) throw new Error('invalid_plugin_prerequisites');
   return {
     schemaVersion: 1,
@@ -54,6 +56,7 @@ export function parseBotmuxManifest(raw: unknown): BotmuxPluginManifest {
     ...(audience ? { audience } : {}),
     ...(dependencies ? { dependencies } : {}),
     ...(service ? { service } : {}),
+    ...(events ? { events } : {}),
     ...(record.prerequisites === true ? { prerequisites: true as const } : {}),
   };
 }

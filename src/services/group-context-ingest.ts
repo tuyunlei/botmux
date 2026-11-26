@@ -100,7 +100,9 @@ function retentionFromSettings(settings: GroupContextSettings): { maxAgeMs?: num
  * 把 receive_v1 事件（或同构的 updated/回填形态）归一为存储输入。解析失败时退化为
  * 原始 content 作正文，宁可存一条粗糙的也不丢。
  */
-export function normalizeGroupContextEvent(larkAppId: string, data: any): GroupContextMessageInput | undefined {
+export function normalizeGroupContextEvent(
+  larkAppId: string, data: any, options: { observeCardRevision?: boolean } = {},
+): GroupContextMessageInput | undefined {
   data = redactProtectedLarkEvent(data);
   let message = data?.message;
   const sender = data?.sender;
@@ -137,7 +139,8 @@ export function normalizeGroupContextEvent(larkAppId: string, data: any): GroupC
   }
   if (!text && !projection && typeof message.content === 'string') text = message.content;
   if (projection && (!text.trim() || text.trim() === '[卡片]') && !resourceRefs.length) return undefined;
-  const cardObservedAt = updateTime === undefined && projection?.kind === 'conversation' && projection.turnReply
+  const cardObservedAt = options.observeCardRevision !== false
+    && updateTime === undefined && projection?.kind === 'conversation' && projection.turnReply
     ? groupContextCardObservationTime(getGroupContextMessage(larkAppId, chatId, messageId), text, resourceRefs) : undefined;
 
   const mentions = !projection && msgType === 'post' && typeof message.content === 'string'
