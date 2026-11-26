@@ -70,6 +70,7 @@
 | 指定谁是管理员 | `allowedUsers` |
 | 让整个群都能和 bot 对话 | `allowedChatGroups` 或 `oncallChats` |
 | 任何人都能私聊 bot | `p2pOpen` |
+| 让 bot 所在的所有群都能对话 | `groupOpen` |
 | 拉黑某人 | `blockedUsers` |
 | 限制 agent 能读写的文件 | `sandbox`（见[文件沙盒](/sandbox)） |
 | 嫌实时卡片吵 | `disableStreamingCard`、`hiddenStreamingCardButtons` |
@@ -427,6 +428,7 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `ownerUnionId` | 用 `on_xxx` 显式指定主管理员，可在同一人的多个 bot 间复制。这个 `on_xxx` 必须同时写在 `allowedUsers` 里并解析成功才算数；与 `ownerOpenId` 同时填写时两者必须是同一个人，否则视为未指定主管理员 |
 | `allowedChatGroups` | 可对话的群（`oc_xxx`）。群里任何人都能和 bot 对话，管理操作仍只认 `allowedUsers` |
 | `p2pOpen` | `true` 时飞书应用可用范围内的任何人都能私聊 bot（只能对话）。群聊不受影响 |
+| `groupOpen` | 默认关闭。设为 `true` 后，bot 所在的所有飞书群中，群成员均可直接对话，无需逐群授权或额度。黑名单仍生效，私聊权限单独配置，管理命令及敏感卡片操作仍需管理员权限 |
 | `oncallChats` | oncall 绑定：`[{ "chatId": "oc_xxx", "workingDir": "~/projects/foo" }]`。见 [oncall](/oncall) |
 | `defaultOncall` | 新群里第一个新话题自动绑定 oncall：`{ "enabled": true, "workingDir": "~/foo", "since": <毫秒时间戳> }`。`since` 之前就有的老群不受影响 |
 | `blockedUsers` | 黑名单（写法同 `allowedUsers`）。群聊、私聊都拦，优先于所有放行规则；被拦的人不会触发授权申请卡。管理员不能被拉黑 |

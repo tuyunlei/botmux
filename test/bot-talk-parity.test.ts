@@ -59,7 +59,7 @@ const MEMBER_UNION = 'on_member';
 interface ParityCase {
   /** 布置「让这条腿命中」的最小状态。 */
   arrange: () => void;
-  /** 人侧调用要不要传 chatType（仅 p2pOpen 腿读它）。 */
+  /** 人侧调用要不要传 chatType（p2pOpen / groupOpen 读取它）。 */
   chatType?: ChatKind;
   /** 人侧调用的 memberUnionId（teamMember 腿走它，真人 union；默认 undefined）。 */
   humanMemberUnionId?: string;
@@ -193,6 +193,12 @@ const CASES: Record<Exclude<TalkReason, 'none'>, ParityCase> = {
     human: true, bot: false,
     why: 'evaluateBotTalk 不传 chatType → p2pOpen 腿 fail-closed。飞书里 bot 之间不存在私聊，开着只是白扩边界。',
   },
+  groupOpen: {
+    arrange: () => { getBot(APP).config.groupOpen = true; },
+    chatType: 'group',
+    human: true, bot: false,
+    why: 'groupOpen 只放行群成员，机器人入口不传 chatType，仍按既有 bot 信任判定。',
+  },
   blocked: {
     // 否决腿（不是放行源）：在 allowedUser 命中之后、其余所有腿之前按 sender open_id 否决。
     // 这里不布置任何放行腿——open 模式下它仍必须被拒，证明黑名单不依赖限制态；其余
@@ -218,6 +224,7 @@ describe('bot talk parity — bot 闸门与人侧 evaluateTalk 同源', () => {
     bot.config.chatGrants = undefined;
     bot.config.globalGrants = undefined;
     bot.config.p2pOpen = undefined;
+    bot.config.groupOpen = undefined;
   });
   afterEach(() => {
     delete process.env.BOTS_CONFIG;
@@ -259,6 +266,28 @@ describe('bot talk parity — bot 闸门与人侧 evaluateTalk 同源', () => {
     // 运行时枚举，加一条腿而不在 CASES 里说明它对 bot 的行为，这里立刻失败。
     expect(Object.keys(CASES).sort())
       .toEqual(TALK_REASONS.filter(r => r !== 'none').slice().sort());
+  });
+
+  it('opens group talk while retaining DM, blocklist and admin boundaries', () => {
+    const bot = getBot(APP);
+    bot.config.groupOpen = true;
+
+    expect(evaluateTalk(APP, CHAT, SENDER, undefined, undefined, 'group')).toEqual({
+      allowed: true, reason: 'groupOpen',
+    });
+    expect(evaluateTalk(APP, CHAT, SENDER, undefined, undefined, 'p2p').allowed).toBe(false);
+    expect(evaluateTalk(APP, CHAT, SENDER).allowed).toBe(false);
+    expect(canRunDaemonCommand(APP, CHAT, SENDER, undefined, '/restart', undefined, 'group')).toBe(false);
+
+    restricted();
+    expect(canRunDaemonCommand(APP, CHAT, 'ou_owner', undefined, '/restart', undefined, 'group')).toBe(true);
+    bot.resolvedBlockedUsers = [SENDER];
+    expect(evaluateTalk(APP, CHAT, SENDER, undefined, undefined, 'group')).toEqual({
+      allowed: false, reason: 'blocked',
+    });
+    bot.resolvedBlockedUsers = [];
+    bot.config.groupOpen = false;
+    expect(evaluateTalk(APP, CHAT, SENDER, undefined, undefined, 'group').allowed).toBe(false);
   });
 
   it('bot 专属腿：团队拉群里未知 bot 免 /grant，但真人**不**因此获得 talk', () => {

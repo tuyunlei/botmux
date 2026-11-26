@@ -70,6 +70,7 @@ Two bots, one on Claude Code and one on Codex:
 | Choose who the admins are | `allowedUsers` |
 | Let everyone in a group talk to the bot | `allowedChatGroups` or `oncallChats` |
 | Let anyone DM the bot | `p2pOpen` |
+| Let members of every group talk to the bot | `groupOpen` |
 | Block someone | `blockedUsers` |
 | Limit which files the agent can read and write | `sandbox` (see [File sandbox](/en/sandbox)) |
 | The live card is too noisy | `disableStreamingCard`, `hiddenStreamingCardButtons` |
@@ -416,6 +417,7 @@ For the full permission model see [Permissions](/en/permissions).
 | `ownerUnionId` | Explicit primary admin by `on_xxx`, which can be copied between one person's bots. Only counts while the same `on_xxx` is listed in `allowedUsers` and resolves; together with `ownerOpenId`, both must name the same person, otherwise no primary admin is set explicitly |
 | `allowedChatGroups` | Groups (`oc_xxx`) where anyone can talk to the bot. Admin actions still require `allowedUsers` |
 | `p2pOpen` | `true` lets anyone within the Feishu app's availability scope DM the bot (talk only). Groups are unaffected |
+| `groupOpen` | Defaults off. Set to `true` to let members talk to the bot in every Feishu group it belongs to, without group grants or quotas. The blocklist still applies. DMs are configured separately, and admin commands and sensitive card actions still require admin rights |
 | `oncallChats` | Oncall bindings: `[{ "chatId": "oc_xxx", "workingDir": "~/projects/foo" }]`. See [Oncall](/en/oncall) |
 | `defaultOncall` | Auto-bind oncall on the first new topic in a new group: `{ "enabled": true, "workingDir": "~/foo", "since": <epoch ms> }`. Groups that existed before `since` are unaffected |
 | `blockedUsers` | Blocklist (same formats as `allowedUsers`). Applies in groups and DMs and beats every allow rule; blocked people don't trigger access request cards. Admins can't be blocked |
