@@ -3,6 +3,10 @@ import { PROVIDER_TTL_MS } from '../workflows/shared/provider-reconciler.js';
 
 export class FinalOutputRejectedError extends Error {}
 
+type KnownFinalOutputReceipt =
+  | { messageId: string; suppressed?: boolean }
+  | { suppressed: true; reason: string };
+
 export interface FinalOutputDeliveryControl {
   owns(): boolean;
   beforeEffect(): void;
@@ -17,7 +21,7 @@ export class FinalOutputHandoffHost {
     available(record: StoredFinalOutput): 'ready' | 'wait' | 'cancelled';
     deliver(record: StoredFinalOutput, control: FinalOutputDeliveryControl): Promise<{ messageId: string; suppressed?: boolean }>;
     error(record: StoredFinalOutput, error: unknown): void;
-    knownReceipt?(record: StoredFinalOutput): { messageId: string; suppressed?: boolean } | undefined;
+    knownReceipt?(record: StoredFinalOutput): KnownFinalOutputReceipt | undefined;
     settled?(record: StoredFinalOutput): void;
     now?: () => number;
   }) {}
@@ -50,8 +54,11 @@ export class FinalOutputHandoffHost {
     if (!record?.claim) return;
     const claim = record.claim;
     if (known) {
-      try { this.store.settle(id, claim, known.suppressed ? 'suppressed' : 'delivered', { messageId: known.messageId }, now()); this.notifySettled(record); }
-      catch (error) { this.store.release(id, claim, now() + 5_000); this.deps.error(record, error); }
+      const proof = 'reason' in known ? { reason: known.reason } : { messageId: known.messageId };
+      try {
+        this.store.settle(id, claim, known.suppressed ? 'suppressed' : 'delivered', proof, now());
+        this.notifySettled(record);
+      } catch (error) { this.store.release(id, claim, now() + 5_000); this.deps.error(record, error); }
       return;
     }
     if (availability === 'cancelled') {
@@ -90,8 +97,11 @@ export class FinalOutputHandoffHost {
         const receipt = confirmed ?? this.deps.knownReceipt?.(actual);
         if (receipt) {
           // A provider/ledger receipt is stronger than a projection write error.
-          try { this.store.settle(id, claim, receipt.suppressed ? 'suppressed' : 'delivered', { messageId: receipt.messageId }, now()); this.notifySettled(record); }
-          catch { this.store.release(id, claim, now() + 5_000); }
+          const proof = 'reason' in receipt ? { reason: receipt.reason } : { messageId: receipt.messageId };
+          try {
+            this.store.settle(id, claim, receipt.suppressed ? 'suppressed' : 'delivered', proof, now());
+            this.notifySettled(record);
+          } catch { this.store.release(id, claim, now() + 5_000); }
         } else if (error instanceof FinalOutputRejectedError) this.store.settle(id, claim, 'rejected', { reason: error.message }, now());
         else if (actual.state === 'attempting') this.store.settle(id, claim, 'ambiguous', { reason: String(error).slice(0, 256) }, now());
         else if (this.deps.available(record) === 'cancelled') this.store.settle(id, claim, 'cancelled', { reason: 'authority_changed_before_effect' }, now());
