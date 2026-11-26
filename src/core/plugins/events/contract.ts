@@ -70,10 +70,80 @@ export interface EventV1 {
   correlation?: { sessionId?: string; turnId?: string; dispatchAttempt?: number; sourceMessageId?: string; proposalId?: string };
   data: unknown;
   raw?: unknown;
+  /** Legacy summary of `native`: `eligible` means declined and delegable. */
   nativeDisposition?: 'claimed' | 'eligible' | 'prohibited';
   nativeRevision?: number;
+  /** What the host's own message handling did with this message. Present on
+   * message events delivered to a plugin in propose mode. */
+  native?: NativeOutcomeV1;
+  /** Verifiable addressing facts of a message event, computed by the host. */
+  addressing?: MessageAddressingV1;
   /** Journal metadata stripped before delivery. */
   proposalRecipients?: string[];
+}
+
+/**
+ * Why the host did not take a message itself. Facts, not judgements: a plugin
+ * decides what a declined message means; the host only says what happened.
+ * `delegable` reasons may be answered with a start proposal.
+ */
+export const NATIVE_DECLINE_REASONS = {
+  /** Nobody addressed this bot and no mention policy took the message. */
+  not_addressed: true,
+  /** It @-mentions someone else (not this bot); native handling yields. */
+  mentions_other: true,
+  /** The sender may not talk to this bot; native handling ignores un-@ messages from them. */
+  sender_not_allowed: true,
+  /** The sender is blocked by the operator. */
+  sender_blocked: false,
+  /** This bot's own message. */
+  self: false,
+  /** A slash or control command. */
+  command: false,
+  /** The body holds an unresolved mention placeholder that may address this bot. */
+  mention_placeholder: false,
+  /** The bot's own identity is unknown, so mentions cannot be checked. */
+  bot_identity_unknown: false,
+  /** An @ of this bot from a sender without permission: the host asked the owner instead. */
+  grant_requested: false,
+  /** Another handler owns it (imported topic, substitute mode, bot hall). */
+  yielded: false,
+  /** A direct message the host ignored. */
+  p2p: false,
+  /** The host restarted while deciding. */
+  host_restart: false,
+  /** An edit of a message whose receive this host never decided. */
+  edit_without_receive: false,
+  /** Handed to the host's own handling, which had not claimed it when the decision settled. */
+  dispatched: false,
+  /** No recorded reason. */
+  unclassified: false,
+} as const;
+export type NativeDeclineReason = keyof typeof NATIVE_DECLINE_REASONS;
+export const isDelegableReason = (reason: string | undefined): boolean =>
+  !!reason && (NATIVE_DECLINE_REASONS as Record<string, boolean>)[reason] === true;
+
+export interface NativeOutcomeV1 {
+  disposition: 'claimed' | 'declined';
+  reason?: NativeDeclineReason;
+  /** A plugin may propose to start a turn for it. */
+  delegable: boolean;
+  /** The sender's talk permission when the host decided. */
+  talk?: 'allowed' | 'denied' | 'blocked';
+  revision: number;
+}
+
+export interface MessageAddressingV1 {
+  mentionsBot: boolean;
+  mentionsAll: boolean;
+  /** Mentioned members other than this bot and @all. */
+  mentioned: Array<{ kind: 'user' | 'app' | 'unknown'; openId?: string; appId?: string; name?: string }>;
+  repliesTo?: {
+    messageId: string;
+    author: 'bot' | 'other' | 'unknown';
+    /** The replied-to message was sent by a turn a plugin proposal started. */
+    pluginTurn?: boolean;
+  };
 }
 
 /** Display projection of a Feishu message. Provider body and timestamps
