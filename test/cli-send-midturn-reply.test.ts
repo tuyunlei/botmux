@@ -14,6 +14,7 @@ import {
   bulkDashboardRowOptions,
 } from '../src/core/dashboard-rows.js';
 import { redactSessionForPublic } from '../src/dashboard/public-redact.js';
+import { hasExplicitReplyForTurn } from '../src/services/bridge-reply-marker.js';
 import { selectReplyMessageId } from '../src/core/reply-message.js';
 import type { DaemonSession } from '../src/core/types.js';
 
@@ -44,6 +45,7 @@ function setup({ root, consumed = true, chatType = 'p2p' }: { root?: string; con
   return {
     close: () => rmSync(home, { recursive: true, force: true }),
     marker: () => JSON.parse(readFileSync(marker, 'utf8')),
+    hasReply: (turnId: string) => hasExplicitReplyForTurn(data, 'sid', turnId),
     run: (args: string[] = []) => {
       const result = spawnSyncTsScript(fixture, ['send', '--mention-back', ...args, 'result'], {
         cwd: repo, encoding: 'utf8', timeout: 30000,
@@ -67,6 +69,7 @@ describe('send addresses the consumed message without changing final attribution
       expect(result.writes[0].body.content).toContain('ou_second');
       expect(result.writes[0].body.content).not.toContain('ou_first');
       expect(f.marker().turnId).toBe('om_first');
+      expect(f.hasReply('om_second')).toBe(true);
     } finally { f.close(); }
   });
   it('keeps a followup from the same topic in that topic', () => {
@@ -85,6 +88,7 @@ describe('send addresses the consumed message without changing final attribution
       expect(result.status, String(result.stderr)).toBe(0);
       expect(result.writes[0].path).toBe('/open-apis/im/v1/messages/om_topic/reply');
       expect(result.writes[0].body.content).toContain('ou_first');
+      expect(f.hasReply('om_second')).toBe(false);
     } finally { f.close(); }
   });
   it('does not route to an input that is only queued', () => {
@@ -93,6 +97,14 @@ describe('send addresses the consumed message without changing final attribution
       const result = f.run();
       expect(result.status, String(result.stderr)).toBe(0);
       expect(result.writes[0].path).toBe('/open-apis/im/v1/messages/om_topic/reply');
+    } finally { f.close(); }
+  });
+  it.each(['--quote', '--reply-to'])('credits a successful reply addressed with %s', flag => {
+    const f = setup();
+    try {
+      const result = f.run([flag, 'om_second']);
+      expect(result.status, String(result.stderr)).toBe(0);
+      expect(f.hasReply('om_second')).toBe(true);
     } finally { f.close(); }
   });
   it('rejects unknown message IDs without a provider write', () => {
@@ -122,6 +134,7 @@ describe('send addresses the consumed message without changing final attribution
       expect(result.writes[0].path).toBe(path);
       expect(result.writes[0].body.content).toContain('ou_first');
       expect(result.writes[0].body.content).not.toContain('ou_second');
+      expect(f.hasReply('om_second')).toBe(false);
     } finally { f.close(); }
   });
   it('refuses --reply-to combined with explicit routing before any provider write', () => {
