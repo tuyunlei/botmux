@@ -416,8 +416,9 @@ export function recoveryRetryPermitted(input: {
  */
 export interface TurnNoticeRecord {
   kind: 'turn_failure' | 'user_notify';
-  /** Reply-target turn, frozen at the first send. */
+  /** Reply-target turn and source turn, frozen at the first send. */
   turnId?: string;
+  failureTurnId?: string;
   msgType: 'interactive' | 'text';
   content: string;
   createdAt: number;
@@ -484,6 +485,7 @@ export interface RecoveryNoticeHost<TRecord extends OutboxNoticeRecord = Ordinar
   ): TRecord | undefined;
   /** Post the card; resolves with the Feishu message id, rejects on failure. */
   send(record: TRecord): Promise<string | undefined>;
+  skip?(record: TRecord): boolean;
   /** False while the session cannot post (closed / replaced); the record stays
    *  pending and the next attach resumes it. */
   canDeliver(): boolean;
@@ -602,6 +604,12 @@ export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNotice
       return;
     }
     if (!host.canDeliver()) return;
+    if (host.skip?.(record)) {
+      this.safeUpdate(host, logicalTurnId, entry => {
+        if (entry.delivery.state === 'pending') entry.delivery.state = 'skipped';
+      });
+      return;
+    }
     this.inFlight.add(key);
     try {
       let messageId: string | undefined;

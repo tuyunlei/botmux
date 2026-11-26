@@ -1261,7 +1261,8 @@ import {
 import { admitScheduledInput } from './scheduled-input-admission.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from './scheduled-send.js';
 import { findScheduleRunTrigger } from '../services/schedule-run-log-store.js';
-import { inheritActiveTurnFinalSuppression, isTriggerFinalSuppressed } from './trigger-final-suppression.js';
+import { triggerFailureStaysWithCaller, turnFailureAudience, type TurnFailureAudience } from './turn-failure-notice.js';
+import { inheritActiveTurnFinalSuppression, isTriggerFailureSuppressed, isTriggerFinalSuppressed, recordTriggerFailureSuppression } from './trigger-final-suppression.js';
 import { writeDeferredTopicBinding } from './deferred-topic-binding.js';
 import {
   currentDeviceIsolationFreezeLease,
@@ -3404,6 +3405,7 @@ function ordinaryTurnRecoveryWarning(
 function buildSessionTurnFailedCard(
   ds: DaemonSession,
   opts: {
+    turnId: string;
     status: 'failed' | 'ambiguous';
     errorCode?: string;
     reason?: string;
@@ -3415,7 +3417,8 @@ function buildSessionTurnFailedCard(
 ): string {
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
-  const failedTurn = ds.session.lastFailedTurn;
+  const recorded = ds.session.lastFailedTurn;
+  const failedTurn = recorded?.turnId === opts.turnId ? recorded : undefined;
   const policyOffer = turnRetryOffer({
     status: opts.status,
     ...(opts.errorCode !== undefined ? { errorCode: opts.errorCode } : {}),
@@ -3428,8 +3431,8 @@ function buildSessionTurnFailedCard(
   const offer = directFailure ? 'safe' : policyOffer;
   // 没有真人 footer 收件人时才回退 @ bot 管理员（与失败兜底通知同口径，且
   // 绝不 @ bot——那会触发对方新一轮）。
-  const mentionOpenId = daemonCardFooterRecipientOpenId(ds, effectiveCliId)
-    ?? failureNoticeFallbackMentionOpenId(ds);
+  const mentionOpenId = botCfg.turnFailureNotice === 'owner' ? undefined
+    : daemonCardFooterRecipientOpenId(ds, effectiveCliId) ?? failureNoticeFallbackMentionOpenId(ds);
   const card = buildTurnFailedCard({
     rootId: sessionAnchorId(ds),
     sessionId: ds.session.sessionId,
@@ -3631,6 +3634,55 @@ const turnNoticeOutbox = new RecoveryNoticeOutbox<ReturnType<typeof setTimeout>,
   retryable: turnNoticeSendRetryable,
 });
 
+function failureAudienceFor(ds: DaemonSession, turnId?: string, dispatchAttempt?: number): TurnFailureAudience {
+  const bot = getBot(ds.larkAppId).config;
+  const armedThrough = turnId ? ds.suppressedFinalOutputTurns?.get(turnId) : undefined;
+  const triggerOwnsFailure = isTriggerFailureSuppressed(ds, turnId)
+    || (dispatchAttempt !== undefined && armedThrough !== undefined && dispatchAttempt <= armedThrough);
+  const suppressed = (triggerOwnsFailure && triggerFailureStaysWithCaller(bot.turnFailureNotice))
+    || !larkTransportEnabled({ chatId: ds.chatId, apiOnly: bot.apiOnly });
+  return turnFailureAudience(bot.turnFailureNotice, suppressed,
+    bot.turnFailureNotice === 'owner' ? getOwnerOpenId(ds.larkAppId) : undefined);
+}
+
+type FailureRecipient = Exclude<TurnFailureAudience, { kind: 'skip' }>;
+
+function failureOwner(audience: TurnFailureAudience): string | undefined {
+  return audience.kind === 'owner' ? audience.openId : undefined;
+}
+
+function requireFailureAudience(ds: DaemonSession, turnId: string | undefined, expected: FailureRecipient): void {
+  const current = failureAudienceFor(ds, turnId);
+  if (current.kind !== expected.kind || failureOwner(current) !== failureOwner(expected)) {
+    throw new Error('Turn failure notice destination changed');
+  }
+}
+
+function postTurnNotice(
+  ds: DaemonSession,
+  notice: Pick<TurnNoticeRecord, 'kind' | 'turnId' | 'failureTurnId' | 'msgType' | 'content'>,
+  uuid: string,
+  beforeWrite?: () => void,
+  selected?: FailureRecipient,
+): Promise<string | undefined> {
+  const source = notice.failureTurnId ?? notice.turnId;
+  const audience = notice.kind === 'turn_failure' ? selected ?? failureAudienceFor(ds, source) : undefined;
+  if (audience?.kind === 'skip') return Promise.resolve(undefined);
+  const guard = audience ? () => {
+    requireFailureAudience(ds, source, audience);
+    beforeWrite?.();
+  } : beforeWrite;
+  if (audience?.kind === 'owner') {
+    const dmUuid = createHash('sha256').update(JSON.stringify([uuid, audience.openId])).digest('hex').slice(0, 32);
+    return sendUserMessage(ds.larkAppId, audience.openId, notice.content, notice.msgType, dmUuid, undefined,
+      { beforeWrite: guard });
+  }
+  return requireCallbacks().sessionReply(
+    sessionAnchorId(ds), notice.content, notice.msgType, ds.larkAppId, notice.turnId,
+    { uuid, sourceSessionId: ds.session.sessionId, ...(guard ? { beforeWrite: guard } : {}) },
+  );
+}
+
 function turnNoticeHost(ds: DaemonSession): RecoveryNoticeHost<TurnNoticeRecord> {
   const find = (uuid: string) => ds.session.turnNotices?.find(entry => entry.delivery.uuid === uuid);
   return {
@@ -3643,14 +3695,9 @@ function turnNoticeHost(ds: DaemonSession): RecoveryNoticeHost<TurnNoticeRecord>
       sessionStore.updateSession(ds.session);
       return find(uuid);
     },
-    send: record => requireCallbacks().sessionReply(
-      sessionAnchorId(ds),
-      record.content,
-      record.msgType,
-      ds.larkAppId,
-      record.turnId,
-      { uuid: record.delivery.uuid, sourceSessionId: ds.session.sessionId },
-    ),
+    send: record => postTurnNotice(ds, record, record.delivery.uuid),
+    skip: record => record.kind === 'turn_failure'
+      && failureAudienceFor(ds, record.failureTurnId ?? record.turnId).kind === 'skip',
     canDeliver: () => ordinaryTurnRecoveryStillOwnsSession(ds),
   };
 }
@@ -3713,8 +3760,9 @@ async function retireStructuredNoticeCard(
  *  land now (the notice then waits in the session's retry outbox). */
 async function sendTurnNotice(
   ds: DaemonSession,
-  notice: Pick<TurnNoticeRecord, 'kind' | 'turnId' | 'msgType' | 'content'>,
+  notice: Pick<TurnNoticeRecord, 'kind' | 'turnId' | 'failureTurnId' | 'msgType' | 'content'>,
   owns?: () => boolean,
+  audience?: FailureRecipient,
 ): Promise<string | undefined> {
   if (owns?.() === false) return undefined;
   const beforeWrite = owns ? () => {
@@ -3722,14 +3770,7 @@ async function sendTurnNotice(
   } : undefined;
   const uuid = randomUUID();
   try {
-    return await requireCallbacks().sessionReply(
-      sessionAnchorId(ds),
-      notice.content,
-      notice.msgType,
-      ds.larkAppId,
-      notice.turnId,
-      { uuid, sourceSessionId: ds.session.sessionId, ...(beforeWrite ? { beforeWrite } : {}) },
-    );
+    return await postTurnNotice(ds, notice, uuid, beforeWrite, audience);
   } catch (err) {
     if (owns?.() === false) return undefined;
     if (!turnNoticeSendRetryable(err)) throw err;
@@ -3780,8 +3821,11 @@ function deliverTurnFailureCard(
   ds: DaemonSession,
   turnId: string,
   build: (repeatedFailures: number | undefined) => string,
-  post: (content: string) => Promise<string | undefined>,
+  post: (content: string, audience: FailureRecipient) => Promise<string | undefined>,
 ): Promise<string | undefined> {
+  const audience = failureAudienceFor(ds, turnId);
+  if (audience.kind === 'skip') return Promise.resolve(undefined);
+  const ownerOpenId = failureOwner(audience);
   const chain = ds.session.failedTurnRewindChain;
   const failed = ds.session.lastFailedTurn;
   const repeated = chain?.turnId === turnId && failed?.turnId === turnId && failed.directFailure === true
@@ -3792,35 +3836,40 @@ function deliverTurnFailureCard(
       // A turn that made progress before failing ends the chain: its next cut
       // (if any) starts a new count on a new card.
       if (repeated === undefined) delete ds.session.failedTurnRewindChain;
-      else if (messageId) ds.session.failedTurnRewindChain = { ...current, cardMessageId: messageId };
+      else if (messageId) ds.session.failedTurnRewindChain = {
+        ...current, cardMessageId: messageId, cardOwnerOpenId: ownerOpenId,
+      };
     }
-    if (messageId) ds.session.lastFailureCard = { turnId, messageId };
+    if (messageId) ds.session.lastFailureCard = { turnId, messageId, ...(ownerOpenId ? { ownerOpenId } : {}) };
     try {
       sessionStore.updateSession(ds.session);
     } catch (err) {
       logger.warn(`[${tag(ds)}] Could not persist failure card ${messageId ?? '-'}: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
-  const cardMessageId = repeated !== undefined ? chain?.cardMessageId : undefined;
+  const cardMessageId = repeated !== undefined && chain?.cardOwnerOpenId === ownerOpenId
+    ? chain?.cardMessageId : undefined;
   if (!cardMessageId) {
     // The ordinary post: hand back the poster's own promise (callers and the
     // notice outbox see exactly the timing they saw before) and record the
     // card alongside.
-    const sent = post(build(repeated));
+    const sent = post(build(repeated), audience);
     sent.then(remember, () => { /* the caller owns the failure */ });
     return sent;
   }
   return (async () => {
     let messageId: string | undefined;
     try {
-      await updateMessage(ds.larkAppId, cardMessageId, build(repeated));
+      await updateMessage(ds.larkAppId, cardMessageId, build(repeated), {
+        beforeWrite: () => requireFailureAudience(ds, turnId, audience),
+      });
       messageId = cardMessageId;
       logger.info(`[${tag(ds)}] Failure card ${cardMessageId} updated in place: input failed ${repeated} times without output`);
     } catch (err) {
       logger.warn(`[${tag(ds)}] Could not update failure card ${cardMessageId} in place, posting a new one: `
         + `${err instanceof Error ? err.message : String(err)}`);
     }
-    if (!messageId) messageId = await post(build(repeated));
+    if (!messageId) messageId = await post(build(repeated), audience);
     remember(messageId);
     return messageId;
   })();
@@ -3882,15 +3931,11 @@ function ordinaryRecoveryNoticeHost(ds: DaemonSession): RecoveryNoticeHost {
       ds,
       record.logicalTurnId,
       repeatedFailures => buildOrdinaryRecoveryNoticeCard(ds, record, repeatedFailures),
-      content => requireCallbacks().sessionReply(
-        sessionAnchorId(ds),
-        content,
-        'interactive',
-        ds.larkAppId,
-        record.logicalTurnId,
-        { uuid: record.delivery.uuid },
-      ),
+      (content, audience) => postTurnNotice(ds, {
+        kind: 'turn_failure', turnId: record.logicalTurnId, msgType: 'interactive', content,
+      }, record.delivery.uuid, undefined, audience),
     ),
+    skip: record => failureAudienceFor(ds, record.logicalTurnId).kind === 'skip',
     canDeliver: () => ds.session.status === 'active' && ordinaryTurnRecoveryStillOwnsSession(ds),
   };
 }
@@ -3904,7 +3949,7 @@ export function buildOrdinaryRecoveryNoticeCard(
 ): string {
   const botCfg = getBot(ds.larkAppId).config;
   const cliId = sessionCliId(ds, botCfg);
-  const mentionOpenId = record.initiatorOpenId
+  const mentionOpenId = botCfg.turnFailureNotice === 'owner' ? undefined : record.initiatorOpenId
     ?? daemonCardFooterRecipientOpenId(ds, cliId)
     ?? failureNoticeFallbackMentionOpenId(ds);
   const retried = record.retried?.state === 'accepted' ? record.retried : undefined;
@@ -19913,11 +19958,13 @@ export function applyFailedTurnRewindResult(
   const card = continues
     ? previous!.cardMessageId
     : ds.session.lastFailureCard?.turnId === result.failedTurnId ? ds.session.lastFailureCard.messageId : undefined;
+  const cardOwnerOpenId = continues ? previous!.cardOwnerOpenId
+    : ds.session.lastFailureCard?.turnId === result.failedTurnId ? ds.session.lastFailureCard.ownerOpenId : undefined;
   ds.session.failedTurnRewindChain = {
     turnId: result.turnId,
     originTurnId: continues ? previous!.originTurnId ?? result.failedTurnId : result.failedTurnId,
     failures: continues ? previous!.failures + 1 : 1,
-    ...(card ? { cardMessageId: card } : {}),
+    ...(card ? { cardMessageId: card, ...(cardOwnerOpenId ? { cardOwnerOpenId } : {}) } : {}),
   };
   try {
     sessionStore.updateSession(ds.session);
@@ -26050,8 +26097,11 @@ function setupWorkerHandlers(
         if (shouldDropMismatchedFinalOutput(ds, msg, t)) return undefined;
         if (shouldDropMismatchedHermesFinalOutput(ds, msg, t)) return undefined;
         const policyTurnId = finalOutputPolicyTurnId(msg);
+        // `turnFailureNotice: owner|off` opts out of this diagnostic and keeps
+        // the trigger's failure with its caller.
         const triggerFailureNotice = msg.turnFailed === true
           && isTriggerFinalSuppressed(ds, policyTurnId)
+          && !triggerFailureStaysWithCaller(getBot(ds.larkAppId).config.turnFailureNotice)
           ? msg.turnFailureNotice?.trim()
           : undefined;
         if (managedFinalOutputSuppressed(policyTurnId, msg.dispatchAttempt, Boolean(triggerFailureNotice))
@@ -26384,6 +26434,11 @@ function setupWorkerHandlers(
       }
       case 'active_turn_envelope_changed':
         inheritActiveTurnFinalSuppression(ds, msg.previousTurnId, msg.turnId);
+        if (isTriggerFailureSuppressed(ds, msg.previousTurnId)) {
+          recordTriggerFailureSuppression(ds, msg.turnId);
+          try { sessionStore.updateSession(ds.session); }
+          catch (error) { logger.warn(`[${t}] Failed to persist trigger failure visibility: ${String(error)}`); }
+        }
         break;
       case 'capture_identity': {
         // Committed synchronously (no await before this point) so no later
@@ -31654,18 +31709,20 @@ function setupWorkerHandlers(
               ds,
               msg.turnId,
               repeatedFailures => buildSessionTurnFailedCard(ds, {
+                turnId: msg.turnId,
                 status: msg.status === 'ambiguous' ? 'ambiguous' : 'failed',
                 ...(msg.errorCode !== undefined ? { errorCode: msg.errorCode } : {}),
                 ...(msg.retryable !== undefined ? { retryable: msg.retryable } : {}),
                 ...(upcomingProviderRetryAt(msg.providerRetryAtMs) ? { providerRetryAt: upcomingProviderRetryAt(msg.providerRetryAtMs) } : {}),
                 ...(repeatedFailures !== undefined ? { repeatedFailures } : {}),
               }),
-              content => sendTurnNotice(ds, {
+              (content, audience) => sendTurnNotice(ds, {
                 kind: 'turn_failure',
                 turnId: fallbackTurnId(ds, msg.turnId),
+                failureTurnId: msg.turnId,
                 msgType: 'interactive',
                 content,
-              }),
+              }, undefined, audience),
             );
           } catch (err) {
             logger.error(
@@ -34965,6 +35022,33 @@ function deliverFinalOutput(
     confirmLinkRefDraft();
     onComplete?.(true);
     return;
+  }
+  // The HTTP and dedicated delivery sinks above retain their result contract.
+  // For ordinary IM, a structured failed final uses the same private notice
+  // path as a terminal or recovery failure when the operator opts in.
+  if (msg.turnFailed && !managedReceiver && !isMeetingDrivenTurn(ds, msg.turnId, msg.dispatchAttempt)
+    && !resolveDocCommentTarget(ds, msg.turnId) && !isDocNativeSession(ds)) {
+    const audience = failureAudienceFor(ds, msg.turnId, msg.dispatchAttempt);
+    if (audience.kind !== 'chat') {
+      const done = (): void => {
+        confirmLinkRefDraft();
+        onComplete?.(true);
+      };
+      if (audience.kind === 'skip') done();
+      else void deliverTurnFailureCard(
+        ds, msg.turnId,
+        repeatedFailures => buildSessionTurnFailedCard(ds, {
+          turnId: msg.turnId, status: 'failed', errorCode: msg.turnFailureCode, repeatedFailures,
+        }),
+        (content, selected) => sendTurnNotice(ds, {
+          kind: 'turn_failure', turnId: fallbackTurnId(ds, msg.replyTurnId ?? msg.turnId),
+          failureTurnId: msg.turnId, msgType: 'interactive', content,
+        }, isStillOwned, selected),
+      ).catch(error => {
+        logger.warn(`[${t}] Failed to deliver owner turn failure card: ${String(error)}`);
+      }).finally(done);
+      return;
+    }
   }
   // Capture before the first deferred attempt. Legacy/adopted turns do not
   // necessarily retain a durable reply context after a newer turn starts.
