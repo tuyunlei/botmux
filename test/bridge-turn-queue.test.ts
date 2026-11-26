@@ -2488,6 +2488,17 @@ describe('onLarkTurnStarted evidence', () => {
     }]]);
   });
 
+  it('proves consumption when the CLI dropped invisible card markers on submit', () => {
+    // BotMux stamps U+2063 purpose markers on its own cards; Claude Code
+    // strips them from submitted input, so the transcript lacks them.
+    const stamped = `<shared_group_context>reply card${'\u2063'.repeat(13)}</shared_group_context>\n<user_message>看一下图库</user_message>`;
+    const seen: boolean[] = [];
+    const q = queueWith((_turn, evidence) => seen.push(evidence.fullContentMatch));
+    q.mark('om_stamped', makeFingerprint(stamped), Date.now(), normaliseForFingerprint(stamped));
+    q.ingest([user('u1', stamped.replace(/\u2063/g, ''))]);
+    expect(seen).toEqual([true]);
+  });
+
   it('reports fingerprint-only and truncated binds as non-proof', () => {
     const seen: boolean[] = [];
     const q = queueWith((_turn, evidence) => seen.push(evidence.fullContentMatch));
