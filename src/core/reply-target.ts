@@ -842,7 +842,7 @@ export function beginReplyTargetTurn(
   replyRootId: string | undefined,
   turnId: string,
   nowIso = new Date().toISOString(),
-  opts?: { quoteOnly?: boolean; substitute?: boolean; substituteReplyAsOwner?: boolean; substituteOwnerPolicy?: import('../types.js').SubstituteOwnerTurnPolicy; senderOpenId?: string; senderIsBot?: boolean; senderAppId?: string; senderUnionId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
+  opts?: { quoteOnly?: boolean; substitute?: boolean; substituteReplyAsOwner?: boolean; substituteOwnerPolicy?: import('../types.js').SubstituteOwnerTurnPolicy; senderOpenId?: string; senderIsBot?: boolean; senderAppId?: string; senderUnionId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; recordOnly?: boolean; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
 ): void {
   if (isLarkChatId(replyRootId)) replyRootId = undefined;
   // #597: the frozen per-turn dispatch context — the authoritative reply target
@@ -962,7 +962,7 @@ export function beginReplyTargetTurn(
   commitReplyTargetPrune(ds.session, targets, replyTargetPinnedTurnIds(ds));
   ds.session.replyTargets = targets;
 
-  if (ds.scope !== 'chat' || (opts?.synthetic && !opts?.registerSharedTopic)) return;
+  if (ds.scope !== 'chat' || (opts?.synthetic && !opts?.registerSharedTopic) || opts?.recordOnly) return;
   if (replyRootId) {
     const aliases = { ...(ds.replyThreadAliases ?? ds.session.replyThreadAliases ?? {}) };
     aliases[replyRootId] = {
