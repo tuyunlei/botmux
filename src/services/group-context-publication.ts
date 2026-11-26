@@ -46,11 +46,15 @@ export async function patchPublishedGroupCard(
   appId: string, chatId: string, messageId: string, content: string, rootId?: string,
   groupContextAuthorOrigin?: GroupContextDeliveryBinding,
   beforeWrite?: (topicMessageLookup?: TopicMessageLookup) => void | Promise<void>,
+  receiptCorrelation?: import('../core/plugins/events/contract.js').EventV1['correlation'],
 ): Promise<void> {
   // Carry the caller's ownership fence through the composite option so it runs
   // at the same post-lookup position as the pre-sharing write guard, while the
   // PATCH acknowledgement is still returned.
-  const receipt = await updateMessage(appId, messageId, content, { returnAcknowledgement: true, ...(beforeWrite ? { beforeWrite } : {}) });
+  const receipt = await updateMessage(appId, messageId, content, {
+    returnAcknowledgement: true, ...(beforeWrite ? { beforeWrite } : {}),
+    ...(receiptCorrelation ? { receiptCorrelation } : {}),
+  });
   // A patch cannot move a message. Some callers only know the session routing
   // anchor (which may be a chat id), so retain the acknowledged destination.
   let previous: ReturnType<typeof getGroupContextMessage>;

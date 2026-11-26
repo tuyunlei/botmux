@@ -6,6 +6,7 @@ import { join } from 'node:path';
 const mocks = vi.hoisted(() => ({
   create: vi.fn(),
   reply: vi.fn(),
+  patch: vi.fn(),
   forward: vi.fn(),
   delete: vi.fn(),
   request: vi.fn(),
@@ -13,8 +14,10 @@ const mocks = vi.hoisted(() => ({
   sharing: false,
   observePublished: vi.fn(),
   getObservedMessage: vi.fn(),
+  publishDelivery: vi.fn(),
 }));
 
+vi.mock('../src/core/plugins/events/lifecycle.js', () => ({ publishDeliveryConfirmed: mocks.publishDelivery }));
 vi.mock('../src/services/group-context-settings-store.js', () => ({ getGroupContextSettings: () => ({ enabled: mocks.sharing }) }));
 vi.mock('../src/services/group-context-runtime.js', () => ({ observePublishedGroupMessage: mocks.observePublished }));
 vi.mock('../src/services/group-context-store.js', async importOriginal => ({
@@ -24,7 +27,7 @@ vi.mock('../src/services/group-context-store.js', async importOriginal => ({
 
 vi.mock('../src/bot-registry.js', () => ({
   getBotClient: () => ({
-    im: { v1: { message: { create: mocks.create, reply: mocks.reply, forward: mocks.forward, delete: mocks.delete } } },
+    im: { v1: { message: { create: mocks.create, reply: mocks.reply, patch: mocks.patch, forward: mocks.forward, delete: mocks.delete } } },
     request: mocks.request,
   }),
   getAllBots: () => [],
@@ -37,7 +40,7 @@ vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: mocks.emitHookEvent,
 }));
 
-import { deleteMessage, forwardMessage, replyMessage, resetOutboundBodyMemoForTest, sendMessage, sendUserMessage, urgentMessage } from '../src/im/lark/client.js';
+import { deleteMessage, forwardMessage, replyMessage, resetOutboundBodyMemoForTest, sendMessage, sendUserMessage, updateMessage, urgentMessage } from '../src/im/lark/client.js';
 import {
   setSessionHistoryLiveObserver,
   type SessionHistoryLiveObservation,
@@ -50,6 +53,7 @@ describe('Lark outbound hook provider replay suppression', () => {
     const action = method === 'create' ? sendMessage('app', 'oc_chat', 'body') : replyMessage('app', 'om_root', 'body');
     await expect(action).rejects.toMatchObject({ code: 230002 });
     expect(mocks.emitHookEvent).not.toHaveBeenCalled();
+    expect(mocks.publishDelivery).not.toHaveBeenCalled();
   });
 
   beforeEach(() => {
@@ -58,6 +62,8 @@ describe('Lark outbound hook provider replay suppression', () => {
     mocks.create.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_send' } });
     mocks.reply.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_reply' } });
     mocks.delete.mockReset().mockResolvedValue({ code: 0 });
+    mocks.patch.mockReset().mockResolvedValue({ code: 0, data: { update_time: '1234' } });
+    mocks.publishDelivery.mockReset();
     mocks.request.mockReset().mockResolvedValue({ code: 0 });
     mocks.emitHookEvent.mockReset();
     mocks.sharing = false;
@@ -410,6 +416,19 @@ describe('Lark outbound hook provider replay suppression', () => {
     expect(observations).toEqual([
       expect.objectContaining({ kind: 'recall', larkAppId: 'app', messageId: 'om_already_default' }),
     ]);
+  });
+
+  it('publishes verified send and update receipts with the frozen turn correlation', async () => {
+    const correlation = { sessionId: 'fixture-session', turnId: 'om_source', dispatchAttempt: 2 };
+    await sendMessage('app', 'oc_chat', 'answer', 'text', undefined, undefined, { receiptCorrelation: correlation });
+    await updateMessage('app', 'om_send', '{}', { receiptCorrelation: correlation });
+    expect(mocks.publishDelivery.mock.calls.map(([receipt]) => receipt)).toMatchObject([
+      { operation: 'send', messageId: 'om_send', chatId: 'oc_chat', correlation },
+      { operation: 'update', messageId: 'om_send', revision: '1234', correlation },
+    ]);
+    mocks.patch.mockResolvedValueOnce({ code: 230002, msg: 'bot not in chat' });
+    await expect(updateMessage('app', 'om_send', '{}')).rejects.toMatchObject({ code: 230002 });
+    expect(mocks.publishDelivery).toHaveBeenCalledTimes(2);
   });
 
   it('records published content without relying on self-message echo only when opted in', async () => {
