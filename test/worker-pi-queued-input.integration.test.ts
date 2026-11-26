@@ -1,5 +1,5 @@
 import { type ChildProcess } from 'node:child_process';
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -10,6 +10,8 @@ import {
   PI_TURN_BOUNDARY_CUSTOM_TYPE,
 } from '../src/adapters/cli/pi-turn-boundary-extension.js';
 import { STRUCTURED_SUBMIT_START_GRACE_MS } from '../src/services/codex-bridge-queue.js';
+import { readTurnHook } from '../src/core/plugins/turn-input/store.js';
+import { parseTurnInputResult } from '../src/core/plugins/turn-input/contract.js';
 
 // Real worker, fake `pi`, hand-written session JSONL, in the shape of the live
 // incident: Pi looked idle, so the worker submitted the next turn, but Pi was
@@ -51,12 +53,13 @@ describe('Pi worker: a turn Pi accepted while busy and persists late', () => {
     mkdirSync(piSessionsDir, { recursive: true });
     const transcript = join(piSessionsDir, `20261027221300_${cliSessionId}.jsonl`);
     writeFileSync(transcript, '');
-    const fakePi = join(root, 'fake-pi');
+    const fakePi = join(root, 'fake-pi.cjs');
+    const deliveredInput = join(root, 'input.txt');
     // Busy line until the first turn settles, then an idle composer. Once the
     // second turn's text arrives, do what Pi does when it is in fact still
     // busy: record the acceptance at once and keep the user record back.
     writeFileSync(fakePi, `#!/usr/bin/env node
-const { appendFileSync, readFileSync } = require('node:fs');
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs');
 const transcript = ${JSON.stringify(transcript)};
 process.stdout.write('Working...\\n');
 const settle = setInterval(() => {
@@ -72,6 +75,7 @@ process.stdin.on('data', chunk => {
   input += chunk.toString();
   if (queued || !input.includes('second task') || !/[\\r\\n]/.test(input)) return;
   queued = true;
+  writeFileSync(${JSON.stringify(deliveredInput)}, input);
   appendFileSync(transcript, JSON.stringify({ type: 'custom', timestamp: new Date().toISOString(),
     customType: ${JSON.stringify(PI_INPUT_QUEUED_CUSTOM_TYPE)}, data: { behavior: 'steer' } }) + '\\n');
 });
@@ -81,22 +85,33 @@ setInterval(() => {}, 1000);
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
+    const contexts: Array<{ turnId: string; writeBytes: number }> = [];
+    let projectedContext = '<plugin_context>before dispatch</plugin_context>';
     child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
       cwd: resolve('.'),
       env: {
         ...process.env, HOME: root, SESSION_DATA_DIR: dataDir,
+        BOTMUX_WORKER_HTTP_HOST: '127.0.0.1',
         BOTMUX_SESSION_ID: 'sid-pi-queued', LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'test-only',
       },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
-    child.on('message', raw => { messages.push(raw as WorkerToDaemon); });
+    child.on('message', raw => {
+      const msg = raw as WorkerToDaemon;
+      messages.push(msg);
+      if (msg.type !== 'turn_input_request') return;
+      contexts.push({ turnId: msg.turnId, writeBytes: msg.transport.writeBytes });
+      child!.send({ type: 'turn_input_result', requestId: msg.requestId, result: JSON.stringify({
+        context: msg.turnId === 'om_second' ? projectedContext : '', replacements: [],
+      }) } satisfies DaemonToWorker);
+    });
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
     child.send({
       type: 'init', sessionId: 'sid-pi-queued', chatId: 'oc_test', rootMessageId: 'om_root',
       workingDir: dataDir, cliId: 'pi', cliPathOverride: fakePi, cliSessionId,
       backendType: 'pty', prompt: 'first task', larkAppId: 'app_test', larkAppSecret: 'test-only',
-      turnId: 'om_first',
+      turnId: 'om_first', pluginTurnContext: 'prepare',
     } satisfies DaemonToWorker);
     await waitUntil(() => logs.some(line => line.includes('Codex bridge fresh-empty:')), logs);
 
@@ -111,14 +126,22 @@ setInterval(() => {}, 1000);
     await waitUntil(() => messages.some(msg => msg.type === 'final_output' && msg.turnId === 'om_first'), logs);
 
     child.send({ type: 'message', turnId: 'om_second', content: 'second task' } satisfies DaemonToWorker);
-    await waitUntil(() => logs.some(line => line.includes('Writing to PTY') && line.includes('second task')), logs);
+    await waitUntil(() => logs.some(line => line.includes('Writing to PTY (flush)') && line.includes('second task')), logs);
+    expect(contexts.map(entry => entry.turnId)).toEqual(['om_first', 'om_second']);
+    expect(contexts.every(entry => entry.writeBytes > 0)).toBe(true);
+    const snapshot = parseTurnInputResult(readTurnHook(dataDir,
+      { appId: 'app_test', sessionId: 'sid-pi-queued', turnId: 'om_second' }, 'input'))?.context;
+    expect(snapshot).toBe(projectedContext);
+    await waitUntil(() => existsSync(deliveredInput), logs);
+    expect(readFileSync(deliveredInput, 'utf8')).toContain(snapshot!);
+    projectedContext = '<plugin_context>newer context</plugin_context>';
     // Past the lease the old code gave the turn up at.
     await new Promise(done => setTimeout(done, STRUCTURED_SUBMIT_START_GRACE_MS + 3_000));
     expect(logs.join('')).not.toContain('could not collect turn om_second');
     expect(messages.filter(msg => msg.type === 'user_notify')).toEqual([]);
 
     append([
-      { type: 'message', timestamp: at(), message: { role: 'user', content: [{ type: 'text', text: 'second task' }] } },
+      { type: 'message', timestamp: at(), message: { role: 'user', content: [{ type: 'text', text: `${snapshot}\n\nsecond task` }] } },
       { type: 'message', timestamp: at(), message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'second answer' }] } },
       { type: 'custom', timestamp: at(), customType: PI_TURN_BOUNDARY_CUSTOM_TYPE, data: { lastStopReason: 'stop' } },
     ]);
