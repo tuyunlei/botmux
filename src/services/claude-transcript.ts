@@ -2411,11 +2411,16 @@ export function stringifyUserContent(content: unknown): string {
 }
 
 /**
- * Collapse whitespace + trim. This is the stable identity normalisation used
- * when a Lark mark or a persisted fingerprint/hash is created. Keep literal
- * backslashes significant: removing them here would make distinct inputs
- * collide and would make pre-upgrade journal entries impossible to migrate
- * (their line breaks have already been collapsed to spaces).
+ * Collapse whitespace + trim, and drop invisible format characters (Unicode
+ * Cf: U+200B–U+200F, U+2060–U+2064, U+FEFF, …). This is the stable identity
+ * normalisation used when a Lark mark or a persisted fingerprint/hash is
+ * created. Keep literal backslashes significant: removing them here would make
+ * distinct inputs collide and would make pre-upgrade journal entries
+ * impossible to migrate (their line breaks have already been collapsed to
+ * spaces). Format characters are the exception: some CLIs remove them from
+ * submitted input — Claude Code strips the U+2063 purpose marker BotMux stamps
+ * on its cards — so a prompt carrying them would otherwise never match its own
+ * transcript record, and two inputs that differ only in them look identical.
  */
 /**
  * Invisible control/joiner/BiDi characters stripped by `sanitizeClaudeInput`
@@ -2426,7 +2431,7 @@ export function stringifyUserContent(content: unknown): string {
 export const CLAUDE_STRIPPED_INVISIBLE_RE = /[\u200B-\u200D\u2060\uFEFF\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 
 export function normaliseForFingerprint(s: string): string {
-  return s.replace(/\s+/g, ' ').trim();
+  return s.replace(/\p{Cf}/gu, '').replace(/\s+/g, ' ').trim();
 }
 
 /**
