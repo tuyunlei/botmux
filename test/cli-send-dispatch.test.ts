@@ -71,6 +71,17 @@ describe('dispatchPrimaryMessage hook context wiring', () => {
     else expect(sendMessage).not.toHaveBeenCalled();
   });
 
+  it('carries the sending turn into the receipt of a quoted primary', async () => {
+    const replyMessage = vi.fn(async () => 'om_reply');
+    const sendMessage = vi.fn(async () => 'om_send');
+    const receiptCorrelation = { sessionId: 'session_fixture', turnId: 'trg_fixture' };
+    await dispatchPrimaryMessage({ replyMessage, sendMessage }, {
+      ...baseOptions, quoteTargetId: 'om_quote', content: 'answer', msgType: 'text',
+      receiptCorrelation, dispatch: vi.fn(async () => 'unused'),
+    });
+    expect(replyMessage.mock.calls[0]?.at(-1)).toEqual({ receiptCorrelation });
+  });
+
   it('passes hookContext when quote reply succeeds', async () => {
     const replyMessage = vi.fn(async () => 'om_reply');
     const sendMessage = vi.fn(async () => 'om_send');
