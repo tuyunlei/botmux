@@ -123,7 +123,7 @@ export function createConfigApi(pluginId: string): PluginConfigApi {
   };
 }
 
-function orderedPluginRecords(pluginIds?: readonly string[]): InstalledPluginRecord[] {
+function orderedPluginRecords(pluginIds?: readonly string[], onMissing?: (id: string) => void): InstalledPluginRecord[] {
   const registry = readPluginRegistry();
   const selected = pluginIds?.length ? [...pluginIds] : Object.keys(registry.plugins);
   const out: InstalledPluginRecord[] = [];
@@ -131,6 +131,7 @@ function orderedPluginRecords(pluginIds?: readonly string[]): InstalledPluginRec
   for (const id of selected) {
     if (seen.has(id)) continue;
     const record = registry.plugins[id];
+    if (!record && onMissing) { seen.add(id); onMissing(id); continue; }
     if (!record) throw new Error(`plugin_not_installed:${id}`);
     seen.add(id);
     out.push(record);
@@ -180,9 +181,15 @@ function baseApi(record: InstalledPluginRecord, runtime: PluginRuntime): Record<
   };
 }
 
-export async function collectPluginCliCommands(pluginIds?: readonly string[]): Promise<RegisteredPluginCommand[]> {
+export async function collectPluginCliCommands(
+  pluginIds?: readonly string[],
+  warn: (message: string) => void = message => console.warn(message),
+): Promise<RegisteredPluginCommand[]> {
   const commands: RegisteredPluginCommand[] = [];
-  for (const record of orderedPluginRecords(pluginIds)) {
+  // An enabled plugin that is not installed contributes no commands. It must
+  // not take every other CLI command down with it (help, status, setup).
+  for (const record of orderedPluginRecords(pluginIds,
+    id => warn(`[plugins] enabled plugin ${id} is not installed; its commands are unavailable`))) {
     const contribution = record.contributions?.cli;
     if (!contribution) continue;
     for (const command of contribution.commands) {
