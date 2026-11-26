@@ -376,6 +376,7 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   const dashboard = scanDashboard(runtimeDir, manifest.id);
   const cli = scanCli(runtimeDir);
   const service = scanService(runtimeDir, manifest.service?.mode);
+  if (manifest.events && !service) throw new Error('plugin_events_service_required');
   const cardActions = scanCardActions(runtimeDir, service);
   const commands = scanCommands(runtimeDir, service);
   const substituteIntentPath = join(runtimeDir, 'substitute-intent', 'index.json');
@@ -410,6 +411,7 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   if (substituteIntent) contributions.substituteIntent = substituteIntent;
   if (webhooks) contributions.webhooks = webhooks;
   if (imUserBridge) contributions.imUserBridge = imUserBridge;
+  if (manifest.events) contributions.events = manifest.events;
   return Object.keys(contributions).length > 0 ? contributions : undefined;
 }
 
