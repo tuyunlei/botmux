@@ -10,6 +10,22 @@
  *     must explicitly choose --mention / --mention-back / --no-mention.
  */
 import type { TurnParticipant } from '../types.js';
+import type { BotConfig } from '../bot-registry.js';
+
+export function autoQuoteFor(bot: Pick<BotConfig, 'autoQuote' | 'chatAutoQuote'> | undefined, chatId: string): boolean {
+  return bot?.chatAutoQuote?.[chatId] ?? bot?.autoQuote ?? true;
+}
+
+/** An explicit quote in a topic must stay in that exact topic. Feishu's
+ * ordinary reply API inherits the target's existing topic membership. */
+export function canQuoteInTopic(
+  chatId: string,
+  root: { chat_id?: string; thread_id?: string } | undefined,
+  target: { chat_id?: string; thread_id?: string } | undefined,
+): boolean {
+  return root?.chat_id === chatId && target?.chat_id === chatId
+    && !!root.thread_id && root.thread_id === target.thread_id;
+}
 
 export interface QuoteTargetArgs {
   /** session.scope === 'chat' */
@@ -18,6 +34,7 @@ export interface QuoteTargetArgs {
   sendTopLevel: boolean;
   /** --no-quote: force a plain (un-quoted) send */
   noQuote: boolean;
+  autoQuote?: boolean;
   /** --quote <message_id> explicit override */
   explicitQuote?: string;
   /** session.quoteTargetId — the latest inbound message this turn responds to */
@@ -26,12 +43,13 @@ export interface QuoteTargetArgs {
 
 /**
  * Resolve the message id a send should quote, or null for a plain send.
- * Priority: --quote > session.quoteTargetId. Only chat-scope, non-top-level,
- * non-`--no-quote` sends quote.
+ * Priority: --quote > session.quoteTargetId. Only chat-scope sends inherit a
+ * target automatically. Callers check explicit topic targets before sending.
  */
 export function resolveQuoteTarget(args: QuoteTargetArgs): string | null {
-  if (!args.isChatScope || args.sendTopLevel || args.noQuote) return null;
-  const target = args.explicitQuote ?? args.sessionQuoteTargetId;
+  if (args.sendTopLevel || args.noQuote) return null;
+  const target = args.explicitQuote
+    ?? (args.isChatScope && args.autoQuote !== false ? args.sessionQuoteTargetId : undefined);
   return target && target.trim() ? target.trim() : null;
 }
 
