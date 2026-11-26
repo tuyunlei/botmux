@@ -19,5 +19,6 @@ export function botHasConfiguredAllowlist(bot: Pick<BotState, 'config'>): boolea
     // 没配 allowedUsers」会 fall through 到 open 模式，把**群聊**和 **canOperate** 一起
     // 放开（陌生人能 /restart /cd），与 p2pOpen「只开私聊 talk」的语义正好相反。
     // 此时若没配 allowedUsers → 谁都不能 operate（fail-closed），bot-registry 会告警。
-    || bot.config.p2pOpen === true;
+    || bot.config.p2pOpen === true
+    || bot.config.groupOpen === true;
 }
