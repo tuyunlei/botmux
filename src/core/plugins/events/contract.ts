@@ -85,7 +85,9 @@ export interface EventV1 {
 /**
  * Why the host did not take a message itself. Facts, not judgements: a plugin
  * decides what a declined message means; the host only says what happened.
- * `delegable` reasons may be answered with a start proposal.
+ * Reasons marked `true` can be delegable. Whether a message is delegable to a
+ * given plugin depends on its grant: by default only `not_addressed` from a
+ * person allowed to talk; see `delegableFor` in proposals.ts.
  */
 export const NATIVE_DECLINE_REASONS = {
   /** Nobody addressed this bot and no mention policy took the message. */
@@ -126,7 +128,7 @@ export const isDelegableReason = (reason: string | undefined): boolean =>
 export interface NativeOutcomeV1 {
   disposition: 'claimed' | 'declined';
   reason?: NativeDeclineReason;
-  /** A plugin may propose to start a turn for it. */
+  /** This plugin may propose to start a turn for it, given its grant. */
   delegable: boolean;
   /** The sender's talk permission when the host decided. */
   talk?: 'allowed' | 'denied' | 'blocked';
