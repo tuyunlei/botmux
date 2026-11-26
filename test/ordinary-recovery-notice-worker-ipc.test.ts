@@ -21,9 +21,12 @@ import type { DaemonSession } from '../src/core/types.js';
 
 const recoveryCardMock = vi.fn((opts: any) => JSON.stringify({ recoveryCard: opts }));
 const persistedRows: any[] = [];
+const { sendUserMessage } = vi.hoisted(() => ({ sendUserMessage: vi.fn() }));
+let ownerOpenId: string | undefined;
 
 vi.mock('../src/im/lark/client.js', () => ({
   updateMessage: vi.fn(async () => {}),
+  sendUserMessage,
   deleteMessage: vi.fn(async () => {}),
   MessageWithdrawnError: class extends Error {
     constructor(id: string) { super(`withdrawn: ${id}`); this.name = 'MessageWithdrawnError'; }
@@ -56,7 +59,7 @@ vi.mock('../src/bot-registry.js', () => ({
     botName: 'TestBot',
   }),
   getAllBots: () => [],
-  getOwnerOpenId: () => undefined,
+  getOwnerOpenId: () => ownerOpenId,
 }));
 
 vi.mock('../src/config.js', () => ({
@@ -187,6 +190,9 @@ describe('recovery failure notice via the real worker IPC handlers', () => {
     vi.setSystemTime(new Date('2026-10-31T04:29:50.000Z'));
     __testOnly_resetRestartCoordinator();
     recoveryCardMock.mockClear();
+    sendUserMessage.mockReset().mockResolvedValue('om_private');
+    ownerOpenId = undefined;
+    delete sharedBotConfig().turnFailureNotice;
     persistedRows.length = 0;
     sessionReply = vi.fn(async (..._args: any[]) => 'om_card');
     initWorkerPool({
@@ -232,6 +238,88 @@ describe('recovery failure notice via the real worker IPC handlers', () => {
     // Later idle edges (polling) never post again.
     worker.emit('message', { type: 'prompt_ready' });
     await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(recoveryCalls(sessionReply)).toHaveLength(1);
+  });
+
+  it.each([
+    { mode: 'owner', owner: 'ou_owner', dms: 1, state: 'delivered' },
+    { mode: 'owner', owner: undefined, dms: 0, state: 'skipped' },
+    { mode: 'off', owner: 'ou_owner', dms: 0, state: 'skipped' },
+  ])('routes a settled recovery using $mode and owner $owner', async ({ mode, owner, dms, state }) => {
+    sharedBotConfig().turnFailureNotice = mode;
+    ownerOpenId = owner;
+    const { ds, worker } = wire(stuckSession(Date.now()));
+    worker.emit('message', { type: 'prompt_ready' });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(recoveryCalls(sessionReply)).toHaveLength(0);
+    expect(sendUserMessage).toHaveBeenCalledTimes(dms);
+    expect(ds.session.ordinaryRecoveryNotices?.[0]?.delivery.state).toBe(state);
+    if (dms) {
+      const [appId, recipient, card, messageType] = sendUserMessage.mock.calls[0];
+      expect([appId, recipient, messageType]).toEqual(['cli_app', owner, 'interactive']);
+      expect(JSON.parse(card).recoveryCard).toMatchObject({
+        rootId: 'oc_group', sessionId: ds.session.sessionId, logicalTurnId: 'om_A', retry: { kind: 'available' },
+      });
+      expect(ds.session.ordinaryRecoveryNotices?.[0]?.delivery.messageId).toBe('om_private');
+    }
+  });
+
+  it.each(['group', 'owner', 'off'] as const)('routes exact terminal failures in %s mode', async mode => {
+    ownerOpenId = 'ou_owner';
+    sharedBotConfig().turnFailureNotice = mode;
+    const session = stuckSession(Date.now());
+    delete session.ordinaryTurnRecovery;
+    const { worker } = wire(session);
+    for (const turnId of ['trg_silent', 'trg_visible']) {
+      session.suppressedTriggerFailureTurns = { trg_silent: Date.now() };
+      worker.emit('message', {
+        type: 'turn_terminal', sessionId: session.sessionId, turnId,
+        status: 'failed', errorCode: 'provider_authentication_failed',
+      });
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    const cards = sessionReply.mock.calls.filter(call => String(call[1]).includes('legacyTurnFailed'));
+    // By default a trigger's runtime failure still reports in the chat;
+    // `owner` and `off` keep it with the trigger's caller.
+    expect(cards).toHaveLength(mode === 'group' ? 2 : 0);
+    expect(sendUserMessage).toHaveBeenCalledTimes(mode === 'owner' ? 1 : 0);
+  });
+
+  it('keeps a restored trigger recovery with its caller in owner mode while a later normal failure is reported', async () => {
+    ownerOpenId = 'ou_owner';
+    sharedBotConfig().turnFailureNotice = 'owner';
+    const blocked = stuckSession(Date.now());
+    blocked.suppressedTriggerFailureTurns = { om_A: Date.now() };
+    const suppressed = wire(blocked);
+    const normal = wire(stuckSession(Date.now()));
+    suppressed.worker.emit('message', { type: 'prompt_ready' });
+    normal.worker.emit('message', { type: 'prompt_ready' });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(recoveryCalls(sessionReply)).toHaveLength(0);
+    expect(sendUserMessage).toHaveBeenCalledOnce();
+    expect(JSON.parse(sendUserMessage.mock.calls[0][2]).recoveryCard.sessionId).toBe(normal.ds.session.sessionId);
+    expect(suppressed.ds.session.ordinaryRecoveryNotices?.[0]?.delivery.state).toBe('skipped');
+  });
+
+  it('reports a restored trigger recovery in the chat by default', async () => {
+    const blocked = stuckSession(Date.now());
+    blocked.suppressedTriggerFailureTurns = { om_A: Date.now() };
+    const { ds, worker } = wire(blocked);
+    worker.emit('message', { type: 'prompt_ready' });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(recoveryCalls(sessionReply)).toHaveLength(1);
+    expect(ds.session.ordinaryRecoveryNotices?.[0]?.delivery.state).toBe('delivered');
+  });
+
+  it('does not replay an owed group card after the operator switches off', async () => {
+    sessionReply.mockRejectedValue(new Error('getaddrinfo ENOTFOUND open.feishu.cn'));
+    const { ds, worker } = wire(stuckSession(Date.now()));
+    worker.emit('message', { type: 'prompt_ready' });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(ds.session.ordinaryRecoveryNotices?.[0]?.delivery.state).toBe('pending');
+    sharedBotConfig().turnFailureNotice = 'off';
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    expect(ds.session.ordinaryRecoveryNotices?.[0]?.delivery.state).toBe('skipped');
     expect(recoveryCalls(sessionReply)).toHaveLength(1);
   });
 

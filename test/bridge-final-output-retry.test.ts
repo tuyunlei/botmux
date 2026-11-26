@@ -6257,10 +6257,18 @@ describe('Worker turn_terminal routing', () => {
   });
 
   it.each([
-    { silent: false, notice: 'Model service refused this turn', expected: 1 },
-    { silent: true, notice: 'Model service refused this turn', expected: 0 },
-    { silent: false, notice: undefined, expected: 0 },
-  ])('handles suppressed trigger failure diagnostics without leaking partial text: %j', async ({ silent, notice, expected }) => {
+    { silent: false, notice: 'Model service refused this turn', mode: undefined, expected: 1 },
+    { silent: false, notice: 'Model service refused this turn', mode: 'group', expected: 1 },
+    { silent: true, notice: 'Model service refused this turn', mode: undefined, expected: 0 },
+    { silent: false, notice: undefined, mode: undefined, expected: 0 },
+    // Opting into private or no failure notices keeps the trigger's failure with its caller.
+    { silent: false, notice: 'Model service refused this turn', mode: 'owner', expected: 0 },
+    { silent: false, notice: 'Model service refused this turn', mode: 'off', expected: 0 },
+  ])('handles suppressed trigger failure diagnostics without leaking partial text: %j', async ({ silent, notice, mode, expected }) => {
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', ...(mode ? { turnFailureNotice: mode } : {}) },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
     const ds = makeDs();
     ds.suppressedTriggerFinalTurns = new Map([['trg_failed', Date.now()]]);
     if (silent) ds.silentScheduledTurns = new Map([['trg_failed', Date.now()]]);
@@ -6283,6 +6291,10 @@ describe('Worker turn_terminal routing', () => {
       await new Promise(r => setTimeout(r, 10));
       expect(sessionReply).toHaveBeenCalledTimes(1);
     }
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code' },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
   });
 
   it('keeps a newer silent retry armed when stale output and terminal arrive first', async () => {
