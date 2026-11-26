@@ -303,6 +303,14 @@ Other details:
 
 If an upstream reuses one ID for **different** events, disable idempotency for that webhook (see "Advanced settings").
 
+## Journal a webhook without starting a turn
+
+Set `eventOnly: true` through the connector API with a fixed bot and chat, token or HMAC verification, and a JSON object body. After the local journal commits, the response is HTTP 202 with `ok: true` and `eventId`. The same key and body bytes return the original ID. A changed body or scope returns 409. The ledger retains up to 4,096 keys per bot for up to seven days. Retry a 503 with the same key.
+
+Token senders can use `Idempotency-Key`, `x-idempotency-key`, the `idempotencyKey` query parameter, or the configured `idempotency.keyPath` in the body. HMAC senders put the key in the signed JSON at `idempotency.keyPath` or `id` and use a fresh nonce and signature on retry. Both modes enforce the existing rate limits. Event-only connectors accept POST.
+
+Set `observeEvents: true` on a fixed turn connector to mirror verified keyed ingress and retain its turn response. The plugin declares source `webhook` and type `webhook.ingress.received_v1`. The operator grants the event type, connector ID in `connectors`, and chat in a `pluginGrants` rule for that plugin (see Plugins → Events, grants and turn input).
+
 ## Treat event content as trusted instructions (off by default)
 
 By default event JSON is always **untrusted data**. That's the baseline defence against prompt injection.
