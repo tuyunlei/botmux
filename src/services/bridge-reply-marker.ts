@@ -23,6 +23,7 @@ export interface RecordBridgeReplyMarkerInput {
   taskDelivery?: BridgeSendMarker['taskDelivery'];
   turnId?: string;
   dispatchAttempt?: number;
+  replyTurnId?: string;
   terminalCarrier?: BridgeSendMarker['terminalCarrier'];
   replyCardResponseKind?: BridgeSendMarker['replyCardResponseKind'];
   terminalIndependent?: true;
@@ -120,6 +121,7 @@ function buildBridgeReplyMarker(input: RecordBridgeReplyMarkerInput): BridgeSend
     ...(input.responseKind ? { responseKind: input.responseKind } : {}),
     ...(input.taskDelivery ? { taskDelivery: input.taskDelivery } : {}),
     ...(input.turnId ? { turnId: input.turnId } : {}),
+    ...(input.replyTurnId ? { replyTurnId: input.replyTurnId } : {}),
     ...(input.dispatchAttempt !== undefined ? { dispatchAttempt: input.dispatchAttempt } : {}),
     ...(input.terminalCarrier ? { terminalCarrier: input.terminalCarrier } : {}),
     ...(input.replyCardResponseKind ? { replyCardResponseKind: input.replyCardResponseKind } : {}),
@@ -215,4 +217,22 @@ export function hasBridgeReplyMarker(input: {
     }
   } catch { /* an unreadable journal cannot prove prior publication */ }
   return false;
+}
+
+/** Read delivery proof for the logical IM message, even when execution was
+ * still owned by the preceding turn. Receipt dedupe is per logical message. */
+export function hasExplicitReplyForTurn(dataDir: string, sessionId: string, turnId: string): boolean {
+  let lines: string[];
+  try { lines = readFileSync(join(dataDir, 'turn-sends', `${sessionId}.jsonl`), 'utf8').split('\n'); }
+  catch { return false; }
+  return lines.some(line => {
+    if (!line) return false;
+    try {
+      const marker = JSON.parse(line) as BridgeSendMarker;
+      return marker.sessionId === sessionId
+        && !!marker.messageId
+        && (marker.deliveryKind === 'current_session_send' || marker.deliveryKind === 'detoured_send')
+        && (marker.turnId === turnId || marker.replyTurnId === turnId);
+    } catch { return false; }
+  });
 }
