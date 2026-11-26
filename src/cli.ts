@@ -13732,6 +13732,13 @@ async function cmdSend(
     console.error(`botmux send: ${error instanceof Error ? error.message : error}`);
     process.exit(2);
   }
+  // A follow-up can receive the reply while the preceding execution still
+  // owns the send ledger. Record the exact IM reply separately from execution.
+  const addressedTurnId = explicitQuote ?? replyMessageId;
+  const receiptReplyTurnId = originSessionId === sid && !sendTopLevel && !overrideChatId && !sendInto
+    && addressedTurnId && addressedTurnId !== currentTurnId
+    && parseReplyMessageTarget(s.turnReplyContexts?.[addressedTurnId]?.target)
+    ? addressedTurnId : undefined;
   const turnReplyTarget = pickTurnReplyTarget(s, replyMessageId);
   const replyContextForQuote = s.turnReplyContexts?.[replyMessageId ?? ''];
   if (privateReplyEnabled(s) && (sendInto || overrideChatId)) {
@@ -15239,6 +15246,7 @@ async function cmdSend(
           responseKind: effectiveResponseKind,
           terminalCarrier: 'non_patchable',
           dispatchAttempt: originDispatchAttempt,
+          replyTurnId: receiptReplyTurnId,
           targetChatId: voicePrimaryOutputChatId,
           targetRootMessageId: deferredTopicRootMessageIdForOutput ?? sendInto
             ?? (voiceActualDeliveredTarget && voiceActualDeliveredTarget.mode !== 'plain'
@@ -16188,6 +16196,7 @@ async function cmdSend(
       content: sentContent,
       responseKind: effectiveResponseKind,
       dispatchAttempt: originDispatchAttempt,
+      replyTurnId: receiptReplyTurnId,
       replyCardResponseKind: unifiedReply ? effectiveResponseKind : undefined,
       terminalIndependent: remoteRunnerOutbound && effectiveResponseKind !== 'final' ? true : undefined,
       terminalCarrier,
