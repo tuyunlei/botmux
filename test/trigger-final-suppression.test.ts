@@ -7,6 +7,8 @@ import {
   inheritTriggerReplyAnchor,
   inheritActiveTurnFinalSuppression,
   isTriggerFinalSuppressed,
+  isTriggerFailureSuppressed,
+  recordTriggerFailureSuppression,
 } from '../src/core/trigger-final-suppression.js';
 import { resolveSessionReplyTarget } from '../src/core/reply-target.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -24,6 +26,14 @@ describe('trigger final-output suppression', () => {
     expect(isTriggerFinalSuppressed(ds, 'trg_other')).toBe(false);
     // No turn id (a plain human turn) is never suppressed.
     expect(isTriggerFinalSuppressed(ds, undefined)).toBe(false);
+  });
+
+  it('keeps the failure decision for the exact trigger after restoring the session', () => {
+    const initial = { session: {} } as DaemonSession;
+    recordTriggerFailureSuppression(initial, 'trg_private');
+    const restored = { session: structuredClone(initial.session) } as DaemonSession;
+    expect(isTriggerFailureSuppressed(restored, 'trg_private')).toBe(true);
+    expect(isTriggerFailureSuppressed(restored, 'om_neighbor')).toBe(false);
   });
 
   it('disarm clears the entry and empties the map', () => {
