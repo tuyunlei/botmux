@@ -1059,6 +1059,7 @@ export function mergeModelFallbackObservation(
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { publishTurnFinished } from './turn-finished-event.js';
+import { publishTurnLifecycle } from './plugins/events/lifecycle.js';
 import {
   publishSessionPreviewCleared,
   takeSessionPreviewTarget,
@@ -17725,9 +17726,18 @@ export function sendWorkerSessionInput(
       noteAdmittedTurnSilentScheduleState(ds, 'turnId' in message ? message.turnId : undefined);
     }
   };
+  const admitted = () => {
+    if ((message.type === 'message' || message.type === 'raw_input') && message.turnId
+      && typeof publishTurnLifecycle === 'function') {
+      publishTurnLifecycle(ds, 'admitted', {
+        turnId: message.turnId, dispatchAttempt: message.type === 'message' ? message.dispatchAttempt : undefined,
+      });
+    }
+  };
   if (bufferTransferInput(ds, annotated)) {
     if (onIpcDispatched) transferInputDispatchCallbacks.set(annotated, onIpcDispatched);
     noteAcceptedNonSilentDirectInput();
+    admitted();
     return true;
   }
   const worker = ds.worker;
@@ -17738,7 +17748,10 @@ export function sendWorkerSessionInput(
     if (onIpcDispatched && sent !== false && ds.worker === worker && canForkRegisteredSession(ds)) onIpcDispatched();
     return sent;
   });
-  if (accepted) noteAcceptedNonSilentDirectInput();
+  if (accepted) {
+    noteAcceptedNonSilentDirectInput();
+    admitted();
+  }
   return accepted;
 }
 
@@ -19697,6 +19710,7 @@ function recordAdmittedOrdinaryUserTurn(
   turnId: string,
   opts: { beginRecovery: boolean; dispatchAttempt?: number; input?: OrdinaryTurnRetryInput },
 ): void {
+  publishTurnLifecycle(ds, 'admitted', { turnId, dispatchAttempt: opts.dispatchAttempt });
   const priorRecoveryStatus = ds.session.ordinaryTurnRecovery?.status;
   const priorReadonlyStatus = ds.session.readonlyTaskContinuation?.status;
   let recoveryBookkeepingSucceeded = false;
@@ -26895,6 +26909,8 @@ function setupWorkerHandlers(
               + `${err instanceof Error ? err.message : String(err)}`,
             );
           }
+        } else if (typeof publishTurnLifecycle === 'function') {
+          publishTurnLifecycle(ds, 'committed', msg);
         }
         // Compatibility/fallback: a commit also proves receipt if the earlier
         // receipt ACK was delayed or dropped on the reverse IPC channel.

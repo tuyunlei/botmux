@@ -72,6 +72,7 @@ export interface TriggerSessionDeps {
  * public TriggerRequest schema: an untrusted connector must not choose a turn
  * identity that participates in durable delivery reconciliation. */
 export interface TriggerSessionInternalOptions {
+  delegatedMessage?: { messageId: string; replyRootId?: string; quoteOnly: boolean };
   /** Reject a host-only event before reserving its at-most-once turn lease. */
   validateBeforeClaim?: () => void;
   /** Final synchronous host-side policy fence for internal metadata events.
@@ -1029,10 +1030,18 @@ async function triggerSessionTurnAdmitted(
   // requires both root and head positively authorized).
   const steerRequested = req.options?.steer === true;
   const prepareTriggerPresentation = (target: DaemonSession, exactTurn: boolean): void => {
+    const delegated = exactTurn ? internal?.delegatedMessage : undefined;
+    if (delegated && !target.session.turnReplyContexts?.[triggerId]) {
+      beginReplyTargetTurn(target, delegated.replyRootId, triggerId, undefined, {
+        recordOnly: true, quoteOnly: delegated.quoteOnly, sourceMessageId: delegated.messageId,
+        inThread: !delegated.quoteOnly,
+      });
+      sessionStore.updateSession(target.session);
+    }
     armTriggerStreamingCard(target, req, triggerId, getBot(target.larkAppId).config.apiOnly);
     // Standalone senders read this anchor from disk. Final-output suppression
     // is independent: wait/async and presentation-only turns need routing too.
-    let changed = exactTurn && inheritTriggerReplyAnchor(target, triggerId);
+    let changed = exactTurn && !delegated && inheritTriggerReplyAnchor(target, triggerId);
     if (req.presentation?.thinking === 'hidden' && !target.session.hiddenThinkingTurns?.includes(triggerId)) {
       target.session.hiddenThinkingTurns = [...(target.session.hiddenThinkingTurns ?? []), triggerId].slice(-256);
       changed = true;

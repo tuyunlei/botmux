@@ -4,7 +4,10 @@
  *  table (core/turn-origin) imports the same list. Adding a connector kind is
  *  therefore a one-line change here plus the CLI-side literal, and the K4
  *  consistency test fails until the CLI side catches up. */
-export const TRIGGER_SOURCE_TYPES = ['webhook', 'ui', 'workflow', 'schedule', 'vc_meeting', 'headless'] as const;
+export const TRIGGER_SOURCE_TYPES = ['webhook', 'ui', 'workflow', 'schedule', 'vc_meeting', 'headless', 'plugin'] as const;
+/** Kinds only the host itself submits; the HTTP edge rejects them. A `plugin`
+ *  turn is one a plugin proposed and the host accepted under its grant. */
+export const HOST_ONLY_TRIGGER_SOURCE_TYPES: readonly TriggerSourceType[] = ['plugin'];
 export type TriggerSourceType = typeof TRIGGER_SOURCE_TYPES[number];
 /** Connector id of the `botmux report` relay: a dispatched bot handing its
  *  result back to the source session through the ordinary trigger entry. */
@@ -349,10 +352,12 @@ export function validateTriggerRequest(raw: unknown): { ok: true; request: Trigg
   // for the whole turn, so accepting garbage here turns one bad request into
   // an unusable execution-identity read instead of a 400 at submission.
   if (typeof source.type !== 'string'
-    || !(TRIGGER_SOURCE_TYPES as readonly string[]).includes(source.type)) {
+    || !(TRIGGER_SOURCE_TYPES as readonly string[]).includes(source.type)
+    || (HOST_ONLY_TRIGGER_SOURCE_TYPES as readonly string[]).includes(source.type)) {
+    const accepted = TRIGGER_SOURCE_TYPES.filter(type => !HOST_ONLY_TRIGGER_SOURCE_TYPES.includes(type));
     return { ok: false, status: 400, body: {
       ok: false, errorCode: 'bad_request',
-      error: `source.type must be one of ${TRIGGER_SOURCE_TYPES.join(', ')}`,
+      error: `source.type must be one of ${accepted.join(', ')}`,
     } };
   }
   if (target.kind !== 'turn' && target.kind !== 'workflow') {

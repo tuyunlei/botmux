@@ -164,7 +164,7 @@ function isUnwritableLockError(error: unknown): boolean {
   return code === 'EPERM' || code === 'EACCES' || code === 'EROFS';
 }
 
-/** Read for a caller that cannot take the lock. Two deliberate differences from
+/** Read a snapshot for a caller that cannot take or wait for the lock. Two differences from
  *  `readPluginRegistryUnlocked()`:
  *
  *  - It does NOT run the lazy legacy migration. That migration WRITES (moves an
@@ -180,7 +180,7 @@ function isUnwritableLockError(error: unknown): boolean {
  *    "no plugins installed" — byte-identical to a clean host, and silence is the
  *    worst answer for a bot asking which plugins it is running. Only ENOENT is
  *    empty; every other read failure propagates. */
-function readPluginRegistryReadOnly(): PluginRegistryFile {
+export function readPluginRegistryReadOnly(): PluginRegistryFile {
   let text: string;
   try {
     text = readFileSync(pluginRegistryPath(), 'utf-8');

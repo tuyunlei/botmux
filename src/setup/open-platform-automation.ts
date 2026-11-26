@@ -3324,7 +3324,8 @@ export type VcMeetingEventProbeResult =
  * (publishing) automateOpenPlatformSetup based on the result.
  */
 export type AppEventSubscriptionProbeResult =
-  | { ok: true; missingEvents: string[]; eventModeReady: boolean; sessionFile?: string }
+  | { ok: true; missingEvents: string[]; eventModeReady: boolean; sessionFile?: string;
+      callbackState?: OpenPlatformCallbackState; publication?: 'pending' | 'online' | 'unpublished' | 'unknown' }
   | { ok: false; reason: string; message: string; sessionFile?: string };
 
 export type AppEventSubscriptionEnsureResult = AppEventSubscriptionProbeResult & {
@@ -3335,7 +3336,10 @@ export type AppEventSubscriptionEnsureResult = AppEventSubscriptionProbeResult &
 export async function probeAppEventSubscriptions(
   appId: string,
   eventNames: readonly string[],
-  options: Pick<FeishuWebSessionOptions, 'sessionFilePath' | 'fetchImpl'> = {},
+  options: Pick<FeishuWebSessionOptions, 'sessionFilePath' | 'fetchImpl'> & {
+    readCallbacks?: boolean;
+    readPublication?: boolean;
+  } = {},
 ): Promise<AppEventSubscriptionProbeResult> {
   const prepared = await prepareFeishuWebSession({
     ...options,
@@ -3354,11 +3358,22 @@ export async function probeAppEventSubscriptions(
       await clientResult.client.postJson(`/developers/v1/event/${appId}`, { needEventDetail: true }),
     );
     const has = (name: string) => eventState.events.includes(name);
+    const [callbacks, publication] = await Promise.allSettled([
+      options.readCallbacks ? clientResult.client.postJson(`/developers/v1/callback/${appId}`, {}) : undefined,
+      options.readPublication ? clientResult.client.postJson(`/developers/v1/app_version/list/${appId}`, {}) : undefined,
+    ]);
+    const versions = publication.status === 'fulfilled' ? asRecord(asRecord(publication.value).data).versions : undefined;
+    const statuses = Array.isArray(versions) ? versions.map(v => asRecord(v).versionStatus) : undefined;
     return {
       ok: true,
       missingEvents: eventNames.filter(name => !has(name)),
       eventModeReady: eventState.eventMode === LONG_CONNECTION_EVENT_MODE,
       sessionFile: prepared.sessionFile,
+      ...(options.readCallbacks && callbacks.status === 'fulfilled'
+        ? { callbackState: extractOpenPlatformCallbackState(callbacks.value) } : {}),
+      ...(options.readPublication ? { publication: !statuses ? 'unknown'
+        : statuses.some(s => s === CONSOLE_VERSION_STATUS_DRAFT || s === CONSOLE_VERSION_STATUS_IN_REVIEW)
+          ? 'pending' : statuses.includes(2) ? 'online' : 'unpublished' } : {}),
     };
   } catch (err: any) {
     return { ok: false, reason: 'api_error', message: `读取事件订阅失败: ${safeErrorMessage(err)}`, sessionFile: prepared.sessionFile };
