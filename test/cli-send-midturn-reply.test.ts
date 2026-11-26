@@ -42,7 +42,14 @@ function setup({ root, consumed = true, chatType = 'p2p' }: { root?: string; con
       const result = spawnSyncTsScript(fixture, ['send', '--mention-back', ...args, 'result'], {
         cwd: repo, encoding: 'utf8', timeout: 30000,
         env: { PATH: process.env.PATH, HOME: home, BOTS_CONFIG: join(home, 'bots.json'), SESSION_DATA_DIR: data,
-          BOTMUX_SESSION_ID: 'sid', BOTMUX_TURN_ID: 'om_first', BOTMUX_LARK_APP_ID: 'cli_test' },
+          BOTMUX_SESSION_ID: 'sid', BOTMUX_TURN_ID: 'om_first', BOTMUX_LARK_APP_ID: 'cli_test',
+          // Where the messages live: om_first started in topic om_topic,
+          // om_second was sent in the main chat (explicit --quote checks both).
+          BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify({
+            om_topic: { chat_id: 'oc_test', thread_id: 'omt_topic' },
+            om_first: { chat_id: 'oc_test', thread_id: 'omt_topic' },
+            om_second: { chat_id: 'oc_test' },
+          }) },
       });
       return { ...result, writes: String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
         .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length))) };
@@ -91,12 +98,22 @@ describe('send addresses the consumed message without changing final attribution
       expect(result.writes[0].path).toBe('/open-apis/im/v1/messages/om_topic/reply');
     } finally { f.close(); }
   });
-  it.each(['--quote', '--reply-to'])('credits a successful reply addressed with %s', flag => {
+  it('credits a successful reply addressed with --reply-to', () => {
     const f = setup();
     try {
-      const result = f.run([flag, 'om_second']);
+      const result = f.run(['--reply-to', 'om_second']);
       expect(result.status, String(result.stderr)).toBe(0);
       expect(f.hasReply('om_second')).toBe(true);
+    } finally { f.close(); }
+  });
+  it('refuses a --quote of a main-chat message from a topic turn, before any write and without credit', () => {
+    // Inside a topic, --quote must name a message of that topic.
+    const f = setup();
+    try {
+      const result = f.run(['--quote', 'om_second']);
+      expect(result.status).toBe(2);
+      expect(result.writes).toEqual([]);
+      expect(f.hasReply('om_second')).toBe(false);
     } finally { f.close(); }
   });
   it('rejects unknown message IDs without a provider write', () => {
@@ -116,7 +133,8 @@ describe('send addresses the consumed message without changing final attribution
     } finally { f.close(); }
   });
   it.each([
-    [['--quote', 'om_first'], '/open-apis/im/v1/messages/om_topic/reply'],
+    // A --quote inside the topic replies to the quoted topic message.
+    [['--quote', 'om_first'], '/open-apis/im/v1/messages/om_first/reply'],
     [['--top-level'], '/open-apis/im/v1/messages'],
   ])('explicit routing %j keeps the execution turn and its sender', (args, path) => {
     const f = setup();
