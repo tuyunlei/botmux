@@ -64,6 +64,13 @@ export interface PluginServiceContribution extends PluginRuntimeEntrypoint {
   mode: PluginServiceMode;
 }
 
+export interface PluginEventSubscription {
+  source: 'feishu' | 'host' | 'webhook';
+  types: string[];
+  mode: 'observe' | 'propose';
+  endpoint: '/botmux/events/v1';
+}
+
 /** Public, install-time allowlist for card actions handled by a plugin service. */
 export interface PluginCardActionsContribution {
   schemaVersion: 1;
@@ -127,6 +134,7 @@ export interface PluginImUserBridgeContribution {
 
 export interface PluginContributions {
   bytedcliOperationPresets?: PluginBytedcliOperationPresetsContribution;
+  events?: PluginEventSubscription[];
   skills?: PluginSkillEntry[];
   dashboard?: PluginDashboardEntry[];
   mcp?: PluginMcpContribution;
@@ -146,6 +154,7 @@ export type ScannedPluginContributions = Omit<PluginContributions, 'mcp'> & {
 };
 
 export interface BotmuxPluginManifest {
+  events?: PluginEventSubscription[];
   schemaVersion: 1;
   id: string;
   displayName?: string;

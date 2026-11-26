@@ -73,7 +73,7 @@ function firstActivityMeeting(data: unknown): unknown {
   return undefined;
 }
 
-function meetingRefFromPush(data: unknown): VcMeetingRef {
+export function meetingRefFromPush(data: unknown): VcMeetingRef {
   const body = eventBody(data);
   const meeting = getPath(body, 'meeting') ?? getPath(data, 'meeting') ?? firstActivityMeeting(data) ?? body;
   const id = firstString(
