@@ -385,6 +385,7 @@ import { readGroupContextAuthorOrigin } from '../services/group-context-publicat
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, hasPreparedGroupContext, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 import { groupContextEpoch, commitGroupContextDispatchIntoPayload } from '../services/group-context-prompt.js';
 import { hasExplicitReplyForTurn } from '../services/bridge-reply-marker.js';
+import { explicitSendOnlyEffective, explicitSendOnlyFor, noteDurableRepliesYieldToExplicitSend } from './explicit-send-only.js';
 import { replyToDocComment, chunkCommentText, unsubscribeDocFile, removeCommentReaction } from '../im/lark/doc-comment.js';
 import { listDocSubscriptionsForSession, removeDocSubscription } from '../services/doc-subs-store.js';
 import { TmuxBackend } from '../adapters/backend/tmux-backend.js';
@@ -2172,7 +2173,11 @@ export function initWorkerPool(cb: WorkerPoolCallbacks): void {
     const answerRequired = !opts?.noAnswerRequired && durableImRepliesEnabled(ds.larkAppId) && ordinaryIm
       && isHumanInboundTurnId(turnId) && !!context.sourceMessageId && context.requesterIsBot === false && !context.crossChatOrigin
       && !ds.session.workflowNode && !isSharedAdoptSession(ds) && !isSilentMessageListenerSession(ds.session)
+      && !explicitSendOnly(ds)
       && isStructuredBridgeLifecycleBlockingCli(sessionCliId(ds, getBot(ds.larkAppId).config));
+    if (!answerRequired && durableImRepliesEnabled(ds.larkAppId) && explicitSendOnly(ds)) {
+      noteDurableRepliesYieldToExplicitSend(ds.larkAppId);
+    }
     if (!global && !answerRequired) return;
     if (ordinaryIm) {
       const bridgeFinalExcludedTexts = answerRequired ? getBot(ds.larkAppId).config.imBridgeFinalExcludedTexts : undefined;
@@ -2305,6 +2310,20 @@ function finalOutputPolicyTurnId(msg: { turnId: string; replyTurnId?: string }):
     : msg.turnId;
 }
 
+/** `explicitSendOnly`: this chat's assistant finals reach IM only through an
+ * explicit `botmux send`; the automatic forward is suppressed. Call sites check
+ * `typeof` first, as upstream does for its own helpers: test harnesses evaluate
+ * single functions without the module scope. */
+function explicitSendOnly(ds: DaemonSession): boolean {
+  try {
+    const botCfg = getBot(ds.larkAppId)?.config;
+    if (!explicitSendOnlyFor(botCfg, ds.chatId)) return false;
+    const cliId = sessionCliId(ds, botCfg);
+    return explicitSendOnlyEffective(true, effectiveReplyDelivery(ds.larkAppId, cliId, sessionPromptInjection(ds),
+      { sessionSandbox: ds.session.sandbox }), ds.larkAppId, cliId);
+  } catch { return false; }
+}
+
 function freezeOutputSink(ds: DaemonSession, msg: Extract<WorkerToDaemon, { type: 'final_output' }>): OutputSink {
   if (isSilentMessageListenerSession(ds.session)) return { kind: 'suppressed', reason: 'silent_message_listener' };
   const policyTurnId = finalOutputPolicyTurnId(msg);
@@ -2326,6 +2345,7 @@ function freezeOutputSink(ds: DaemonSession, msg: Extract<WorkerToDaemon, { type
   if (asyncRecord || ds.asyncTriggerResults?.has(policyTurnId) || native?.deliverySink === 'http_async'
     || (!msg.httpOnly && isHttpVirtualSession(ds.chatId))) return { kind: 'http', mode: 'async' };
   if (msg.httpOnly) return { kind: 'suppressed', reason: 'http_sink_unavailable' };
+  if (typeof explicitSendOnly === 'function' && explicitSendOnly(ds)) return { kind: 'suppressed', reason: 'explicit_send_only' };
   if (origin) return origin;
   return { kind: 'im', context: frozenReplyContextForTurn(ds, fallbackTurnId(ds, msg.replyTurnId ?? msg.turnId)),
     chatId: ds.chatId, chatType: ds.chatType, privateReply: privateReplyEnabled(ds.session) };
@@ -2348,7 +2368,21 @@ function finalOutputHandoffHost(appId: string): FinalOutputHandoffHost {
     },
     knownReceipt: record => {
       const final = new TurnSendLedger(config.session.dataDir).read({ larkAppId: appId, sessionId: record.output.sessionId, turnId: record.output.turnId })?.final;
-      return final ? { messageId: final.messageId, suppressed: true } : undefined;
+      if (final) return { messageId: final.messageId, suppressed: true };
+      if (record.state !== 'prepared') return undefined;
+      // The session's worker may be gone (a recovered handoff); the record
+      // keeps the chat it was accepted for.
+      const ds = findActiveBySessionId(record.output.sessionId);
+      const chatId = record.chatId ?? (ds?.larkAppId === appId ? ds.chatId : undefined)
+        ?? sessionStore.getSession(record.output.sessionId)?.chatId;
+      let suppressed = false;
+      try {
+        const botCfg = getBot(appId)?.config;
+        suppressed = ds?.larkAppId === appId ? explicitSendOnly(ds)
+          : explicitSendOnlyEffective(explicitSendOnlyFor(botCfg, chatId),
+            effectiveReplyDelivery(appId, botCfg?.cliId), appId, botCfg?.cliId);
+      } catch { /* unknown bot */ }
+      return suppressed ? { suppressed: true, reason: 'explicit_send_only' } : undefined;
     },
     available: record => {
       const ds = findActiveBySessionId(record.output.sessionId);
@@ -37622,6 +37656,8 @@ function setupWorkerHandlers(
         const terminalReplyContext = ds.session.turnReplyContexts?.[msg.turnId];
         const visibleCarrier = ds.turnTerminalCarriers?.get(msg.turnId);
         const silentAnswer = msg.outputDisposition === 'nothing_to_send'
+          || (msg.outputDisposition === undefined && ds.turnExplicitMentions?.has(msg.turnId)
+            && typeof explicitSendOnly === 'function' && explicitSendOnly(ds));
         const explicitReply = msg.status === 'completed' && !visibleCarrier && silentAnswer
           && typeof hasExplicitReplyForTurn === 'function'
           && hasExplicitReplyForTurn(config.session.dataDir, ds.session.sessionId, msg.turnId);
@@ -40062,6 +40098,7 @@ async function deliverFinalOutputWithOutputControl(
     });
   };
   if (control.record.sink.kind !== 'im') return dispatch();
+  if (typeof explicitSendOnly === 'function' && explicitSendOnly(ds)) return { status: 'suppressed' };
   const internalBridgeFinal = isInternalBridgeFinal(control.record.sink, msg);
   let receipt: OutputReceipt | undefined;
   const ledger = new TurnSendLedger(config.session.dataDir);
@@ -41115,6 +41152,13 @@ function deliverFinalOutput(
     return;
   }
   if (msg.httpOnly) {
+    onComplete?.(true);
+    return;
+  }
+  if (!managedReceiver && !isMeetingDrivenTurn(ds, msg.turnId, msg.dispatchAttempt)
+    && !resolveDocCommentTarget(ds, msg.turnId) && !isDocNativeSession(ds)
+    && typeof explicitSendOnly === 'function' && explicitSendOnly(ds)) {
+    confirmLinkRefDraft();
     onComplete?.(true);
     return;
   }
