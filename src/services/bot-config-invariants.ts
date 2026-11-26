@@ -8,11 +8,13 @@ import { validateCodexConfigHome } from './codex-config-home.js';
 // （CI bun-test test/summary-command-window.test.ts 实测）。
 import { scratchRefusesExplicitTranscript, zeroPromptInjectionUnsupportedReason } from '../core/zero-prompt-support.js';
 import { supportsTranscriptReplyDelivery } from '../services/structured-bridge-clis.js';
+import { explicitSendOnlyConfigured } from '../core/explicit-send-only.js';
 export type BotConfigInvariantError =
   | 'codex_config_home_conflict'
   | 'codex_browser_requires_codex_app'
   | 'codex_browser_config_conflict'
   | 'existing_app_server_sandbox_conflict'
+  | 'explicit_send_only_requires_send_delivery'
   | 'invalid_sandbox_network_policy'
   | 'reply_delivery_unsupported'
   | 'sandbox_network_policy_requires_local_pty_oncall'
@@ -102,6 +104,16 @@ export function botConfigInvariantError(entry: any): BotConfigInvariantError | u
   // CLI 本身不支持零注入的存量 entry 不在此锁。
   // Backend and CLI selections use zeroPromptBackendChangeError under the write
   // lock, with the daemon default that this raw-file invariant cannot know.
+  // explicitSendOnly × an explicit replyDelivery=transcript or promptInjection=none:
+  // both tell the model that BotMux forwards its final answer, and
+  // explicitSendOnly then suppresses that forward, so every turn ends with
+  // nothing in the chat. A CLI default that resolves to transcript (doubao) is
+  // not in the entry; at runtime explicitSendOnly does not take effect there
+  // (core/explicit-send-only.ts).
+  if (explicitSendOnlyConfigured(entry)
+      && (entry.replyDelivery === 'transcript' || entry.promptInjection === 'none')) {
+    return 'explicit_send_only_requires_send_delivery';
+  }
   if (entry.promptInjection === 'none'
       && entry.sandbox === 'scratch'
       && zeroPromptInjectionUnsupportedReason(entry.cliId, { sandbox: 'scratch' }) === 'scratch_unsupported_for_cli') {
