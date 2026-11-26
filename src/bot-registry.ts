@@ -27,6 +27,7 @@ import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
 import type { PermissionRequestApprovalPolicy, WorkflowHumanGatePolicy } from './types.js';
 import { parseCodexModelRoute, type CodexModelRoute } from './core/codex-route-config.js';
 import { normalizeCustomModels } from './core/model-value-pattern.js';
+import { normalizeTurnFailureNoticeMode, type TurnFailureNoticeMode } from './core/turn-failure-notice.js';
 import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './services/owner-group-follow-policy.js';
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
 import { normalizeCodexProfile, assertCodexProfileConfig } from './services/codex-profiles.js';
@@ -2860,6 +2861,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   hideClosedCardWorkingDir?: boolean;
   /** Hide terminal resume commands in closed cards; Resume remains available. Default off. */
   hideClosedCardResumeCommand?: boolean;
+  /** Failed-turn and exhausted-recovery card destination (default group). */
+  turnFailureNotice?: TurnFailureNoticeMode;
   /**
    * Feishu emoji_type for the "received" turn reaction in card-off sessions and document comments.
    * IM chats default to GoGoGo; document comments default to Typing because Drive
@@ -6330,6 +6333,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       suppressResumeSuccessNotice: entry.suppressResumeSuccessNotice === true || undefined,
       hideClosedCardWorkingDir: entry.hideClosedCardWorkingDir === true || undefined,
       hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true || undefined,
+      turnFailureNotice: normalizeTurnFailureNoticeMode(entry.turnFailureNotice),
       receivedReactionEmoji: typeof entry.receivedReactionEmoji === 'string' && entry.receivedReactionEmoji.trim()
         ? entry.receivedReactionEmoji.trim() : undefined,
       doneReactionEmoji: typeof entry.doneReactionEmoji === 'string' && entry.doneReactionEmoji.trim()
