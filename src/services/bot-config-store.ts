@@ -1,4 +1,5 @@
 import { DEFAULT_MODEL_VALUE_PATTERN, limitModelOptions, normalizeCustomModels } from '../core/model-value-pattern.js';
+import { TURN_FAILURE_NOTICE_MODES } from '../core/turn-failure-notice.js';
 import { normalizeOwnerGroupFollowConfig, notifyOwnerGroupFollowChanged } from './owner-group-follow-policy.js';
 import { botAcceptsLaunchModel } from '../core/launch-model-capability.js';
 import { parseGroupCreationDefaults } from './group-creation-options.js';
@@ -205,6 +206,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'hideClosedCardResumeCommand', configKey: 'hideClosedCardResumeCommand', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏关闭卡终端恢复指令 on|off（默认 off）：保留恢复会话按钮和历史无法接回的提示' },
   { key: 'suppressResumeSuccessNotice', configKey: 'suppressResumeSuccessNotice', kind: 'boolean', effect: 'immediate', clearable: false, hint: '静默恢复成功回执 on|off（默认 off）：开启后，话题恢复按钮、/resume、/adopt <id> 与 Dashboard 恢复不再发送普通「会话已恢复」成功消息；恢复卡片原地更新、远端恢复进度、失败提示和历史无法接回时的新会话提醒仍会发送' },
   { key: 'silentTurnReceipt', configKey: 'silentTurnReceipt', kind: 'boolean', effect: 'immediate', clearable: true, defaultOn: true, hint: '@ 后未回复时的自动文字回执 on|off（默认 on，立即生效）；unset 恢复默认' },
+  { key: 'turnFailureNotice', configKey: 'turnFailureNotice', kind: 'enum', effect: 'immediate', clearable: true, enumValues: TURN_FAILURE_NOTICE_MODES, enumDefault: 'group', hint: '执行失败与自动恢复停止卡片 group|owner|off；默认 group 发到原会话，owner 私聊机器人 owner，off 关闭；unset 恢复默认' },
   { key: 'writableTerminalLinkInCard', configKey: 'writableTerminalLinkInCard', kind: 'boolean', effect: 'immediate', clearable: false, hint: '卡片内嵌可写终端链接 on|off' },
   { key: 'goalStatusCard', configKey: 'goalStatusCard', kind: 'boolean', effect: 'next-session', clearable: false, hint: '目标状态卡 on|off（默认 off）：Codex / TRAE 设定原生目标时，在会话里发一张状态卡并原地更新进行中、完成等状态和 CLI 累计时长；新会话或会话重启后开始读取目标，关闭后已有的卡立即停止更新' },
   { key: 'followUpReply', configKey: 'followUpReply', kind: 'boolean', effect: 'next-session', clearable: false, hint: '执行中途的即时回复 on|off（默认 off）：CLI 把执行中途收到的飞书消息并入当前一轮时（Claude Code adopt 会话、Codex 同轮转向），模型一答完就引用那条消息回复，不用等整轮结束；Codex 每轮执行中途说的进展（说完接着干活的那几句）也会回复到对应消息下；新会话或会话重启后生效，关闭立即停止发送' },
