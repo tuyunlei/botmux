@@ -6,9 +6,9 @@
  * deliveries were dispatched and each opened its own CLI session. The upstream
  * already sends a unique id in `x-idempotency-key`; botmux ignored it.
  */
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
-import { mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,6 +19,7 @@ let baseUrl = '';
 let dataDir = '';
 let prevDataDir: string | undefined;
 let proxyToDaemon: any;
+let releaseJournal: (() => void) | undefined;
 
 /** Every dispatch gets a distinct triggerId so a test can prove a suppressed
  *  retry echoes the FIRST delivery's id rather than a freshly minted one. */
@@ -39,10 +40,19 @@ async function startWebhookServer(): Promise<void> {
       target: { kind: 'turn', chatId: 'oc_fixed' },
     }),
   }));
+  // The bot's daemon owns its event journal; journal writes reach it over IPC.
+  const publisher = await import('../src/core/plugins/events/publisher.js');
+  publisher.claimEventJournal('app1', dataDir);
+  releaseJournal = () => publisher.releaseEventJournal('app1');
+  const daemon = async (appId: string, route: string, init: RequestInit) => {
+    if (route !== publisher.HOST_EVENT_ROUTE) return proxyToDaemon(appId, route, init);
+    const { status, body } = publisher.acceptHostEventRequest(JSON.parse(String(init.body)));
+    return { status, text: async () => JSON.stringify(body) };
+  };
   server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
     if (await handleWebhookRoute(req, res, url, {
-      proxyToDaemon,
+      proxyToDaemon: daemon as any,
       createLifecycleGroup: async () => ({ chatId: 'oc_created' }),
     })) return;
     res.writeHead(404, { 'content-type': 'application/json' });
@@ -114,12 +124,102 @@ beforeEach(async () => {
 afterEach(async () => {
   if (server) await new Promise<void>(resolve => server!.close(() => resolve()));
   server = null;
+  releaseJournal?.();
+  releaseJournal = undefined;
   if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
   else process.env.SESSION_DATA_DIR = prevDataDir;
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe('inbound webhook idempotency', () => {
+  it('keeps default connectors on trigger dispatch without opening an event journal', async () => {
+    await seedConnector();
+    expect((await post('conn_idem', MR_EVENT)).status).toBe(200);
+    expect(proxyToDaemon).toHaveBeenCalledOnce();
+    expect(existsSync(join(dataDir, 'plugin-events'))).toBe(false);
+  });
+
+  it('commits event-only ingress before 202 and rejects changed bytes across server reopen', async () => {
+    const bots = join(dataDir, 'bots.json');
+    writeFileSync(bots, JSON.stringify([{ larkAppId: 'app1', larkAppSecret: 'fixture', cliId: 'codex' }]));
+    vi.stubEnv('BOTS_CONFIG', bots);
+    await seedConnector({ eventOnly: true });
+    const key = { 'x-idempotency-key': 'fixture-ingress' };
+    const body = { status: 'ready', access_token: 'fixture-credential', target: { chatId: 'oc_untrusted' } };
+    expect((await post('conn_idem', body)).status).toBe(400);
+    expect((await post('conn_idem', body, key, '?wait=1')).status).toBe(400);
+
+    const journalDir = join(dataDir, 'plugin-events');
+    writeFileSync(journalDir, '');
+    expect((await post('conn_idem', body, key)).status).toBe(503);
+    rmSync(journalDir);
+    const accepted = await post('conn_idem', body, key);
+    expect(accepted).toEqual({ status: 202, body: { ok: true, eventId: expect.stringMatching(/^[a-f0-9]{64}$/) } });
+    expect(proxyToDaemon).not.toHaveBeenCalled();
+
+    await new Promise<void>(resolve => server!.close(() => resolve()));
+    releaseJournal?.();
+    await startWebhookServer();
+    expect(await post('conn_idem', body, key)).toEqual(accepted);
+    expect((await post('conn_idem', { ...body, status: 'different' }, key)).status).toBe(409);
+    expect(proxyToDaemon).not.toHaveBeenCalled();
+    const { openDatabaseSyncOrThrow } = await import('../src/services/sqlite-compat.js');
+    const db = openDatabaseSyncOrThrow(join(journalDir, createHash('sha256').update('app1').digest('hex') + '.sqlite'));
+    try {
+      const rows = db.prepare('SELECT id, body FROM events').all() as { id: string; body: string }[];
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.id).toBe(accepted.body.eventId);
+      expect(JSON.parse(rows[0]!.body)).toMatchObject({
+        source: { kind: 'webhook', appId: 'app1', connectorId: 'conn_idem' },
+        scope: { kind: 'chat', id: 'oc_fixed' }, data: { status: 'ready' },
+      });
+      expect(rows[0]!.body).not.toContain('fixture-credential');
+    } finally { db.close(); }
+  });
+
+  it('binds event-only HMAC replay to the signed JSON key', async () => {
+    const bots = join(dataDir, 'bots.json');
+    writeFileSync(bots, JSON.stringify([{ larkAppId: 'app1', larkAppSecret: 'fixture', cliId: 'codex' }]));
+    vi.stubEnv('BOTS_CONFIG', bots);
+    const { createWebhookSecret } = await import('../src/services/webhook-key.js');
+    await seedConnector({ eventOnly: true, verify: {
+      type: 'hmac-sha256', secretRef: createWebhookSecret('fixture-signing-value').ref,
+      signatureHeader: 'x-botmux-signature', timestampHeader: 'x-botmux-timestamp',
+      nonceHeader: 'x-botmux-nonce', toleranceSeconds: 300,
+    } });
+    const ts = String(Math.floor(Date.now() / 1000));
+    const send = (payload: object, nonce: string, headerKey: string) => {
+      const raw = JSON.stringify(payload);
+      const signature = createHmac('sha256', 'fixture-signing-value').update(ts).update('.').update(raw).digest('hex');
+      return post('conn_idem', raw, { 'x-botmux-timestamp': ts, 'x-botmux-nonce': nonce,
+        'x-botmux-signature': signature, 'x-idempotency-key': headerKey });
+    };
+    expect((await send({ status: 'ready' }, 'nonce-0', 'unsigned-key')).status).toBe(400);
+    const payload = { id: 'signed-key', status: 'ready' };
+    const accepted = await send(payload, 'nonce-1', 'unsigned-key');
+    expect(accepted.status).toBe(202);
+    expect(await send(payload, 'nonce-2', 'changed-header')).toEqual(accepted);
+    expect((await send(payload, 'nonce-2', 'changed-header')).body.errorCode).toBe('replay');
+    expect((await send({ ...payload, status: 'changed' }, 'nonce-3', 'unsigned-key')).body.errorCode).toBe('idempotency_conflict');
+    expect(proxyToDaemon).not.toHaveBeenCalled();
+  });
+
+  it('mirrors opted-in ordinary ingress without replacing its turn response', async () => {
+    const bots = join(dataDir, 'bots.json');
+    writeFileSync(bots, JSON.stringify([{ larkAppId: 'app1', larkAppSecret: 'fixture', cliId: 'codex' }]));
+    vi.stubEnv('BOTS_CONFIG', bots);
+    await seedConnector({ observeEvents: true });
+    const headers = { 'x-idempotency-key': 'fixture-ingress' };
+    expect((await post('conn_idem', MR_EVENT, headers)).body.action).toBe('queued');
+    expect((await post('conn_idem', MR_EVENT, headers)).body.action).toBe('ignored');
+    expect(proxyToDaemon).toHaveBeenCalledOnce();
+    const { openDatabaseSyncOrThrow } = await import('../src/services/sqlite-compat.js');
+    const db = openDatabaseSyncOrThrow(join(dataDir, 'plugin-events', createHash('sha256').update('app1').digest('hex') + '.sqlite'));
+    try { expect(db.prepare('SELECT COUNT(*) AS count FROM events').get()).toEqual({ count: 1 }); }
+    finally { db.close(); }
+  });
+
   it('suppresses a re-delivered event carrying the same x-idempotency-key (the reported bug)', async () => {
     await seedConnector();
     const key = { 'x-idempotency-key': 'rec_1787211053887175595_2228_aedff72c' };
