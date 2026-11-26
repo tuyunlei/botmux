@@ -1037,19 +1037,16 @@ describe('Card integration: full event flow', () => {
       expect(sm.resumeSession).not.toHaveBeenCalled();
     });
 
-    it('sensitive fallback should reject when only p2pOpen is configured', async () => {
-      // 回归（codex 复验）：p2pOpen 与 globalGrants 同理——它也是一次显式的权限边界声明，
-      // 这条手写 fallback 必须把它算进 hasAllowlist，否则「只配 p2pOpen、无 allowedUsers」的
-      // 部署会让敏感卡片动作 fall through 成全开放（p2pOpen 只该开私聊 talk，绝不给 operate）。
+    it.each(['p2pOpen', 'groupOpen'])('sensitive fallback rejects when only %s is configured', async (field) => {
       const botRegMod = await import('../src/bot-registry.js');
       vi.mocked(botRegMod.getAllBots).mockReturnValueOnce([{
-        config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', p2pOpen: true } as any,
+        config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', [field]: true } as any,
         resolvedAllowedUsers: [],
         resolvedBlockedUsers: [],
         botOpenId: 'ou_bot',
       } as any]);
 
-      const sessionId = 'closed-uuid-fallback-p2popen';
+      const sessionId = `closed-uuid-fallback-${field}`;
       const sessions = new Map<string, DaemonSession>();
       const deps = makeDeps(sessions);
 

@@ -2799,6 +2799,7 @@ export const TALK_REASONS = [
   'globalGrant',
   'meetingInviter',
   'p2pOpen',
+  'groupOpen',
   'blocked',
   'none',
 ] as const;
@@ -2997,7 +2998,7 @@ export function canTalk(
  * @param memberUnionId  发送方 union（teamMember 腿）——可为真人 union（未锁 bot）。
  *   授 talk、不授 operate，要求 union 与本 bot 同属一个平台团队（memberUnionIds
  *   来自平台鉴权的团队成员，非机器自报），不限 chat，故喂真人 union 是安全的。
- * @param chatType  当前会话类型。**仅 p2pOpen 腿读它**；省略时该腿不生效（fail-closed），
+ * @param chatType  当前会话类型。**p2pOpen / groupOpen 读取它**；省略时这两条腿不生效（fail-closed），
  *   所以拿不到 chatType 的调用点保持原语义、不会误放行。
  * @param senderAppId 飞书盖章的 bot sender app_id。只有 bot 消息入口可传；
  *   external roster 必须同时匹配 union + appId，真人卡片/Dashboard 调用保持 undefined。
@@ -3014,7 +3015,7 @@ export function evaluateTalk(
   // blockedUsers 黑名单否决腿（P1c）：纯增量、sender open_id 维度，排在 allowedUser
   // 命中之后（管理员即使被误写进黑名单也仍放行，双保险——写入口 setBotBlockedUsers
   // 已挡住 owner/管理员）、其余所有放行腿（会话群/oncall/peer/teamBot/teamMember/
-  // allowedChatGroup/p2pOpen/open/chatGrant/globalGrant）之前——黑名单不依赖限制态，
+  // allowedChatGroup/p2pOpen/groupOpen/open/chatGrant/globalGrant）之前——黑名单不依赖限制态，
   // open 模式下同样生效。被黑用户静默处理：不弹授权申请卡（见
   // maybeSendGrantRequestCard / requestGrantForAskClicker）。
   if (senderOpenId && bot.resolvedBlockedUsers.includes(senderOpenId)) {
@@ -3025,6 +3026,10 @@ export function evaluateTalk(
     isBlockedFor: (appId, openId) => getBot(appId).resolvedBlockedUsers.includes(openId),
     policyFor: appId => { const cfg = getBot(appId).config; return cfg.apiOnly || cfg.vcMeetingAgent?.enabled === false ? undefined : cfg.vcMeetingAgent; },
   })) return { allowed: true, reason: 'meetingInviter' };
+  // 群成员的发言由飞书投递，显式全开优先于会话群继承的访客授权和额度。
+  if (chatType === 'group' && chatId && senderOpenId && bot.config.groupOpen === true) {
+    return { allowed: true, reason: 'groupOpen' };
+  }
   // 会话群专用腿，**必须排在 oncall 之前**：会话群里的 oncall 绑定只是出生时为了
   // 承载 workingDir 写下的，不能当作 talk 来源（详见 evaluateSessionGroupTalk）。
   // 命中会话群时无论表不表态，都不再回落 oncall 腿。
@@ -3125,8 +3130,8 @@ async function bindDefaultOncallBeforeTalk(
  *     （isPlatformTeamMember 要求 union 与本 bot 同属一个平台团队）。它另外两条 union 锚定
  *     的腿与 evaluateTalk 的 teamBot 腿重合，留着是为了让「bot 团队信任」只有一处定义。
  *
- *  2. `p2pOpen`（−）：不传 chatType → 该腿 fail-closed 不生效。飞书里 bot 之间不存在
- *     私聊，开着只是白扩边界。
+ *  2. `p2pOpen` / `groupOpen`（−）：不传 chatType → 这两条腿 fail-closed。
+ *     私聊全开与群成员全开均不向发送方应用授予 bot 路由信任。
  *
  * @param senderUnionId 必须是飞书盖章的 bot 发送方 union（`sender_type ∈ app|bot`），
  *   与 evaluateTalk 的 bot-trust 腿同一契约。真人 union 走 memberUnionId，本函数恒不传。
@@ -3665,7 +3670,7 @@ export async function checkGroupMessageAccess(
 ): Promise<'allowed' | 'not_allowed' | 'ignore'> {
   const mentioned = isBotMentioned(larkAppId, message, senderOpenId);
   // 群消息访问检查只在人路径调用，union 走 memberUnionId 腿（不进 bot-trust）。
-  const isAllowed = canTalk(larkAppId, chatId, senderOpenId, undefined, memberUnionId);
+  const isAllowed = canTalk(larkAppId, chatId, senderOpenId, undefined, memberUnionId, 'group');
 
   logger.debug(`Check group message access: mentioned=${mentioned}, isAllowed=${isAllowed}`);
   if (mentioned) {
