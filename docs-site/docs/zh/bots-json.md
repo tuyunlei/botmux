@@ -571,6 +571,8 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `writableTerminalLinkInCard` | `true` 时卡片里直接放可写终端链接（看得到卡片的人都能操作终端）。默认藏在「获取写权限」按钮后面，只私发给点击的人 |
 | `goalStatusCard` | `true` 时，Codex / TRAE 会话设定原生目标后发一张目标状态卡，原地更新状态和 CLI 累计时长；默认关闭。静默、私有回复、文档、会议等会话不显示 |
 | `privateCard` | `true` 时 `/card` 只发给管理员可见的私有卡片，只在普通群有效，且不会实时刷新 |
+| `silentTurnReceipt` | 默认开启：被 @ 后没有回复时发一条简短文字回执；`false` 关闭。也可 `/botconfig set silentTurnReceipt off` |
+| `turnFailureNotice` | 执行失败和自动恢复停止卡片发到哪里：`group`（默认，原会话）、`owner`（机器人主人私聊）或 `off` |
 | `silentTurnReactions` | `true` 时，关了实时卡的会话不再给消息贴「冲!」/ ✅ 表情 |
 | `receivedReactionEmoji` / `doneReactionEmoji` | 换掉「已收到」/「已完成」表情（飞书 emoji_type），默认 `GoGoGo` / `DONE`。把两者设成一样，可以避免 CLI 提前判定空闲时过早出现 ✅ |
 | `feedback` | 在最终答复卡上收集「结论可用 / 有效推进 / 结论有误」反馈，默认关闭。见下方[最终答复反馈](#feedback) |
@@ -632,6 +634,10 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `hideLocalAddresses` | 默认关闭：模型回复原样发到飞书。开启后把开发机路径和本机服务地址挡在回复外。见下方[隐藏开发机地址](#hide-local-addresses) |
 | `promptInjection` | `"default"`（默认）或 `"none"`。`none` 是零注入模式：botmux 不加任何系统提示和提醒，只传任务原文和附件，并自动回传最终答复。见下方说明 |
 | `topicUnavailablePolicy` | 原话题被删除或不可用时怎么办。见[原话题不可用策略](/topic-unavailable-policy) |
+| `explicitSendOnly` | `true`：助手回复只通过 `botmux send` 发到飞书，轮次最终答复不再自动转发；HTTP 调用方照常收到最终输出。默认关闭。也可 `/botconfig set explicitSendOnly on`。在它生效的群里，`durableImReplies` 不生效。不能与显式的 `replyDelivery: "transcript"` 或 `promptInjection: "none"` 同时设置，那样每轮都不会有输出；CLI 缺省投递方式是 transcript 时（Doubao），它不生效，BotMux 告警一次 |
+| `chatExplicitSendOnly` | 按群覆盖 `explicitSendOnly`，例如 `{"oc_xxx": false}` |
+| `inlineInputBudgetMs` | 一轮输入键入 CLI 允许花费的毫秒数，超出后轮次输入插件可把长段落移到文件。覆盖适配器的实测值（Claude Code + tmux 为 8000）。见[插件](/plugins) |
+| `pluginGrants` | 本 Bot 上每个已启用插件允许做什么：事件类型、作用域和能力组成的规则。见[插件 → 事件、授权与轮次输入](/plugins) |
 | `turnResults` | 提供每一轮的结构化结果，供外部系统读取。见[单轮结果](/turn-results) |
 
 > Claude Code 在本地后端且已安装 `UserPromptSubmit` hook 时，默认通过 hook 注入每轮上下文（输入框只保留消息本身；零注入、远端后端、非回环沙盒或未安装 hook 时自动回退内联）。旧配置中已有的 `envelopeInjection` 字段会被兼容忽略，不会引起解析报错。
