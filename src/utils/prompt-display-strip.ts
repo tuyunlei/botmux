@@ -42,7 +42,11 @@ const DISPLAY_TAG_SPECS: readonly DisplayTagSpec[] = [
  * renders is well-formed.
  */
 export function stripBotmuxDisplayBlocks(text: string): string {
-  return DISPLAY_TAG_SPECS.reduce((acc, spec) => removeDisplayPattern(acc, spec), text);
+  const prefix = '<plugin_context trust="untrusted">';
+  const suffix = '</plugin_context>\n\n';
+  const contextEnd = text.startsWith(prefix) ? text.indexOf(suffix, prefix.length) : -1;
+  const visibleText = contextEnd < 0 ? text : text.slice(contextEnd + suffix.length);
+  return DISPLAY_TAG_SPECS.reduce((acc, spec) => removeDisplayPattern(acc, spec), visibleText);
 }
 
 function isWordChar(ch: string | undefined): boolean {
