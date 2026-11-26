@@ -2,7 +2,7 @@ import { getBot, getBotOpenId } from '../../../bot-registry.js';
 import { readGlobalConfig } from '../../../global-config.js';
 import { readPluginRegistryReadOnly } from '../../../services/plugin-registry-store.js';
 import { logger } from '../../../utils/logger.js';
-import { eventSourceForType, type EventV1 } from './contract.js';
+import { eventSourceForType, isDelegableReason, type EventV1, type MessageAddressingV1 } from './contract.js';
 import { claimEventJournal, errorSummary, ownedEventJournal } from './publisher.js';
 import { feishuEvent, MESSAGE_RECEIVED, REACTION_CREATED, REACTION_EVENTS, SPARSE_MESSAGE_EVENTS, type FeishuMessageLocation } from './feishu.js';
 import { grantHasCapability, grantReachesChats, PROPOSAL_CAPABILITIES } from '../grants.js';
@@ -10,7 +10,7 @@ import { eventAllows, eventGranted, resolveEventObservers, type EventObserver } 
 import { EventJournal, type PendingEvent } from './journal.js';
 import { deliverPluginEvent, exchangePluginProposals } from './service.js';
 import { canPropose, deliveryDisposition, drainProposals, reactionStartProposers, startProposers, submitProposals, type ProposalHost } from './proposals.js';
-import { hasProposalStore, ProposalStore } from './proposal-store.js';
+import { hasProposalStore, ProposalStore, type NativeFacts } from './proposal-store.js';
 import { proposalTtl } from './policy.js';
 import { proposalIdFromTurnId } from './proposal-contract.js';
 
@@ -44,6 +44,50 @@ interface RuntimeOptions {
   exchange?: typeof exchangePluginProposals;
 }
 
+
+const MESSAGE_UPDATED = 'im.message.updated_v1';
+const isMessageEvent = (type: string) => type === MESSAGE_RECEIVED || type === MESSAGE_UPDATED;
+
+/**
+ * Addressing facts of a message: whom it mentions and what it replies to.
+ * Mentions come from the provider's mention list; the replied-to author from
+ * this bot's confirmed sends and the journal's message locations.
+ */
+export function messageAddressing(
+  event: Omit<EventV1, 'seq'>, appId: string, botOpenId: string | undefined,
+  confirmedSender: (chat: string, message: string) => EventV1['correlation'] | undefined,
+  locate: (tenant: string, message: string) => FeishuMessageLocation | undefined,
+): MessageAddressingV1 | undefined {
+  if (!isMessageEvent(event.providerType) || event.scope.kind !== 'chat') return;
+  const data = event.data as { sparse?: boolean; parentId?: string;
+    mentions?: Array<{ name?: string; actor?: EventV1['actor'] }> };
+  if (data.sparse) return;
+  const isBot = (actor: EventV1['actor'] | undefined) => !!actor && (actor.appId === appId
+    || (!!botOpenId && actor.openId === botOpenId));
+  let mentionsBot = false;
+  let mentionsAll = false;
+  const mentioned: MessageAddressingV1['mentioned'] = [];
+  for (const mention of data.mentions ?? []) {
+    const actor = mention.actor;
+    if (actor?.openId === 'all' || actor?.userId === 'all') { mentionsAll = true; continue; }
+    if (isBot(actor)) { mentionsBot = true; continue; }
+    if (mentioned.length >= 32) continue;
+    mentioned.push({ kind: actor?.kind ?? 'unknown', ...(actor?.openId ? { openId: actor.openId } : {}),
+      ...(actor?.appId ? { appId: actor.appId } : {}), ...(mention.name ? { name: mention.name } : {}) });
+  }
+  const addressing: MessageAddressingV1 = { mentionsBot, mentionsAll, mentioned };
+  if (data.parentId) {
+    const sender = confirmedSender(event.scope.id, data.parentId);
+    if (sender) {
+      addressing.repliesTo = { messageId: data.parentId, author: 'bot',
+        ...(sender.proposalId || proposalIdFromTurnId(sender.turnId) ? { pluginTurn: true } : {}) };
+    } else {
+      const author = locate(event.source.tenantKey ?? '', data.parentId)?.target?.author;
+      addressing.repliesTo = { messageId: data.parentId, author: !author ? 'unknown' : isBot(author) ? 'bot' : 'other' };
+    }
+  }
+  return addressing;
+}
 
 export function createEventObserverRuntime(options: RuntimeOptions) {
   const abort = new AbortController();
@@ -131,15 +175,23 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
         if (!known) return;
         if (resolved) store.rememberLocation(tenant, messageId, resolved, receivedAt);
         const author = known.target?.author;
+        // The sending session is a fact about the reacted message. It is
+        // attached wherever it is known; whether a reaction may start a turn
+        // is still decided by the grant (canPropose).
         if (options.proposals && event.actor?.kind === 'user'
             && author?.kind === 'app' && (author.appId === options.appId
               || (!!author.openId && author.openId === projection.botOpenId))
-            && reactionStartProposers(observers, known.chatId).length === 1) {
+            && reactionStartProposers(observers, known.chatId).length <= 1) {
           const sender = store.confirmedSender(known.chatId, messageId);
           if (sender?.sessionId && !sender.proposalId && !proposalIdFromTurnId(sender.turnId)) {
             event.correlation = sender;
           }
         }
+      }
+      if (options.proposals && isMessageEvent(type)) {
+        const addressing = messageAddressing(event, options.appId, projection.botOpenId,
+          (chat, message) => store.confirmedSender(chat, message), (tenant, message) => store.locate(tenant, message));
+        if (addressing) event.addressing = addressing;
       }
       if (index.some(observer => [...observer.types].some(t => SPARSE_MESSAGE_EVENTS.has(t)
         && eventGranted(observer.grant, { ...event, providerType: t })))) store.index(event);
@@ -177,16 +229,22 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
     try {
       if (propose) {
         const effects = proposalStore(true)!;
-        if ([MESSAGE_RECEIVED, 'im.message.updated_v1'].includes(event.providerType) && event.subject?.kind === 'message') {
+        if (isMessageEvent(event.providerType) && event.subject?.kind === 'message') {
+          // Receive and edit events of one message carry the same, latest
+          // decision. The revision binds a start to it: a newer decision
+          // (an edit the host acts on) makes that start fail at commit.
           const disposition = effects.native(event.subject.id);
           if (disposition?.state === 'pending' && disposition.modified + proposalTtl() > now()) return;
-          const body = event.data as { updatedAt?: number; createdAt?: number };
-          const current = disposition?.providerAt != null && disposition.providerAt === (body.updatedAt ?? body.createdAt)
-            && (event.providerType !== MESSAGE_RECEIVED || disposition.revision === 0);
+          const legacy = deliveryDisposition(disposition?.state) ?? 'prohibited';
+          const reason = disposition?.state === 'pending' ? 'unclassified'
+            : disposition?.state === 'recalled' ? undefined : disposition?.reason ?? undefined;
           payload = { ...payload,
-            nativeDisposition: disposition?.state === 'eligible' && !current
-              ? 'prohibited' : deliveryDisposition(disposition?.state) ?? 'prohibited',
+            nativeDisposition: legacy,
             nativeRevision: disposition?.revision,
+            native: legacy === 'claimed'
+              ? { disposition: 'claimed', delegable: false, revision: disposition?.revision ?? 0 }
+              : { disposition: 'declined', ...(reason ? { reason } : {}), delegable: legacy === 'eligible',
+                ...(disposition?.talk ? { talk: disposition.talk } : {}), revision: disposition?.revision ?? 0 },
           };
         }
         const actor = event.actor;
@@ -292,15 +350,22 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
           if (store && (watched || store.native(message))) store.recall(message, chat, now());
         } catch (error) { coverageGap('native_authority_unavailable', 1, error); }
       },
-      begin(message: string | undefined, chat: string | undefined) {
+      begin(message: string | undefined, chat: string | undefined, kind: 'receive' | 'edit' = 'receive') {
         if (!message) return;
         try {
           const old = proposalStore()?.native(message);
           const scope = old?.chat ?? chat;
           if (scope && (old || startProposers(options.observers(), scope).length)) {
-            const revision = proposalStore(true)!.beginNative(message, scope, now());
-            return revision === undefined ? undefined : { revision, wasEligible: old?.state === 'eligible' };
+            return proposalStore(true)!.beginNative(message, scope, now(), kind);
           }
+        } catch (error) { coverageGap('native_authority_unavailable', 1, error); }
+      },
+      /** Settle a decline: delegable reasons become `eligible`, the rest `prohibited`. */
+      decline(message: string | undefined, facts: NativeFacts, revision?: number, providerAt?: number) {
+        if (!message) return;
+        try {
+          proposalStore()?.settleNative(message, isDelegableReason(facts.reason) ? 'eligible' : 'prohibited',
+            now(), revision, providerAt, facts);
         } catch (error) { coverageGap('native_authority_unavailable', 1, error); }
       },
       settle(message: string | undefined, state: 'claimed' | 'eligible' | 'prohibited', revision?: number, providerAt?: number) {
