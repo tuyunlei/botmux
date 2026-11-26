@@ -50,12 +50,14 @@ From "a few people" to "anyone at all":
 | **Whole group open** `allowedChatGroups` | **Everyone in the group** (leaving revokes it automatically, new members can use it at once) | One group | No quota, no expiry, until revoked | Talk only | Bare `/grant` in the group; Dashboard **Whole-chat grant** |
 | **On-call group** | Everyone in the group | One group | Always allowed, never quota-limited | Talk only; new topics go straight to the bound directory, no repo picking | `/oncall bind <dir>`; Dashboard on-call toggle |
 | **Open DMs** `p2pOpen` | Everyone inside the Lark app's availability scope | DMs only | — | Talk only | Dashboard **Bot Config**, `bots.json`, `/botconfig set p2pOpen on` |
+| **Open group chats** `groupOpen` | Members of the Feishu groups the bot belongs to (blocklist applies) | All group chats | No quota | Talk only | `bots.json`, off by default |
 | **Open mode** | **Anyone** | Everywhere | — | Talk + operate | The fallback when **none** of the lists above is configured; not recommended long-term |
 
 Notes:
 
 - A bot created through normal onboarding always has its owner in `allowedUsers`, so it is **restricted** by default: only listed people can use it.
 - Setting only `p2pOpen` without any admin still counts as restricted: groups are not opened, and nobody can run admin actions.
+- Setting `groupOpen: true` also enables restricted mode. Set `allowedUsers` to administer the bot. DM access is controlled separately by `p2pOpen` and existing grants.
 - Same-team bots and platform team members have their own trust rules, see [Roles & Teams](/en/roles). For bots on the same machine, see [Bots on this machine](#bots-on-this-machine-admin-commands-and-delegated-grants-trustsameownerbots) below.
 - Guest grants (per group / global), with their quotas and expiry, are kept in a local grant store, `grants.sqlite`, not in `bots.json`. Expired grants are cleaned up automatically every hour. Field details: [bots.json](/en/bots-json#permissions-and-authorization).
 - The meeting assistant has a separate, off-by-default switch, **Let inviters manage this meeting** (Dashboard **Global Settings → Meeting Listener → Meeting role presets → Per-bot meeting switches**). It only lets the inviter manage the meeting they invited the assistant to, and grants nothing else on the bot.
