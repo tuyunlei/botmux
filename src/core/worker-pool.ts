@@ -384,6 +384,7 @@ import { ReplyCardWithdrawnError, TurnReplyCardStore } from '../services/turn-re
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, hasPreparedGroupContext, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 import { groupContextEpoch, commitGroupContextDispatchIntoPayload } from '../services/group-context-prompt.js';
+import { hasExplicitReplyForTurn } from '../services/bridge-reply-marker.js';
 import { replyToDocComment, chunkCommentText, unsubscribeDocFile, removeCommentReaction } from '../im/lark/doc-comment.js';
 import { listDocSubscriptionsForSession, removeDocSubscription } from '../services/doc-subs-store.js';
 import { TmuxBackend } from '../adapters/backend/tmux-backend.js';
@@ -37563,6 +37564,10 @@ function setupWorkerHandlers(
         // managed turns remain suppressed by the existing gate below.
         const terminalReplyContext = ds.session.turnReplyContexts?.[msg.turnId];
         const visibleCarrier = ds.turnTerminalCarriers?.get(msg.turnId);
+        const silentAnswer = msg.outputDisposition === 'nothing_to_send'
+        const explicitReply = msg.status === 'completed' && !visibleCarrier && silentAnswer
+          && typeof hasExplicitReplyForTurn === 'function'
+          && hasExplicitReplyForTurn(config.session.dataDir, ds.session.sessionId, msg.turnId);
         const terminalCarrier = isFinalTurnTerminalCarrier(visibleCarrier)
           ? visibleCarrier
           : undefined;
@@ -37578,11 +37583,11 @@ function setupWorkerHandlers(
         // An explicit progress/auxiliary send is positive proof that the
         // visible card is non-final. The CLI already persists responseKind;
         // never overwrite that contract with a mechanical completion footer.
-        if (!requiresReply && msg.status === 'completed' && !interimCarrierOnly && !msg.backgroundTasks) {
+        if (!requiresReply && msg.status === 'completed' && !interimCarrierOnly && !msg.backgroundTasks && !explicitReply) {
           // A successful explicit send is visible output even though the
           // model's final assistant block is the required suppression sentinel.
           // Only a genuinely bodyless turn may claim "AI determined no reply".
-          terminalReceiptKind = msg.outputDisposition === 'nothing_to_send' && !terminalCarrier
+          terminalReceiptKind = silentAnswer && !terminalCarrier
             ? 'silent'
             : 'completed';
           terminalReceiptKind = externalAuthorizationTerminalReceiptKindFor(ds, msg.turnId, terminalReceiptKind);
@@ -37718,8 +37723,9 @@ function setupWorkerHandlers(
           publishRequiredReplyMissing();
         }
         if (!requiresReply && msg.status === 'completed'
-          && msg.outputDisposition === 'nothing_to_send'
+          && silentAnswer
           && !visibleCarrier
+          && !explicitReply
           && !ds.session.vcMeetingReceiver) {
           // Consume the origin record ONLY when this attempt could actually post:
           // a suppressed attempt that ate the record would leave a later,
