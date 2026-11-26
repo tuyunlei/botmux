@@ -2582,6 +2582,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   hideClosedCardWorkingDir?: boolean;
   /** Hide terminal resume commands in closed cards; Resume remains available. Default off. */
   hideClosedCardResumeCommand?: boolean;
+  /** Post an automatic text receipt for unanswered explicit mentions. Defaults to on. */
+  silentTurnReceipt?: boolean;
   /**
    * Feishu emoji_type for the "received" turn reaction in card-off sessions.
    * Undefined → default GoGoGo (冲!). Free-form string; a bad emoji_type just
@@ -5584,6 +5586,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       suppressResumeSuccessNotice: entry.suppressResumeSuccessNotice === true || undefined,
       hideClosedCardWorkingDir: entry.hideClosedCardWorkingDir === true || undefined,
       hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true || undefined,
+      silentTurnReceipt: typeof entry.silentTurnReceipt === 'boolean' ? entry.silentTurnReceipt : undefined,
       receivedReactionEmoji: typeof entry.receivedReactionEmoji === 'string' && entry.receivedReactionEmoji.trim()
         ? entry.receivedReactionEmoji.trim() : undefined,
       doneReactionEmoji: typeof entry.doneReactionEmoji === 'string' && entry.doneReactionEmoji.trim()
