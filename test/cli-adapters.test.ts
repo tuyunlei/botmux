@@ -494,8 +494,8 @@ describe('claude-code buildArgs', () => {
     }
     // Removing an unsupported optional hand must not remove the existing
     // ordinary blocker delivery contracts on either reply path.
-    expect(systemSend).toContain(t('ai.routing.usage_send', undefined, locale));
-    expect(shellSend).toContain(t('ai.shell.how_to_send', undefined, locale));
+    expect(systemSend).toContain(escapeXmlTagLikeTokens(t('ai.routing.usage_send', undefined, locale)));
+    expect(shellSend).toContain(escapeXmlTagLikeTokens(t('ai.shell.how_to_send', undefined, locale)));
     expect(systemTranscript).toContain(t('ai.routing.intro_transcript', undefined, locale));
     expect(shellTranscript).toContain(t('ai.shell.intro_transcript', undefined, locale));
     expect(noNativeTranscript).toContain(escapeXmlTagLikeTokens(t('ai.shell.send_without_skill_transcript', undefined, locale)));

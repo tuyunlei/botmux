@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
   resolveQuoteTarget,
+  autoQuoteFor,
+  canQuoteInTopic,
   shouldSuppressImplicitReplyTarget,
   shouldDropAfterTheFactTopicQuote,
   validateMentionDecision,
@@ -43,13 +45,36 @@ describe('resolveQuoteTarget', () => {
     expect(resolveQuoteTarget({ ...base, sessionQuoteTargetId: '  ' })).toBeNull();
   });
 
-  it('thread scope never quotes', () => {
+  it('thread scope never inherits a quote, but accepts an explicit target', () => {
     expect(resolveQuoteTarget({ ...base, isChatScope: false, sessionQuoteTargetId: 'om_a' })).toBeNull();
+    expect(resolveQuoteTarget({ ...base, isChatScope: false, explicitQuote: 'om_b' })).toBe('om_b');
+  });
+
+  it('autoQuote off drops only the implicit target', () => {
+    const args = { ...base, autoQuote: false, sessionQuoteTargetId: 'om_a' };
+    expect(resolveQuoteTarget(args)).toBeNull();
+    expect(resolveQuoteTarget({ ...args, explicitQuote: 'om_b' })).toBe('om_b');
   });
 
   it('--top-level never quotes', () => {
     expect(resolveQuoteTarget({ ...base, sendTopLevel: true, sessionQuoteTargetId: 'om_a' })).toBeNull();
   });
+});
+
+it('applies the chat override before the bot setting and defaults to compatibility', () => {
+  expect(autoQuoteFor({}, 'oc_a')).toBe(true);
+  expect(autoQuoteFor({ autoQuote: false }, 'oc_a')).toBe(false);
+  expect(autoQuoteFor({ autoQuote: true, chatAutoQuote: { oc_a: false } }, 'oc_a')).toBe(false);
+  expect(autoQuoteFor({ autoQuote: false, chatAutoQuote: { oc_a: true } }, 'oc_a')).toBe(true);
+});
+
+it('requires provider-confirmed membership in the destination topic', () => {
+  const root = { chat_id: 'oc_a', thread_id: 'omt_a' };
+  expect(canQuoteInTopic('oc_a', root, { ...root })).toBe(true);
+  expect(canQuoteInTopic('oc_a', root, { ...root, thread_id: 'omt_b' })).toBe(false);
+  expect(canQuoteInTopic('oc_a', root, { ...root, chat_id: 'oc_b' })).toBe(false);
+  expect(canQuoteInTopic('oc_a', root, { chat_id: 'oc_a' })).toBe(false);
+  expect(canQuoteInTopic('oc_a', undefined, root)).toBe(false);
 });
 
 describe('shouldSuppressImplicitReplyTarget', () => {
