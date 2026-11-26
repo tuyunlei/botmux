@@ -24,10 +24,17 @@ const observer: EventObserver = {
   grant: [{ events: [receive, edit], scope: { chats: [chatId] }, capabilities: ['observe', 'turn.start'] }],
 };
 
+/** The same plugin with the opt-ins for messages that @ others and for
+ * senders without talk permission. */
+const widened: EventObserver = { ...observer, grant: [...observer.grant,
+  { events: [receive, edit], scope: { chats: [chatId] }, capabilities: ['turn.start.mentions_other', 'turn.start.untrusted'] }] };
+const optIn = (capability: 'turn.start.mentions_other' | 'turn.start.untrusted'): EventObserver['grant'] =>
+  [...observer.grant, { events: [receive, edit], scope: { chats: [chatId] }, capabilities: [capability] }];
+
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
 
-function runtime() {
+function runtime(listener: EventObserver = observer) {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-native-outcome-'));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const journal = new EventJournal(':memory:');
@@ -35,7 +42,7 @@ function runtime() {
   const deliver = vi.fn(async (_plugin: string, event: EventV1) => { delivered.push(event); return []; });
   const host: ProposalHost = { ready: () => true, canStart: () => true, start: vi.fn(), action: vi.fn() };
   const value = createEventObserverRuntime({
-    appId: app, observers: () => [observer], deliver: deliver as never, report: vi.fn(), now,
+    appId: app, observers: () => [listener], deliver: deliver as never, report: vi.fn(), now,
     botOpenId: () => bot, openJournal: () => journal, closeJournal: () => {},
     proposals: { dataDir: dir, host },
   });
@@ -53,8 +60,22 @@ const feishuMessage = (extra: Record<string, unknown> = {}) => ({
   },
 });
 
+it('reports the reason, the sender permission and addressing to an old grant without offering a cc as delegable', async () => {
+  const { value, delivered } = runtime();
+  const disposition = value.native!.begin(message, chatId)!;
+  value.tap(receive, feishuMessage());
+  value.native!.decline(message, { reason: 'mentions_other', talk: 'allowed' }, disposition.revision, now() - 1000);
+  await value.tick();
+  expect(delivered).toHaveLength(1);
+  expect(delivered[0]).toMatchObject({
+    nativeDisposition: 'prohibited', nativeRevision: 0,
+    native: { disposition: 'declined', reason: 'mentions_other', delegable: false, talk: 'allowed', revision: 0 },
+    addressing: { mentionsBot: false, mentioned: [{ openId: 'ou_other' }] },
+  });
+});
+
 it('reports a declined message with its reason, the sender permission and addressing facts', async () => {
-  const { value, journal, delivered } = runtime();
+  const { value, journal, delivered } = runtime(widened);
   journal.rememberSender(chatId, 'om_plugin_reply', { sessionId: 'session_fixture', turnId: proposalTurnId('p1') }, now());
   const disposition = value.native!.begin(message, chatId)!;
   value.tap(receive, feishuMessage({ parent_id: 'om_plugin_reply', root_id: 'om_plugin_reply' }));
@@ -130,25 +151,78 @@ it('never lets another bot answering a plugin-started reply start another plugin
     repliesTo: { messageId: 'om_reply', author: 'bot', pluginTurn: true } } })).toBe(true);
 });
 
-it('checks the sender at start, without talk permission only when the grant says so', async () => {
+const startStore = () => {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-native-start-'));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const store = new ProposalStore(dir, app);
   cleanup.push(() => store.close());
-  const run = async (letter: string, grant: EventObserver['grant']) => {
-    const id = letter.repeat(64);
-    const begun = store.beginNative(`${message}_${id.slice(0, 4)}`, chatId, now())!;
-    const subject = `${message}_${id.slice(0, 4)}`;
-    store.settleNative(subject, 'eligible', now(), begun.revision);
-    const input = { ...event, id, subject: { kind: 'message', id: subject }, data: { messageId: subject } };
-    const proposer = { ...observer, grant };
-    store.permit(pluginId, input, now());
-    submitProposals(store, pluginId, [{ eventId: id, proposal: { kind: 'start', key: 'start', target: {}, input: 'x' } }], now());
-    const canStart = vi.fn(() => false);
-    await drainProposals(store, { ready: () => true, canStart, start: vi.fn(), action: vi.fn() }, () => [proposer], now);
-    return canStart.mock.calls[0]?.[1];
+  return store;
+};
+
+/** Settle a decline, let the plugin propose a start, and report what the host did. */
+async function propose(store: ProposalStore, letter: string /* one hex digit */, grant: EventObserver['grant'],
+  facts: { reason: 'not_addressed' | 'mentions_other' | 'sender_not_allowed'; talk: 'allowed' | 'denied' },
+  actor: EventV1['actor'] = { kind: 'user', openId: 'ou_sender' }) {
+  const id = letter.repeat(64);
+  const subject = `${message}_${letter}`;
+  const begun = store.beginNative(subject, chatId, now())!;
+  store.settleNative(subject, 'eligible', now(), begun.revision, undefined, facts);
+  const proposer = { ...observer, grant };
+  const input = { ...event, id, actor, subject: { kind: 'message' as const, id: subject }, data: { messageId: subject } };
+  store.permit(pluginId, input, now());
+  submitProposals(store, pluginId, [{ eventId: id, proposal: { kind: 'start', key: 'start', target: {}, input: 'x' } }], now());
+  const canStart = vi.fn(() => true);
+  const start = vi.fn(async () => ({ turnId: 't' }));
+  await drainProposals(store, { ready: () => true, canStart, start, action: vi.fn() }, () => [proposer], now);
+  return { started: start.mock.calls.length === 1, untrusted: (canStart.mock.calls[0] as unknown[] | undefined)?.[1] };
+}
+
+it('checks the sender at start, without talk permission only when the grant says so', async () => {
+  const store = startStore();
+  const bot = { kind: 'app' as const, appId: 'cli_other_bot' };
+  // Another bot: delegable, and checked as untrusted, only with the opt-in.
+  expect(await propose(store, 'b', observer.grant, { reason: 'not_addressed', talk: 'allowed' }, bot)).toEqual({ started: false });
+  expect(await propose(store, 'c', optIn('turn.start.untrusted'), { reason: 'not_addressed', talk: 'allowed' }, bot))
+    .toEqual({ started: true, untrusted: { untrusted: true } });
+  // A person allowed to talk who addressed nobody: delegable to every grant.
+  expect(await propose(store, 'd', observer.grant, { reason: 'not_addressed', talk: 'allowed' }))
+    .toEqual({ started: true, untrusted: { untrusted: false } });
+});
+
+it('keeps the old delegable set for an old grant and widens it only with the opt-ins', async () => {
+  const runtimeFor = async (listener: EventObserver, facts: { reason: 'mentions_other' | 'sender_not_allowed'; talk: 'allowed' | 'denied' }) => {
+    const { value, delivered } = runtime(listener);
+    const disposition = value.native!.begin(message, chatId)!;
+    value.tap(receive, feishuMessage(facts.reason === 'mentions_other' ? {} : { mentions: [] }));
+    value.native!.decline(message, facts, disposition.revision, now() - 1000);
+    await value.tick();
+    return { legacy: delivered[0]?.nativeDisposition, delegable: delivered[0]?.native?.delegable, reason: delivered[0]?.native?.reason };
   };
-  expect(await run('b', observer.grant)).toEqual({ untrusted: false });
-  expect(await run('c', [...observer.grant, { events: [receive], scope: { chats: [chatId] }, capabilities: ['turn.start.untrusted'] }]))
-    .toEqual({ untrusted: true });
+  const cc = { reason: 'mentions_other' as const, talk: 'allowed' as const };
+  const ccDenied = { reason: 'mentions_other' as const, talk: 'denied' as const };
+  const notAllowed = { reason: 'sender_not_allowed' as const, talk: 'denied' as const };
+  const legacy = { legacy: 'prohibited', delegable: false };
+  const wide = { legacy: 'eligible', delegable: true };
+  // The reason is reported either way; only what is delegable differs.
+  expect(await runtimeFor(observer, cc)).toEqual({ ...legacy, reason: 'mentions_other' });
+  expect(await runtimeFor({ ...observer, grant: optIn('turn.start.mentions_other') }, cc)).toEqual({ ...wide, reason: 'mentions_other' });
+  expect(await runtimeFor({ ...observer, grant: optIn('turn.start.untrusted') }, cc)).toEqual({ ...legacy, reason: 'mentions_other' });
+  expect(await runtimeFor({ ...observer, grant: optIn('turn.start.mentions_other') }, ccDenied)).toEqual({ ...legacy, reason: 'mentions_other' });
+  expect(await runtimeFor(widened, ccDenied)).toEqual({ ...wide, reason: 'mentions_other' });
+  expect(await runtimeFor(observer, notAllowed)).toEqual({ ...legacy, reason: 'sender_not_allowed' });
+  expect(await runtimeFor({ ...observer, grant: optIn('turn.start.untrusted') }, notAllowed)).toEqual({ ...wide, reason: 'sender_not_allowed' });
+});
+
+it('refuses or accepts a start for a cc to match what was delegable', async () => {
+  const store = startStore();
+  const cc = { reason: 'mentions_other' as const, talk: 'allowed' as const };
+  expect((await propose(store, 'e', observer.grant, cc)).started).toBe(false);
+  expect((await propose(store, 'f', optIn('turn.start.untrusted'), cc)).started).toBe(false);
+  expect((await propose(store, '1', optIn('turn.start.mentions_other'), cc)).started).toBe(true);
+  // A cc from a sender without talk permission needs both opt-ins.
+  const ccDenied = { reason: 'mentions_other' as const, talk: 'denied' as const };
+  expect((await propose(store, '2', optIn('turn.start.mentions_other'), ccDenied)).started).toBe(false);
+  expect((await propose(store, '3', widened.grant, ccDenied)).started).toBe(true);
+  expect((await propose(store, '4', observer.grant, { reason: 'sender_not_allowed', talk: 'denied' })).started).toBe(false);
+  expect((await propose(store, '5', optIn('turn.start.untrusted'), { reason: 'sender_not_allowed', talk: 'denied' })).started).toBe(true);
 });
