@@ -139,6 +139,7 @@ import {
 import {
   acquireReverifySlot,
   contentHasMentionPlaceholder,
+  hasUnresolvedMentionPlaceholder,
   mentionPlaceholdersSettled,
   mentionReverifyEnabled,
   parseReverifyDelaysMs,
@@ -10357,7 +10358,7 @@ export function createLarkEventDispatcherRuntime(
               decline = !getBot(larkAppId).botOpenId ? { reason: 'bot_identity_unknown', talk }
                 : explicitlyMentionedThisBot ? { reason: 'unclassified', talk }
                   : isControlCommand ? { reason: 'command', talk }
-                    : contentHasMentionPlaceholder(message) ? { reason: 'mention_placeholder', talk }
+                    : hasUnresolvedMentionPlaceholder(message) ? { reason: 'mention_placeholder', talk }
                       : mentionsOther ? { reason: 'mentions_other', talk }
                         : !isAllowed ? { reason: 'sender_not_allowed', talk }
                           : { reason: 'not_addressed', talk };
@@ -10933,7 +10934,7 @@ export function createLarkEventDispatcherRuntime(
           editRevision = feishuMessageRevision({ update_time: current.update_time });
           const talk = previous.talk ?? undefined;
           editFacts = !getBot(larkAppId).botOpenId ? { reason: 'bot_identity_unknown', talk }
-            : contentHasMentionPlaceholder(data.message) ? { reason: 'mention_placeholder', talk }
+            : hasUnresolvedMentionPlaceholder(data.message) ? { reason: 'mention_placeholder', talk }
               : extractMessageTextForRouting(data.message)?.trimStart().startsWith('/') ? { reason: 'command', talk }
                 : previous.state === 'eligible' || previous.reason === 'mention_placeholder' || previous.reason === 'command'
                   ? { reason: mentionsAnotherMember(larkAppId, data.message) ? 'mentions_other'
