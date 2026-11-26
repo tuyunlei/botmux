@@ -6,6 +6,7 @@ import {
   newConnectorId,
   upsertConnector,
   connectorPayloadTrustBlocker,
+  validJournalConnector,
   type ConnectorDefinition,
 } from '../services/connector-store.js';
 import {
@@ -390,6 +391,8 @@ function normalizeConnectorInput(
     },
     topicMessage: topicMessage.value,
     ...(targetKind === 'turn' && (c.hideThinking ?? prior?.hideThinking) === true ? { hideThinking: true } : {}),
+    ...(bool(c.eventOnly, prior?.eventOnly === true) ? { eventOnly: true as const } : {}),
+    ...(bool(c.observeEvents, prior?.observeEvents === true) ? { observeEvents: true as const } : {}),
     ...(bool(c.suppressFinalOutput, prior?.suppressFinalOutput ?? false) ? { suppressFinalOutput: true } : {}),
     loggingPolicy: {
       storePayload: bool(loggingPolicy.storePayload, prior?.loggingPolicy.storePayload ?? true),
@@ -427,6 +430,9 @@ function normalizeConnectorInput(
   }
   if (prior?.target.kind === 'workflow' && !sameConnectorTarget(next.target, prior.target)) {
     return { ok: false, error: 'legacy_workflow_connector_target_immutable' };
+  }
+  if ((next.eventOnly || next.observeEvents) && !validJournalConnector(next)) {
+    return { ok: false, error: 'event_journal_requires_verified_fixed_bot_and_chat' };
   }
   if (next.promptEnvelope.trustPayload) {
     // Only turn targets render through the trusted prompt; refuse it elsewhere
