@@ -475,6 +475,17 @@ export interface CliAdapter {
    *  defer condition routes it through the post-start input queue. */
   readonly passesInitialPromptViaArgs?: boolean;
 
+  /** How long, in milliseconds, typing one turn into this CLI may take
+   *  before the turn-input hook may move long segments into host-owned files
+   *  instead. Measured per adapter; absent means no budget, and nothing is
+   *  moved. A bot's `inlineInputBudgetMs` overrides it. */
+  readonly inlineInputBudgetMs?: number;
+
+  /** Estimated milliseconds `writeInput` takes to deliver `content` through
+   *  this handle, from the adapter's own pacing. `undefined` when the
+   *  transport delivers in one frame or the cost is not modelled. */
+  estimateInputMs?(content: string, pty: PtyHandle): number | undefined;
+
   /** Only meaningful with passesInitialPromptViaArgs. If set, prompts whose
    *  UTF-8 byte length is GREATER than this adapter-specific limit are not
    *  baked into launch args; the worker defers them to the normal post-start

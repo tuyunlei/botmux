@@ -314,9 +314,14 @@ import { absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameC
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
 import { ReplyCardWithdrawnError, TurnReplyCardStore } from '../services/turn-reply-card.js';
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
-import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, hasPreparedGroupContext, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
+import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, readPreparedGroupContext, hasPreparedGroupContext, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 import { groupContextEpoch, commitGroupContextDispatchIntoPayload } from '../services/group-context-prompt.js';
 import { hasExplicitReplyForTurn } from '../services/bridge-reply-marker.js';
+import { TURN_INPUT_BUDGET, TURN_INPUT_UNAVAILABLE, turnInputResourceHandles } from './plugins/turn-input/contract.js';
+import { turnInputConfigured } from './plugins/turn-input/config.js';
+import { turnInputForTurn, type TurnInputSegmentText } from './plugins/turn-input/runtime.js';
+import { hasAppTurnHookSnapshots, readTurnMessage, validTurnHookIdentity } from './plugins/turn-input/store.js';
+import { renderedGroupContextMessageIds } from '../services/group-context-render.js';
 import { explicitSendOnlyEffective, explicitSendOnlyFor, noteDurableRepliesYieldToExplicitSend } from './explicit-send-only.js';
 import { replyToDocComment, chunkCommentText, unsubscribeDocFile, removeCommentReaction } from '../im/lark/doc-comment.js';
 import { listDocSubscriptionsForSession, removeDocSubscription } from '../services/doc-subs-store.js';
@@ -1897,6 +1902,26 @@ function finalOutputPolicyTurnId(msg: { turnId: string; replyTurnId?: string }):
   return msg.turnId.startsWith('late-recovery-') && typeof msg.replyTurnId === 'string'
     ? msg.replyTurnId
     : msg.turnId;
+}
+
+function pluginTurnIdentity(ds: DaemonSession, turnId: string, dispatchAttempt?: number) {
+  return { appId: ds.larkAppId, sessionId: ds.session.sessionId, turnId, dispatchAttempt };
+}
+
+function pluginTurnScope(ds: DaemonSession, turnId?: string) {
+  const frozen = turnId ? ds.session.turnReplyContexts?.[turnId] : undefined;
+  const target = frozenReplyContextForTurn(ds, turnId).target;
+  const rootMessageId = target?.mode === 'thread' ? target.rootMessageId
+    : ds.scope === 'thread' ? sessionAnchorId(ds) : undefined;
+  const scope = rootMessageId || frozen?.inThread ? 'thread' as const : 'chat' as const;
+  return { chatId: ds.chatId, scope, rootMessageId };
+}
+
+function pluginTurnInputMode(ds: DaemonSession, bot: BotConfig): 'prepare' | 'replay' | undefined {
+  if (sessionPromptInjection(ds) === 'none' || bot.apiOnly) return undefined;
+  if (turnInputConfigured(bot, ds.chatId)) return 'prepare';
+  if (hasAppTurnHookSnapshots(config.session.dataDir, ds.larkAppId)) return 'replay';
+  return undefined;
 }
 
 /** `explicitSendOnly`: this chat's assistant finals reach IM only through an
@@ -23576,6 +23601,7 @@ function forkWorkerPrepared(
     ds.session.terminalCardEpoch = randomUUID();
     sessionStore.updateSession(ds.session);
   }
+  const pluginTurnContext = pluginTurnInputMode(ds, botCfg);
   const initStatuslineLaunchGen = !opts.reattachLiveBackend && !isSharedAdoptSession(ds)
     ? randomUUID()
     : undefined;
@@ -23583,6 +23609,8 @@ function forkWorkerPrepared(
   initMsg = {
     type: 'init',
     sessionId: ds.session.sessionId,
+    ...(pluginTurnContext ? { pluginTurnContext } : {}),
+    ...(botCfg.inlineInputBudgetMs !== undefined ? { inlineInputBudgetMs: botCfg.inlineInputBudgetMs } : {}),
     ...(initStatuslineLaunchGen ? { statuslineLaunchGen: initStatuslineLaunchGen } : {}),
     ...(finalOutputHandoffSupported(ds) ? { finalOutputHandoff: { version: 2 as const, token: randomUUID(), admitNew: finalOutputHandoffAdmitNew(ds),
       ...(!globalFinalOutputHandoffEnabled() ? { frozenImOnly: true as const } : {}) } } : {}),
@@ -26427,6 +26455,57 @@ function setupWorkerHandlers(
           type: 'link_ref_register_result',
           requestId: msg.requestId,
           ...result,
+        } satisfies DaemonToWorker);
+        break;
+      }
+      case 'turn_input_request': {
+        if (!ownsWorkerSession() || ds.session.status === 'closed' || sessionPromptInjection(ds) === 'none') break;
+        const turn = pluginTurnIdentity(ds, msg.turnId, msg.dispatchAttempt);
+        const isMessageId = (value: unknown): value is string =>
+          typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+        const transport = msg.transport;
+        if (!validTurnHookIdentity(turn) || typeof msg.requestId !== 'string' || msg.requestId.length > 64
+          || !transport || !Number.isSafeInteger(transport.writeBytes) || transport.writeBytes < 0
+          || (transport.inlineBudgetMs !== undefined
+            && (!Number.isSafeInteger(transport.inlineBudgetMs) || transport.inlineBudgetMs < 1))
+          || (transport.estimatedInputMs !== undefined
+            && (!Number.isSafeInteger(transport.estimatedInputMs) || transport.estimatedInputMs < 0))
+          || typeof transport.files !== 'boolean') break;
+        const scope = pluginTurnScope(ds, msg.turnId);
+        const frozen = ds.session.turnReplyContexts?.[msg.turnId];
+        const target = frozenReplyContextForTurn(ds, msg.turnId).target;
+        const sourceMessageIds = [...new Set([
+          frozen?.sourceMessageId, frozen?.quoteTargetId, target.mode === 'plain' ? undefined : target.rootMessageId,
+          scope.rootMessageId,
+        ].filter(isMessageId))];
+        let result = JSON.stringify({ context: TURN_INPUT_UNAVAILABLE, replacements: [] });
+        try {
+          const binding = hasPreparedGroupContext(ds.larkAppId, ds.chatId, msg.turnId)
+            ? readGroupContextDeliveryBinding(ds.larkAppId, ds.chatId, msg.turnId) : undefined;
+          const history = binding?.sessionId === ds.session.sessionId
+            ? readPreparedGroupContext(ds.larkAppId, ds.chatId, msg.turnId, undefined, binding.epoch)?.dispatch?.body : undefined;
+          const message = readTurnMessage(config.session.dataDir, turn);
+          const segments: TurnInputSegmentText[] = [
+            ...(message ? [{ id: 'message', kind: 'message' as const, text: message }] : []),
+            ...(history ? [{ id: 'group-history', kind: 'group_history' as const, text: history }] : []),
+          ];
+          result = await turnInputForTurn(config.session.dataDir, getBot(ds.larkAppId).config, turn, {
+            schemaVersion: 1, ...scope, appId: ds.larkAppId, turnId: msg.turnId,
+            dispatchAttempt: msg.dispatchAttempt,
+            query: Array.from((message ?? '').trim()).slice(0, 2048).join(''),
+            sourceMessageIds,
+            nativeMessageIds: history ? renderedGroupContextMessageIds(history) : [],
+            maxBytes: TURN_INPUT_BUDGET,
+            transport: {
+              writeBytes: transport.writeBytes, files: transport.files,
+              ...(transport.estimatedInputMs !== undefined ? { estimatedInputMs: transport.estimatedInputMs } : {}),
+              ...(transport.inlineBudgetMs !== undefined ? { inlineBudgetMs: transport.inlineBudgetMs } : {}),
+            },
+            ...(history ? { resources: turnInputResourceHandles(history) } : {}),
+          }, segments);
+        } catch { logger.warn(`[${t}] plugin turn input unavailable`); }
+        if (ownsWorkerSession() && worker.connected) worker.send({
+          type: 'turn_input_result', requestId: msg.requestId, result,
         } satisfies DaemonToWorker);
         break;
       }
@@ -33165,7 +33244,7 @@ function setupWorkerHandlers(
     // Catalog maintenance precedes native spawn, so it cannot require an
     // executor binding. The private child channel, current worker generation,
     // account/config fingerprint and locked policy CAS authorize it instead.
-    if (msg.type === 'traex_model_pool_prune' || msg.type === 'admit_scheduled_input') return handleLegacyWorkerMessage(msg);
+    if (msg.type === 'traex_model_pool_prune' || msg.type === 'admit_scheduled_input' || msg.type === 'turn_input_request') return handleLegacyWorkerMessage(msg);
     // V1 recovery authenticates its frozen offer/token in the existing host
     // store. It cannot acquire executor control from a new worker envelope.
     if (msg.type === 'final_output_offer') return handleLegacyWorkerMessage(msg);
@@ -36401,9 +36480,12 @@ export function forkAdoptWorker(
     ds.session.terminalCardEpoch = randomUUID();
     sessionStore.updateSession(ds.session);
   }
+  const pluginTurnContext = pluginTurnInputMode(ds, botCfg);
   initMsg = {
     type: 'init',
     sessionId: ds.session.sessionId,
+    ...(pluginTurnContext ? { pluginTurnContext } : {}),
+    ...(botCfg.inlineInputBudgetMs !== undefined ? { inlineInputBudgetMs: botCfg.inlineInputBudgetMs } : {}),
     chatId: ds.chatId,
     chatType: ds.chatType,
     rootMessageId: sessionAnchorId(ds),

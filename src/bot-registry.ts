@@ -2448,6 +2448,10 @@ export interface BotConfig {
   explicitSendOnly?: boolean;
   /** Per-chat override of `explicitSendOnly` (chat ID → on/off). */
   chatExplicitSendOnly?: { [chatId: string]: boolean };
+  /** Milliseconds typing one turn into the CLI may take before a turn-input
+   * plugin may move long segments into files. Overrides the adapter's measured
+   * `inlineInputBudgetMs`. */
+  inlineInputBudgetMs?: number;
   /** Failed-turn and exhausted-recovery card destination (default group). */
   turnFailureNotice?: TurnFailureNoticeMode;
   /**
@@ -5164,6 +5168,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
           return Object.keys(out).length ? out : undefined;
         })()
         : undefined,
+      inlineInputBudgetMs: Number.isSafeInteger(entry.inlineInputBudgetMs) && entry.inlineInputBudgetMs > 0
+        ? entry.inlineInputBudgetMs : undefined,
       turnFailureNotice: normalizeTurnFailureNoticeMode(entry.turnFailureNotice),
       receivedReactionEmoji: typeof entry.receivedReactionEmoji === 'string' && entry.receivedReactionEmoji.trim()
         ? entry.receivedReactionEmoji.trim() : undefined,

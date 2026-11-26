@@ -9,13 +9,12 @@
  * strip removes the angle brackets but leaves the block's body in the visible
  * text, so the whole element (tags + body) must go.
  *
- * Scope is deliberately limited to `<botmux_formatting>`: other leading blocks
- * (e.g. `<session_id>` on envelope-less codex shapes) pre-date this feature on
- * the same unreachable-in-practice picker path and changing their handling here
- * would mix an unrelated behavior change into the feature.
+ * Plugin context is prepended to the prompt and is separate from the user's
+ * words even when the CLI stores it in the same user transcript record.
  */
 export function stripBotmuxDisplayBlocks(text: string): string {
-  return text.replace(/<botmux_formatting>[\s\S]*?<\/botmux_formatting>/g, ' ');
+  return text.replace(/^<plugin_context trust="untrusted">[\s\S]*?<\/plugin_context>\n\n/, '')
+    .replace(/<botmux_formatting>[\s\S]*?<\/botmux_formatting>/g, ' ');
 }
 
 /**
