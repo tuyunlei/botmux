@@ -35,6 +35,7 @@ export const CONFIG_INVARIANT_TEXT_KEYS: Readonly<Record<ConfigInvariantErrorCod
   sandbox_network_policy_requires_local_pty_oncall: 'botDefaults.networkPolicyBlocksChange',
   invalid_sandbox_network_policy: 'botDefaults.networkPolicyStoredInvalid',
   zero_prompt_unsupported: 'botDefaults.promptInjectionUnsupportedScratch',
+  explicit_send_only_requires_send_delivery: 'botDefaults.explicitSendOnlyRequiresSendDelivery',
   reply_delivery_unsupported: 'botDefaults.replyDeliverySaveUnsupported',
   codex_config_home_conflict: 'botDefaults.codexConfigHomeConflict',
   codex_browser_requires_codex_app: 'botDefaults.codexBrowserRequiresCodexApp',
