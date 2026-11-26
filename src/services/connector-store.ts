@@ -26,6 +26,10 @@ export interface ConnectorDefinition {
   id: string;
   name: string;
   enabled: boolean;
+  /** Append verified JSON to the event journal without dispatching a turn. */
+  eventOnly?: true;
+  /** Mirror verified fixed-target turn ingress to the journal. */
+  observeEvents?: true;
   // (No "source type" — all webhook sources are treated uniformly. The human
   // label is promptEnvelope.sourceName.)
   verify: {
@@ -119,6 +123,16 @@ export interface ConnectorDefinition {
 }
 
 const VERIFIED_TYPES: readonly string[] = ['token', 'hmac-sha256'];
+
+export function validJournalConnector(connector: ConnectorDefinition): boolean {
+  const { target } = connector;
+  return target.kind === 'turn' && target.mode === 'fixed' && !!target.botId
+    && typeof target.chatId === 'string' && /^oc_[A-Za-z0-9_-]{1,252}$/.test(target.chatId)
+    && (!target.botIds?.some(id => id !== target.botId))
+    && (!target.allowChats?.some(id => id !== target.chatId))
+    && connector.idempotency?.disabled !== true
+    && VERIFIED_TYPES.includes(connector.verify.type);
+}
 
 /** Why `promptEnvelope.trustPayload` cannot be on for this connector, or null
  *  when it may. Trusting the body is only meaningful when every delivery is
