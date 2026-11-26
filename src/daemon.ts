@@ -52,6 +52,7 @@ import { resolveDashboardOrigin } from './core/workbench-link.js';
 import { getAttachmentsDir } from './core/attachment-path.js';
 import { scheduleTimeZone } from './utils/timezone.js';
 import { authorizeVcMeetingSummaryShare } from './services/vc-meeting-send-policy.js';
+import { autoQuoteFor } from './services/send-policy.js';
 import { globalVcMeetingAgentConfigLive } from './global-config.js';
 import { resolveVcMeetingListenerPolicy, vcMeetingSummaryShareTarget, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 import { createMessageListenerAutoCloseScheduler, recordMessageListenerTurnTerminal } from './core/message-listener-auto-close.js';
@@ -5967,6 +5968,10 @@ async function sessionReply(
         return sendWithHookPolicy(chatId, content, msgType, effectiveGroupUuid);
       }
     }
+    const autoQuote = autoQuoteFor(getBot(appId).config, chatId);
+    if (opts?.replyTarget?.mode === 'quote' && !autoQuote) {
+      return sendWithHookPolicy(chatId, content, msgType, effectiveGroupUuid);
+    }
     if (opts?.replyTarget?.mode === 'thread' || opts?.replyTarget?.mode === 'quote') {
       return replyWithHookPolicy(
         opts.replyTarget.rootMessageId,
@@ -6030,7 +6035,11 @@ async function sessionReply(
       // (the resolveSessionReplyTarget × fallbackTurnId composition it relies on).
       const target = resolveSessionReplyTarget(ds, fallbackTurnId(ds, turnId));
       if (target.mode === 'thread') return replyWithHookPolicy(target.rootMessageId, content, msgType, true, effectiveGroupUuid);
-      if (target.mode === 'quote') return replyWithHookPolicy(target.rootMessageId, content, msgType, false, effectiveGroupUuid);
+      if (target.mode === 'quote') {
+        return autoQuote
+          ? replyWithHookPolicy(target.rootMessageId, content, msgType, false, effectiveGroupUuid)
+          : sendWithHookPolicy(chatId, content, msgType, effectiveGroupUuid);
+      }
       if (ds.session.rootMessageId && !ds.session.externalTriggerTopicless) {
         const mode = await getChatMode(appId, chatId, { forceRefresh: true });
         if (mode === 'topic') {
