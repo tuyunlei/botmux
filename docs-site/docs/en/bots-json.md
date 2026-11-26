@@ -560,6 +560,8 @@ What the cards look like and what each switch does: see [Live streaming cards](/
 | `writableTerminalLinkInCard` | `true` puts a writable terminal link directly in the card (anyone who can see the card can drive the terminal). By default it's behind a "get write link" button and sent privately to whoever clicks |
 | `goalStatusCard` | `true` makes Codex / TRAE sessions post one goal status card when a native goal is set, updated in place with the status and the CLI-counted elapsed time. Off by default. Silent, private-reply, document and meeting sessions never show it |
 | `privateCard` | `true` makes `/card` send a private card visible only to admins; regular groups only, and it doesn't refresh live |
+| `silentTurnReceipt` | On by default: when an @-mention gets no reply, post a short text receipt. `false` turns it off. Also `/botconfig set silentTurnReceipt off` |
+| `turnFailureNotice` | Where failed-turn and exhausted-recovery cards go: `group` (default, the conversation), `owner` (the bot owner's DM) or `off` |
 | `silentTurnReactions` | `true` stops adding the GoGoGo / ✅ reactions in sessions with the live card turned off |
 | `receivedReactionEmoji` / `doneReactionEmoji` | Replace the "received" / "done" reactions (Feishu emoji_type); defaults `GoGoGo` / `DONE`. Setting both to the same value avoids an early ✅ when a CLI is judged idle too soon |
 | `feedback` | Collect "usable / progress / wrong" feedback on final answer cards; off by default. See [Final answer feedback](#feedback) below |
@@ -621,6 +623,10 @@ Edit it visually in Dashboard "Bot Config → Message Cards → Final answer fee
 | `hideLocalAddresses` | Off by default: model replies reach Feishu as written. When on, host paths and local service addresses are kept out of replies. See [Hide development host addresses](#hide-local-addresses) below |
 | `promptInjection` | `"default"` (default) or `"none"`. `none` is zero-injection mode: botmux adds no system prompt or reminders, passes only the task and attachments, and forwards the final answer automatically. See below |
 | `topicUnavailablePolicy` | What to do when the original topic is unavailable. See [Topic unavailable policy](/en/topic-unavailable-policy) |
+| `explicitSendOnly` | `true`: assistant replies reach Feishu only through `botmux send`; the automatic forward of a turn's final answer is suppressed. HTTP callers still get the final output. Off by default. Also `/botconfig set explicitSendOnly on`. In a chat where it takes effect, `durableImReplies` does not apply. It cannot be set together with an explicit `replyDelivery: "transcript"` or `promptInjection: "none"`, which would leave every turn silent; where the CLI's default delivery is transcript (Doubao) it does not take effect and BotMux logs a warning once |
+| `chatExplicitSendOnly` | Per-chat override of `explicitSendOnly`, e.g. `{"oc_xxx": false}` |
+| `inlineInputBudgetMs` | How long typing one turn into the CLI may take, in milliseconds, before a turn-input plugin may move long parts into files. Overrides the adapter's measured value (Claude Code over tmux: 8000). See [Plugins](/en/plugins) |
+| `pluginGrants` | What each enabled plugin may do on this bot: rules of event types, scope and capabilities. See [Plugins → Events, grants and turn input](/en/plugins) |
 | `turnResults` | Structured per-turn results for external systems to read. See [Turn results](/en/turn-results) |
 
 > For Claude Code on local backends with the `UserPromptSubmit` hook installed, per-turn context injection via hook is now enabled by default (falling back automatically to inline when zero-injection is set, on remote backends, in non-loopback sandboxes, or when the hook is absent). Legacy `envelopeInjection` entries in existing `bots.json` files are compatibly ignored without errors.

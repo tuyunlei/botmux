@@ -303,6 +303,14 @@ curl 'http://<host>/webhook/<id>/<令牌>?capabilities=1'
 
 如果上游会用同一个 ID 表示**不同**事件，可以给这个 Webhook 关掉幂等（见「高级配置」）。
 
+## 只记录 Webhook 事件
+
+通过连接器 API 设置 `eventOnly: true`，指定固定 Bot 和群聊，使用令牌或 HMAC 校验，并提交 JSON 对象。事件写入本机日志后返回 HTTP 202，响应包含 `ok: true` 和 `eventId`。使用相同键和完全相同的请求体重试会拿到原事件 ID；请求体或作用域变化则返回 409。每个 Bot 最多保留 4,096 个幂等键，最长七天。503 可使用原键重试。
+
+令牌模式可使用 `Idempotency-Key` 或 `x-idempotency-key` 请求头、`idempotencyKey` 查询参数，或请求体中 `idempotency.keyPath` 指定的字段。HMAC 模式把键放在签名的 JSON 中，路径为 `idempotency.keyPath` 或 `id`。重试时使用新 nonce 和签名。两种模式都经过原有限流；只记录事件的连接器仅接受 POST。
+
+固定轮次连接器可设置 `observeEvents: true`，镜像已校验且带键的事件，同时保留原轮次响应。插件声明来源 `webhook` 和事件类型 `webhook.ingress.received_v1`，并在对应 Bot 的 `pluginGrants` 规则中获得事件类型、`connectors` 和群聊授权（见「插件 → 事件、授权与轮次输入」）。
+
 ## 把事件内容当作可信指令（默认关）
 
 默认事件 JSON 一律当**不可信数据**，这是防提示注入的底线。
