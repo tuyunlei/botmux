@@ -736,8 +736,11 @@ describe('plugin manifest and registry basics', () => {
 
     installLocalPlugin(source);
 
-    const commands = await collectPluginCliCommands(['apply-demo']);
+    const warnings: string[] = [];
+    const commands = await collectPluginCliCommands(['removed-plugin', 'apply-demo'], message => warnings.push(message));
     expect(commands.map(command => `${command.name}:${command.pluginId}`)).toEqual(['demo:hello:apply-demo']);
+    // An enabled plugin that is no longer installed is a warning, not a crash of every CLI command.
+    expect(warnings).toEqual(['[plugins] enabled plugin removed-plugin is not installed; its commands are unavailable']);
     expect(await commands[0].run({
       runtime: 'cli',
       pluginId: 'apply-demo',
