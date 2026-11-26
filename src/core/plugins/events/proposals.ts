@@ -10,7 +10,10 @@ export interface ProposalHost {
   ready(): boolean;
   start(input: Extract<Proposal, { kind: 'start' }>, event: EventV1, id: string,
     plugin: string, quiet: boolean, authorized: () => boolean): Promise<Record<string, string> | undefined>;
-  canStart(event: EventV1): boolean;
+  /** Whether the event's sender may start a turn. With `untrusted`, the
+   * operator granted starts for senders without talk permission too (people
+   * and other bots); the host still refuses its own messages. */
+  canStart(event: EventV1, options?: { untrusted?: boolean }): boolean;
   action(input: Extract<Proposal, { kind: 'action' }>, event: EventV1, id: string, authorized: () => boolean):
     Promise<Record<string, string> | undefined>;
 }
@@ -21,6 +24,9 @@ const chatEvent = (type: string, chat: string) => ({
 
 /** Whether this plugin may answer this event with some proposal. */
 export function canPropose(observer: EventObserver, event: Omit<EventV1, 'seq'>): boolean {
+  // Another bot answering a reply that a plugin-started turn sent never
+  // starts another plugin turn either: no bot-to-bot ping-pong.
+  if (event.actor?.kind === 'app' && event.addressing?.repliesTo?.pluginTurn) return false;
   if (event.provenance !== 'live' || event.correlation?.proposalId || event.scope.kind !== 'chat'
     || observer.proposeTypes?.has(event.providerType) !== true || !eventAllows(observer.grant, 'observe', event)
     || !PROPOSAL_CAPABILITIES.some(capability => eventAllows(observer.grant, capability, event))) return false;
@@ -90,7 +96,8 @@ export async function drainProposals(
           ? messageId && proposal.target.sessionId === event.correlation?.sessionId && isExclusive(event.scope.id)
             ? { reactionMessage: messageId, chat: event.scope.id } : undefined
           : startSource({ id, plugin, proposal, event }, observers(), grant, store);
-        if (!source || !host.canStart(event) || !store.beginEffect(id, source)) {
+        const untrusted = !reaction && eventAllows(grant.grant, 'turn.start.untrusted', event);
+        if (!source || !host.canStart(event, { untrusted }) || !store.beginEffect(id, source)) {
           store.finish(id, 'denied');
           continue;
         }
@@ -101,7 +108,7 @@ export async function drainProposals(
           return host.ready() && !!current && startFlags(current) === flags
             && event.scope.kind === 'chat' && isExclusive(event.scope.id)
             && currentReaction()
-            && host.canStart(event) && event.receivedAt + proposalTtl() > now();
+            && host.canStart(event, { untrusted }) && event.receivedAt + proposalTtl() > now();
         });
         store.finish(id, result ? 'accepted' : 'denied', result);
       } else {
