@@ -9273,6 +9273,7 @@ const SEND_HELP_BODY = [
   '       --into <om_xxx>                 指定回复进目标群的话题根消息（root_id）',
   '       --follow-thread-at              跨群发送时追踪该消息话题内的 @本bot 回复回源会话（默认开启）',
   '       --no-follow-thread              跨群发送时不追踪该消息话题内的回复回源会话',
+  '       --session-id <id>               发到另一个会话所在的群或话题（不引用本轮消息）',
   '       --attention[=kind]              举手：发消息的同时把本会话标进 dashboard',
   '                                       「需要你」列并通知你——撞到只有你能解的硬阻碍',
   '                                       （授权/拍板/缺权限）无法继续时用。消息正文即看板',
@@ -13741,6 +13742,10 @@ async function cmdSend(
     ? addressedTurnId : undefined;
   const turnReplyTarget = pickTurnReplyTarget(s, replyMessageId);
   const replyContextForQuote = s.turnReplyContexts?.[replyMessageId ?? ''];
+  // With `--session-id <other>`, the execution turn's message belongs to the
+  // origin chat. Replying to it would post into that chat, not the target.
+  const replyMessageInTarget = !!replyMessageId?.startsWith('om_')
+    && (!originSessionId || originSessionId === sid || !!s.turnReplyContexts?.[replyMessageId]);
   if (privateReplyEnabled(s) && (sendInto || overrideChatId)) {
     console.error('当前群角色已启用私聊回复，请移除 --into / --chat-id 后发送给本轮提问人。');
     process.exit(2);
@@ -13855,7 +13860,7 @@ async function cmdSend(
     : (turnReplyTarget?.rootMessageId
       ?? replyContextForQuote?.quoteTargetId
       ?? (turnReplyTarget?.turnId?.startsWith('om_') ? turnReplyTarget.turnId : undefined)
-      ?? (replyMessageId?.startsWith('om_') ? replyMessageId : undefined));
+      ?? (replyMessageInTarget ? replyMessageId : undefined));
   if (exactOriginDispatch?.deliverySink === 'http_wait'
     || exactOriginDispatch?.deliverySink === 'http_async'
     || exactOriginDispatch?.deliverySink === 'suppressed') {
@@ -16243,6 +16248,12 @@ async function cmdSend(
   // Quote chain (普通群): the primary message replies to the turn's target so
   // Lark renders a 引用 chain. --quote overrides, --no-quote opts out. Thread
   // scope and --top-level never quote. Withdrawn target → fall back to plain.
+  // An explicit --quote that cannot apply is reported, never dropped silently.
+  if (explicitQuote !== undefined && (sendInto || sendTarget.mode === 'thread' || sendTarget.mode === 'quote')) {
+    console.error(sendInto
+      ? 'botmux send: --quote 不与 --into 同用，本次已忽略引用'
+      : 'botmux send: 话题内回复不引用单条消息，--quote 本次已忽略，消息发在当前话题');
+  }
   const quoteTargetId = sendInto || sendTarget.mode === 'thread' || sendTarget.mode === 'quote' ? undefined : resolveQuoteTarget({
     isChatScope, sendTopLevel, noQuote, explicitQuote,
     // A durable meeting delivery has no Lark-authored trigger message. Never
