@@ -438,6 +438,43 @@ export default {
 - 用单文件版 Botmux 时，JS 脚本由它内嵌的 Bun 执行，不需要另装 Node。
 - 用 `--link` 开发时，`dist/` 有变化（存在 `dist/botmux-build/` 时只看它）Service 会自动重启。
 
+### 事件、授权与轮次输入
+
+带 Host Service 的插件可以观察事件、发起轮次，以及调整一轮交给 CLI 的输入。插件在清单里声明能做什么，运维在 `bots.json` 里按 Bot 决定允许它做什么；默认什么都不授权。
+
+**声明。** `events` 列出订阅：`{ "source": "feishu" | "host" | "webhook", "mode": "observe" | "propose", "endpoint": "/botmux/events/v1", "types": [...] }`。`propose` 表示插件可以用提案回应事件（发起轮次、回复、加表情、更新卡片）。`turnInput: { "schemaVersion": 1, "endpoint": "/botmux/turn-input/v1" }` 声明轮次输入提供方。
+
+**授权。** `pluginGrants.<插件 ID>` 是一组规则。每条规则写明事件类型、作用域和能力，一项权限需要同一条规则同时覆盖三者。规则只会增加权限，观察本身也是一种能力：
+
+```json
+"pluginGrants": {
+  "router": [
+    { "events": ["im.message.receive_v1", "im.message.reaction.created_v1", "im.message.reaction.deleted_v1"],
+      "scope": { "chats": "all", "exceptChats": ["oc_private"] }, "capabilities": ["observe"] },
+    { "events": ["im.message.receive_v1"], "scope": { "chats": "all", "exceptChats": ["oc_private"] },
+      "capabilities": ["turn.start", "turn.start.quiet"] },
+    { "events": ["im.message.reaction.created_v1"], "scope": { "chats": ["oc_test"] }, "capabilities": ["turn.start"] }
+  ],
+  "recall": [ { "scope": { "chats": "all" }, "capabilities": ["turn.input"] } ]
+}
+```
+
+- 作用域：`chats`、`documents`、`meetings` 取 `"all"` 或 ID 列表；`exceptChats` 从中剔除群（`"all"` 也一样），所以 Bot 之后加入的群无需改授权即被覆盖。`connectors` 指定规则覆盖哪些 Webhook 连接器的入站事件。`unresolved: true` 覆盖宿主无法归属的事件。
+- 能力：`observe`、`raw`（脱敏后的原始事件）、`turn.start`、`turn.start.cross_thread`（在别的话题或会话发起）、`turn.start.quiet`（隐藏思考过程和自动最终答复）、`message.send`、`message.reply`、`reaction.add`、`reaction.remove`、`card.update`，以及不需要 `events` 的轮次能力 `turn.input` 和 `turn.input.externalize`。
+- 格式错误的规则整条忽略，并记录一次日志。
+- 只有当一个群里恰好一个插件能发起轮次时，消息才能委托给它。表情只能在发出被点表情消息的那个会话发起轮次，只对真人生效，并且插件必须同时观察表情移除。
+
+**事件。** 宿主用插件的 Bearer 凭证把 `EventV1` 信封 POST 到 `/botmux/events/v1`。插件按 `event.id` 幂等提交并返回 `{"schemaVersion":1,"acceptedEventId":"<id>"}`；`propose` 订阅还可以返回提案。投递至少一次，按分区有序；每次请求最多 10 秒（BotMux 对插件指令请求的上限）。服务停机期间该通道暂停，每秒的巡检再试一次，不计尝试次数。运行中的服务持续拒绝的事件按倍增间隔重试，之后隔离。提案只在事件发生后的一段时间内执行。这些由 `config.json` → `pluginEvents` 设置：`maxAttempts`（默认 5）和 `retryBaseMs`（默认 1000，即 1+2+4+8 秒，足以区分一次崩溃重启和必然失败的事件），以及 `proposalTtlMs`（默认 30 分钟：够一次服务重启加一次较慢的判断，又不会回应早已结束的对话）。事件日志、发送者索引和提案记录保留七天，与 BotMux 轮次回执的保留期一致。宿主生命周期事件为 `host.turn.admitted_v1`、`host.turn.input_committed_v1`、`host.turn.terminal_v1` 和 `host.delivery.confirmed_v1`。事件内容一律视为不可信。
+
+**发起轮次。** 被接受的 `start` 以触发来源 `plugin` 运行；输入全文由插件撰写，宿主不添加自己的措辞。这类轮次里的回复被点表情时，不会再唤醒插件轮次。
+
+**轮次输入。** 一轮写入 CLI 之前，宿主对每个已授权的提供方每次尝试只询问一次。请求包含轮次、作用域、发言人的消息（前 2,048 个字符）、本轮已带的消息 ID 和资源句柄。答复按这次尝试冻结，重试和重启发送完全相同的输入。
+
+- 有 `turn.input` 时，提供方返回 `sections`（`label`、`text`，以及取自请求的可选 `messageIds`、`resourceHandles`）。所有提供方合计最多 8 KiB，以一个不可信的 `<plugin_context>` 块交给 CLI。每个提供方用 `turnInput.timeoutMs` 声明自己需要多久（默认 10 秒，即 BotMux 对插件指令请求的上限；最多 30 秒，即卡片回调的上限）。提供方出错或超时都不会阻塞或让本轮失败：本轮照常进行，缺少它的内容并标记为不可用，宿主记录日志。
+- 有 `turn.input.externalize` 时，请求还列出本轮自身的 `segments`（发言人的 `message` 和 `group_history`）及其大小，以及传输信息：`estimatedInputMs` 是适配器估计的本轮键入耗时，`inlineBudgetMs` 是它实测的耗时预算或 Bot 的 `inlineInputBudgetMs`。提供方可以答复 `externalize: ["message"]`，宿主随即把该段写进自己管理的文件（目录 0700、文件 0600、保留七天），CLI 收到一个引用，要求先把文件读到最后一行。只有会话能读宿主文件（本机、未开沙箱、未开读隔离）且适配器能估算键入耗时，才提供分段，否则正文照常内联。路径由宿主决定，插件无法指定。
+
+  Claude Code + tmux 把每行切成至多 96 字节的块逐块键入，每块间隔 30 ms，每个换行需要两次按键。2026-11-26 实测（Claude Code 2.1.332，tmux），每次按键发送约 45 ms：单行文本约 2 KB/s，短行文本不到 0.5 KB/s，冷启动首轮约再慢一半。直到 24 KB 的测试内容都完整送达，限制来自耗时而非可靠性。适配器预算定为 8 秒，约合 16 KB 单行文本或 4 KB 短行文本；超过这个时长，键入比让模型读文件更慢。
+
 ### 飞书斜杠指令
 
 插件可以注册自己的飞书指令，比如在群里发 `/work-bind status`，消息不会进 CLI，而是直接交给插件的 Host Service，插件返回的文字或卡片由 Botmux 发回群里。
