@@ -1500,6 +1500,24 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.larkToolBinding).toBeUndefined();
   });
 
+  it('updates turn failure notices immediately and restores group routing on unset', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('turnFailureNotice')!;
+    expect(await store.applyConfigField('app_default', spec, 'owner')).toMatchObject({
+      ok: true, oldText: 'group', newText: 'owner', effect: 'immediate',
+    });
+    expect(readConfig().turnFailureNotice).toBe('owner');
+    expect(registry.getBot('app_default').config.turnFailureNotice).toBe('owner');
+    expect(registry.loadBotConfigs()[0].turnFailureNotice).toBe('owner');
+    expect(await store.applyConfigField('app_default', spec, 'off')).toMatchObject({
+      ok: true, oldText: 'owner', newText: 'off',
+    });
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({
+      ok: true, oldText: 'off', newText: 'group',
+    });
+    expect(readConfig().turnFailureNotice).toBeUndefined();
+  });
+
   it('sets the silent-turn receipt immediately and restores the default on unset', async () => {
     const { registry, store } = await loaded();
     const spec = store.findConfigField('silentTurnReceipt')!;
