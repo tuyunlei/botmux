@@ -70,6 +70,7 @@ Two bots, one on Claude Code and one on Codex:
 | Choose who the admins are | `allowedUsers` |
 | Let everyone in a group talk to the bot | `allowedChatGroups` or `oncallChats` |
 | Let anyone DM the bot | `p2pOpen` |
+| Let members of every group talk to the bot | `groupOpen` |
 | Block someone | `blockedUsers` |
 | Limit which files the agent can read and write | `sandbox` (see [File sandbox](/en/sandbox)) |
 | The live card is too noisy | `disableStreamingCard`, `hiddenStreamingCardButtons` |
@@ -464,6 +465,7 @@ For the full permission model see [Permissions](/en/permissions).
 | `chatGroupChatPolicies` | Per-chat override map: `{ "oc_xxx": { "humans"?, "bots"?, "botRounds"? } }`. Wins over `groupChatPolicy`; supports per-field inheritance and reverse overrides (`open` → `restricted`). Removing a field or chat restores inheritance |
 | `nativeOwnerSendEnabled` | Per-bot tri-state switch for native Feishu `im:message.send_as_user`. Unset by default: keeps new Session History native owner-send disabled (never auto-enables when OAuth exists) while preserving existing explicitly configured Steward / AI Twin native paths. `true` enables native owner-send after explicit preview and confirmation. Explicit `false` enforces server-side blocking across every native `send_as_user` entry scoped to this Bot (Session History, direct private-Bot send, platform send, Steward, and AI Twin native paths) without affecting ordinary Bot replies, `imUserBridge` plugins, or other Bots |
 | `p2pOpen` | `true` lets anyone within the Feishu app's availability scope DM the bot (talk only). Groups are unaffected |
+| `groupOpen` | Defaults off. Set to `true` to let members talk to the bot in every Feishu group it belongs to, without group grants or quotas. The blocklist still applies. DMs are configured separately, and admin commands and sensitive card actions still require admin rights |
 | `oncallChats` | Oncall bindings: `[{ "chatId": "oc_xxx", "workingDir": "~/projects/foo" }]`. See [Oncall](/en/oncall) |
 | `defaultOncall` | Auto-bind oncall on the first new topic in a new group: `{ "enabled": true, "workingDir": "~/foo", "since": <epoch ms> }`. Groups that existed before `since` are unaffected |
 | `blockedUsers` | Blocklist (same formats as `allowedUsers`). Applies in groups and DMs and beats every allow rule; blocked people don't trigger access request cards. Admins can't be blocked |

@@ -70,6 +70,7 @@
 | 指定谁是管理员 | `allowedUsers` |
 | 让整个群都能和 bot 对话 | `allowedChatGroups` 或 `oncallChats` |
 | 任何人都能私聊 bot | `p2pOpen` |
+| 让 bot 所在的所有群都能对话 | `groupOpen` |
 | 拉黑某人 | `blockedUsers` |
 | 限制 agent 能读写的文件 | `sandbox`（见[文件沙盒](/sandbox)） |
 | 嫌实时卡片吵 | `disableStreamingCard`、`hiddenStreamingCardButtons` |
@@ -477,6 +478,7 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `chatGroupChatPolicies` | 按群覆盖的策略映射：`{ "oc_xxx": { "humans"?, "bots"?, "botRounds"? } }`。优先于 `groupChatPolicy`，支持按项继承或反向覆盖（如从 `open` 改回 `restricted`），清除对应键即恢复继承 |
 | `nativeOwnerSendEnabled` | 单 Bot 原生以本人身份发送（`im:message.send_as_user`）三态开关。缺省不启用新增的会话历史原生代发（即使已授权也不自动开启），但兼容保留已显式配置的管家 / AI 分身原生通道；设为 `true` 允许该 Bot 在本人预览确认后执行原生代发；显式设为 `false` 在服务端强制阻止该 Bot 作用域内所有原生 `send_as_user` 入口（会话历史、私有 Bot 直连、平台通道、管家与 AI 分身原生代发），不影响普通 Bot 回复、`imUserBridge` 插件或其它 Bot |
 | `p2pOpen` | `true` 时飞书应用可用范围内的任何人都能私聊 bot（只能对话）。群聊不受影响 |
+| `groupOpen` | 默认关闭。设为 `true` 后，bot 所在的所有飞书群中，群成员均可直接对话，无需逐群授权或额度。黑名单仍生效，私聊权限单独配置，管理命令及敏感卡片操作仍需管理员权限 |
 | `oncallChats` | oncall 绑定：`[{ "chatId": "oc_xxx", "workingDir": "~/projects/foo" }]`。见 [oncall](/oncall) |
 | `defaultOncall` | 新群里第一个新话题自动绑定 oncall：`{ "enabled": true, "workingDir": "~/foo", "since": <毫秒时间戳> }`。`since` 之前就有的老群不受影响 |
 | `blockedUsers` | 黑名单（写法同 `allowedUsers`）。群聊、私聊都拦，优先于所有放行规则；被拦的人不会触发授权申请卡。管理员不能被拉黑 |
