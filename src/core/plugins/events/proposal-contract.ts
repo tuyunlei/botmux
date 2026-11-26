@@ -1,0 +1,86 @@
+import type { ProposalCapability } from '../grants.js';
+
+export type Proposal =
+  | { kind: 'start'; key: string; target: { rootMessageId?: string; sessionId?: string }; input: string }
+  | { kind: 'action'; key: string; type: Exclude<ProposalCapability, 'turn.start'>;
+      target: { messageId?: string }; args: { text?: string; emoji?: string; reactionId?: string; card?: string; revision?: string } };
+
+export interface Submission { eventId: string; proposal: Proposal }
+export type ProposalState = 'queued' | 'running' | 'accepted' | 'denied' | 'too_late' | 'unknown' | 'conflict';
+export interface ProposalResult {
+  state: ProposalState;
+  id: string;
+  details?: Record<string, string>;
+}
+export interface SubmissionResult extends ProposalResult { eventId: string; key: string }
+
+export function parseSubmission(value: unknown): Submission {
+  const invalid = () => new Error('event_proposal_invalid');
+  const object = (input: unknown) => {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid();
+    return input as Record<string, unknown>;
+  };
+  const text = (input: unknown, limit: number, pattern?: RegExp) => {
+    if (typeof input !== 'string' || !input.trim() || Buffer.byteLength(input) > limit
+      || (pattern && !pattern.test(input))) throw invalid();
+    return input;
+  };
+  const id = (input: unknown) => text(input, 256, /^[A-Za-z0-9_-]+$/);
+  const message = (input: unknown) => text(input, 256, /^om_[A-Za-z0-9_-]+$/);
+  const request = object(value);
+  const eventId = text(request.eventId, 64, /^[a-f0-9]{64}$/);
+  const command = object(request.proposal);
+  const key = id(command.key);
+  const target = object(command.target);
+  let proposal: Proposal;
+  switch (command.kind) {
+    case 'start':
+      proposal = { kind: 'start', key, target: {
+        ...(target.sessionId === undefined ? {} : { sessionId: id(target.sessionId) }),
+        ...(target.rootMessageId === undefined ? {} : { rootMessageId: message(target.rootMessageId) }),
+      }, input: text(command.input, 92 * 1024) };
+      if (proposal.target.rootMessageId && proposal.target.sessionId) throw invalid();
+      break;
+    case 'action': {
+      const args = object(command.args);
+      const type = command.type as Extract<Proposal, { kind: 'action' }>['type'];
+      if (type === 'message.send') {
+        proposal = { kind: 'action', key, type, target: {}, args: { text: text(args.text, 16 * 1024) } };
+        break;
+      }
+      const address = { messageId: message(target.messageId) };
+      switch (type) {
+        case 'message.reply':
+          proposal = { kind: 'action', key, type, target: address, args: { text: text(args.text, 16 * 1024) } };
+          break;
+        case 'reaction.add':
+          proposal = { kind: 'action', key, type, target: address, args: { emoji: id(args.emoji) } };
+          break;
+        case 'reaction.remove':
+          proposal = { kind: 'action', key, type, target: address, args: { reactionId: id(args.reactionId) } };
+          break;
+        case 'card.update': {
+          const card = text(args.card, 28 * 1024);
+          object(JSON.parse(card));
+          proposal = { kind: 'action', key, type, target: address, args: { card, revision: text(args.revision, 40, /^\d+$/) } };
+          break;
+        }
+        default: throw invalid();
+      }
+      break;
+    }
+    default: throw invalid();
+  }
+  return { eventId, proposal };
+}
+
+/** A turn the host started for an accepted proposal carries the proposal ID
+ * in its turn ID. Receipts of that turn's replies then name the proposal, and
+ * a reaction to such a reply never starts another plugin turn (no loops). */
+const PROPOSAL_TURN_PREFIX = 'trg_proposal_';
+export const proposalTurnId = (proposalId: string): string => PROPOSAL_TURN_PREFIX + proposalId;
+export const proposalIdFromTurnId = (turnId: string | undefined): string | undefined =>
+  turnId?.startsWith(PROPOSAL_TURN_PREFIX) ? turnId.slice(PROPOSAL_TURN_PREFIX.length) || undefined : undefined;
+
+export const proposalCapability = (proposal: Proposal): ProposalCapability =>
+  proposal.kind === 'action' ? proposal.type : 'turn.start';

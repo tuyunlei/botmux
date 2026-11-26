@@ -47,7 +47,11 @@ export async function patchPublishedGroupCard(
   appId: string, chatId: string, messageId: string, content: string, rootId?: string,
   groupContextAuthorOrigin?: GroupContextDeliveryBinding,
   beforeWrite?: (topicMessageLookup?: TopicMessageLookup) => void | Promise<void>,
-  options?: { maxRateLimitRetries?: number; signal?: AbortSignal; onPossibleCommit?: () => void },
+  options?: {
+    signal?: AbortSignal; onPossibleCommit?: () => void;
+    maxRateLimitRetries?: number;
+    receiptCorrelation?: import('../core/plugins/events/contract.js').EventV1['correlation'];
+  },
 ): Promise<void> {
   // Carry the caller's ownership fence through the composite option so it runs
   // at the same post-lookup position as the pre-sharing write guard, while the
@@ -58,6 +62,7 @@ export async function patchPublishedGroupCard(
     ...(options?.maxRateLimitRetries !== undefined ? { maxRateLimitRetries: options.maxRateLimitRetries } : {}),
     ...(options?.signal ? { signal: options.signal } : {}),
     ...(options?.onPossibleCommit ? { onPossibleCommit: options.onPossibleCommit } : {}),
+    ...(options?.receiptCorrelation ? { receiptCorrelation: options.receiptCorrelation } : {}),
   });
   const sharing = getGroupContextSettings(appId, chatId);
   if (!sharing.enabled || sharing.mode === 'progress') return;
