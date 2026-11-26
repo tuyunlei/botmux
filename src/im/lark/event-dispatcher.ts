@@ -149,6 +149,7 @@ import { CARD_EVENT } from '../../core/plugins/events/contract.js';
 import { MESSAGE_RECEIVED, REACTION_EVENTS } from '../../core/plugins/events/feishu.js';
 import { eventObserversForBot, startBotEventObservers } from '../../core/plugins/events/runtime.js';
 import type { ProposalHost } from '../../core/plugins/events/proposals.js';
+import type { NativeFacts } from '../../core/plugins/events/proposal-store.js';
 import { feishuMessageRevision } from '../../core/plugins/events/feishu.js';
 import { checkPluginEventSubscriptions, reportPluginEventScopes } from '../../setup/plugin-event-diagnostics.js';
 import { shouldPersistTriggeredMessage } from '../../services/durable-primary-turn-admission.js';
@@ -6474,7 +6475,9 @@ export function createLarkEventDispatcherRuntime(
     let pairedForwardSeedDispatched = false;
     let stalePendingSeed: ForwardFollowupSeed<PendingForwardTopicPayload> | undefined;
     let stalePendingSeedDispatched = false;
-    let eligible = false;
+    // Why native handling did not take this message, settled in `finally`.
+    // Plugins see it as a fact; delegable reasons may be proposed for.
+    let decline: NativeFacts | undefined;
     try {
       data = normalizeInboundTextEvent(redactProtectedLarkEvent(data, config.session.dataDir));
       let message = data.message;
@@ -6592,6 +6595,7 @@ export function createLarkEventDispatcherRuntime(
         // reliable source — see bot-union-ids-store; reported to the platform
         // on heartbeat for the team roster), then only echoed `/close` matters.
         if (isSelfMessage) {
+          decline = { reason: 'self' };
           const selfUnionId = sender.sender_id?.union_id as string | undefined;
           if (selfUnionId && recordBotUnionId(config.session.dataDir, larkAppId, selfUnionId)) {
             logger.info(`[${larkAppId}] learned own bot union_id from self-message echo`);
@@ -6631,6 +6635,7 @@ export function createLarkEventDispatcherRuntime(
         // 接收 bot 会把这类消息当任务拉起会话在大厅里回话（实测）。只吞 bot 发送方：
         // 人类经隐藏入口进大厅后 @ bot 仍正常应答。
         if (isPlatformHallChat(config.session.dataDir, chatId)) {
+          decline = { reason: 'yielded' };
           logger.debug(`[${larkAppId}] hall bot message swallowed after learning (chat=${chatId.substring(0, 12)})`);
           return;
         }
@@ -6646,6 +6651,7 @@ export function createLarkEventDispatcherRuntime(
             })
           : undefined;
         if (botMessageListener) {
+          decline = { reason: 'dispatched' };
           logger.info(
             `[message-listener:${larkAppId}] matched bot-sender chat=${chatId.substring(0, 12)} ` +
             `msg=${messageId.substring(0, 12)} sender=${senderOpenId?.substring(0, 12) ?? '-'}`,
@@ -6712,6 +6718,7 @@ export function createLarkEventDispatcherRuntime(
             })
           : undefined;
         if (substituteRoute?.kind === 'drop') {
+          decline = { reason: 'yielded' };
           logger.info(
             `[substitute:${larkAppId}] ${substituteRoute.reason} — dropping bot @App ID target message ` +
             `msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`,
@@ -6737,6 +6744,13 @@ export function createLarkEventDispatcherRuntime(
         // 收到 im:message.group_msg.include_bot:read 推来的「其他用户/机器人发的群消息」后，
         // 只有满足形态门才免 @ 自动开工；否则保持原有「未 @ 即忽略」语义。
         if (!explicitlyMentionedThisBot && !substituteTrigger) {
+          // Another bot's message that does not address this bot. It is a
+          // fact for listeners like any member's message.
+          const observedTalk = evaluateBotTalk(larkAppId, chatId, senderOpenId, senderUnionId, sender.sender_id?.app_id);
+          decline = observedTalk.reason === 'blocked' ? { reason: 'sender_blocked', talk: 'blocked' } : {
+            reason: mentionsAnotherMember(larkAppId, message) ? 'mentions_other' : 'not_addressed',
+            talk: observedTalk.allowed ? 'allowed' : 'denied',
+          };
           if (getBot(larkAppId).config.autoStartOnNewTopic === true && !getBot(larkAppId).config.autoStartExcludedChats?.includes(chatId) && chatType === 'group') {
             const seedDecision = await decideRoutingWithSource(larkAppId, message);
             // P3 — 镜像人分支「话题群 → 普通群 (reverse conversion)」那道 forceRefresh
@@ -6798,6 +6812,7 @@ export function createLarkEventDispatcherRuntime(
               if (!seedBotTalk.allowed) {
                 // 黑名单 bot 静默吞掉：不自动开工、不发授权卡、不做 sibling 自愈。
                 if (seedBotTalk.reason === 'blocked') return;
+                decline = { reason: 'grant_requested', talk: 'denied' };
                 if (primary) return ignoredUnsupportedPrimarySideEffect('grant request cards');
                 logger.info(
                   `[auto-start:新话题] ${chatId.substring(0, 12)} 其他机器人开新话题但未授权（restricted）→ 发授权卡不自动开工 ` +
@@ -6811,6 +6826,7 @@ export function createLarkEventDispatcherRuntime(
                 `[auto-start:新话题] ${chatId.substring(0, 12)} 其他机器人开新话题免@自动开工 ` +
                 `msg=${messageId.substring(0, 12)} sender=${senderOpenId?.substring(0, 12) ?? '-'} reason=${seedBotTalk.reason}`,
               );
+              decline = { reason: 'dispatched' };
               const seedCtx: RoutingContext = { chatId, messageId, chatType, larkAppId, scope: seedScope, anchor: seedAnchor };
               const seedPayload = { data, ctx: seedCtx, ownsSession: false };
               if (primary) {
@@ -6950,7 +6966,7 @@ export function createLarkEventDispatcherRuntime(
         if (!botTalk.allowed) {
           // 黑名单 bot：静默 return，不做 sibling 冷启动自愈（否则被黑的同部署
           // 兄弟 bot 会经这条识别补救旁路绕过否决腿直接路由）、不发授权卡。
-          if (botTalk.reason === 'blocked') return;
+          if (botTalk.reason === 'blocked') { decline = { reason: 'sender_blocked', talk: 'blocked' }; return; }
           // Cold-start self-heal: the cross-ref (bot-openids-<appId>.json) is
           // learned lazily from observed mentions[], so the FIRST bot→bot
           // direct @ from a same-deployment sibling can arrive before the
@@ -6975,6 +6991,7 @@ export function createLarkEventDispatcherRuntime(
             logger.info(`Lazy sibling cross-ref backfill: ${sibling.botName} → ${senderOpenId?.substring(0, 12)} (was cold; skipping /grant)`);
           } else {
             logger.info(`Foreign bot @mention not a known sibling (${sibling.reason}); sending grant request card`);
+            decline = { reason: 'grant_requested', talk: 'denied' };
             if (primary) return ignoredUnsupportedPrimarySideEffect('grant request cards');
             await maybeSendGrantRequestCard(larkAppId, message, chatId, senderOpenId, data);
             return;
@@ -6999,6 +7016,7 @@ export function createLarkEventDispatcherRuntime(
           }
         }
         logger.info(`Bot-to-bot @mention detected (scope=${ctx.scope}): routing to handleThreadReply`);
+        decline = { reason: 'dispatched' };
         const routedCtx = { ...ctx, chatId, messageId, chatType, larkAppId, replyRootId, substituteTrigger };
         // Only substitute turns add a post-wait check; ordinary direct mentions
         // retain their existing delivery path and downstream permission gates.
@@ -7263,6 +7281,7 @@ export function createLarkEventDispatcherRuntime(
         reportMentionDrop({
           larkAppId, botOpenId: getBot(larkAppId).botOpenId, message, reason: 'substitute_excluded_chat', senderOpenId,
         });
+        decline = { reason: 'yielded' };
         return;
       }
       // 运行态 per-chat off：同上，只 @配置替身对象、未直接 @本 bot 的消息必须让路。
@@ -7283,6 +7302,7 @@ export function createLarkEventDispatcherRuntime(
         reportMentionDrop({
           larkAppId, botOpenId: getBot(larkAppId).botOpenId, message, reason: 'substitute_chat_off', senderOpenId,
         });
+        decline = { reason: 'yielded' };
         return;
       }
       let substituteTrigger = substituteChatMode
@@ -7310,6 +7330,7 @@ export function createLarkEventDispatcherRuntime(
         reportMentionDrop({
           larkAppId, botOpenId: getBot(larkAppId).botOpenId, message, reason: 'substitute_keyword_miss', senderOpenId,
         });
+        decline = { reason: 'yielded' };
         return;
       }
       if (substituteTrigger && !explicitlyMentionedThisBot && mentionlessSlash) {
@@ -7330,6 +7351,7 @@ export function createLarkEventDispatcherRuntime(
           reportMentionDrop({
             larkAppId, botOpenId: getBot(larkAppId).botOpenId, message, reason: 'substitute_topic_backoff', senderOpenId,
           });
+          decline = { reason: 'yielded' };
           return;
         }
       }
@@ -7885,6 +7907,7 @@ export function createLarkEventDispatcherRuntime(
         // 而不放行；重查后仍是 1人1bot,说明被 @ 的人不在群里（飞书允许 @ 群外的人）,
         // 唯一能接话的就是本 bot,照常放行。
         if (yieldToImportedTopicHandler && !builtinMentionlessCommand) {
+          decline = { reason: 'yielded' };
           logger.debug(
             `[project-import-routing:${larkAppId}] yielding un-@ reply in imported topic ` +
             `root=${String(message.root_id).substring(0, 12)} msg=${messageId.substring(0, 12)}`,
@@ -7936,6 +7959,7 @@ export function createLarkEventDispatcherRuntime(
             // 入口 A：无权限者 @bot → 弹授权申请卡（@owner），代替「无操作权限」。
             // 覆盖 ownsSession 真假两种情况，但绝不把该消息喂进已有 session。
             // 卡已在等处理 / 刚被拒绝时不再发卡，改回申请人一句原因（每张卡一次）。
+            decline = { reason: 'grant_requested', talk: 'denied' };
             if (primary) return ignoredUnsupportedPrimarySideEffect('grant request cards');
             const grantOutcome = await maybeSendGrantRequestCard(larkAppId, message, chatId, senderOpenId, data, { notifyThrottledRequester: true });
             logger.debug(`Ignoring group message from non-allowed user: ${senderOpenId} (grant request card path)`);
@@ -7954,6 +7978,7 @@ export function createLarkEventDispatcherRuntime(
             if (senderOpenId
               && evaluateTalk(larkAppId, chatId, senderOpenId).reason === 'blocked') {
               logger.debug(`Ignoring new-topic auto-start from blocked sender: ${senderOpenId}`);
+              decline = { reason: 'sender_blocked', talk: 'blocked' };
               reportMentionDrop({
                 larkAppId, botOpenId: getBot(larkAppId).botOpenId, message, reason: 'sender_blocked', senderOpenId,
               });
@@ -7976,9 +8001,16 @@ export function createLarkEventDispatcherRuntime(
               // mention 晚落定补偿（测试版）：正文带 @ 占位符却被 @ 闸忽略时，
               // 延迟权威回读重判再决定是否补派发——见 mention-reverify.ts 头注。
               scheduleMentionReverify({ larkAppId, messageId, chatId, message, source: 'receive-ignore' });
-              eligible = !!disposition && isAllowed && sender?.sender_type === 'user'
-                && !!getBot(larkAppId).botOpenId && !explicitlyMentionedThisBot
-                && !isControlCommand && !mentionsOther && !contentHasMentionPlaceholder(message);
+              // Talk permission and mentions of others are facts here, not
+              // vetoes: who may make the bot act is checked where a turn starts.
+              const talk = isAllowed ? 'allowed' as const : 'denied' as const;
+              decline = !getBot(larkAppId).botOpenId ? { reason: 'bot_identity_unknown', talk }
+                : explicitlyMentionedThisBot ? { reason: 'unclassified', talk }
+                  : isControlCommand ? { reason: 'command', talk }
+                    : contentHasMentionPlaceholder(message) ? { reason: 'mention_placeholder', talk }
+                      : mentionsOther ? { reason: 'mentions_other', talk }
+                        : !isAllowed ? { reason: 'sender_not_allowed', talk }
+                          : { reason: 'not_addressed', talk };
               return;
             }
             logger.info(`[auto-start:新话题] ${chatId.substring(0, 12)} 新话题免@自动开工 msg=${messageId.substring(0, 12)}`);
@@ -7997,9 +8029,11 @@ export function createLarkEventDispatcherRuntime(
           return;
         }
         logger.debug(`Ignoring p2p message from non-allowed user: ${senderOpenId}`);
+        decline = { reason: 'p2p', talk: 'denied' };
         return;
       }
 
+      decline = { reason: 'dispatched', talk: isAllowed ? 'allowed' : 'denied' };
       const promptOverride = summaryCommandTriggered && summaryCommandMatch
         ? await buildSummaryCommandPrompt({ larkAppId, chatId, message, match: summaryCommandMatch })
         : undefined;
@@ -8267,7 +8301,7 @@ export function createLarkEventDispatcherRuntime(
         void dispatchPersistedForwardFollowup(staleToRescue.messageId, staleToRescue.payload)
           .catch(flushErr => logger.warn(`[forward-followup] failed to rescue stale seed=${staleToRescue.messageId.substring(0, 12)}: ${flushErr}`));
       }
-      if (disposition) native?.settle(data?.message?.message_id, eligible ? 'eligible' : 'prohibited',
+      if (disposition) native?.decline(data?.message?.message_id, decline ?? { reason: 'unclassified' },
         disposition.revision, feishuMessageRevision(data?.message));
       seedRoutingGate?.complete();
     }
@@ -8318,9 +8352,13 @@ export function createLarkEventDispatcherRuntime(
     rawData: any,
     primary?: PrimaryProcessContext,
     observedAt?: number,
-    disposition?: { revision: number; wasEligible: boolean },
+    disposition?: { revision: number; owner: boolean; previous?: { state: string; reason: NativeFacts['reason'] | null; talk: NativeFacts['talk'] | null } },
   ): Promise<DurableLarkCanonicalHandlerResult | void> {
-    let eligibleRevision: number | undefined;
+    // An edit keeps the message's decline unless its new content changes
+    // what the host does with it (it now @-mentions this bot, or became a
+    // command or an unresolved mention). Talk permission does not change.
+    let editFacts: NativeFacts | undefined;
+    let editRevision: number | undefined;
     let messageSnapshot: unknown;
     let observed = false;
     const observeEdit = () => {
@@ -8428,11 +8466,17 @@ export function createLarkEventDispatcherRuntime(
           message: data.message,
           source: 'edit-unresolved',
         });
-        if (disposition?.wasEligible && messageSnapshot && !current.deleted
-          && getBot(larkAppId).botOpenId && !contentHasMentionPlaceholder(data.message)
-          && !mentionsAnotherMember(larkAppId, data.message)
-          && !extractMessageTextForRouting(data.message)?.trimStart().startsWith('/')) {
-          eligibleRevision = feishuMessageRevision({ update_time: current.update_time });
+        const previous = disposition?.previous;
+        if (previous && messageSnapshot && !current.deleted) {
+          editRevision = feishuMessageRevision({ update_time: current.update_time });
+          const talk = previous.talk ?? undefined;
+          editFacts = !getBot(larkAppId).botOpenId ? { reason: 'bot_identity_unknown', talk }
+            : contentHasMentionPlaceholder(data.message) ? { reason: 'mention_placeholder', talk }
+              : extractMessageTextForRouting(data.message)?.trimStart().startsWith('/') ? { reason: 'command', talk }
+                : previous.state === 'eligible' || previous.reason === 'mention_placeholder' || previous.reason === 'command'
+                  ? { reason: mentionsAnotherMember(larkAppId, data.message) ? 'mentions_other'
+                    : talk === 'denied' ? 'sender_not_allowed' : 'not_addressed', talk }
+                  : { reason: previous.reason ?? 'unclassified', talk };
         }
         return;
       }
@@ -8475,8 +8519,10 @@ export function createLarkEventDispatcherRuntime(
       logger.error(`Error handling message updated event: ${err}`);
       if (primary) throw err;
     } finally {
-      if (disposition) native?.settle((rawData?.message ?? rawData?.event?.message)?.message_id,
-        eligibleRevision === undefined ? 'prohibited' : 'eligible', disposition.revision, eligibleRevision);
+      if (disposition?.owner) native?.decline((rawData?.message ?? rawData?.event?.message)?.message_id,
+        editFacts ?? { reason: disposition.previous ? disposition.previous.reason ?? 'unclassified' : 'edit_without_receive',
+          ...(disposition.previous?.talk ? { talk: disposition.previous.talk } : {}) },
+        disposition.revision, editRevision);
       observeEdit();
     }
   }
@@ -9136,7 +9182,7 @@ export function createLarkEventDispatcherRuntime(
         ),
         'message updated event',
       );
-      if (scheduled) disposition = native?.begin(eventMessage?.message_id, eventMessage?.chat_id);
+      if (scheduled) disposition = native?.begin(eventMessage?.message_id, eventMessage?.chat_id, 'edit');
     },
   };
   const primaryMessageTypes = new Set([MESSAGE_RECEIVED, MESSAGE_UPDATED_EVENT, MESSAGE_RECALLED_EVENT]);
