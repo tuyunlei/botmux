@@ -12,7 +12,7 @@ export const CURRENT_EXECUTION_ROUTE = '/api/current-execution';
  *  literal list here so the CLI bundle does not import daemon modules. */
 export const CURRENT_EXECUTION_ORIGINS = ['im', 'dispatch', 'schedule', 'trigger', 'recovery', 'unknown'] as const;
 export type CurrentExecutionOrigin = typeof CURRENT_EXECUTION_ORIGINS[number];
-export const CURRENT_EXECUTION_TRIGGER_SOURCES = ['webhook', 'ui', 'workflow', 'schedule', 'vc_meeting', 'headless'] as const;
+export const CURRENT_EXECUTION_TRIGGER_SOURCES = ['webhook', 'ui', 'workflow', 'schedule', 'vc_meeting', 'headless', 'plugin'] as const;
 
 /** Request opt-in for the origin fields. A daemon that predates them ignores
  *  the key and answers without them; a CLI that predates them never asks, and

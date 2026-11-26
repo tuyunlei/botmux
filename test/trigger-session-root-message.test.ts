@@ -506,6 +506,29 @@ describe('triggerSessionTurn rootMessageId target', () => {
       { openId: 'ou_fixture_human', turnId: chat.turnId }, { openId: 'ou_fixture_owner', turnId: turn.turnId },
     ]);
     expect(authority.identity().caller).toEqual(chat.caller);
+  });
+
+  it('queues a quiet delegated start with its exact source and reply anchor', async () => {
+    const send = vi.fn();
+    const ds = existingDs({ worker: { send, killed: false } as any, scope: 'chat' });
+    ds.session.scope = 'chat';
+    ds.session.rootMessageId = CHAT;
+    const activeSessions = new Map([[sessionKey(CHAT, APP), ds]]);
+    const turnId = 'trg_proposal_fixture';
+    const sourceMessageId = 'om_delegated_fixture';
+    const result = await triggerSessionTurn({
+      ...request({ rootMessageId: undefined }),
+      presentation: { topicMessage: null, thinking: 'hidden' },
+      options: { suppressFinalOutput: true },
+    }, { larkAppId: APP, activeSessions }, {
+      stableTurnId: turnId, atMostOnce: true, queueAfterActiveTurn: true,
+      delegatedMessage: { messageId: sourceMessageId, replyRootId: sourceMessageId, quoteOnly: true },
+    });
+    expect(result).toMatchObject({ ok: true, triggerId: turnId });
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ turnId }));
+    expect(ds.session.turnReplyContexts?.[turnId]?.sourceMessageId).toBe(sourceMessageId);
+    expect(ds.session.replyTargets?.[turnId]).toMatchObject({ rootMessageId: sourceMessageId, quoteOnly: true });
+    expect(ds.currentReplyTarget).toBeUndefined();
     expect(mockSendMessage).not.toHaveBeenCalled();
   });
 

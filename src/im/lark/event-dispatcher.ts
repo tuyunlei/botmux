@@ -10,6 +10,7 @@ import * as Lark from '@larksuiteoapi/node-sdk';
 import { normalizeCardActionData } from './card-action-data.js';
 import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { createHash } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
@@ -143,8 +144,21 @@ import {
   durableLarkSessionControlPartition,
 } from '../../services/durable-lark-session-control.js';
 import { isInputCaptureTerminalRejection } from '../../core/plugins/input-capture/runtime.js';
+import { CARD_EVENT } from '../../core/plugins/events/contract.js';
+import { MESSAGE_RECEIVED, REACTION_EVENTS } from '../../core/plugins/events/feishu.js';
+import { eventObserversForBot, startBotEventObservers } from '../../core/plugins/events/runtime.js';
+import type { ProposalHost } from '../../core/plugins/events/proposals.js';
+import { feishuMessageRevision } from '../../core/plugins/events/feishu.js';
+import { checkPluginEventSubscriptions, reportPluginEventScopes } from '../../setup/plugin-event-diagnostics.js';
 import { shouldPersistTriggeredMessage } from '../../services/durable-primary-turn-admission.js';
 import { LARK_CODE_APP_SCOPE_MISSING } from './lark-errors.js';
+
+/** Plugin observers get the same sanitized copy that routing, listeners and the
+ * model get: a protected plugin result never reaches an event journal raw.
+ * A redaction failure skips the observation (fail closed), as capture does. */
+function observedLarkMessage(data: any): any | undefined {
+  try { return redactProtectedLarkEvent(data, config.session.dataDir); } catch { return undefined; }
+}
 
 function vcMeetingEventPayloadForLog(data: any): string {
   try {
@@ -788,6 +802,16 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
   const bot = getBot(larkAppId);
   const brand = normalizeBrand(bot.config.brand);
   const openApi = larkHosts(brand).openApi;
+  let observers: ReturnType<typeof eventObserversForBot> | undefined;
+  if (bot.config.pluginGrants) {
+    try {
+      observers = eventObserversForBot(larkAppId);
+      void checkPluginEventSubscriptions(larkAppId, brand, observers)
+        .catch(() => logger.warn(`[plugin-events] app=${larkAppId} subscription check inconclusive`));
+    } catch {
+      logger.warn(`[plugin-events] app=${larkAppId} observer configuration unavailable`);
+    }
+  }
   try {
     const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
       method: 'POST',
@@ -806,6 +830,9 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
     );
     const infoData = await infoRes.json() as any;
     if (!isCurrent()) return;
+    if (observers?.length && infoData.code !== 0) {
+      logger.warn(`[plugin-events] app=${larkAppId} permission check inconclusive (app info code=${infoData.code})`);
+    }
 
     // 99991672 = 应用身份缺权限。最常见就是 admin:app.info:readonly /
     // application:application:self_manage 都没拿到，导致根本查不到自己的
@@ -867,6 +894,9 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
     const grantedScopes = new Set(
       scopesRaw.map(s => typeof s === 'string' ? s : s?.scope).filter(Boolean) as string[],
     );
+    if (observers?.length) {
+      reportPluginEventScopes(larkAppId, observers, grantedScopes);
+    }
 
     // 旧响应只带名称时无法确认桶归属。保留它已有授权的兼容判定。
     const grantedScopeBuckets = { tenant: [] as string[], user: [] as string[] };
@@ -4416,7 +4446,7 @@ async function dispatchHumanMessageViaHandlers(
 ): Promise<void> {
   const appId = payload.ctx.larkAppId ?? larkAppId;
   const messageId = payload.ctx.messageId;
-  if (messageId && isMessageTriggerClaimed(appId, messageId)) {
+  if (messageId && (isMessageTriggerClaimed(appId, messageId) || handlers.pluginNative?.claim(messageId) === false)) {
     logger.debug(`[message-trigger:${appId}] duplicate dispatch ignored msg=${messageId.substring(0, 12)}`);
     return;
   }
@@ -4538,6 +4568,7 @@ async function pollMessageListenersOnce(
   now = Date.now(),
   signal?: AbortSignal,
   progress?: MessageListenerPollProgress,
+  observe?: ReturnType<typeof startBotEventObservers>,
 ): Promise<void> {
   // signal 被 abort 说明本轮已被看门狗放弃、锁已释放、下一轮可能已在跑——
   // 之后每个 await 恢复点都要先检查，绝不能再用这轮的陈旧结果去分发消息。
@@ -4632,6 +4663,8 @@ async function pollMessageListenersOnce(
       if (Number.isFinite(createdAt) && (createdAt as number) < cutoff) continue;
 
       const data = larkReceiveEventFromHistoryMessage(message, chatId);
+      const observedData = observe ? observedLarkMessage(data) : undefined;
+      if (observedData) observe?.tap(MESSAGE_RECEIVED, observedData, { provenance: 'polled' });
       const rawSender = historyMessageSender(message);
       const resolved = resolveListenerSenderIdentity(rawSender, appIdToOpenId);
       const match = await evaluateMessageListenerWithDocumentTitles({
@@ -4671,11 +4704,12 @@ export async function __pollMessageListenersOnceForTest(
  * 带整轮看门狗的一次轮询：超时即 abort 本轮并 reject，让调用方的 finally 释放锁；
  * 同时记下轮询游标，下一轮从未完成的群接着轮。正常跑完一整轮则清掉游标。
  */
-async function runMessageListenerPoll(larkAppId: string, handlers: EventHandlers, label: string): Promise<void> {
+async function runMessageListenerPoll(larkAppId: string, handlers: EventHandlers, label: string,
+  observe?: ReturnType<typeof startBotEventObservers>): Promise<void> {
   const progress: MessageListenerPollProgress = {};
   try {
     await runWithAbortDeadline(
-      signal => pollMessageListenersOnce(larkAppId, handlers, Date.now(), signal, progress),
+      signal => pollMessageListenersOnce(larkAppId, handlers, Date.now(), signal, progress, observe),
       MESSAGE_LISTENER_POLL_RUN_TIMEOUT_MS,
       `${label} message-listener poll`,
     );
@@ -4720,6 +4754,8 @@ export function markForwardFollowupsSessionsReady(larkAppId: string): void {
 }
 
 export interface EventHandlers {
+  pluginProposals?: ProposalHost;
+  pluginNative?: NonNullable<ReturnType<typeof startBotEventObservers>>['native'];
   /** Exact host-installed capture. Must synchronously persist before returning
    * true; thrown persistence errors must not fall through to ordinary routing. */
   captureHumanInput?: (data: any) => boolean;
@@ -5930,6 +5966,31 @@ export function createLarkEventDispatcherRuntime(
   durableInboxShadow?: DurableInboxStore,
   runtimeOptions: LarkEventDispatcherRuntimeOptions = {},
 ): LarkEventDispatcherRuntime {
+  const observe = startBotEventObservers(larkAppId, config.session.dataDir,
+    runtimeOptions.enqueuePrimary ? undefined : handlers.pluginProposals, async (messageId, signal) => {
+      const detail = await getMessageDetail(larkAppId, messageId, { userCardContent: false, signal });
+      const current = detail?.items?.find((item: any) => item?.message_id === messageId);
+      const id = (value: unknown) => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,256}$/.test(value) ? value : undefined;
+      const chatId = id(current?.chat_id);
+      if (!chatId) return;
+      const { sender } = larkReceiveEventFromHistoryMessage(current, chatId);
+      const kind = sender.sender_type === 'app' || sender.sender_type === 'bot' ? 'app' : 'user';
+      return {
+        chatId,
+        threadId: id(current.thread_id),
+        target: {
+          rootId: id(current.root_id),
+          chatType: id(current.chat_type),
+          author: {
+            kind,
+            openId: id(sender.sender_id.open_id),
+            appId: id(sender.sender_id.app_id ?? (current.sender?.id_type === 'app_id' ? current.sender.id : undefined)),
+          },
+        },
+      };
+    });
+  const native = observe?.native;
+  handlers.pluginNative = native;
   const forwardFollowups = new ForwardFollowupBuffer<PendingForwardTopicPayload>(
     config.daemon.forwardFollowupWaitMs,
     err => logger.error(`Error flushing delayed topic seed: ${err}`),
@@ -6136,7 +6197,9 @@ export function createLarkEventDispatcherRuntime(
     data: any,
     seedRoutingGate?: { ready: Promise<void>; complete: () => void },
     primary?: PrimaryProcessContext,
+    disposition?: { revision: number },
   ): Promise<DurableLarkCanonicalHandlerResult | void> {
+    let eligible = false;
     try {
       data = redactProtectedLarkEvent(data, config.session.dataDir);
       let message = data.message;
@@ -6185,6 +6248,7 @@ export function createLarkEventDispatcherRuntime(
       const chatId = message.chat_id;
       const chatType = (message.chat_type === 'p2p' ? 'p2p' : 'group') as 'group' | 'p2p';
       const messageId = message.message_id;
+      if (native?.blocked(messageId)) return;
 
       // 个人助理模式且不允许多人群：真人 ≥2 的群里什么都不做（不旁听、不路由、不认领），被真人 @ 时回一句。
       if (chatType === 'group') {
@@ -6724,6 +6788,7 @@ export function createLarkEventDispatcherRuntime(
       // dispatcher 层斜杠命令在群里只认明确 @ 本 bot 的；认不出时处理器直接吞掉、不回复。
       // 这条消息若带着还没解析出身份的 @，就是一次没有任何痕迹的漏接，记 mention-drop。
       const commandConsumed = () => {
+        native?.settle(messageId, 'claimed');
         if (chatType === 'group' && !isBotMentioned(larkAppId, message, senderOpenId)) {
           reportMentionDrop({
             larkAppId, botOpenId: getBot(larkAppId).botOpenId, message, reason: 'command_gate', senderOpenId,
@@ -7533,6 +7598,9 @@ export function createLarkEventDispatcherRuntime(
               // mention 晚落定补偿（测试版）：正文带 @ 占位符却被 @ 闸忽略时，
               // 延迟权威回读重判再决定是否补派发——见 mention-reverify.ts 头注。
               scheduleMentionReverify({ larkAppId, messageId, chatId, message, source: 'receive-ignore' });
+              eligible = !!disposition && isAllowed && sender?.sender_type === 'user'
+                && !!getBot(larkAppId).botOpenId && !explicitlyMentionedThisBot
+                && !isControlCommand && !mentionsOther && !contentHasMentionPlaceholder(message);
               return;
             }
             logger.info(`[auto-start:新话题] ${chatId.substring(0, 12)} 新话题免@自动开工 msg=${messageId.substring(0, 12)}`);
@@ -7723,6 +7791,8 @@ export function createLarkEventDispatcherRuntime(
       logger.error(`Error handling message event: ${err}`);
       if (primary) throw err;
     } finally {
+      if (disposition) native?.settle(data?.message?.message_id, eligible ? 'eligible' : 'prohibited',
+        disposition.revision, feishuMessageRevision(data?.message));
       seedRoutingGate?.complete();
     }
   }
@@ -7771,7 +7841,24 @@ export function createLarkEventDispatcherRuntime(
   async function processMessageUpdatedEvent(
     rawData: any,
     primary?: PrimaryProcessContext,
+    observedAt?: number,
+    disposition?: { revision: number; wasEligible: boolean },
   ): Promise<DurableLarkCanonicalHandlerResult | void> {
+    let eligibleRevision: number | undefined;
+    let messageSnapshot: unknown;
+    let observed = false;
+    const observeEdit = () => {
+      if (observed || !observe || (primary && (primary.context.signal.aborted
+          || primary.context.claim.claimUntil <= Date.now()))) return;
+      observed = true;
+      const observedData = observedLarkMessage(rawData);
+      if (!observedData) return;
+      observe.tap(MESSAGE_UPDATED_EVENT, observedData, {
+        stableId: primary?.message.eventId,
+        receivedAt: primary?.context.claim.event.createdAt ?? observedAt,
+        messageSnapshot,
+      });
+    };
     try {
       const eventMessage = rawData?.message ?? rawData?.event?.message;
       const messageId: string | undefined = eventMessage?.message_id;
@@ -7799,6 +7886,19 @@ export function createLarkEventDispatcherRuntime(
       if (current.body?.content) {
         data.message.content = unwrapEditedTextContent(current.body.content);
       }
+
+      // Share the native readback with observers before mention and ownership
+      // filters. Retain the original SDK envelope for identity and raw grants.
+      if (current.message_id === messageId && current.chat_id
+        && (!eventMessage.chat_id || eventMessage.chat_id === current.chat_id)
+        && (!primary || rawMessageIngressAnchor(larkAppId, current) === primary.message.partitionKey)) {
+        if (current.deleted === true) {
+          messageSnapshot = { ...data, message: { ...data.message, content: undefined } };
+        } else if (typeof data.message.content === 'string' || typeof eventMessage.content !== 'string') {
+          messageSnapshot = data;
+        }
+      }
+      observeEdit();
 
       // 群聊上下文共享：编辑后的正文也要进旁听记录，而且必须在下面各种早退
       //（bot/卡片刷新、未 @、已触发过）之前——这些编辑不触发任务，但记录要更新。
@@ -7849,6 +7949,12 @@ export function createLarkEventDispatcherRuntime(
           message: data.message,
           source: 'edit-unresolved',
         });
+        if (disposition?.wasEligible && messageSnapshot && !current.deleted
+          && getBot(larkAppId).botOpenId && !contentHasMentionPlaceholder(data.message)
+          && !mentionsAnotherMember(larkAppId, data.message)
+          && !extractMessageTextForRouting(data.message)?.trimStart().startsWith('/')) {
+          eligibleRevision = feishuMessageRevision({ update_time: current.update_time });
+        }
         return;
       }
 
@@ -7889,6 +7995,10 @@ export function createLarkEventDispatcherRuntime(
     } catch (err) {
       logger.error(`Error handling message updated event: ${err}`);
       if (primary) throw err;
+    } finally {
+      if (disposition) native?.settle((rawData?.message ?? rawData?.event?.message)?.message_id,
+        eligibleRevision === undefined ? 'prohibited' : 'eligible', disposition.revision, eligibleRevision);
+      observeEdit();
     }
   }
 
@@ -8116,7 +8226,7 @@ export function createLarkEventDispatcherRuntime(
     );
   };
 
-  const eventDispatcher = new Lark.EventDispatcher({}).register({
+  const nativeHandlers = {
     // 主动开工 — 场景①: the bot was added to a chat. Hand off to the daemon,
     // which gates on the autoStartOnGroupJoin toggle + allowedUser membership.
     // Requires this event to be subscribed for the app in the Feishu console.
@@ -8282,6 +8392,7 @@ export function createLarkEventDispatcherRuntime(
                 },
               };
             }
+            if (observe?.types.has(CARD_EVENT)) setImmediate(() => observe.tap(CARD_EVENT, data));
             let pendingCard: Record<string, unknown> | undefined;
             try {
               pendingCard = await runtimeOptions.pendingPrimaryControlCard?.(data);
@@ -8337,6 +8448,18 @@ export function createLarkEventDispatcherRuntime(
           },
         };
       }
+      if (observe?.types.has(CARD_EVENT)) {
+        const chatId = data?.context?.open_chat_id ?? data?.open_chat_id;
+        const operator = data?.operator;
+        try {
+          // Use Feishu-stamped IDs only. The callback's native permission
+          // checks, response and side effects belong to its own handler.
+          if (canOperate(larkAppId, chatId, operator?.open_id ?? data?.open_id, operator?.union_id)) {
+            const observation = data;
+            setImmediate(() => observe.tap(CARD_EVENT, observation));
+          }
+        } catch { /* observation cannot gate the callback */ }
+      }
       return handleCardActionAckSafe(data, larkAppId, handlers);
     },
     // 表情回复事件——一旦在开发者后台订阅了 reaction，SDK 每收到一次都会因
@@ -8354,8 +8477,14 @@ export function createLarkEventDispatcherRuntime(
       // redacted event in Inbox. The claimed consumer performs capture below,
       // so a crash before ACK cannot lose accepted input and a crash after ACK
       // cannot bypass the provider-neutral retry/fencing path.
+      const rawMessage = data?.message;
+      if (native?.blocked(rawMessage?.message_id)) return;
       if (!runtimeOptions.enqueuePrimary && handlers.captureHumanInput?.(data)) {
-        if (data?.message?.message_id) markMessageTriggered(larkAppId, data.message.message_id);
+        if (rawMessage?.message_id) {
+          native?.begin(rawMessage.message_id, rawMessage.chat_id);
+          native?.settle(rawMessage.message_id, 'claimed');
+          markMessageTriggered(larkAppId, rawMessage.message_id);
+        }
         return;
       }
       // Dedupe by message_id (stable across re-pushes / event_id re-mints /
@@ -8367,7 +8496,6 @@ export function createLarkEventDispatcherRuntime(
       const claim = messageIdForKey
         ? () => claimMessageOnce(larkAppId, messageIdForKey)
         : () => claimEventOnce(eventKey);
-      const rawMessage = data?.message;
       const ingressAnchor = rawMessageIngressAnchor(larkAppId, rawMessage);
       if (runtimeOptions.enqueuePrimary && !isTraeLoginCallbackEvent(data)) {
         return enqueuePrimaryInArrivalOrder(() => ({
@@ -8377,6 +8505,7 @@ export function createLarkEventDispatcherRuntime(
         })).then(() => undefined);
       }
       let seedRoutingGate: { ready: Promise<void>; complete: () => void } | undefined;
+      let disposition: ReturnType<NonNullable<typeof native>['begin']>;
       // Reserve the app/chat ingress lane before any routing await. Canonical
       // per-anchor serialization inside processMessageEvent remains the final
       // execution fence after aliases and chat mode are resolved.
@@ -8406,12 +8535,13 @@ export function createLarkEventDispatcherRuntime(
           }
           return serializeByAnchor(
             ingressAnchor,
-            () => processMessageEvent(data, seedRoutingGate),
+            () => processMessageEvent(data, seedRoutingGate, undefined, disposition),
           ).then(() => undefined);
         },
         'message event',
         claim,
       );
+      if (scheduled) disposition = native?.begin(messageIdForKey, rawMessage?.chat_id);
       const rawSenderType = data?.sender?.sender_type;
       if (
         scheduled
@@ -8447,9 +8577,11 @@ export function createLarkEventDispatcherRuntime(
         }));
         return;
       }
+      native?.recall(messageId, chatId);
       ingestGroupContextRecall(larkAppId, { chatId, messageId, recallTime });
     },
     'im.message.updated_v1': async (data: any) => {
+      const observedAt = observe ? Date.now() : undefined;
       const eventMessage = data?.message ?? data?.event?.message;
       const eventKey = `im.message.updated_v1:${larkAppId}:${eventIdForKey(data) ?? eventMessage?.message_id ?? unkeyableEventKey()}`;
       if (runtimeOptions.enqueuePrimary && !isTraeLoginCallbackEvent(data)) {
@@ -8476,16 +8608,40 @@ export function createLarkEventDispatcherRuntime(
       const ingressAnchor = rawMessageIngressAnchor(larkAppId, eventMessage);
       // 事件常不带 chat_id（字段不可靠）；缺时 rawMessageIngressAnchor 收敛到 __chatless__
       // 全局泳道，读回权威消息后再在 processMessageEvent 内按真实 anchor 串行。
-      scheduleAckSafeEvent(
+      let disposition: ReturnType<NonNullable<typeof native>['begin']>;
+      const scheduled = scheduleAckSafeEvent(
         eventKey,
         () => serializeByAnchor(
           ingressAnchor,
-          () => processMessageUpdatedEvent(data).then(() => undefined),
+          () => processMessageUpdatedEvent(data, undefined, observedAt, disposition).then(() => undefined),
         ),
         'message updated event',
       );
+      if (scheduled) disposition = native?.begin(eventMessage?.message_id, eventMessage?.chat_id);
     },
-  });
+  };
+  const primaryMessageTypes = new Set([MESSAGE_RECEIVED, MESSAGE_UPDATED_EVENT, MESSAGE_RECALLED_EVENT]);
+  const sdkHandlers: Record<string, (data: any) => unknown> = nativeHandlers;
+  const reactionEnvelope = observe && [...REACTION_EVENTS].some(type => observe.types.has(type))
+    ? new AsyncLocalStorage<unknown>() : undefined;
+  if (observe) {
+    // The SDK parses and validates before invoking these handlers. Keep
+    // primary message observations on the corresponding durable claim.
+    for (const type of new Set([...Object.keys(nativeHandlers), ...observe.types])) {
+      if (type === CARD_EVENT || type === MESSAGE_UPDATED_EVENT
+        || (runtimeOptions.enqueuePrimary && primaryMessageTypes.has(type))) continue;
+      const native = Object.hasOwn(nativeHandlers, type) ? sdkHandlers[type] : undefined;
+      sdkHandlers[type] = data => {
+        const observedData = type === MESSAGE_RECEIVED ? observedLarkMessage(data)
+          : REACTION_EVENTS.has(type) ? reactionEnvelope?.getStore() ?? data : data;
+        if (observedData) observe.tap(type, observedData);
+        return native?.(data);
+      };
+    }
+  }
+  const eventDispatcher = new Lark.EventDispatcher({}).register(
+    sdkHandlers as Parameters<Lark.EventDispatcher['register']>[0],
+  );
 
   // 诊断：包一层 invoke，记录长连接收到的**每一个**事件类型（含未注册的）。
   // 排查云文档评论事件是否真送达 / 实际事件名用——comment 类一律连 payload 关键字段
@@ -8522,6 +8678,12 @@ export function createLarkEventDispatcherRuntime(
           logger.info(`[ws-event] ${larkAppId} event_type=${et}`);
         }
       } catch { /* 诊断不阻断分发 */ }
+      // The SDK flattens header and body into one object, allowing the
+      // reacting app's ID to overwrite the receiver ID. Keep the envelope
+      // for the observer, reached only through the SDK's validated handler.
+      if (reactionEnvelope && data?.event && REACTION_EVENTS.has(data?.header?.event_type)) {
+        return reactionEnvelope.run(data, () => __origInvoke(data));
+      }
       return __origInvoke(data);
     };
   }
@@ -8690,11 +8852,18 @@ export function createLarkEventDispatcherRuntime(
       onReconnected: settlePrimaryTransportReady,
       onRestarting: restartPrimaryTransportRecovery,
     });
+    if (observe) {
+      const close = wsClient.close.bind(wsClient);
+      wsClient.close = options => {
+        void observe.close().catch(() => logger.warn(`[plugin-events] app=${larkAppId} journal close failed`));
+        close(options);
+      };
+    }
     if (runtimeOptions.enqueuePrimary) return wsClient;
     listenerPollTimer = setInterval(() => {
       if (listenerPollInFlight) return;
       listenerPollInFlight = true;
-      void runMessageListenerPoll(larkAppId, handlers, 'scheduled')
+      void runMessageListenerPoll(larkAppId, handlers, 'scheduled', observe)
         .catch(err => logger.error(`[message-listener:${larkAppId}] poll failed: ${err instanceof Error ? err.message : String(err)}`))
         .finally(() => { listenerPollInFlight = false; });
     }, MESSAGE_LISTENER_POLL_INTERVAL_MS);
@@ -8706,7 +8875,7 @@ export function createLarkEventDispatcherRuntime(
       initialListenerPollTimer = setTimeout(() => {
         if (listenerPollInFlight) return;
         listenerPollInFlight = true;
-        void runMessageListenerPoll(larkAppId, handlers, 'initial')
+        void runMessageListenerPoll(larkAppId, handlers, 'initial', observe)
           .catch(err => logger.error(`[message-listener:${larkAppId}] initial poll failed: ${err instanceof Error ? err.message : String(err)}`))
           .finally(() => { listenerPollInFlight = false; });
       }, 2_000);
@@ -8735,6 +8904,7 @@ export function createLarkEventDispatcherRuntime(
     connect,
     connectPrimary,
     close: () => {
+      if (!wsClient) void observe?.close().catch(() => logger.warn(`[plugin-events] app=${larkAppId} journal close failed`));
       primaryRecovery?.controller.abort(new Error('Lark event dispatcher closed'));
       primaryRecovery = undefined;
       primaryLeadershipSignal = undefined;
@@ -8761,6 +8931,17 @@ export function createLarkEventDispatcherRuntime(
       const result = await serializeByAnchor(
         message.partitionKey,
         async () => {
+          if (observe && message.eventType !== 'lark.im.message.updated_v1'
+            && !context.signal.aborted && context.claim.claimUntil > Date.now()) {
+            const data = message.data as any;
+            const chatId = message.partitionKey.slice(`lark-message-routing:${larkAppId}:`.length);
+            observe.tap(message.eventType.slice('lark.'.length), data, {
+              stableId: message.eventId,
+              provenance: data?.__durableRecovery ? 'recovered' : 'live',
+              receivedAt: context.claim.event.createdAt,
+              verifiedChatId: chatId === '__chatless__' ? undefined : chatId,
+            });
+          }
           if (message.eventType === 'lark.im.message.recalled_v1') {
             const ev = (message.data as any)?.event ?? message.data as any;
             const chatId = ev?.chat_id ?? ev?.message?.chat_id;
