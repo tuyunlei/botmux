@@ -92,6 +92,8 @@ import { normalizeListenerContentPolicy, type ListenerContentPolicy } from './se
 import { normalizeListenerPreflight } from './services/message-listener-preflight-config.js';
 import { normalizeCommandTriggers } from './services/command-trigger-normalize.js';
 import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
+import { readPluginGrants, type GrantProblem, type PluginGrant } from './core/plugins/grants.js';
+import { isEventType } from './core/plugins/events/contract.js';
 import {
   ABSOLUTE_MAX_MCP_GATEWAY_TOOL_TIMEOUT_MS,
   type PluginMcpRuntimeOptions,
@@ -2175,6 +2177,9 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   globalGrants?: string[];
   /** Additional plugin ids enabled only for this bot. */
   plugins?: string[];
+  /** Operator grants for plugins on this bot: rules of event types × scope ×
+   * capabilities (observation, turn input, turn starts, actions). */
+  pluginGrants?: Record<string, PluginGrant>;
   /**
    * 私聊对话全开（默认关闭）。开启后**任何人都能和本 bot 私聊**（talk-only），无需
    * 逐个加 globalGrants —— 谁能私聊由飞书应用的「可用范围」控制，botmux 侧不再设闸。
@@ -4390,6 +4395,23 @@ export function loadBotConfigsCached(options: { strictRead?: boolean } = {}): re
 // per bot and value for the life of the process.
 const warnedInvalidSubstituteAppIds = new Set<string>();
 
+const warnedPluginGrants = new Set<string>();
+
+/** Parse `pluginGrants`; report malformed rules once per bot and rule. A
+ * malformed rule is dropped whole, never partly applied. */
+function readBotPluginGrants(entry: { larkAppId?: unknown; pluginGrants?: unknown }): Record<string, PluginGrant> | undefined {
+  const problems: GrantProblem[] = [];
+  const grants = readPluginGrants(entry.pluginGrants, isEventType, problems);
+  for (const problem of problems) {
+    const key = `${String(entry.larkAppId)}:${problem.pluginId}:${problem.rule ?? '*'}`;
+    if (warnedPluginGrants.has(key)) continue;
+    warnedPluginGrants.add(key);
+    logger.warn(`[bot-registry:${String(entry.larkAppId)}] pluginGrants.${problem.pluginId}`
+      + `${problem.rule === undefined ? '' : `[${problem.rule}]`} is invalid and was ignored`);
+  }
+  return grants;
+}
+
 export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
   let parsed: unknown;
   try {
@@ -5282,6 +5304,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       startupCommands,
       env,
       envUnset,
+      ...('pluginGrants' in entry ? { pluginGrants: readBotPluginGrants(entry) } : {}),
       pluginRuntime: pluginRuntime && Object.keys(pluginRuntime).length > 0 ? pluginRuntime : undefined,
       envPolicy,
       skills,
