@@ -329,6 +329,7 @@ Written and hot-applied — no restart needed.
 |------|------|
 | `/botconfig get` | Show this bot's current operational config |
 | `/botconfig set <field> <value>` | Change model/cli/lang/toggles; `/botconfig help` lists all fields |
+| `/botconfig set silentTurnReceipt off\|on` | Control the automatic text receipt for an unanswered @-mention. Defaults to on and applies immediately per bot. `/botconfig unset silentTurnReceipt` restores the default. |
 | `/skills ...` | View/manage this bot's skill policy (`attach`/`detach` require owner) |
 
 ## 🆕 One-Click New Session Group
