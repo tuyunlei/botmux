@@ -2446,6 +2446,10 @@ export interface BotConfig {
    * default delivery is transcript keeps forwarding finals (see
    * core/explicit-send-only.ts). */
   explicitSendOnly?: boolean;
+  /** Implicit IM turn quotes. Defaults to true for compatibility. */
+  autoQuote?: boolean;
+  /** Per-chat override of autoQuote (chat ID → on/off). */
+  chatAutoQuote?: Record<string, boolean>;
   /** Per-chat override of `explicitSendOnly` (chat ID → on/off). */
   chatExplicitSendOnly?: { [chatId: string]: boolean };
   /** Milliseconds typing one turn into the CLI may take before a turn-input
@@ -5160,6 +5164,11 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       silentTurnReactions: entry.silentTurnReactions === true || undefined,
       silentTurnReceipt: typeof entry.silentTurnReceipt === 'boolean' ? entry.silentTurnReceipt : undefined,
       explicitSendOnly: entry.explicitSendOnly === true || undefined,
+      autoQuote: typeof entry.autoQuote === 'boolean' ? entry.autoQuote : undefined,
+      chatAutoQuote: entry.chatAutoQuote && typeof entry.chatAutoQuote === 'object' && !Array.isArray(entry.chatAutoQuote)
+        ? Object.fromEntries(Object.entries(entry.chatAutoQuote)
+          .filter((pair): pair is [string, boolean] => pair[0].startsWith('oc_') && typeof pair[1] === 'boolean'))
+        : undefined,
       chatExplicitSendOnly: entry.chatExplicitSendOnly && typeof entry.chatExplicitSendOnly === 'object'
         && !Array.isArray(entry.chatExplicitSendOnly)
         ? (() => {

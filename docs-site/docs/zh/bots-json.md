@@ -636,6 +636,8 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `topicUnavailablePolicy` | 原话题被删除或不可用时怎么办。见[原话题不可用策略](/topic-unavailable-policy) |
 | `explicitSendOnly` | `true`：助手回复只通过 `botmux send` 发到飞书，轮次最终答复不再自动转发；HTTP 调用方照常收到最终输出。默认关闭。也可 `/botconfig set explicitSendOnly on`。在它生效的群里，`durableImReplies` 不生效。不能与显式的 `replyDelivery: "transcript"` 或 `promptInjection: "none"` 同时设置，那样每轮都不会有输出；CLI 缺省投递方式是 transcript 时（Doubao），它不生效，BotMux 告警一次 |
 | `chatExplicitSendOnly` | 按群覆盖 `explicitSendOnly`，例如 `{"oc_xxx": false}` |
+| `autoQuote` | 默认 `true`。设为 `false` 关闭普通群自动引用，包括通过会话回复发送的卡片、最终答复、回执和思考气泡。话题内仍留在原话题；要引用某条消息，用 `botmux send --quote <message_id>` 显式指定。 |
+| `chatAutoQuote` | 按聊天覆盖 `autoQuote`，例如 `{"oc_xxx": false}`。 |
 | `inlineInputBudgetMs` | 一轮输入键入 CLI 允许花费的毫秒数，超出后轮次输入插件可把长段落移到文件。覆盖适配器的实测值（Claude Code + tmux 为 8000）。见[插件](/plugins) |
 | `pluginGrants` | 本 Bot 上每个已启用插件允许做什么：事件类型、作用域和能力组成的规则。见[插件 → 事件、授权与轮次输入](/plugins) |
 | `turnResults` | 提供每一轮的结构化结果，供外部系统读取。见[单轮结果](/turn-results) |
