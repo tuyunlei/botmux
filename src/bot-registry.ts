@@ -2154,6 +2154,8 @@ export interface BotConfig {
    * 不影响群：群里仍按 allowedUsers / allowedChatGroups / oncall / grants 判定。
    */
   p2pOpen?: boolean;
+  /** 群聊对话全开（默认关闭）。只授群成员 talk 权，仍检查黑名单。 */
+  groupOpen?: boolean;
   /**
    * 允许只有对话权限（canTalk，非管理员）的真人在对话里为**自己**创建定时任务。
    * 默认关（undefined = 关），只落显式 true。开启后任务归发起人本人：只能投到当前会话、
@@ -3068,6 +3070,9 @@ export function registerBot(cfg: BotConfig): BotState {
   // 这几乎肯定是配错了，明确告警而不是静默把 bot 变成谁也管不了的状态。
   if (cfg.p2pOpen === true && (cfg.allowedUsers?.length ?? 0) === 0) {
     logger.warn(`[bot:${cfg.larkAppId}] p2pOpen 已开启但未配 allowedUsers：任何人都能私聊，但没有人能执行管理操作（/restart、/cd、卡片按钮）。请补上 allowedUsers。`);
+  }
+  if (cfg.groupOpen === true && (cfg.allowedUsers?.length ?? 0) === 0) {
+    logger.warn(`[bot:${cfg.larkAppId}] groupOpen 已开启但未配 allowedUsers：群成员可对话，但没有管理员可以执行管理操作。请补上 allowedUsers。`);
   }
   bots.set(cfg.larkAppId, state);
   return state;
@@ -5072,6 +5077,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       globalGrants,
       // 只落显式 true（undefined = 关），与 restrictGrantCommands 同款，保持 bots.json 干净。
       p2pOpen: entry.p2pOpen === true || undefined,
+      groupOpen: entry.groupOpen === true || undefined,
       scheduleCreateByTalkers: entry.scheduleCreateByTalkers === true || undefined,
       scheduleTalkerMaxTasks: typeof entry.scheduleTalkerMaxTasks === 'number'
         && Number.isInteger(entry.scheduleTalkerMaxTasks)

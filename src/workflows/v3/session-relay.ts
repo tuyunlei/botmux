@@ -79,12 +79,14 @@ export function v3RelayScheduleBotHasAllowlist(bot: {
   globalGrants?: unknown[];
   ownerOpenId?: string;
   p2pOpen?: boolean;
+  groupOpen?: boolean;
 }): boolean {
   return (bot.allowedUsers?.length ?? 0) > 0
     || (bot.allowedChatGroups?.length ?? 0) > 0
     || (bot.globalGrants?.length ?? 0) > 0
     || !!bot.ownerOpenId
-    || bot.p2pOpen === true;
+    || bot.p2pOpen === true
+    || bot.groupOpen === true;
 }
 
 /** Live view of the claimed session, provided by the daemon's own registry. */
