@@ -123,6 +123,7 @@
   "test/dsh-process-attestation.test.ts",
   "test/ensure-herdr-integrations.test.ts",
   "test/event-dispatcher.test.ts",
+  "test/explicit-send-only-durable-replies.test.ts",
   "test/federated-bot-admins-protocol.test.ts",
   "test/federated-same-owner-trust.test.ts",
   "test/feedback-extension-api.test.ts",
