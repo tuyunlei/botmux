@@ -55,6 +55,7 @@ import { getBot, getBotClient } from '../../bot-registry.js';
 import { boundSubjectForTitle, isCodemodeToolName, pathSubjectFromArgsString, pathSubjectFromInputObject, subjectFromArgsString, type ToolSubject } from '../../services/cot-subject.js';
 import { stripTrailingMemoryCitation, stripTrailingMemoryCitationAndSentinel } from '../../services/bridge-fallback-gate.js';
 import { fallbackTurnId, frozenReplyContextForTurn } from '../../core/reply-target.js';
+import { autoQuoteFor } from '../../services/send-policy.js';
 import { isSilentScheduledTurn } from '../../core/silent-schedule-turns.js';
 import { isSilentMessageListenerSession } from '../../core/message-listener-silence.js';
 import { isGroupJoinStatusTurn } from '../../core/group-join-status-turn.js';
@@ -1065,6 +1066,7 @@ function bracketedInterruptedNoticeEvents(
  */
 function cotPlacement(ds: DaemonSession, state: Pick<CotState, 'turnId'>): { origin_message_id?: string; reply_in_thread?: boolean } {
   const target = frozenReplyContextForTurn(ds, fallbackTurnId(ds, state.turnId)).target;
+  if (target.mode !== 'thread' && !autoQuoteFor(getBot(ds.larkAppId).config, ds.chatId)) return {};
   if (target.mode === 'thread' || target.mode === 'quote') {
     const anchor = target.rootMessageId;
     if (!anchor.startsWith('om_')) return {};

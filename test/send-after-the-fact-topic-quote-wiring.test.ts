@@ -43,7 +43,11 @@ function sendFromTopLevelTurn(opts: { inThread?: boolean; threadId?: string; arg
       cwd: repo, encoding: 'utf8', timeout: 30000,
       env: { PATH: process.env.PATH, HOME: root, BOTS_CONFIG: join(root, 'bots.json'), SESSION_DATA_DIR: data,
         BOTMUX_SESSION_ID: 'sid', BOTMUX_TURN_ID: 'om_turn', BOTMUX_LARK_APP_ID: 'cli_test',
-        ...(opts.threadId ? { BOTMUX_TEST_THREAD_ID: opts.threadId } : {}) },
+        ...(opts.threadId ? { BOTMUX_TEST_THREAD_ID: opts.threadId } : {}),
+        // An explicit --quote target is checked to be in this chat.
+        ...(opts.args?.includes('--quote') ? { BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify({
+          om_turn: { chat_id: 'oc_test', ...(opts.threadId ? { thread_id: opts.threadId } : {}) },
+        }) } : {}) },
     });
     expect(result.status, String(result.stderr)).toBe(0);
     const writes = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
