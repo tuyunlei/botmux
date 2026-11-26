@@ -1306,7 +1306,7 @@ import {
   prepareVcMeetingDeliveryReply,
   prepareVcMeetingImReply,
 } from '../services/vc-meeting-im-reply.js';
-import { neutralizeLarkAtTags } from '../services/send-policy.js';
+import { autoQuoteFor, neutralizeLarkAtTags } from '../services/send-policy.js';
 import { restoredTurnNotice } from '../services/restored-turn-label.js';
 import { recordVcMeetingListenerMessage } from '../services/vc-meeting-listener-message-store.js';
 import {
@@ -36668,7 +36668,8 @@ function deliverFinalOutput(
 
       const proposedOutput = {
         targetChatId: ds.chatId,
-        ...(imOrigin ? { quoteTargetId: imOrigin.larkMessageId } : {}),
+        ...(imOrigin && autoQuoteFor(getBot(ds.larkAppId).config, ds.chatId)
+          ? { quoteTargetId: imOrigin.larkMessageId } : {}),
         ...(!imOrigin && listenerOutputOwner
           ? { placement: listenerOutputPlacement }
           : {}),

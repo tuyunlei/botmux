@@ -9370,9 +9370,9 @@ const SEND_HELP_BODY = [
   '                                       自动解析并校验其为目标群成员，否则拒发',
   '       --mention-back                  @回本轮触发消息的发送者（open_id 自动取自会话）',
   '       --no-mention                    明确声明本条不@任何人',
-  '       --quote <message_id>            指定引用某条消息（普通群，默认引用本轮触发消息）',
+  '       --quote <message_id>            引用指定消息（在话题内须选该话题的消息）',
   '       --reply-to <message_id>         按当前会话已接收消息的位置回复（不改变 final 轮次）',
-  '       --no-quote                      不引用，发独立消息（普通群）',
+  '       --no-quote                      禁止隐式引用，保留当前话题落点',
   '       --voice "<口语文字>"            合成语音气泡发出（需先 botmux voice 配置 TTS）',
   '       --top-level                     发顶层消息（不回复进当前话题）',
   '       --chat-id <oc_xxx>              指定目标群（默认当前话题所在群）',
@@ -11848,6 +11848,8 @@ import {
 } from './services/statusline-snapshot.js';
 import { resolveSessionTranscriptPath } from './services/transcript-resolver.js';
 import {
+  autoQuoteFor,
+  canQuoteInTopic,
   resolveQuoteTarget,
   shouldSuppressImplicitReplyTarget,
   shouldDropAfterTheFactTopicQuote,
@@ -13504,8 +13506,6 @@ async function cmdSend(
   // text/card message. The content should be spoken-style prose (the 🔊 button
   // injects a condense-first instruction before the model calls this).
   const asVoice = rest.includes('--voice');
-  // Quote chain (chat scope): --quote <message_id> overrides the auto target,
-  // --no-quote forces a plain (un-quoted) send.
   const explicitQuote = argValue(rest, '--quote');
   if (flagPresentButValueMissing(rest, '--reply-to')
     || rest.filter(token => token === '--reply-to' || token.startsWith('--reply-to=')).length > 1) {
@@ -13528,6 +13528,10 @@ async function cmdSend(
     process.exit(2);
   }
   const noQuote = rest.includes('--no-quote');
+  if (flagPresentButValueMissing(rest, '--quote') || (explicitQuote !== undefined && (noQuote || sendTopLevel))) {
+    console.error('botmux send: --quote 需要消息 ID，且不能与 --no-quote / --top-level 同用');
+    process.exit(2);
+  }
   // @ hard-gate: every reply must explicitly choose one of these.
   const mentionBack = rest.includes('--mention-back');
   const noMention = rest.includes('--no-mention');
@@ -15376,6 +15380,61 @@ async function cmdSend(
       getBot(appId).config.topicUnavailablePolicy);
   };
   await checkSendTopics();
+  // Effective target chat for top-level mode (defaults to session's chat)
+  const targetChatId = overrideChatId ?? s.chatId;
+  // Chat-scope sessions (普通群整群一会话) post to chatId without
+  // reply_in_thread, otherwise Lark would force every reply into a fresh
+  // topic — defeating the whole point of chat-scope routing.
+  const isChatScope = s.scope === 'chat';
+  // Compute the actual outbound anchor before the advisory guard. A chat-scope
+  // sender can still reply into a per-turn topic, so sender scope alone does
+  // not describe which peer sessions are reachable.
+  // #597: a frozen per-turn reply target (from a Codex App dispatch) overrides
+  // the nominal resolveSendTarget in chat scope so a steered/dispatched turn
+  // replies to its own origin, not the session's latest human quote target.
+  const autoQuote = autoQuoteFor(getBot(appId).config, targetChatId);
+  const nominalSendTarget = !sendInto && !sendTopLevel && !overrideChatId && frozenTurnReplyTarget
+    ? frozenTurnReplyTarget
+    : resolveSendTarget({ into: sendInto, topLevel: sendTopLevel, chatScope: isChatScope, chatId: targetChatId, rootMessageId: s.rootMessageId, replyTargetRootId: turnReplyTarget?.rootMessageId, replyTargetTurnId: turnReplyTarget?.turnId, replyTargetQuoteOnly: turnReplyTarget?.quoteOnly, currentTurnId });
+
+  const sendTarget = nominalSendTarget.mode === 'quote' && (!autoQuote || noQuote)
+    ? { mode: 'plain' as const, chatId: targetChatId }
+    : nominalSendTarget;
+
+  const deferredBinding = !sendInto && (!overrideChatId || overrideChatId === s.chatId)
+    ? await readDeferredTopicBindingForSend(dataDir, s as SessionData & { larkAppId: string })
+    : undefined;
+  const deferredRoot = reusableDeferredTopicRoot({
+    session: s as SessionData & { larkAppId: string },
+    binding: deferredBinding,
+    explicitTopLevel: sendTopLevel,
+    reuseBoundRootWhenTopLevel: deferredMaterializedByThisCommand,
+  });
+  const quoteThreadRoot = deferredRoot ?? (sendTarget.mode === 'thread' ? sendTarget.rootMessageId : undefined);
+  if (explicitQuote && (privateReplyEnabled(s) || (s.deferredScheduleRun && !quoteThreadRoot))) {
+    console.error('botmux send: 私聊回复或尚未建立话题的定时投递不支持 --quote');
+    process.exit(2);
+  }
+  if (explicitQuote) {
+    try {
+      const readPlacement = (id: string) => getTopicMessageDetail(appId, id, {
+        userCardContent: false, timeoutMs: 10000,
+      });
+      const [root, target] = await Promise.all([
+        quoteThreadRoot ? readPlacement(quoteThreadRoot) : undefined,
+        readPlacement(explicitQuote),
+      ]);
+      if (target?.items?.[0]?.chat_id !== targetChatId) {
+        throw new Error('引用目标必须在本次发送的聊天内');
+      }
+      if (quoteThreadRoot && !canQuoteInTopic(targetChatId, root?.items?.[0], target.items[0])) {
+        throw new Error('引用目标必须在本次发送的话题内');
+      }
+    } catch (error) {
+      console.error(`botmux send: 无法确认引用目标（${error instanceof Error ? error.message : String(error)}）`);
+      process.exit(2);
+    }
+  }
   // Resolve sender-scoped bot identities before the early voice return. Voice
   // used to skip the text path's XPI gate entirely, so an explicitly addressed
   // bot received an unclassified bot message that the receiver then dropped.
@@ -15511,7 +15570,7 @@ async function cmdSend(
           const deliveryUuid = prepared?.providerKey ?? providerUuid;
           await revalidateIsolatedOriginBeforeEffect();
           const privateDeliveryTargetOpenId = pickTurnReplyTarget(s, currentTurnId)?.senderOpenId;
-          const privateMessageId = !sendInto && !overrideChatId
+          const privateMessageId = !explicitQuote && !sendInto && !overrideChatId
             ? await sendPrivateReply(s, currentTurnId, canonicalOutput.content, canonicalOutput.msgType, deliveryUuid,
                 { beforeWrite: fenceScheduledProviderWrite })
             : undefined;
@@ -15520,7 +15579,7 @@ async function cmdSend(
           }
           const deferred = privateMessageId !== undefined
             ? { handled: true, messageId: privateMessageId, materializedNow: false, rootMessageId: undefined }
-            : !sendInto && (!overrideChatId || overrideChatId === s.chatId)
+            : !explicitQuote && !sendInto && (!overrideChatId || overrideChatId === s.chatId)
             ? await dispatchDeferredTopicSend({
                 dataDir: resolveDataDir(),
                 store: () => resolveDeferredTopicStore(resolveDataDir(), s as SessionData & { larkAppId: string }),
@@ -15550,19 +15609,11 @@ async function cmdSend(
             deferredTopicRootMessageIdForOutput = deferred.rootMessageId;
             deliveredMessageId = deferred.messageId;
           } else {
-            const canonicalTarget = !sendInto && !sendTopLevel && !overrideChatId && frozenTurnReplyTarget
-              ? frozenTurnReplyTarget
-              : resolveSendTarget({
-                  into: sendInto,
-                  topLevel: sendTopLevel,
-                  chatScope: s.scope === 'chat',
-                  chatId: canonicalOutput.targetChatId,
-                  rootMessageId: s.rootMessageId,
-                  replyTargetRootId: turnReplyTarget?.rootMessageId,
-                  replyTargetTurnId: turnReplyTarget?.turnId,
-                  replyTargetQuoteOnly: turnReplyTarget?.quoteOnly,
-                  currentTurnId,
-                });
+            const canonicalTarget = explicitQuote
+              ? { mode: 'quote' as const, rootMessageId: explicitQuote }
+              : sendTarget.mode === 'plain'
+                ? { ...sendTarget, chatId: canonicalOutput.targetChatId }
+                : sendTarget;
             voiceActualDeliveredTarget = canonicalTarget;
             await revalidateIsolatedOrigin();
             deliveredMessageId = canonicalTarget.mode === 'plain'
@@ -16087,21 +16138,6 @@ async function cmdSend(
     beginScheduledProviderEffect();
     return uploadLarkFile(...args);
   };
-  // Effective target chat for top-level mode (defaults to session's chat)
-  const targetChatId = overrideChatId ?? s.chatId;
-  // Chat-scope sessions (普通群整群一会话) post to chatId without
-  // reply_in_thread, otherwise Lark would force every reply into a fresh
-  // topic — defeating the whole point of chat-scope routing.
-  const isChatScope = s.scope === 'chat';
-  // Compute the actual outbound anchor before the advisory guard. A chat-scope
-  // sender can still reply into a per-turn topic, so sender scope alone does
-  // not describe which peer sessions are reachable.
-  // #597: a frozen per-turn reply target (from a Codex App dispatch) overrides
-  // the nominal resolveSendTarget in chat scope so a steered/dispatched turn
-  // replies to its own origin, not the session's latest human quote target.
-  const sendTarget = !sendInto && !sendTopLevel && !overrideChatId && frozenTurnReplyTarget
-    ? frozenTurnReplyTarget
-    : resolveSendTarget({ into: sendInto, topLevel: sendTopLevel, chatScope: isChatScope, chatId: targetChatId, rootMessageId: s.rootMessageId, replyTargetRootId: turnReplyTarget?.rootMessageId, replyTargetTurnId: turnReplyTarget?.turnId, replyTargetQuoteOnly: turnReplyTarget?.quoteOnly, currentTurnId });
   resolveActualDeliveredTargetForLedger = () => deferredTopicRootMessageIdForOutput
     ? { mode: 'thread', rootMessageId: deferredTopicRootMessageIdForOutput }
     : sendTarget;
@@ -16128,15 +16164,6 @@ async function cmdSend(
       process.exit(2);
     }
   }
-  const deferredBinding = !sendInto && (!overrideChatId || overrideChatId === s.chatId)
-    ? await readDeferredTopicBindingForSend(dataDir, s as SessionData & { larkAppId: string })
-    : undefined;
-  const deferredRoot = reusableDeferredTopicRoot({
-    session: s as SessionData & { larkAppId: string },
-    binding: deferredBinding,
-    explicitTopLevel: sendTopLevel,
-    reuseBoundRootWhenTopLevel: deferredMaterializedByThisCommand,
-  });
   const reachabilityTarget = deferredRoot
     ? { mode: 'thread' as const, rootMessageId: deferredRoot }
     : sendTarget;
@@ -16390,20 +16417,9 @@ async function cmdSend(
   let unifiedReplyUsed = false;
   let replyCardDeliveredTarget: ReturnType<typeof resolveSendTarget> | undefined;
 
-  // Quote chain (普通群): the primary message replies to the turn's target so
-  // Lark renders a 引用 chain. --quote overrides, --no-quote opts out. Thread
-  // scope and --top-level never quote. Withdrawn target → fall back to plain.
-  // An explicit --quote that cannot apply is reported, never dropped silently.
-  if (explicitQuote !== undefined && (sendInto || sendTarget.mode === 'thread' || sendTarget.mode === 'quote')) {
-    console.error(sendInto
-      ? 'botmux send: --quote 不与 --into 同用，本次已忽略引用'
-      : 'botmux send: 话题内回复不引用单条消息，--quote 本次已忽略，消息发在当前话题');
-  }
-  const quoteTargetId = sendInto || sendTarget.mode === 'thread' || sendTarget.mode === 'quote' ? undefined : resolveQuoteTarget({
-    isChatScope, sendTopLevel, noQuote, explicitQuote,
-    // A durable meeting delivery has no Lark-authored trigger message. Never
-    // inherit the receiver session's latest human quote target: that state can
-    // belong to another queued IM turn and is not part of the delivery action.
+  const quoteTargetId = resolveQuoteTarget({
+    isChatScope: isChatScope && sendTarget.mode === 'plain' && !sendInto && !deferredRoot,
+    sendTopLevel, noQuote, explicitQuote, autoQuote,
     sessionQuoteTargetId: vcMeetingDeliveryReplyOrigin
       ? undefined
       : explicitVcMeetingImOrigin?.larkMessageId
@@ -16424,7 +16440,7 @@ async function cmdSend(
     ? (s.turnReplyContexts?.[replyMessageId ?? '']?.inThread
       ?? s.turnReplyContexts?.[quoteTargetId]?.inThread)
     : undefined;
-  let effectiveQuoteTargetId = quoteTargetId;
+  let effectiveQuoteTargetId: string | null | undefined = quoteTargetId;
   if (quoteTargetId && !explicitQuote && quotedTurnInThread === false) {
     const probedThreadId = await getMessageThreadId(appId, quoteTargetId).catch(() => undefined);
     if (shouldDropAfterTheFactTopicQuote({
@@ -16543,6 +16559,7 @@ async function cmdSend(
         appId,
         targetChatId: canonicalOutput.targetChatId,
         quoteTargetId: canonicalOutput.quoteTargetId,
+        requireQuote: !!explicitQuote && !!quoteThreadRoot,
         content: canonicalOutput.content,
         msgType: canonicalOutput.msgType,
         ...(prepared ? { uuid: prepared.providerKey } : uuid ? { uuid } : {}),
