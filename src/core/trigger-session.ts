@@ -52,7 +52,7 @@ import {
   withActiveSessionKeyLock,
   type ForkWorkerOptions,
 } from './worker-pool.js';
-import { armTriggerFinalSuppression, disarmTriggerFinalSuppression, inheritTriggerReplyAnchor } from './trigger-final-suppression.js';
+import { armTriggerFinalSuppression, disarmTriggerFinalSuppression, inheritTriggerReplyAnchor, recordTriggerFailureSuppression } from './trigger-final-suppression.js';
 import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
 import { currentDeviceIsolationFreezeLease } from './device-isolation-activation.js';
 import * as messageQueue from '../services/message-queue.js';
@@ -1423,6 +1423,8 @@ async function dispatchSessionTurn(
     || req.presentation?.thinking === 'hidden' ? triggerId : undefined;
   const armLoudFinalSuppression = (target: DaemonSession): void => {
     if (!suppressLoudFinal) return;
+    recordTriggerFailureSuppression(target, triggerId);
+    sessionStore.updateSession(target.session);
     armTriggerFinalSuppression(target, triggerId);
   };
   const disarmLoudFinalSuppression = (target: DaemonSession): void => {
@@ -3286,6 +3288,7 @@ async function dispatchSessionTurn(
     if (stableTurnId) {
       const dispatchAttempt = prepareStableDispatch(newDs, true);
       armFinalOutputSuppression(newDs, dispatchAttempt);
+      armLoudFinalSuppression(newDs);
       forkWorker(newDs, promptInput, dispatchAttempt === undefined
         ? triggerId
         : { turnId: triggerId, dispatchAttempt });

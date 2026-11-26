@@ -4,6 +4,7 @@ import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
 import type { PermissionRequestApprovalPolicy, WorkflowHumanGatePolicy } from './types.js';
 import { normalizeCustomModels } from './core/model-value-pattern.js';
+import { normalizeTurnFailureNoticeMode, type TurnFailureNoticeMode } from './core/turn-failure-notice.js';
 import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './services/owner-group-follow-policy.js';
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
 import { normalizeCodexProfile, assertCodexProfileConfig } from './services/codex-profiles.js';
@@ -2521,6 +2522,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   hideClosedCardResumeCommand?: boolean;
   /** Post an automatic text receipt for unanswered explicit mentions. Defaults to on. */
   silentTurnReceipt?: boolean;
+  /** Failed-turn and exhausted-recovery card destination (default group). */
+  turnFailureNotice?: TurnFailureNoticeMode;
   /**
    * Feishu emoji_type for the "received" turn reaction in card-off sessions.
    * Undefined → default GoGoGo (冲!). Free-form string; a bad emoji_type just
@@ -5434,6 +5437,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       hideClosedCardWorkingDir: entry.hideClosedCardWorkingDir === true || undefined,
       hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true || undefined,
       silentTurnReceipt: typeof entry.silentTurnReceipt === 'boolean' ? entry.silentTurnReceipt : undefined,
+      turnFailureNotice: normalizeTurnFailureNoticeMode(entry.turnFailureNotice),
       receivedReactionEmoji: typeof entry.receivedReactionEmoji === 'string' && entry.receivedReactionEmoji.trim()
         ? entry.receivedReactionEmoji.trim() : undefined,
       doneReactionEmoji: typeof entry.doneReactionEmoji === 'string' && entry.doneReactionEmoji.trim()
