@@ -37943,12 +37943,21 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           const { sessionId, rootMessageId } = intent.target;
           const target = sessionId ? findActiveBySessionId(sessionId) : undefined;
           if (sessionId && (!target || target.chatId !== chatId || target.larkAppId !== cfg.larkAppId)) return;
-          const root = rootMessageId ?? sourceRoot;
+          // A topic reply in a regular group whose reply mode keeps one group
+          // session (`chat`, `shared`) folds into that session, as a native @
+          // in the topic does (maybeFoldMentionedRegularGroupThreadToChat). The
+          // reply still goes into the topic. An explicit root from the plugin,
+          // or a topic that already has its own session, is kept.
+          const foldsIntoChat = !rootMessageId && !!sourceRoot && !reaction
+            && !activeSessions.has(sessionKey(sourceRoot, cfg.larkAppId))
+            && ['chat', 'shared'].includes(resolveRegularGroupMode(cfg.larkAppId, chatId))
+            && await getChatMode(cfg.larkAppId, chatId, { forceRefresh: true }) === 'group';
+          const root = rootMessageId ?? (foldsIntoChat ? undefined : sourceRoot);
           const replyRootId = sourceRoot ?? messageId;
           const result = await triggerSessionTurn({
             // The plugin writes the whole input; the host adds no wording of its own.
             source: { type: 'plugin', connectorId: plugin, requestId: event.id },
-            target: { kind: 'turn', chatId, ...(sessionId ? { sessionId } : { rootMessageId: root }) },
+            target: { kind: 'turn', chatId, ...(sessionId ? { sessionId } : root ? { rootMessageId: root } : {}) },
             envelope: { format: 'text', sourceName: plugin, trusted: false, payload: intent.input },
             presentation: { topicMessage: null, ...(quiet ? { thinking: 'hidden' } : {}) },
             ...(quiet ? { options: { suppressFinalOutput: true } } : {}),
