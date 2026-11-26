@@ -360,6 +360,47 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     vi.useRealTimers();
   });
 
+  it('honours explicitSendOnly without reserving the explicit-send slot', async () => {
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const ds = makeDs();
+    const msg = { ...finalOutputMsg(), turnId: 'turn-explicit-send-only', dispatchAttempt: 2 };
+    const identity = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId };
+    getBot('app_test').config.explicitSendOnly = true;
+    const sessionReply = vi.fn(async () => 'om_explicit');
+    const durableFinal = vi.fn();
+    const { setDurableBridgeFinalOutputHandler } = await import('../src/core/worker-pool.js');
+    setDurableBridgeFinalOutputHandler(durableFinal);
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    deliver(ds, msg, 'tag', 0, complete);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(complete).toHaveBeenCalledExactlyOnceWith(true);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(durableFinal).not.toHaveBeenCalled();
+    expect(new TurnSendLedger(config.session.dataDir).read(identity)?.final).toBeUndefined();
+  });
+
+  it('settles a persisted handoff as suppressed after the session worker disappears', async () => {
+    const { __testOnly_pumpFinalOutputHandoffs: pump } = await import('../src/core/worker-pool.js');
+    const ds = makeDs();
+    const appId = 'cli_restart_fixture';
+    const output = { sessionId: ds.session.sessionId, turnId: 'om_recovered', lastUuid: 'recover', content: 'automatic final' };
+    getBot(appId).config.explicitSendOnly = true;
+    const snapshot = finalOutputSnapshot(appId, output);
+    const beforeRestart = new FinalOutputHandoffStore(config.session.dataDir, appId);
+    beforeRestart.accept(snapshot, { mode: 'thread', rootMessageId: 'om_root' }, 'ou_fixture');
+    beforeRestart.close();
+    const sessionReply = vi.fn(async () => 'om_fixture');
+    initWorkerPool({ larkAppId: appId, sessionReply, getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 0, closeSession: vi.fn() });
+    await pump();
+    const recovery = new FinalOutputHandoffStore(config.session.dataDir, appId);
+    try {
+      expect(recovery.read(snapshot.intentId)).toMatchObject({ state: 'suppressed', reason: 'explicit_send_only' });
+      expect(sessionReply).not.toHaveBeenCalled();
+    } finally { recovery.close(); }
+  });
+
   it.each([3_000_000, 8_000_000])('delivers a %i-byte MiniMax final as one Markdown file after a transient send failure', async size => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;
@@ -3305,6 +3346,41 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       kind: 'suppressed',
       reason: 'silent_message_listener',
     });
+    expect(sessionReply).not.toHaveBeenCalled();
+  });
+
+  it.each(['im', 'http'] as const)('keeps explicitSendOnly scoped to the durable %s sink', async sink => {
+    // explicitSendOnly takes effect only where delivery resolves to send; earlier
+    // tests leave the replyDelivery mock on transcript.
+    vi.mocked(resolveReplyDelivery).mockReturnValue('send');
+    const sessionReply = vi.fn(async () => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    const turnId = `om_durable_policy_${sink}`;
+    const token = 'fixture-handoff-token';
+    ds.initConfig = { ...(ds.initConfig ?? {}), finalOutputHandoff: { version: 2 as const, token } };
+    ds.currentTurnId = turnId;
+    const wait = vi.fn();
+    if (sink === 'http') ds.pendingWaitPromises = new Map([[turnId, { resolve: wait }]]);
+    getBot(ds.larkAppId).config.explicitSendOnly = true;
+    __testOnly_setupWorkerHandlers(ds, ds.worker!);
+    const base = { ...finalOutputMsg(), sessionId: ds.session.sessionId, turnId };
+    const snapshot = outputSnapshot(ds.larkAppId, base);
+    ds.worker!.emit('message', {
+      ...base, handoff: { version: 2 as const, token, id: snapshot.id, fingerprint: snapshot.fingerprint },
+    });
+    const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+    await vi.waitFor(() => expect(journal.read(snapshot.id)?.state).toBe('settled'));
+    const stored = journal.read(snapshot.id);
+    if (sink === 'http') {
+      expect(stored).toMatchObject({ sink: { kind: 'http', mode: 'wait' }, receipt: { status: 'captured' } });
+      expect(wait).toHaveBeenCalledExactlyOnceWith(base.content);
+    } else {
+      expect(stored).toMatchObject({
+        sink: { kind: 'suppressed', reason: 'explicit_send_only' }, receipt: { status: 'suppressed' },
+      });
+      expect(wait).not.toHaveBeenCalled();
+    }
     expect(sessionReply).not.toHaveBeenCalled();
   });
 
