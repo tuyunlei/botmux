@@ -42661,7 +42661,9 @@ function setupWorkerHandlers(
           // send-failure compensation above exists to prevent.
           const receiptSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
           const explicitMention = receiptSuppressed ? false : takeTurnExplicitMention(ds, msg.turnId);
-          silentExplicitMention = explicitMention;
+          // An explicit false disables both ordinary silent text receipt paths.
+          silentExplicitMention = explicitMention
+            && getBot(ds.larkAppId).config.silentTurnReceipt !== false;
           // With type-ahead, a follow-up turn is admitted while the previous
           // one still runs, so this terminal can land
           // after a newer turn already opened. Relabelling the live card then
@@ -42672,7 +42674,7 @@ function setupWorkerHandlers(
             ds.silentIdleTurnId = msg.turnId;
             if (ds.lastScreenStatus === 'idle') scheduleActiveRuntimePatch(ds);
           }
-          if (explicitMention && !shouldPostTerminalReceipt) postSilentTextReceipt();
+          if (silentExplicitMention && !shouldPostTerminalReceipt) postSilentTextReceipt();
         }
         // Daemon-owned auto terminal state for ordinary Lark turns in the
         // legacy/send UI. The presentation follows the last visible carrier:
