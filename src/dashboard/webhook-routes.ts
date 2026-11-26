@@ -1,6 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { connectorPayloadTrustBlocker, getConnector, listConnectors, type ConnectorDefinition } from '../services/connector-store.js';
+import { connectorPayloadTrustBlocker, getConnector, listConnectors, validJournalConnector, type ConnectorDefinition } from '../services/connector-store.js';
+import { WEBHOOK_EVENT } from '../core/plugins/events/contract.js';
+import { sanitizeProviderEvent } from '../core/plugins/events/feishu.js';
+import { appendWebhookEvent, errorSummary, eventId } from '../core/plugins/events/publisher.js';
 import { getWebhookSecret } from '../services/webhook-key.js';
 import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
 import { hasTriggerIdentityClaim } from '../services/trigger-types.js';
@@ -26,6 +29,7 @@ import {
   webhookAuditRequest,
   webhookAuditResponse,
   webhookAuditTarget,
+  redactWebhookValue,
   withWebhookAuditPayload,
 } from '../services/webhook-audit.js';
 import {
@@ -320,6 +324,32 @@ function idempotencyKeyOf(
   return path ? extractDedupKey(payload, path) : undefined;
 }
 
+function journalIngressKey(req: IncomingMessage, url: URL, payload: unknown, connector: ConnectorDefinition): string | undefined {
+  // The inherited HMAC signs the raw body and timestamp, not request headers
+  // or query parameters. Only a body key can bind repeated signed deliveries.
+  const key = connector.verify.type === 'hmac-sha256'
+    ? extractDedupKey(payload, connector.idempotency?.keyPath ?? 'id')
+    : idempotencyKeyOf(req, url, payload, connector);
+  if (key && key.length <= 200 && !/[\x00-\x1f\x7f]/.test(key)) return key;
+}
+
+/** Commit through the daemon that owns the bot's journal (its single writer). */
+async function journalWebhook(
+  connector: ConnectorDefinition, payload: object, body: Buffer, key: string, deps: TriggerApiDeps,
+): Promise<string | undefined> {
+  const { botId, chatId } = connector.target;
+  const id = eventId('webhook', botId, connector.id, key);
+  const fingerprint = eventId(chatId, createHash('sha256').update(body).digest('hex'));
+  const accepted = await appendWebhookEvent({
+    schemaVersion: 1, id, kind: 'webhook.received', providerType: WEBHOOK_EVENT,
+    source: { kind: 'webhook', appId: botId, connectorId: connector.id },
+    scope: { kind: 'chat', id: chatId! }, receivedAt: Date.now(), provenance: 'live',
+    partition: JSON.stringify([botId, 'webhook', connector.id, chatId]),
+    data: sanitizeProviderEvent(redactWebhookValue(payload)),
+  }, fingerprint, deps.proxyToDaemon);
+  return accepted ? id : undefined;
+}
+
 function dynamicChatId(req: IncomingMessage, url: URL, payload: unknown): string | undefined {
   const fromQuery = url.searchParams.get('chatId') ?? undefined;
   if (fromQuery) return fromQuery;
@@ -519,6 +549,10 @@ async function handleWebhookRouteImpl(
   }
   auditRequest = webhookAuditRequest(req, url, connector);
   auditTarget = webhookAuditTarget(connector);
+  if (connector.eventOnly && (!validJournalConnector(connector) || req.method !== 'POST')) {
+    fail(req.method === 'POST' ? 400 : 405, 'bad_request', 'event-only requires a verified fixed bot and chat and POST');
+    return true;
+  }
 
   if (req.method === 'GET') {
     // Async polling has no body, so HMAC mode signs over an empty payload.
@@ -603,7 +637,7 @@ async function handleWebhookRouteImpl(
     return true;
   }
   const parsed = parsePayload(rawBody);
-  auditRequest = withWebhookAuditPayload(auditRequest, rawBody, parsed.payload, connector);
+  if (!connector.eventOnly) auditRequest = withWebhookAuditPayload(auditRequest, rawBody, parsed.payload, connector);
 
   // `requestId` becomes source.requestId on the trigger. HMAC mode reuses the
   // caller's nonce; token mode has no nonce so we mint one.
@@ -665,6 +699,34 @@ async function handleWebhookRouteImpl(
   }
 
   const responseOptions = parseTriggerResponseOptions(req, url);
+  if (connector.eventOnly) {
+    if (!rateAllowed(connector)) {
+      fail(429, 'rate_limited', 'connector rate limit exceeded');
+      return true;
+    }
+    const key = journalIngressKey(req, url, parsed.payload, connector);
+    if (!key) {
+      fail(400, 'bad_request', 'event-only requires an idempotency key of 1–200 characters');
+      return true;
+    }
+    if (responseOptions.dryRun || responseOptions.waitForFinalOutput || responseOptions.asyncReturnSessionId
+      || !parsed.payload || typeof parsed.payload !== 'object' || Array.isArray(parsed.payload)) {
+      fail(400, 'bad_request', 'event-only accepts a JSON object and no turn options');
+      return true;
+    }
+    try {
+      const id = await journalWebhook(connector, parsed.payload, rawBody, key, deps);
+      if (!id) fail(409, 'idempotency_conflict', 'ingress key was already used for a different body or scope');
+      else jsonRes(res, 202, { ok: true, eventId: id });
+    } catch (error) {
+      if (error instanceof Error && error.message === 'event_body_too_large') {
+        fail(413, 'bad_request', 'event exceeds journal size limit');
+      } else {
+        fail(503, 'trigger_failed', 'event journal unavailable, retry with the same ingress key');
+      }
+    }
+    return true;
+  }
 
   // ── Inbound idempotency (duplicate-delivery suppression) ──
   // Ordering matters in three ways:
@@ -777,6 +839,20 @@ async function handleWebhookRouteImpl(
   if (!rateAllowed(connector)) {
     fail(429, 'rate_limited', 'connector rate limit exceeded');
     return true;
+  }
+
+  if (connector.observeEvents && !responseOptions.dryRun && validJournalConnector(connector)
+    && parsed.payload && typeof parsed.payload === 'object' && !Array.isArray(parsed.payload)) {
+    const key = journalIngressKey(req, url, parsed.payload, connector);
+    if (key) {
+      try {
+        if (!await journalWebhook(connector, parsed.payload, rawBody, key, deps)) {
+          logger.warn('[plugin-events] coverage_gap reason=webhook_observation_conflict');
+        }
+      } catch (error) {
+        logger.warn(`[plugin-events] coverage_gap reason=webhook_observation_append_failed error=${errorSummary(error)}`);
+      }
+    }
   }
 
   /** Dispatch, and resolve the idempotency reservation from the real outcome.
