@@ -35,6 +35,26 @@ export interface MentionReverifyMessageLike {
 }
 
 /**
+ * Whether the body holds an `@_user_N` placeholder that no entry in
+ * `message.mentions` resolves. Feishu text always carries placeholder keys for
+ * its mentions, so the mere presence of one says nothing; only an unresolved
+ * key may still turn out to address this bot.
+ */
+export function hasUnresolvedMentionPlaceholder(
+  message: (MentionReverifyMessageLike & { mentions?: Array<{ key?: string; id?: unknown }> }) | null | undefined,
+): boolean {
+  if (!contentHasMentionPlaceholder(message)) return false;
+  const raw = message?.content ?? message?.body?.content ?? '';
+  const keys = new Set(raw.match(/@_user_\d+/g) ?? []);
+  const resolved = new Set((message?.mentions ?? []).filter(mention => {
+    const id = mention?.id as { open_id?: string; app_id?: string; user_id?: string } | string | undefined;
+    return typeof id === 'string' ? id.length > 0 : !!(id?.open_id || id?.app_id || id?.user_id);
+  }).map(mention => mention.key));
+  if (!keys.size) return true;  // An `at` node whose user_id is itself a placeholder.
+  return [...keys].some(key => !resolved.has(key));
+}
+
+/**
  * 消息正文是否携带 @ 占位符（= 用户输入过 @，只是尚未解析/未指向本 bot）。
  * 兼容 WS 事件形态（content 为 JSON 串）与 REST 行形态（body.content），
  * 以及编辑解包后的纯文本残留。解析失败退回原串匹配，绝不抛出。
