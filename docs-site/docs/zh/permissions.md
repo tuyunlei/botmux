@@ -50,12 +50,14 @@ botmux 的权限只回答两个问题：
 | **整群放开** `allowedChatGroups` | 群里**所有人**（退群自动失效，新人进群立即可用） | 一个群 | 不限额、不过期，直到收回 | 仅对话 | 群里裸 `/grant`、Dashboard「整群授权」 |
 | **Oncall 群** | 群里所有人 | 一个群 | 永远放行、永远不限额 | 仅对话；新话题直接进绑定目录，不用选仓库 | `/oncall bind <目录>`、Dashboard oncall 开关 |
 | **私聊全开** `p2pOpen` | 飞书应用「可用范围」内的所有人 | 只限私聊 | — | 仅对话 | Dashboard「Bot 配置」、`bots.json`、`/botconfig set p2pOpen on` |
+| **群聊全开** `groupOpen` | bot 所在飞书群的群成员（黑名单仍生效） | 所有群聊 | 不限额 | 仅对话 | `bots.json`，默认关闭 |
 | **开放模式** | **任何人** | 全部 | — | 对话 + 操作 | 以上名单**一个都没配**时的兜底状态，不建议长期这样用 |
 
 补充说明：
 
 - 正常 onboarding 创建的 bot 都会把 owner 写进 `allowedUsers`，所以默认是**限制态**：只有名单里的人能用。
 - 只配了 `p2pOpen` 而没配管理员，也算限制态：群聊不会被放开，也没人能执行管理操作。
+- 只配 `groupOpen: true` 也进入限制态。请同时配置 `allowedUsers` 管理 bot。私聊权限另由 `p2pOpen` 和已有授权控制。
 - 同团队的 bot 和平台团队成员另有信任规则，见 [角色与团队](/roles)。同一台机器上的 bot 见下文 [同机 Bot](#同机-bot管理命令与点名授权-trustsameownerbots)。
 - 访客授权（本群 / 全局）和它们的额度、有效期存在本地授权库 `grants.sqlite` 里，不在 `bots.json`。过期的授权每小时自动清理一次。字段细节见 [bots.json 配置](/bots-json#权限与授权)。
 - 会议助手另有一个默认关闭的「邀请人管理本场会议」开关（Dashboard「全局设置 → 会议监听 → 会议角色预设 → 按 Bot 的会议开关」）。它只让邀请人管理自己邀请的那场会议，不给 bot 的任何其它权限。
