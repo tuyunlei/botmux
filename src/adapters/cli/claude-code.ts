@@ -65,6 +65,28 @@ export const DEFAULT_CLAUDE_DATA_DIR = join(homedir(), '.claude');
  *  is enough to trip Claude Code's paste detector even when line-to-line sends
  *  are throttled, so split every non-empty line into small, paced chunks. */
 export const CLAUDE_INPUT_CHUNK_BYTES = 96;
+/** Pause after each keyed send: the first write after spawn, then the rest. */
+export const CLAUDE_FIRST_TYPING_THROTTLE_MS = 80;
+export const CLAUDE_TYPING_THROTTLE_MS = 30;
+/** Measured on macOS with tmux 3.5 (2026-11-26): one `tmux send-keys` call
+ *  costs about 15 ms beyond the throttle, so a keyed send takes ~45 ms. */
+const CLAUDE_KEYED_SEND_OVERHEAD_MS = 15;
+/** Typing longer than this is slower than having the model read a file:
+ *  ~16 KB of single-line text or ~4 KB of short lines at the steady rate. The
+ *  measurement and the reasoning are in docs-site plugins (turn input). */
+export const CLAUDE_INLINE_INPUT_BUDGET_MS = 8000;
+
+/** Keyed (tmux) typing time for `content`, mirroring writeInput's pacing:
+ *  one send per ≤96-byte chunk of each line, two per soft newline, then the
+ *  submit delay. Assumes the steady throttle; a cold first write is slower. */
+export function estimateClaudeKeyedInputMs(content: string, enterIsNewline = false): number {
+  const lines = sanitizeClaudeInput(content).split('\n');
+  let sends = 0;
+  for (const line of lines) sends += line ? chunkTextByUtf8Bytes(line).length : 0;
+  sends += (lines.length - 1) * (enterIsNewline ? 1 : 2);
+  const submitDelay = /\.(jpe?g|png|gif|webp|svg|bmp)\b/i.test(content) ? 800 : 500;
+  return sends * (CLAUDE_TYPING_THROTTLE_MS + CLAUDE_KEYED_SEND_OVERHEAD_MS) + submitDelay;
+}
 
 /** Split without cutting a Unicode code point or exceeding the byte budget. */
 export function chunkTextByUtf8Bytes(
@@ -1346,6 +1368,16 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
     // history, and records the command only once that is answered.
     startupCommandConfirmation: decideStartupSwitchConfirm,
 
+    inlineInputBudgetMs: CLAUDE_INLINE_INPUT_BUDGET_MS,
+
+    estimateInputMs(content, pty) {
+      // A bracketed-paste frame or raw PTY write is one operation; only keyed
+      // typing has a per-chunk cost.
+      if (pty.sendBracketedPaste || !pty.sendText || !pty.sendSpecialKeys) return undefined;
+      const keybindings = resolveClaudeChatKeybindings(join(variant.dataDir, 'keybindings.json'));
+      return estimateClaudeKeyedInputMs(content, !!keybindings.enterIsNewline);
+    },
+
     async writeInput(pty, content) {
       // HERDR advertises an explicit bracketed-paste frame: send the complete
       // payload once so newlines stay literal rather than depending on per-line
@@ -1382,7 +1414,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         claudeFirstWriteSeen.add(pty);
         await delay(200);
       }
-      const TYPING_THROTTLE_MS = isFirstWrite ? 80 : 30;
+      const TYPING_THROTTLE_MS = isFirstWrite ? CLAUDE_FIRST_TYPING_THROTTLE_MS : CLAUDE_TYPING_THROTTLE_MS;
 
       const tick = () => delay(TYPING_THROTTLE_MS);
       const keybindings = resolveClaudeChatKeybindings(join(variant.dataDir, 'keybindings.json'));

@@ -21,6 +21,8 @@ import { basename, dirname, join } from 'node:path';
 import { expandHome, validateWorkingDir } from './working-dir.js';
 import { config } from '../config.js';
 import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission, resolveAssistantSpawn } from './assistant-spawn.js';
+import { recordTurnMessage } from './plugins/turn-input/store.js';
+import { turnInputGranted } from './plugins/turn-input/config.js';
 import * as sessionStore from '../services/session-store.js';
 import { groupContextEpoch, groupContextForPrompt } from '../services/group-context-prompt.js';
 import { getRuntimeTask, scheduledWorkingDirSwapReason, updateRuntimeTaskState } from './scheduler.js';
@@ -1573,6 +1575,19 @@ function buildCompactTraexBuiltinSkillCatalog(
 /** opening 的 hook 模式（#794 后续）：whiteboard/sender/mentions 搬进 hook envelope，
  *  PTY 文本只剩用户正文（+ role/summaryMemory 等稳定上下文）。与 follow-up 同一套
  *  sidecar/claim 机制。inline 模式（hookMode=false）输出与历史完全一致。 */
+/** Record the speaker's message as this turn carries it inline, so the
+ * turn-input hook can describe it (and move it to a file) without parsing
+ * the assembled prompt. Only for bots with a turn-input grant. */
+function recordTurnInputMessage(larkAppId: string | undefined, sessionId: string, turnId: string | undefined, message: string): void {
+  if (!larkAppId || !turnId || !message) return;
+  try {
+    if (!turnInputGranted(getBot(larkAppId).config)) return;
+    recordTurnMessage(config.session.dataDir, { appId: larkAppId, sessionId, turnId }, message);
+  } catch {
+    // Turn input then sees no message segment and leaves the text inline.
+  }
+}
+
 function buildNewTopicBlocks(
   userMessage: string,
   sessionId: string,
@@ -1589,7 +1604,9 @@ function buildNewTopicBlocks(
   hookMode = false,
 ): Array<{ key: NewTopicBlockKey; text: string }> {
   if (zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection)) {
-    return [{ key: 'userMessage', text: buildZeroPromptInput([userMessage, ...(followUps ?? [])].join('\n\n'), attachments) }];
+    const text = buildZeroPromptInput([userMessage, ...(followUps ?? [])].join('\n\n'), attachments);
+    recordTurnInputMessage(opts?.larkAppId, sessionId, opts?.turnId, text);
+    return [{ key: 'userMessage', text }];
   }
   const adapter = createCliAdapterSync(cliId, cliPathOverride);
   if (adapter.inputEnvelope === 'service-user') {
@@ -1752,6 +1769,7 @@ function buildNewTopicBlocks(
   const userBlock = bare
     ? buildBridgeInputContent(mergedMessage, { attachments, mentions, selfMention: opts?.selfMention, locale })
     : hookMode ? mergedMessage : `<user_message>\n${mergedMessage}\n</user_message>`;
+  recordTurnInputMessage(opts?.larkAppId, sessionId, opts?.turnId, bare ? userBlock : mergedMessage);
   const blocks: Array<{ key: NewTopicBlockKey; text: string }> = [];
 
   // Put stable, instruction-like context before the user's first turn. This
@@ -2102,7 +2120,9 @@ function buildFollowUpBlocks(
   hookMode = false,
 ): Array<{ key: FollowUpBlockKey; text: string }> {
   if (zeroPromptInjectionForBot(opts?.larkAppId, opts?.cliId, opts?.promptInjection)) {
-    return [{ key: 'userMessage', text: buildZeroPromptInput(content, opts?.attachments) }];
+    const text = buildZeroPromptInput(content, opts?.attachments);
+    recordTurnInputMessage(opts?.larkAppId, sessionId, opts?.turnId, text);
+    return [{ key: 'userMessage', text }];
   }
   const blocks: Array<{ key: FollowUpBlockKey; text: string }> = [];
   // replyDelivery=transcript（core/reply-delivery.ts）：最终回复由 daemon 从转写自动
@@ -2198,16 +2218,18 @@ function buildFollowUpBlocks(
   // 外壳的唯一作用是给 transcript 消费方（会话发现 / 标题提取）做结构标记，
   // 但会话发现的主防线是 collectBotmuxSessionIdentities 的按文件名排除（不依赖
   // transcript 内容），标题提取有 ?? rawContent 兜底，所以 hook 模式下可以去掉。
+  const bareMessage = bare
+    ? buildBridgeInputContent(content, {
+      attachments: opts?.attachments,
+      mentions: opts?.mentions,
+      selfMention: opts?.selfMention,
+      locale: opts?.locale,
+    })
+    : undefined;
+  recordTurnInputMessage(opts?.larkAppId, sessionId, opts?.turnId, bareMessage ?? content);
   blocks.push({
     key: 'userMessage',
-    text: bare
-      ? buildBridgeInputContent(content, {
-        attachments: opts?.attachments,
-        mentions: opts?.mentions,
-        selfMention: opts?.selfMention,
-        locale: opts?.locale,
-      })
-      : hookMode ? content : `<user_message>\n${content}\n</user_message>`,
+    text: bareMessage ?? (hookMode ? content : `<user_message>\n${content}\n</user_message>`),
   });
   // transcript + solo keeps the historical contract that visible content starts
   // with the user's text. Hook mode still extracts this block into its sidecar.
