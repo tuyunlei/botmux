@@ -13,7 +13,7 @@ import { isValidPluginId } from './ids.js';
  */
 export const EVENT_CAPABILITIES = [
   'observe', 'raw',
-  'turn.start', 'turn.start.cross_thread', 'turn.start.quiet', 'turn.start.untrusted',
+  'turn.start', 'turn.start.cross_thread', 'turn.start.quiet', 'turn.start.untrusted', 'turn.start.mentions_other',
   'message.send', 'message.reply', 'reaction.add', 'reaction.remove', 'card.update',
 ] as const;
 export const TURN_CAPABILITIES = ['turn.input', 'turn.input.externalize'] as const;

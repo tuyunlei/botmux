@@ -9,7 +9,7 @@ import { grantHasCapability, grantReachesChats, PROPOSAL_CAPABILITIES } from '..
 import { eventAllows, eventGranted, resolveEventObservers, type EventObserver } from './grants.js';
 import { EventJournal, type PendingEvent } from './journal.js';
 import { deliverPluginEvent, exchangePluginProposals } from './service.js';
-import { canPropose, deliveryDisposition, drainProposals, reactionStartProposers, startProposers, submitProposals, type ProposalHost } from './proposals.js';
+import { canPropose, delegableFor, deliveryDisposition, drainProposals, reactionStartProposers, startProposers, submitProposals, type ProposalHost } from './proposals.js';
 import { hasProposalStore, ProposalStore, type NativeFacts } from './proposal-store.js';
 import { proposalTtl } from './policy.js';
 import { proposalIdFromTurnId } from './proposal-contract.js';
@@ -235,7 +235,10 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
           // (an edit the host acts on) makes that start fail at commit.
           const disposition = effects.native(event.subject.id);
           if (disposition?.state === 'pending' && disposition.modified + proposalTtl() > now()) return;
-          const legacy = deliveryDisposition(disposition?.state) ?? 'prohibited';
+          // The decline reason is a fact for every plugin; whether it is
+          // delegable to this one depends on its grant (delegableFor).
+          const shared = deliveryDisposition(disposition?.state) ?? 'prohibited';
+          const legacy = shared === 'eligible' && !delegableFor(observer.grant, envelope, disposition) ? 'prohibited' : shared;
           const reason = disposition?.state === 'pending' ? 'unclassified'
             : disposition?.state === 'recalled' ? undefined : disposition?.reason ?? undefined;
           payload = { ...payload,
