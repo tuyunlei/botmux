@@ -4,6 +4,7 @@
   "test/card-prefs-auto-start.test.ts",
   "test/dashboard-locale-loading.test.ts",
   "test/dashboard-route-lifecycle.test.ts",
+  "test/explicit-send-only-durable-replies.test.ts",
   "test/hook-runner-cache.test.ts",
   "test/lark-upload.test.ts",
   "test/session-adopt.test.ts",

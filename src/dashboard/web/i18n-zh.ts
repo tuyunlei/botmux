@@ -5018,6 +5018,7 @@ export const zh = {
   'botDefaults.replyDeliveryNote': '开启后，模型直接正常回答即可，Botmux 会自动把最终回复发回飞书，无需在提示词里要求模型手动调用发送命令；只有 @ 其他机器人、发送文件或卡片、跨群发送等场景，才需要模型调用发送工具。关闭后，由模型自行调用发送命令回消息。新会话或 /restart 重启后生效。当前默认：{defaultMode}。',
   'botDefaults.wecom.replyDeliveryHelp': '默认关闭：模型自己执行 botmux send，把进度和最终答复发到企业微信（本轮有流式卡片时写进卡片，没有时单独发一条），与飞书相同。开启后由网关把本轮最后的回答自动发回企业微信，模型直接作答即可。',
   'botDefaults.wecom.replyDeliveryNote': '开启后，模型直接回答即可，网关会自动把本轮最终回复发回企业微信；关闭后由模型自行调用发送命令回复。保存后对下一条消息即生效，无需重启连接。当前默认：{defaultMode}。',
+  'botDefaults.explicitSendOnlyRequiresSendDelivery': '关闭「自动转发最终回复」后，再启用仅显式发送。',
   'botDefaults.replyDeliverySaveUnsupported': '当前 CLI 和沙盒组合无法从会话记录自动转发最终回复。请关闭「自动转发最终回复」，或改用支持该功能的 CLI 或沙盒模式后重试。',
   'botDefaults.replyDeliveryUnsupported': '当前 CLI 或沙盒下读不到会话记录，无法开启自动转发最终回复；支持 claude-code、atomcode、codex、traex、coco、hermes、mtr、pi、oh-my-pi、ebsd、grok、cursor、doubao、nca、codebuddy、qodercli、opencode、opencode2，scratch 沙盒下只支持 claude-code、atomcode、codex、traex、qodercli；oncall 下 hermes 因 state.db 未挂载到宿主而回落 send。',
   'botDefaults.senderTag': '发言人标签',
