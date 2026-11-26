@@ -4925,7 +4925,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // p2pOpen 与群聊自由对话配置同理（与 evaluateTalk 的 botHasConfiguredAllowlist
         // 保持一致）：它们都是显式的权限边界声明，不能让这条 fallback 把只配自由对话的
         // 部署算成无白名单 → 敏感卡片动作 fall through 成全开放。
-        || bots.some(b => b.config.p2pOpen === true)
+        || bots.some(b => b.config.p2pOpen === true || b.config.groupOpen === true)
         || bots.some(b => hasConfiguredGroupFreeTalk(b.config));
       if (hasAllowlist && (!operatorOpenId || !allowedUsers.includes(operatorOpenId))) {
         logger.info(`Card action "${value?.action}" blocked for non-allowed user: ${operatorOpenId}`);

@@ -70,6 +70,7 @@
 | 指定谁是管理员 | `allowedUsers` |
 | 让整个群都能和 bot 对话 | `allowedChatGroups` 或 `oncallChats` |
 | 任何人都能私聊 bot | `p2pOpen` |
+| 让 bot 所在的所有群都能对话 | `groupOpen` |
 | 拉黑某人 | `blockedUsers` |
 | 限制 agent 能读写的文件 | `sandbox`（见[文件沙盒](/sandbox)） |
 | 嫌实时卡片吵 | `disableStreamingCard`、`hiddenStreamingCardButtons` |
@@ -475,6 +476,7 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `groupChatPolicy` | 单个接收 Bot 的普通群/话题群默认策略：`{ "humans"?: "open" \| "restricted", "bots"?: "open" \| "restricted", "botRounds"?: { "mode": "unlimited" \| "confirm" \| "pause", "maxRounds"?: 1..1000 } }`。仅开放普通对话，不影响私聊和会话群，不扩张管理权限，防失控 `botLoopBreaker` 仍独立生效。配了自由对话时至少要有一个管理员。点过「继续 (+N)」后仅当 `maxRounds` 不变时延续该窗口；调高 `maxRounds` 立即按新上限放宽，调低 `maxRounds` 或切到 `pause` 立即按新上限收紧（不抹已完成轮数、不自动批准待确认消息） |
 | `chatGroupChatPolicies` | 按群覆盖的策略映射：`{ "oc_xxx": { "humans"?, "bots"?, "botRounds"? } }`。优先于 `groupChatPolicy`，支持按项继承或反向覆盖（如从 `open` 改回 `restricted`），清除对应键即恢复继承 |
 | `p2pOpen` | `true` 时飞书应用可用范围内的任何人都能私聊 bot（只能对话）。群聊不受影响 |
+| `groupOpen` | 默认关闭。设为 `true` 后，bot 所在的所有飞书群中，群成员均可直接对话，无需逐群授权或额度。黑名单仍生效，私聊权限单独配置，管理命令及敏感卡片操作仍需管理员权限 |
 | `oncallChats` | oncall 绑定：`[{ "chatId": "oc_xxx", "workingDir": "~/projects/foo" }]`。见 [oncall](/oncall) |
 | `defaultOncall` | 新群里第一个新话题自动绑定 oncall：`{ "enabled": true, "workingDir": "~/foo", "since": <毫秒时间戳> }`。`since` 之前就有的老群不受影响 |
 | `blockedUsers` | 黑名单（写法同 `allowedUsers`）。群聊、私聊都拦，优先于所有放行规则；被拦的人不会触发授权申请卡。管理员不能被拉黑 |
