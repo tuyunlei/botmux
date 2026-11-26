@@ -1,0 +1,213 @@
+import './helpers/require-fenced-data-dir.js';
+import { afterEach, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { ProposalStore } from '../src/core/plugins/events/proposal-store.js';
+import { canPropose, drainProposals, submitProposals, type ProposalHost } from '../src/core/plugins/events/proposals.js';
+import type { EventV1 } from '../src/core/plugins/events/contract.js';
+import type { EventObserver } from '../src/core/plugins/events/grants.js';
+import { REACTION_CREATED, REACTION_DELETED } from '../src/core/plugins/events/feishu.js';
+import { EventJournal } from '../src/core/plugins/events/journal.js';
+import { createEventObserverRuntime } from '../src/core/plugins/events/runtime.js';
+
+const app = 'cli_fixture';
+const chatId = 'oc_fixture';
+const message = 'om_fixture';
+const type = 'im.message.receive_v1';
+const pluginId = 'fixture-observer';
+const now = () => 1795555000000;
+const event: EventV1 = {
+  schemaVersion: 1, id: 'a'.repeat(64), seq: 1, source: { kind: 'feishu', appId: app },
+  scope: { kind: 'chat', id: chatId }, providerType: type, kind: 'message.received',
+  partition: chatId, receivedAt: now(), provenance: 'live',
+  actor: { kind: 'user', openId: 'ou_fixture' }, subject: { kind: 'message', id: message },
+  nativeDisposition: 'eligible', nativeRevision: 0, data: { messageId: message },
+};
+const proposer: EventObserver = {
+  pluginId, types: new Set([type]), proposeTypes: new Set([type]),
+  grant: [{ events: [type], scope: { chats: [chatId] }, capabilities: ['observe', 'turn.start', 'reaction.add'] }],
+};
+const start = { eventId: event.id, proposal: { kind: 'start', key: 'start', target: {}, input: 'test message' } };
+function host() {
+  return {
+    ready: () => true, canStart: () => true,
+    start: vi.fn<ProposalHost['start']>(async () => ({ turnId: 'trg_fixture', sessionId: 'session_fixture' })),
+    action: vi.fn<ProposalHost['action']>(async () => ({ reactionId: 'reaction_fixture' })),
+  } satisfies ProposalHost;
+}
+
+const cleanup: (() => void)[] = [];
+afterEach(() => { while (cleanup.length) cleanup.pop()!(); });
+
+function fixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-proposal-'));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const reopen = () => new ProposalStore(dir, app);
+  let store = reopen();
+  cleanup.push(() => store.close());
+  store.beginNative(message, chatId, now());
+  store.settleNative(message, 'eligible', now(), 0, now());
+  store.permit(pluginId, event, now());
+  return { store, restart() {
+    store.close();
+    store = reopen();
+    store.recover();
+    return store;
+  } };
+}
+
+it('denies an older proposal while native edit routing is pending or claimed', async () => {
+  const { store } = fixture();
+  const adapter = host();
+  const [{ id }] = submitProposals(store, pluginId, [start], now());
+  const revision = store.beginNative(message, chatId, now());
+  expect(revision).toBe(1);
+  // The original receive completes late as eligible. It cannot reopen the slot.
+  store.settleNative(message, 'eligible', now(), 0, now());
+  expect(store.native(message)?.state).toBe('pending');
+  expect(store.beginEffect(id, { message, chat: chatId, revision: revision! })).toBe(false);
+  await drainProposals(store, adapter, () => [proposer], now);
+  expect(store.claimNative(message, now())).toBe(true);
+  expect(submitProposals(store, pluginId, [start], now())[0]?.state).toBe('denied');
+  expect(store.native(message)?.state).toBe('claimed');
+  expect(adapter.start).not.toHaveBeenCalled();
+});
+
+it('reserves one start before async dispatch and survives late native edits and replay', async () => {
+  const { store, restart } = fixture();
+  const adapter = host();
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  adapter.start.mockImplementationOnce(async () => {
+    expect(store.native(message)?.state).toBe('delegated');
+    store.beginNative(message, chatId, now());
+    expect(store.claimNative(message, now())).toBe(false);
+    await blocked;
+    return { turnId: 'trg_fixture' };
+  });
+  const [{ id }] = submitProposals(store, pluginId, [start], now());
+  submitProposals(store, pluginId, [{ ...start, proposal: { ...start.proposal, key: 'second' } }], now());
+  const draining = drainProposals(store, adapter, () => [proposer], now);
+  expect(store.native(message)?.state).toBe('delegated');
+  release();
+  await draining;
+  const reopened = restart();
+  expect(submitProposals(reopened, pluginId, [start], now())[0]).toMatchObject({ id, state: 'accepted' });
+  expect(submitProposals(reopened, pluginId, [{ ...start, proposal: { ...start.proposal, input: 'altered' } }],
+    now())[0]).toMatchObject({ id, state: 'conflict' });
+  expect(reopened.native(message)?.state).toBe('delegated');
+  expect(adapter.start).toHaveBeenCalledOnce();
+});
+
+it('restarts queued work and preserves an ambiguous provider result without repeating a write', async () => {
+  const fixtureStore = fixture();
+  const command = { eventId: event.id, proposal: { kind: 'action', type: 'reaction.add', key: 'reaction',
+    target: { messageId: message }, args: { emoji: 'OK' } } };
+  submitProposals(fixtureStore.store, pluginId, [start], now());
+  const [{ id }] = submitProposals(fixtureStore.store, pluginId, [command], now());
+  expect(fixtureStore.store.beginEffect(id)).toBe(true);
+  const reopened = fixtureStore.restart();
+  const adapter = host();
+  await drainProposals(reopened, adapter, () => [proposer], now);
+  expect(adapter.start).toHaveBeenCalledOnce();
+  expect(adapter.action).not.toHaveBeenCalled();
+  expect(submitProposals(reopened, pluginId, [command], now())[0]?.state).toBe('unknown');
+});
+
+it('requires both declarations and live chat grants with one start proposer', async () => {
+  const { store } = fixture();
+  const adapter = host();
+  expect(canPropose(proposer, { ...event, provenance: 'recovered' })).toBe(false);
+  expect(canPropose(proposer, { ...event, correlation: { proposalId: 'own' } })).toBe(false);
+  expect(canPropose({ ...proposer, proposeTypes: undefined }, event)).toBe(false);
+  expect(canPropose(proposer, { ...event, scope: { kind: 'unresolved' } })).toBe(false);
+  expect(submitProposals(store, 'different', [start], now())[0]?.state).toBe('denied');
+  submitProposals(store, pluginId, [start], now());
+  await drainProposals(store, adapter, () => [proposer, { ...proposer, pluginId: 'second' }], now);
+  expect(submitProposals(store, pluginId, [start], now())[0]?.state).toBe('denied');
+  expect(adapter.start).not.toHaveBeenCalled();
+});
+
+it('binds a reaction start to the sending session, cancels removal and admits one wake per target', async () => {
+  const { store } = fixture();
+  const adapter = host();
+  const journal = new EventJournal(':memory:');
+  cleanup.push(() => journal.close());
+  const observer = {
+    ...proposer, types: new Set([type, REACTION_CREATED, REACTION_DELETED]), proposeTypes: new Set([type, REACTION_CREATED]),
+    grant: [
+      { events: [type, REACTION_CREATED, REACTION_DELETED], scope: { chats: [chatId] }, capabilities: ['observe' as const] },
+      { events: [type], scope: { chats: [chatId] }, capabilities: ['turn.start' as const] },
+      // Reaction starts are their own rule: observing reactions grants nothing more.
+      { events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['turn.start' as const] },
+    ],
+  };
+  const observeOnly = { ...observer, grant: observer.grant.slice(0, 2) };
+  const add = {
+    ...event, id: 'b'.repeat(64), providerType: REACTION_CREATED, kind: 'reaction.created',
+    occurredAt: now(), correlation: { sessionId: 'session_fixture' }, data: { messageId: message, emoji: 'OK' },
+  };
+  expect(canPropose(proposer, add)).toBe(false);
+  expect(canPropose(observeOnly, add)).toBe(false);
+  expect(canPropose(observer, {...add, scope: { kind: 'chat', id: 'oc_other' }})).toBe(false);
+  expect(canPropose(observer, {...add, actor: { kind: 'app', appId: app }})).toBe(false);
+  expect(canPropose(observer, add)).toBe(true);
+  const submit = (input: EventV1, target = 'session_fixture') => {
+    store.permit(pluginId, input, now());
+    journal.append(input, []);
+    return submitProposals(store,pluginId,[{...start,eventId:input.id, proposal:{
+      ...start.proposal,target:{sessionId:target},
+    }}],now())[0]!;
+  };
+  submit(add);
+  journal.append({...add, id:'c'.repeat(64), providerType:REACTION_DELETED, kind:'reaction.deleted', occurredAt:now()+1}, []);
+  const later = {...add,id:'d'.repeat(64), occurredAt:now()+2};
+  submit(later, 'another_session');
+  const eligible = {...later,id:'e'.repeat(64),occurredAt:now()+3};
+  submit(eligible);
+  const run = () => drainProposals(store,adapter,() => [observer],now,item => journal.reactionActive(item));
+  await run();
+  expect(adapter.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({target:{sessionId:'session_fixture'}}),
+    eligible, expect.any(String), pluginId, false, expect.any(Function));
+  submit({...eligible,id:'f'.repeat(64),occurredAt:now()+4});
+  await run();
+  expect(adapter.start).toHaveBeenCalledOnce();
+  expect(store.native(message)?.state).toBe('eligible');
+});
+
+it('rejects the removed attach proposal kind', () => {
+  const { store } = fixture();
+  const attach = { eventId: event.id, proposal: { kind: 'attach', key: 'attach',
+    target: { sessionId: 'fixture', turnId: 'next' }, parts: ['part'], ttl: 1500 } };
+  expect(() => submitProposals(store, pluginId, [attach], now())).toThrow('event_proposal_invalid');
+});
+
+it('takes quiet and cross-thread starts from the rule covering the event', async () => {
+  const { store } = fixture();
+  const adapter = host();
+  const quiet: EventObserver = { ...proposer, grant: [...proposer.grant,
+    { events: [type], scope: { chats: [chatId] }, capabilities: ['turn.start.quiet'] }] };
+  submitProposals(store, pluginId, [start], now());
+  await drainProposals(store, adapter, () => [quiet], now);
+  expect(adapter.start).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.anything(), expect.any(String),
+    pluginId, true, expect.any(Function));
+});
+
+it('keeps a real mention on the native path when the proposal store cannot answer', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-proposal-'));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  // A directory where the store file belongs: the store exists but cannot open.
+  mkdirSync(join(dir, 'plugin-proposals', createHash('sha256').update(app).digest('hex') + '.sqlite'), { recursive: true });
+  const report = vi.fn();
+  const runtime = createEventObserverRuntime({
+    appId: app, observers: () => [proposer], deliver: vi.fn(), report, now,
+    openJournal: () => { throw new Error('journal not used'); },
+    proposals: { dataDir: dir, host: host() },
+  });
+  cleanup.push(() => { void runtime.close(); });
+  expect(runtime.native!.blocked(message)).toBe(false);
+  expect(runtime.native!.claim(message)).toBe(true);
+  expect(report).toHaveBeenCalledWith(expect.stringMatching(/^coverage_gap reason=native_authority_unavailable total=1 error="/));
+});
