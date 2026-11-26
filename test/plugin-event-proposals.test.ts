@@ -62,7 +62,7 @@ it('denies an older proposal while native edit routing is pending or claimed', a
   const { store } = fixture();
   const adapter = host();
   const [{ id }] = submitProposals(store, pluginId, [start], now());
-  const revision = store.beginNative(message, chatId, now());
+  const revision = store.beginNative(message, chatId, now())?.revision;
   expect(revision).toBe(1);
   // The original receive completes late as eligible. It cannot reopen the slot.
   store.settleNative(message, 'eligible', now(), 0, now());
