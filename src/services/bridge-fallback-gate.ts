@@ -259,6 +259,8 @@ export interface BridgeSendMarker {
   responseKind?: TurnSendKind;
   turnId?: string;
   dispatchAttempt?: number;
+  /** Addressed IM turn when it differs from the execution owner. */
+  replyTurnId?: string;
   /** The last user-visible carrier left by this send. The daemon uses this
    *  positive evidence at turn_terminal to PATCH a normal BotMux reply card
    *  in place, while files/voice/custom cards deliberately fall back to a
