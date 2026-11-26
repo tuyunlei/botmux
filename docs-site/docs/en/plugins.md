@@ -438,6 +438,43 @@ export default {
 - With the single-file Botmux binary, JS scripts run on its embedded Bun, so no separate Node install is needed.
 - While developing with `--link`, the Service restarts automatically when `dist/` changes (only `dist/botmux-build/` is watched if it exists).
 
+### Events, grants and turn input
+
+A plugin with a Host Service can observe events, start turns and shape what a turn receives. It declares what it can do in its manifest; the operator decides, per bot, what it may do in `bots.json`. Nothing is granted by default.
+
+**Declare.** `events` lists subscriptions: `{ "source": "feishu" | "host" | "webhook", "mode": "observe" | "propose", "endpoint": "/botmux/events/v1", "types": [...] }`. `propose` means the plugin may answer an event with proposals (start a turn, reply, react, update a card). `turnInput: { "schemaVersion": 1, "endpoint": "/botmux/turn-input/v1" }` declares a turn-input provider.
+
+**Grant.** `pluginGrants.<plugin id>` is a list of rules. Each rule names event types, a scope and capabilities; a permission holds when one rule covers all three. Rules only add permissions, and observation is a capability like the others:
+
+```json
+"pluginGrants": {
+  "router": [
+    { "events": ["im.message.receive_v1", "im.message.reaction.created_v1", "im.message.reaction.deleted_v1"],
+      "scope": { "chats": "all", "exceptChats": ["oc_private"] }, "capabilities": ["observe"] },
+    { "events": ["im.message.receive_v1"], "scope": { "chats": "all", "exceptChats": ["oc_private"] },
+      "capabilities": ["turn.start", "turn.start.quiet"] },
+    { "events": ["im.message.reaction.created_v1"], "scope": { "chats": ["oc_test"] }, "capabilities": ["turn.start"] }
+  ],
+  "recall": [ { "scope": { "chats": "all" }, "capabilities": ["turn.input"] } ]
+}
+```
+
+- Scope: `chats`, `documents` and `meetings` are `"all"` or a list of IDs; `exceptChats` removes chats, including from `"all"`, so chats the bot joins later are covered without editing the grant. `connectors` names the webhook connectors whose ingress the rule covers. `unresolved: true` covers events the host could not attribute.
+- Capabilities: `observe`, `raw` (the sanitized provider payload), `turn.start`, `turn.start.cross_thread` (start in another topic or session), `turn.start.quiet` (hide thinking and the automatic final), `message.send`, `message.reply`, `reaction.add`, `reaction.remove`, `card.update`, and the turn capabilities `turn.input` and `turn.input.externalize`, which need no `events`.
+- A malformed rule is ignored as a whole and logged once.
+- A message can be delegated to a plugin only when exactly one plugin may start turns in that chat. A reaction starts a turn only in the session that sent the reacted message, only for a person, and only while the plugin also observes reaction removals.
+
+**Events.** The host posts an `EventV1` envelope to `/botmux/events/v1` with the plugin's bearer token. The plugin commits idempotently by `event.id` and returns `{"schemaVersion":1,"acceptedEventId":"<id>"}`; a `propose` subscription may also return proposals. Delivery is at least once and ordered per partition; each request may take up to 10 s (BotMux's bound for plugin command requests). While the service is down, its lane pauses and is checked again at each one-second sweep without using attempts. An event the running service keeps rejecting is retried with doubling delays and then quarantined. A proposal is executed only within a time limit after its event. `config.json` → `pluginEvents` sets these: `maxAttempts` (default 5) and `retryBaseMs` (default 1000, so 1+2+4+8 s: enough to tell a crash-and-restart blip from a poison event), and `proposalTtlMs` (default 30 minutes: room for a service restart and a slow judgement, never an answer to a long-finished conversation). The journal, sender index and proposal records keep seven days, the retention BotMux uses for turn receipts. Host lifecycle events are `host.turn.admitted_v1`, `host.turn.input_committed_v1`, `host.turn.terminal_v1` and `host.delivery.confirmed_v1`. Event content is untrusted.
+
+**Turn starts.** An accepted `start` runs as a turn with trigger source `plugin`; the plugin writes the whole input and the host adds no wording of its own. A reply in such a turn never wakes another plugin turn through a reaction.
+
+**Turn input.** Before a turn is written to the CLI, the host asks each granted provider once per turn attempt. The request carries the turn, its scope, the speaker's message (first 2,048 characters), message IDs already in the turn and resource handles. The answer is frozen for that attempt, so retries and restarts send identical input.
+
+- With `turn.input`, the provider returns `sections` (`label`, `text`, optional `messageIds` and `resourceHandles` from the request). They reach the CLI as one untrusted `<plugin_context>` block of at most 8 KiB for all providers. Each provider declares how long it may take, `turnInput.timeoutMs` (default 10 s, the bound BotMux puts on plugin command requests; at most 30 s, its card-action bound). A provider that fails or does not answer in time never blocks or fails the turn: the turn goes ahead without its sections, they are marked unavailable, and the host logs it.
+- With `turn.input.externalize`, the request also lists the turn's own `segments` (the speaker's `message`, and `group_history`) with their sizes, and the transport: `estimatedInputMs`, the adapter's estimate of how long typing this turn takes, and `inlineBudgetMs`, its measured budget for that time or the bot's `inlineInputBudgetMs`. The provider may answer `externalize: ["message"]`. The host then writes that segment to a file it owns (directory 0700, file 0600, kept seven days) and the CLI receives a reference that says to read the file to the end first. Segments are offered only when the session can read host files (a local, unsandboxed session without read isolation) and the adapter models its typing cost; otherwise the text stays inline. The host chooses paths, never the plugin.
+
+  Claude Code over tmux types each line in chunks of at most 96 bytes with a 30 ms pause and turns each newline into two keystrokes. Measured on 2026-11-26 (Claude Code 2.1.332, tmux), one keystroke send costs about 45 ms: single-line text goes in at about 2 KB/s, text with short lines at under 0.5 KB/s, and a cold first turn at about half that. All test payloads up to 24 KB arrived intact, so the limit is time, not reliability. The adapter's budget is 8 seconds, roughly 16 KB of single-line text or 4 KB of short lines. Past that, typing costs more than the model takes to read a file.
+
 ### Feishu slash commands
 
 A plugin can register its own Feishu commands. For example, `/work-bind status` in a chat does not go to the CLI; it goes straight to the plugin's Host Service, and Botmux posts the plugin's text or card reply back to the chat.
