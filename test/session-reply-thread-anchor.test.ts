@@ -76,7 +76,7 @@ vi.mock('../src/services/vc-meeting-listener-topic-store.js', () => ({
 }));
 
 import { createTopicMessageLookupCache } from '../src/cli/topic-send-guard.js';
-import { registerBot } from '../src/bot-registry.js';
+import { getBot, registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -392,6 +392,27 @@ describe('sessionReply chat-scope chokepoint — shared fold-back anchoring', ()
     expect(mocks.replyMessage).toHaveBeenCalledTimes(1);
     expect(mocks.replyMessage).toHaveBeenCalledWith(APP, 'om_substitute_trigger', 'avatar reply', 'text', false, undefined, expect.anything());
     expect(mocks.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('disables both frozen and live implicit quotes while preserving thread replies', async () => {
+    seedSharedSession({ rootMessageId: 'om_trigger', turnId: 'turn-quote', updatedAt: NOW, quoteOnly: true });
+    const cfg = getBot(APP).config;
+    const previous = cfg.chatAutoQuote;
+    cfg.chatAutoQuote = { [CHAT]: false };
+    try {
+      expect(await sessionReply(CHAT, 'receipt', 'text', APP, 'turn-quote')).toBe('om_top');
+      expect(await sessionReply(CHAT, 'final', 'text', APP, 'turn-quote', {
+        replyTarget: { mode: 'quote', rootMessageId: 'om_trigger' },
+      })).toBe('om_top');
+      expect(mocks.replyMessage).not.toHaveBeenCalled();
+      expect(await sessionReply(CHAT, 'in thread', 'text', APP, 'turn-topic', {
+        replyTarget: { mode: 'thread', rootMessageId: 'om_topic' },
+      })).toBe('om_reply');
+      expect(mocks.replyMessage.mock.calls[0]?.slice(0, 5))
+        .toEqual([APP, 'om_topic', 'in thread', 'text', true]);
+    } finally {
+      cfg.chatAutoQuote = previous;
+    }
   });
 
   it('routes a dedicated receiver by exact source session when an ordinary session shares its chat', async () => {

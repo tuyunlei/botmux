@@ -449,6 +449,8 @@ export type DispatchPrimaryOptions = {
   /** Revalidate managed authority immediately before each provider call. */
   beforeEffect?: () => void | Promise<void>;
   onQuoteWithdrawn?: (messageId: string) => void;
+  /** Do not let a failed explicit topic reply publish at the chat top level. */
+  requireQuote?: boolean;
 };
 
 export type DispatchPrimaryResult = {
@@ -496,7 +498,7 @@ export async function dispatchPrimaryMessage(
       : await deps.replyMessage(...args);
     return { messageId, primaryQuotedId: opts.quoteTargetId };
   } catch (err: any) {
-    if (err instanceof opts.MessageWithdrawnError) {
+    if (!opts.requireQuote && err instanceof opts.MessageWithdrawnError) {
       // A quote failure is an awaited provider boundary.  Revalidate once
       // immediately before the fallback effect: callers may provide a
       // fallback-specific composite fence (for example VC + managed-origin),
