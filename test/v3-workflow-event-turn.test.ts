@@ -665,6 +665,7 @@ describe('who decided the edit: an overtaken wake turn or a scheduled turn is th
     it('the schedule owner gate: open bot admits everyone, a locked-down bot only its admins', () => {
       expect(v3RelayScheduleBotHasAllowlist({})).toBe(false);
       expect(v3RelayScheduleBotHasAllowlist({ p2pOpen: true })).toBe(true);
+      expect(v3RelayScheduleBotHasAllowlist({ groupOpen: true })).toBe(true);
       expect(v3RelayScheduleBotHasAllowlist({ ownerOpenId: 'ou_owner' })).toBe(true);
       expect(v3RelayScheduleBotHasAllowlist({ allowedUsers: ['ou_owner'] })).toBe(true);
       expect(v3RelayScheduleBotHasAllowlist({ allowedChatGroups: ['oc_g'] })).toBe(true);

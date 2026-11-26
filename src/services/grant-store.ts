@@ -70,6 +70,7 @@ function removeGlobalGrantTx(
       allowedChatGroups: entry.allowedChatGroups,
       ownerOpenId: entry.ownerOpenId,
       p2pOpen: entry.p2pOpen,
+      groupOpen: entry.groupOpen,
       globalGrants: remainingGlobal,
     };
     // 本进程 live 快照：另一写者可能已把锚点（含新的 globalGrants 成员）落盘但尚未
