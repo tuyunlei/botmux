@@ -994,6 +994,7 @@ function setupBotState(opts?: {
   globalGrants?: string[];
   /** 整群 talk 授权（owner 在群里裸 `/grant` 写入的 chat_id 列表）。 */
   allowedChatGroups?: string[];
+  groupOpen?: boolean;
   allowedUsers?: string[];
   ownerOpenId?: string;
   /** 原始配置里的 allowedUsers（默认镜像 allowedUsers）。用于构造「配了 owner 但解析为空」的场景。 */
@@ -1044,6 +1045,7 @@ function setupBotState(opts?: {
       chatGrants: opts?.chatGrants,
       globalGrants: opts?.globalGrants,
       allowedChatGroups: opts?.allowedChatGroups,
+      groupOpen: opts?.groupOpen,
       restrictGrantCommands: opts?.restrictGrantCommands,
       regularGroupReplyMode: opts?.regularGroupReplyMode,
       signedChatDefaults: opts?.signedChatDefaults,
@@ -13945,6 +13947,17 @@ describe('im.message.receive_v1 — mention-drop WARN for silently dropped @', (
     expect(lines[0]).toContain(`reason=${reason}`);
     expect(lines[0]).toContain('mention=explicit');
     expect(lines[0]).not.toContain(BODY);
+  });
+
+  it('routes a non-admin group mention without sending a grant card when groupOpen is on', async () => {
+    setupBotState({ allowedUsers: ['ou_owner'], groupOpen: true });
+    mockGetOwnerOpenId.mockReturnValue('ou_owner');
+    const event = groupEvent('om_group_open', `@_user_1 ${BODY}`, [selfMention], 'ou_guest_open');
+    await deliver(event);
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      larkAppId: MY_APP_ID,
+    }));
+    expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
   it('stays quiet while the grant card is visible, and warns once a repeat @ gets no notice at all', async () => {
