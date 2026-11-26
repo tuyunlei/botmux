@@ -61,6 +61,12 @@ import { CODEX_CONFIG_FILE, seedIsolatedCodexHome } from './services/codex-isola
 import { secureAtomcodeHome, seedIsolatedAtomcodeHome } from './services/atomcode-isolated-home.js';
 import { atomcodeDataDir } from './services/atomcode-models.js';
 import { supportsZeroPromptInjection } from './core/prompt-injection.js';
+import {
+  EMPTY_TURN_INPUT, TURN_INPUT_BUDGET, TURN_INPUT_UNAVAILABLE, TURN_INPUT_WAIT_MS,
+  applyTurnInput, parseTurnInputResult, type TurnInputResult,
+} from './core/plugins/turn-input/contract.js';
+import { freezeTurnHook, readTurnHook } from './core/plugins/turn-input/store.js';
+import { applyTurnInputToStructured } from './core/plugins/turn-input/worker-input.js';
 import { SCHEDULE_PROMPT_UNDELIVERED_ERROR_CODE } from './core/deferred-schedule-settlement.js';
 import { supportsTranscriptReplyDeliveryForBot } from './core/reply-delivery.js';
 import { TurnProgressNotice, progressNoticeIntervalMinutes } from './utils/turn-progress-notice.js';
@@ -2459,7 +2465,11 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       const initialTraexContext = cfg.cliId === 'traex'
         ? prepareFreshTraexFirstTurn(cfg.prompt, threadId, cfg.traexNativeContextReceipt)
         : undefined;
-      const firstTurnPrompt = initialTraexContext?.content ?? cfg.prompt;
+      const initialPrompt = initialTraexContext?.content ?? cfg.prompt;
+      const turnInput = cfg.pluginTurnContext && cfg.turnId
+        ? await prepareWorkerTurnInput(cfg, cfg.turnId, cfg.dispatchAttempt, initialPrompt) : undefined;
+      assertRpcEngagementCurrent();
+      const firstTurnPrompt = turnInput ? applyTurnInput(initialPrompt, turnInput) : initialPrompt;
       const firstIdentity: CodexRpcTurnIdentity = {
         turnId: cfg.turnId ?? `codex-rpc-${randomBytes(8).toString('hex')}`,
         ...(cfg.dispatchAttempt !== undefined
@@ -28192,6 +28202,11 @@ async function writeAdoptMessage(
     }
     cancelScheduledAdmissionRetry(item);
   }
+  if (lastInitConfig?.pluginTurnContext && turnId) {
+    const turnInput = await prepareWorkerTurnInput(lastInitConfig, turnId, dispatchAttempt, content);
+    if (!adoptWriteFenceIsCurrent(executionFence) || closeRequested) return 'stale-before-write';
+    content = applyTurnInput(content, turnInput);
+  }
 
   let turnSeq = isScheduledWrite ? usageLimitTracker.currentTurn() : 0;
   const beginAdoptTurn = (): void => {
@@ -37573,6 +37588,24 @@ async function flushPending(): Promise<void> {
         keepPromptReadyAfterHold();
         break;
       }
+      let turnInput: TurnInputResult | undefined;
+      if (lastInitConfig?.pluginTurnContext && catalogAdmissionHead?.turnId) {
+        const contextBackend: SessionBackend = backend;
+        const generation = cliSpawnGeneration;
+        const readiness = promptReadinessRevision;
+        const webGeneration = webTerminalInputGeneration;
+        turnInput = await prepareWorkerTurnInput(lastInitConfig, catalogAdmissionHead.turnId,
+          catalogAdmissionHead.dispatchAttempt, catalogAdmissionHead.content);
+        if (closeRequested || backend !== contextBackend || generation !== cliSpawnGeneration
+          || cliRestartInProgress) break;
+        if (readiness !== promptReadinessRevision || webGeneration !== webTerminalInputGeneration) {
+          // The new edge could have tried to flush while we held the mutex.
+          if (isPromptReady) queueMicrotask(() => { void flushPending(); });
+          break;
+        }
+        if (pendingMessages[0] !== catalogAdmissionHead) continue;
+        if (activeTurnBlocks(catalogAdmissionHead) || hookReviewHoldsQueuedWrite()) break;
+      }
       const item = freshnessInputQueue.takeNormal();
       if (!item) break;
       // A follow-up turn must never be written onto a degraded model while the
@@ -37689,14 +37722,25 @@ async function flushPending(): Promise<void> {
         && !closeRequested
       );
       const durableWrite = item.dispatchAttempt !== undefined;
-      const logicalMsg = item.logicalContent ?? item.content;
+      // The turn-input result rewrites the text actually written (and its
+      // logical record) the same way, so prompt matching sees what was typed.
+      const turnInputText = turnInput ? applyTurnInput(item.content, turnInput) : item.content;
+      // Like the host's other write-edge additions, the rewrite moves this
+      // turn's prompt-hook sidecar to the new text, or inlines it when it cannot.
+      const turnInputMsg = turnInputText !== item.content && typeof sessionId === 'string' && sessionId && item.turnId
+        ? rekeyPromptContextWithFallback({
+            sessionId, turnId: item.turnId, previousPtyText: item.content, nextPtyText: turnInputText,
+          }).content
+        : turnInputText;
+      const logicalMsg = item.logicalContent && turnInput
+        ? applyTurnInput(item.logicalContent, turnInput) : item.logicalContent ?? turnInputMsg;
       // The raw Cursor PTY can rewrite soft newlines and share the same
       // prompt prefix across messages. Give each managed write its own
       // transcript marker, leaving zero-injection and native commands alone.
       const currentSpawnMarker = cursorSpawnDiscovery?.generation === cliSpawnGeneration
         && cursorSpawnDiscovery.sessionId === sessionId ? cursorSpawnDiscovery.marker : undefined;
       const cursorWrite = prepareCursorManagedWrite({
-        content: item.content,
+        content: turnInputMsg,
         currentSpawnMarker,
         eligible: writeAdapter.id === 'cursor' && effectiveBackendType === 'pty' && codexBridgeActive
           && !!item.turnId && lastInitConfig?.adoptMode !== true && lastInitConfig?.promptInjection !== 'none'
@@ -37704,7 +37748,8 @@ async function flushPending(): Promise<void> {
       });
       const cursorInputMarker = cursorWrite.marker;
       const msg = cursorWrite.content;
-      let submittedText = item.codexAppInput?.text ?? msg;
+      const pluginStructuredInput = turnInput ? applyTurnInputToStructured(item.codexAppInput, turnInput) : item.codexAppInput;
+      let submittedText = pluginStructuredInput?.text ?? msg;
       let turnSeq = usageLimitTracker.currentTurn();
       let bridgeTurnId: string | undefined;
       let steerHandedBack = false;
@@ -38367,7 +38412,7 @@ async function flushPending(): Promise<void> {
               () => writeAdapter.writeStructuredInput!(
               adapterInputHandle(writeBackend),
               msg,
-              item.codexAppInput!,
+              pluginStructuredInput!,
               {
                 turnId: item.turnId,
                 ...(item.trustedCaller ? { trustedCaller: item.trustedCaller } : {}),
@@ -44778,6 +44823,24 @@ async function spawnCliBody(
     additionalArgs?: string[];
     env?: Record<string, string>;
   } | undefined;
+  const hasDurableInitialPrompt = cfg.dispatchAttempt !== undefined || !!cfg.queuedActivationToken;
+  const hookArgvPrompt = cfg.pluginTurnContext && cliAdapter.passesInitialPromptViaArgs
+    && !cfg.adoptMode && !willReattachPersistent && !(effectiveResume && cliAdapter.initialPromptArgsIgnoredOnResume)
+    && !spawnHasStartupWork(cfg.startupCommands, cfg.initialNativeRename)
+    && traexAutoModelController?.config.trigger !== 'quota' && !shouldDeferScheduledInitialPrompt(cfg)
+    ? cfg.prompt : undefined;
+  const hookDurableBaseline = hookArgvPrompt && cfg.turnId && hasDurableInitialPrompt
+    ? cliAdapter.captureInitialPromptArgSubmission?.() ?? null : undefined;
+  const deferForContextBytes = !!(hookArgvPrompt && cfg.turnId && !cliAdapter.prepareInitialPromptArg
+    && cliAdapter.maxInitialPromptArgBytes !== undefined
+    && Buffer.byteLength(hookArgvPrompt) + TURN_INPUT_BUDGET + 2 > cliAdapter.maxInitialPromptArgBytes);
+  if (hookArgvPrompt && cfg.turnId && !deferForContextBytes && (!hasDurableInitialPrompt
+    || (cliAdapter.durableInitialPromptViaArgs && hookDurableBaseline !== null))) {
+    const generation = cliSpawnGeneration;
+    const turnInput = await prepareWorkerTurnInput(cfg, cfg.turnId, cfg.dispatchAttempt, hookArgvPrompt);
+    if (closeRequested || generation !== cliSpawnGeneration) throw new CliSpawnSupersededError();
+    cfg.prompt = applyTurnInput(hookArgvPrompt, turnInput);
+  }
   if (shouldPrepareInitialPromptArg({
     hasPrompt: !!cfg.prompt,
     willReattachPersistent,
@@ -44803,9 +44866,8 @@ async function spawnCliBody(
     preparedInitialPrompt = prepared?.initialPrompt ?? cfg.prompt;
     promptArgPreparationChanged = preparedInitialPrompt !== cfg.prompt;
   }
-  const hasDurableInitialPrompt = cfg.dispatchAttempt !== undefined || !!cfg.queuedActivationToken;
   const durableInitialPromptArgBaseline = hasDurableInitialPrompt
-    ? cliAdapter.captureInitialPromptArgSubmission?.() ?? null
+    ? hookDurableBaseline === undefined ? cliAdapter.captureInitialPromptArgSubmission?.() ?? null : hookDurableBaseline
     : undefined;
   // Sampled before the CLI starts, like the durable baseline: a hidden
   // schedule run's first idle waits for the store to record its prompt.
@@ -44830,7 +44892,7 @@ async function spawnCliBody(
   const openingPromptForArgLimit = cursorOpeningMarker && cfg.prompt
     ? appendCursorInputMarker(cfg.prompt, cursorOpeningMarker)
     : cfg.prompt;
-  const deferInitialPrompt = shouldDeferScheduledInitialPrompt(cfg) || traexAutoModelController?.config.trigger === 'quota' || shouldDeferInitialPromptForStartup({
+  const deferInitialPrompt = deferForContextBytes || shouldDeferScheduledInitialPrompt(cfg) || traexAutoModelController?.config.trigger === 'quota' || shouldDeferInitialPromptForStartup({
     hasStartupCommands: spawnHasStartupWork(cfg.startupCommands, cfg.initialNativeRename),
     adoptMode: cfg.adoptMode === true,
     passesInitialPromptViaArgs: cliAdapter.passesInitialPromptViaArgs === true,
@@ -45376,7 +45438,9 @@ async function spawnCliBody(
       log(`${unavailable} (PATH=${process.env.PATH ?? ''})`);
       throw new Error(unavailable);
     }
-    log(`Spawning fresh CLI: ${cliAdapter.resolvedBin} ${args.join(' ')} (cwd: ${cfg.workingDir})`);
+    const loggedArgs = cfg.pluginTurnContext ? args.map(arg =>
+      arg.replace(/<plugin_context\b[^>]*>[\s\S]*?<\/plugin_context>/g, '[plugin context]')) : args;
+    log(`Spawning fresh CLI: ${cliAdapter.resolvedBin} ${loggedArgs.join(' ')} (cwd: ${cfg.workingDir})`);
   }
 
   // Build the child env. redactChildEnv() DELETES the keys that must not leak
@@ -55365,6 +55429,61 @@ function frozenImReplyTurn(turnId: string): boolean {
     && new TurnSendLedger(dataDir).requiresOriginalImReply({ larkAppId: appId, sessionId, turnId }));
 }
 
+const pendingTurnInput = new Map<string, (result: string) => void>();
+
+/** Whether a host-owned file under the data directory is readable by this
+ * session's CLI: a local, unsandboxed process without read isolation. */
+function turnInputFilesReadable(cfg: Extract<DaemonToWorker, { type: 'init' }>): boolean {
+  return !isRemoteBackendType(cfg.backendType) && !cfg.readIsolation
+    && (cfg.sandbox === undefined || cfg.sandbox === false || cfg.sandbox === 'off');
+}
+
+/** Ask the daemon for this turn's plugin input, once per turn attempt. The
+ * result is frozen, so every retry or replacement of the attempt receives the
+ * same context and the same file references. */
+async function prepareWorkerTurnInput(
+  cfg: Extract<DaemonToWorker, { type: 'init' }>, turnId: string,
+  dispatchAttempt: number | undefined, writeText: string,
+): Promise<TurnInputResult> {
+  if (!cfg.pluginTurnContext || cfg.promptInjection === 'none') return EMPTY_TURN_INPUT;
+  const turn = { appId: cfg.larkAppId, sessionId: cfg.sessionId, turnId, dispatchAttempt };
+  const dataDir = config.session.dataDir;
+  const unavailable = { context: TURN_INPUT_UNAVAILABLE, replacements: [] };
+  try {
+    const prior = parseTurnInputResult(readTurnHook(dataDir, turn, 'input'));
+    if (prior) return prior;
+    if (cfg.pluginTurnContext === 'replay') return EMPTY_TURN_INPUT;
+    const requestId = randomBytes(16).toString('hex');
+    const inlineBudgetMs = cfg.inlineInputBudgetMs ?? cliAdapter?.inlineInputBudgetMs;
+    const estimatedInputMs = backend && cliAdapter?.estimateInputMs
+      ? cliAdapter.estimateInputMs(writeText, adapterInputHandle(backend)) : undefined;
+    const value = await new Promise<string>(resolve => {
+      const fallback = JSON.stringify(unavailable);
+      const finish = (text: string) => {
+        pendingTurnInput.delete(requestId);
+        clearTimeout(timer);
+        resolve(typeof text === 'string' && parseTurnInputResult(text) ? text : fallback);
+      };
+      // Only a lost host reply hits this; the host answers once every
+      // provider has answered or reached its own deadline.
+      const timer = setTimeout(() => finish(fallback), TURN_INPUT_WAIT_MS);
+      pendingTurnInput.set(requestId, finish);
+      try {
+        send({ type: 'turn_input_request', requestId, turnId, dispatchAttempt, transport: {
+          writeBytes: Buffer.byteLength(writeText), files: turnInputFilesReadable(cfg),
+          ...(estimatedInputMs !== undefined ? { estimatedInputMs: Math.round(estimatedInputMs) } : {}),
+          ...(inlineBudgetMs !== undefined ? { inlineBudgetMs } : {}),
+        } });
+      } catch { finish(fallback); }
+    });
+    // An IPC timeout can race a host response. Whichever candidate was
+    // committed first is the one every retry and replacement receives.
+    return parseTurnInputResult(freezeTurnHook(dataDir, turn, 'input', value)) ?? unavailable;
+  } catch {
+    return unavailable;
+  }
+}
+
 function send(msg: WorkerToDaemon, origin?: CapturedSessionOrigin): void {
   // A native conversation ID is read from the live CLI when the callback runs.
   // Pollers and timers keep the binding they were created under, and an
@@ -56762,6 +56881,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         nativeSessionTitleSyncAbortControllers.delete(abortController);
         if (nextStepGeneration === abortController) nextStepGeneration = undefined;
       }
+      break;
+    }
+    case 'turn_input_result': {
+      pendingTurnInput.get(msg.requestId)?.(msg.result);
       break;
     }
     case 'traex_model_pool_prune_result': {

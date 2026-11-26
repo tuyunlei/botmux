@@ -323,3 +323,14 @@ function wrap(body: string, truncated: boolean, omitted: number, throughSeq: num
     + (missingCardCount ? `<gap reason="Card content unavailable" missing_cards="${missingCardCount}"/>\n` : '')
     + `${body}\n</shared_group_context>`;
 }
+
+/** IDs of the messages a body rendered above carries, in body order. Reads
+ * only this module's own `<message … message_id="…">` form. */
+export function renderedGroupContextMessageIds(body: string, limit = 64): string[] {
+  const ids = new Set<string>();
+  for (const match of body.matchAll(/<message seq="\d+" message_id="([A-Za-z0-9_-]{1,128})"/g)) {
+    ids.add(match[1]!);
+    if (ids.size >= limit) break;
+  }
+  return [...ids];
+}
