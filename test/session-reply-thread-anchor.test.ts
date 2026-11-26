@@ -424,6 +424,27 @@ describe('sessionReply chat-scope chokepoint — shared fold-back anchoring', ()
     expect(mocks.sendMessage).not.toHaveBeenCalled();
   });
 
+  it('disables both frozen and live implicit quotes while preserving thread replies', async () => {
+    seedSharedSession({ rootMessageId: 'om_trigger', turnId: 'turn-quote', updatedAt: NOW, quoteOnly: true });
+    const cfg = getBot(APP).config;
+    const previous = cfg.chatAutoQuote;
+    cfg.chatAutoQuote = { [CHAT]: false };
+    try {
+      expect(await sessionReply(CHAT, 'receipt', 'text', APP, 'turn-quote')).toBe('om_top');
+      expect(await sessionReply(CHAT, 'final', 'text', APP, 'turn-quote', {
+        replyTarget: { mode: 'quote', rootMessageId: 'om_trigger' },
+      })).toBe('om_top');
+      expect(mocks.replyMessage).not.toHaveBeenCalled();
+      expect(await sessionReply(CHAT, 'in thread', 'text', APP, 'turn-topic', {
+        replyTarget: { mode: 'thread', rootMessageId: 'om_topic' },
+      })).toBe('om_reply');
+      expect(mocks.replyMessage.mock.calls[0]?.slice(0, 5))
+        .toEqual([APP, 'om_topic', 'in thread', 'text', true]);
+    } finally {
+      cfg.chatAutoQuote = previous;
+    }
+  });
+
   it('routes a dedicated receiver by exact source session when an ordinary session shares its chat', async () => {
     const ordinary = seedSharedSession({ rootMessageId: 'om_ordinary_topic', turnId: 'turn-ordinary', updatedAt: NOW });
     const receiver = seedReceiverSession();
