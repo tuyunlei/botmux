@@ -14,6 +14,7 @@
  *
  * Dedupe is in-process only (4096 FIFO). A daemon restart can emit again.
  */
+import { publishTurnLifecycle } from './plugins/events/lifecycle.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { pickTurnReplyTarget } from './reply-target.js';
 import { emitHookEventLocal } from '../services/hook-runner.js';
@@ -44,16 +45,19 @@ export function publishTurnFinished(
   ds: {
     larkAppId: string;
     chatId: string;
-    session: Pick<Session, 'sessionId' | 'replyTargets' | 'currentReplyTarget' | 'quoteTargetId' | 'quoteTargetSenderOpenId' | 'vcMeetingReceiver'>;
+    session: Pick<Session, 'sessionId' | 'replyTargets' | 'currentReplyTarget' | 'quoteTargetId' | 'quoteTargetSenderOpenId' | 'vcMeetingReceiver'>
+      & Partial<Pick<Session, 'rootMessageId' | 'scope'>>;
   },
   terminal: {
     turnId: string;
     dispatchAttempt?: number;
     status: TurnFinishedTerminalStatus;
+    completedAtMs?: number;
     /** Ledger sender frozen at Codex App acceptance. Wins over the live reply target. */
     senderOpenId?: string;
   },
 ): boolean {
+  publishTurnLifecycle(ds, 'terminal', terminal);
   const key = `${ds.session.sessionId}\0${terminal.turnId}\0${terminal.dispatchAttempt ?? ''}`;
   if (seen.has(key)) return false;
   seen.add(key);

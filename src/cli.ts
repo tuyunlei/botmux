@@ -14494,6 +14494,10 @@ async function cmdSend(
       beforeWrite: fenceScheduledProviderWrite,
       ...(hookOptions ?? {}),
       ...(groupContextAuthorOrigin ? { groupContextAuthorOrigin } : {}),
+      ...(originSessionId === sid && originTurnId && !sendInto && (!overrideChatId || overrideChatId === s.chatId)
+        ? { receiptCorrelation: { sessionId: sid, turnId: originTurnId, dispatchAttempt: originDispatchAttempt,
+            ...(originTurnId.startsWith('om_') ? { sourceMessageId: originTurnId } : {}) } }
+        : {}),
     };
   };
 
