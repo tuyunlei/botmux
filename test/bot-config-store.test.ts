@@ -1500,6 +1500,21 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.larkToolBinding).toBeUndefined();
   });
 
+  it('sets the silent-turn receipt immediately and restores the default on unset', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('silentTurnReceipt')!;
+    expect(await store.applyConfigField('app_default', spec, false)).toMatchObject({
+      ok: true, oldText: 'on', newText: 'off', effect: 'immediate',
+    });
+    expect(readConfig().silentTurnReceipt).toBe(false);
+    expect(registry.getBot('app_default').config.silentTurnReceipt).toBe(false);
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({
+      ok: true, oldText: 'off', newText: 'on',
+    });
+    expect(readConfig().silentTurnReceipt).toBeUndefined();
+    expect(registry.getBot('app_default').config.silentTurnReceipt).toBeUndefined();
+  });
+
   it('sets and unsets hidden streaming-card buttons through /botconfig', async () => {
     const { registry, store } = await loaded();
     const spec = store.findConfigField('hiddenStreamingCardButtons')!;

@@ -329,6 +329,7 @@ Dashboard 的「Bot 配置 → 权限与安全 → Slash 命令」还有一个�
 |------|------|
 | `/botconfig get` | 查看本机器人当前运营配置 |
 | `/botconfig set <字段> <值>` | 改 model/cli/lang/开关等；`/botconfig help` 看全部字段 |
+| `/botconfig set silentTurnReceipt off\|on` | 控制被 @ 后未回复时的自动文字回执，默认开启，按机器人配置并立即生效。用 `/botconfig unset silentTurnReceipt` 恢复默认。 |
 | `/skills ...` | 查看/管理本 bot 的技能策略（`attach`/`detach` 需 owner） |
 
 ## 🆕 一键新建会话群

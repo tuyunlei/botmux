@@ -17,7 +17,11 @@
  *
  * Run:  pnpm vitest run test/silent-turn-receipt.test.ts
  */
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
+import { rmSync } from 'node:fs';
+import { config } from '../src/config.js';
+
+const receiptConfig = vi.hoisted(() => ({ enabled: undefined as boolean | undefined }));
 
 vi.mock('../src/im/lark/client.js', () => ({
   updateMessage: vi.fn(async () => {}),
@@ -41,7 +45,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
 
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => ({
-    config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'codex' },
+    config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'codex', silentTurnReceipt: receiptConfig.enabled },
     resolvedAllowedUsers: [],
     botOpenId: 'ou_bot',
     botName: 'TestBot',
@@ -53,13 +57,18 @@ vi.mock('../src/bot-registry.js', () => ({
   resolveUsageDisplay: vi.fn(() => 'footer'),
 }));
 
-vi.mock('../src/config.js', () => ({
-  config: {
+vi.mock('../src/config.js', async () => {
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  return { config: {
     web: { externalHost: 'localhost' },
-    session: { dataDir: '/tmp/test-sessions' },
+    session: { dataDir: mkdtempSync(join(tmpdir(), 'silent-turn-receipt-')) },
     daemon: { backendType: 'pty', cliId: 'codex' },
-  },
-}));
+  } };
+});
+
+afterAll(() => rmSync(config.session.dataDir, { recursive: true, force: true }));
 
 vi.mock('../src/services/session-store.js', () => ({
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
@@ -140,6 +149,7 @@ const sessionReplyMock = vi.fn(async () => 'om_receipt');
 
 describe('deliberate-silence closure (turn_terminal nothing_to_send)', () => {
   beforeEach(() => {
+    receiptConfig.enabled = undefined;
     sessionReplyMock.mockClear();
     sessionReplyMock.mockResolvedValue('om_receipt' as any);
     (buildStreamingCard as any).mockClear();
@@ -173,6 +183,23 @@ describe('deliberate-silence closure (turn_terminal nothing_to_send)', () => {
     expect(firstOpts?.uuid?.length).toBeLessThanOrEqual(50);
     // The per-turn mention record is consumed.
     expect(ds.turnExplicitMentions?.has('om_turn_at')).toBe(false);
+  });
+
+  it('applies the per-bot setting immediately to an existing worker', async () => {
+    const ds = makeDs();
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    receiptConfig.enabled = false;
+    recordTurnExplicitMention(ds, 'om_off', true);
+    ds.worker!.emit('message', terminalMsg('om_off', { outputDisposition: 'nothing_to_send' }));
+    await vi.waitFor(() => expect(ds.silentIdleTurnId).toBe('om_off'));
+    expect(ds.turnExplicitMentions?.has('om_off')).toBe(false);
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+
+    receiptConfig.enabled = true;
+    recordTurnExplicitMention(ds, 'om_on', true);
+    ds.worker!.emit('message', terminalMsg('om_on', { outputDisposition: 'nothing_to_send' }));
+    await vi.waitFor(() => expect(sessionReplyMock).toHaveBeenCalledOnce());
+    expect(sessionReplyMock.mock.calls[0]?.[4]).toBe('om_on');
   });
 
   it('silent turn WITHOUT explicit @: marks the card flag but posts no receipt', async () => {
