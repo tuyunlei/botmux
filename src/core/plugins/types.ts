@@ -1,5 +1,6 @@
 import type { ProtectedHttpEgressPolicy } from '../protected-http-egress.js';
 import type { PluginBytedcliOperationPresetsContribution } from './bytedcli-operation-presets-protocol.js';
+import type { TurnInputContribution } from './turn-input/contract.js';
 
 export type PluginRuntime = 'cli' | 'service';
 export type PluginServiceMode = 'manual' | 'auto';
@@ -140,6 +141,7 @@ export interface PluginImUserBridgeContribution {
 
 export interface PluginContributions {
   bytedcliOperationPresets?: PluginBytedcliOperationPresetsContribution;
+  turnInput?: TurnInputContribution;
   events?: PluginEventSubscription[];
   skills?: PluginSkillEntry[];
   dashboard?: PluginDashboardEntry[];
@@ -161,6 +163,7 @@ export type ScannedPluginContributions = Omit<PluginContributions, 'mcp'> & {
 };
 
 export interface BotmuxPluginManifest {
+  turnInput?: TurnInputContribution;
   events?: PluginEventSubscription[];
   schemaVersion: 1;
   id: string;

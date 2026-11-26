@@ -118,15 +118,17 @@ export function resolveDeclaredServicePort(definition: PluginServiceDefinition):
 }
 
 /** Card actions, Lark slash commands, substitute-intent classifiers, webhooks,
- * IM user bridges and event observers are host → plugin loopback calls: they
- * require a fixed port and receive the per-plugin bearer token. */
+ * IM user bridges, event observers and turn-input providers are host → plugin
+ * loopback calls: they require a fixed port and receive the per-plugin bearer
+ * token. */
 const hostCallbackContributions = (record: InstalledPluginRecord): boolean =>
   !!record.contributions?.cardActions
   || !!record.contributions?.commands
   || !!record.contributions?.substituteIntent
   || !!record.contributions?.webhooks
   || !!record.contributions?.imUserBridge
-  || !!record.contributions?.events?.length;
+  || !!record.contributions?.events?.length
+  || !!record.contributions?.turnInput;
 
 const assertHostCallbackServicePort = (
   record: InstalledPluginRecord,
@@ -140,7 +142,8 @@ const assertHostCallbackServicePort = (
     if (record.contributions?.webhooks) throw new Error(`plugin_webhooks_fixed_port_required:${record.id}`);
     if (record.contributions?.imUserBridge) throw new Error(`plugin_im_user_bridge_fixed_port_required:${record.id}`);
     if (record.contributions?.substituteIntent) throw new Error(`plugin_substitute_intent_fixed_port_required:${record.id}`);
-    throw new Error(`plugin_events_fixed_port_required:${record.id}`);
+    if (record.contributions?.events?.length) throw new Error(`plugin_events_fixed_port_required:${record.id}`);
+    throw new Error(`plugin_turn_input_fixed_port_required:${record.id}`);
   }
   return fixedPort;
 };
