@@ -330,6 +330,7 @@ Written and hot-applied — no restart needed.
 | `/botconfig get` | Show this bot's current operational config |
 | `/botconfig set <field> <value>` | Change model/cli/lang/toggles; `/botconfig help` lists all fields |
 | `/botconfig set silentTurnReceipt off\|on` | Control the automatic text receipt for an unanswered @-mention. Defaults to on and applies immediately per bot. `/botconfig unset silentTurnReceipt` restores the default. |
+| `/botconfig set turnFailureNotice group\|owner\|off` | Route turn failure and exhausted recovery cards per bot. `group` (default) uses the original conversation, `owner` uses the bot owner’s DM, and `off` skips the cards. Changes apply immediately. Retry from the DM still targets the original turn. A webhook or agent-triggered turn whose reply goes back to its caller still posts a redacted runtime-failure notice and card in the conversation with `group`; `owner` and `off` keep that failure with the caller. |
 | `/skills ...` | View/manage this bot's skill policy (`attach`/`detach` require owner) |
 
 ## 🆕 One-Click New Session Group
