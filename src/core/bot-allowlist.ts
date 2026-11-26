@@ -23,5 +23,6 @@ export function botHasConfiguredAllowlist(bot: Pick<BotState, 'config'>): boolea
     || bot.config.p2pOpen === true
     // 群聊自由对话配置同理：仅授群内 canTalk，不能因为没配 allowedUsers 就跌进全开放
     // （open）模式而放开私聊或 canOperate。
-    || hasConfiguredGroupFreeTalk(bot.config);
+    || hasConfiguredGroupFreeTalk(bot.config)
+    || bot.config.groupOpen === true;
 }
