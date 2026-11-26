@@ -6,10 +6,12 @@ import { parseSandboxNetworkPolicy } from '../core/sandbox-network-policy.js';
 // （CI bun-test test/summary-command-window.test.ts 实测）。
 import { scratchRefusesExplicitTranscript, zeroPromptInjectionUnsupportedReason } from '../core/zero-prompt-support.js';
 import { supportsTranscriptReplyDelivery } from '../services/structured-bridge-clis.js';
+import { explicitSendOnlyConfigured } from '../core/explicit-send-only.js';
 export type BotConfigInvariantError =
   | 'codex_browser_requires_codex_app'
   | 'codex_browser_config_conflict'
   | 'existing_app_server_sandbox_conflict'
+  | 'explicit_send_only_requires_send_delivery'
   | 'invalid_sandbox_network_policy'
   | 'reply_delivery_unsupported'
   | 'sandbox_network_policy_requires_local_pty_oncall'
@@ -79,6 +81,16 @@ export function botConfigInvariantError(entry: any): BotConfigInvariantError | u
   // rmwBotEntry、不过 applyConfigField，可落盘 antigravity × zmx（远端后端同形）；单看
   // entry 解析不出生效后端（daemon 默认 + CLI 配对），由 worker spawnCli 权威闸
   // fail-closed 拒启动。跟踪 issue #3064。
+  // explicitSendOnly × an explicit replyDelivery=transcript or promptInjection=none:
+  // both tell the model that BotMux forwards its final answer, and
+  // explicitSendOnly then suppresses that forward, so every turn ends with
+  // nothing in the chat. A CLI default that resolves to transcript (doubao) is
+  // not in the entry; at runtime explicitSendOnly does not take effect there
+  // (core/explicit-send-only.ts).
+  if (explicitSendOnlyConfigured(entry)
+      && (entry.replyDelivery === 'transcript' || entry.promptInjection === 'none')) {
+    return 'explicit_send_only_requires_send_delivery';
+  }
   if (entry.promptInjection === 'none'
       && entry.sandbox === 'scratch'
       && zeroPromptInjectionUnsupportedReason(entry.cliId, { sandbox: 'scratch' }) === 'scratch_unsupported_for_cli') {
