@@ -240,6 +240,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'hideClosedCardWorkingDir', configKey: 'hideClosedCardWorkingDir', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏关闭卡工作目录 on|off（默认 off）：同时隐藏该卡清理 worktree 结果中的路径；恢复指令可能含路径，需一并隐藏' },
   { key: 'hideClosedCardResumeCommand', configKey: 'hideClosedCardResumeCommand', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏关闭卡终端恢复指令 on|off（默认 off）：保留恢复会话按钮和历史无法接回的提示' },
   { key: 'suppressResumeSuccessNotice', configKey: 'suppressResumeSuccessNotice', kind: 'boolean', effect: 'immediate', clearable: false, hint: '静默恢复成功回执 on|off（默认 off）：开启后，话题恢复按钮、/resume、/adopt <id> 与 Dashboard 恢复不再发送普通「会话已恢复」成功消息；恢复卡片原地更新、远端恢复进度、失败提示和历史无法接回时的新会话提醒仍会发送' },
+  { key: 'silentTurnReceipt', configKey: 'silentTurnReceipt', kind: 'boolean', effect: 'immediate', clearable: true, defaultOn: true, hint: '@ 后未回复时的自动文字回执 on|off（默认 on，立即生效）；unset 恢复默认' },
   { key: 'writableTerminalLinkInCard', configKey: 'writableTerminalLinkInCard', kind: 'boolean', effect: 'immediate', clearable: false, hint: '卡片内嵌可写终端链接 on|off' },
   { key: 'sessionHistoryLinkInCard', configKey: 'sessionHistoryLinkInCard', kind: 'boolean', effect: 'immediate', clearable: false, hint: '状态卡显示会话工作台入口 on|off（默认 off）：仅对支持后台私聊的飞书群会话生效；链接不含登录凭证，打开后沿用 Dashboard 现有会话访问控制' },
   { key: 'goalStatusCard', configKey: 'goalStatusCard', kind: 'boolean', effect: 'next-session', clearable: false, hint: '目标状态卡 on|off（默认 off）：Codex / TRAE 设定原生目标时，在会话里发一张状态卡并原地更新进行中、完成等状态和 CLI 累计时长；新会话或会话重启后开始读取目标，关闭后已有的卡立即停止更新' },
