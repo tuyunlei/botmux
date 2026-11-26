@@ -20,8 +20,9 @@
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import { rmSync } from 'node:fs';
 import { config } from '../src/config.js';
+import { recordBridgeReplyMarker } from '../src/services/bridge-reply-marker.js';
 
-const receiptConfig = vi.hoisted(() => ({ enabled: undefined as boolean | undefined }));
+const receiptConfig = vi.hoisted(() => ({ enabled: undefined as boolean | undefined, explicitSendOnly: undefined as boolean | undefined }));
 
 vi.mock('../src/im/lark/client.js', () => ({
   updateMessage: vi.fn(async () => {}),
@@ -45,7 +46,8 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
 
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => ({
-    config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'codex', silentTurnReceipt: receiptConfig.enabled },
+    config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'codex', silentTurnReceipt: receiptConfig.enabled,
+      explicitSendOnly: receiptConfig.explicitSendOnly },
     resolvedAllowedUsers: [],
     botOpenId: 'ou_bot',
     botName: 'TestBot',
@@ -150,6 +152,7 @@ const sessionReplyMock = vi.fn(async () => 'om_receipt');
 describe('deliberate-silence closure (turn_terminal nothing_to_send)', () => {
   beforeEach(() => {
     receiptConfig.enabled = undefined;
+    receiptConfig.explicitSendOnly = undefined;
     sessionReplyMock.mockClear();
     sessionReplyMock.mockResolvedValue('om_receipt' as any);
     (buildStreamingCard as any).mockClear();
@@ -183,6 +186,27 @@ describe('deliberate-silence closure (turn_terminal nothing_to_send)', () => {
     expect(firstOpts?.uuid?.length).toBeLessThanOrEqual(50);
     // The per-turn mention record is consumed.
     expect(ds.turnExplicitMentions?.has('om_turn_at')).toBe(false);
+  });
+
+  it('credits an explicit send to its focused turn and posts one receipt for a different unanswered mention', async () => {
+    const ds = makeDs();
+    recordTurnExplicitMention(ds, 'om_answered', true);
+    recordTurnExplicitMention(ds, 'om_unanswered', true);
+    recordBridgeReplyMarker({
+      dataDir: config.session.dataDir, sessionId: ds.session.sessionId,
+      sentAtMs: Date.now(), deliveryKind: 'current_session_send',
+      turnId: 'previous', replyTurnId: 'om_answered', messageId: 'om_reply',
+      content: 'answer', responseKind: 'final',
+    });
+    receiptConfig.explicitSendOnly = true;
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    (ds.worker as any).emit('message', terminalMsg('om_answered', { outputDisposition: 'nothing_to_send' }));
+    (ds.worker as any).emit('message', terminalMsg('om_unanswered'));
+    await vi.waitFor(() => {
+      expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+      expect(sessionReplyMock.mock.calls[0]?.[4]).toBe('om_unanswered');
+      expect(ds.silentIdleTurnId).toBe('om_unanswered');
+    });
   });
 
   it('applies the per-bot setting immediately to an existing worker', async () => {
