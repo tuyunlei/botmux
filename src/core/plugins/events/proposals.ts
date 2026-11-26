@@ -1,8 +1,9 @@
 import { PROPOSAL_CAPABILITIES } from '../grants.js';
 import type { EventV1 } from './contract.js';
 import { eventAllows, type EventObserver } from './grants.js';
+import type { PluginGrant } from '../grants.js';
 import { parseSubmission, proposalCapability, type Proposal, type SubmissionResult } from './proposal-contract.js';
-import { ProposalStore, type NativeDisposition } from './proposal-store.js';
+import { ProposalStore, type NativeDisposition, type NativeRow } from './proposal-store.js';
 import { proposalTtl } from './policy.js';
 import { MESSAGE_RECEIVED, REACTION_CREATED, REACTION_DELETED } from './feishu.js';
 
@@ -36,6 +37,26 @@ export function canPropose(observer: EventObserver, event: Omit<EventV1, 'seq'>)
     && !!event.occurredAt && !!event.correlation?.sessionId
     && eventAllows(observer.grant, 'turn.start', event)
     && eventAllows(observer.grant, 'observe', { ...event, providerType: REACTION_DELETED }));
+}
+
+/**
+ * Whether a message the host declined is delegable to this plugin.
+ *
+ * Why the host declined is a fact, the same for every plugin. What a plugin
+ * may answer with a start depends on its grant. By default it is what it was
+ * before the host reported reasons: a person allowed to talk to the bot, who
+ * addressed nobody. `turn.start.mentions_other` adds messages that @ someone
+ * else; `turn.start.untrusted` adds senders without talk permission and other
+ * bots. An existing grant keeps its old behaviour after an upgrade.
+ */
+export function delegableFor(
+  grant: PluginGrant, event: Omit<EventV1, 'seq'>, native: Pick<NativeRow, 'state' | 'reason' | 'talk'> | undefined,
+): boolean {
+  if (native?.state !== 'eligible') return false;
+  if (native.reason === 'mentions_other' && !eventAllows(grant, 'turn.start.mentions_other', event)) return false;
+  const trusted = event.actor?.kind === 'user' && native.reason !== 'sender_not_allowed'
+    && native.talk !== 'denied' && native.talk !== 'blocked';
+  return trusted || eventAllows(grant, 'turn.start.untrusted', event);
 }
 
 /** Plugins that may start a turn from a message in this chat. Delegation
@@ -72,6 +93,7 @@ export async function drainProposals(
       && eventAllows(observer.grant, proposalCapability(proposal), event));
     const startFlags = (observer: EventObserver | undefined) => observer ? [
       eventAllows(observer.grant, 'turn.start.cross_thread', event), eventAllows(observer.grant, 'turn.start.quiet', event),
+      eventAllows(observer.grant, 'turn.start.untrusted', event), eventAllows(observer.grant, 'turn.start.mentions_other', event),
     ].join() : undefined;
     try {
       const grant = findGrant();
@@ -141,7 +163,8 @@ function startSource(
   if ((proposal.target.sessionId || (proposal.target.rootMessageId && proposal.target.rootMessageId !== root))
     && !eventAllows(grant.grant, 'turn.start.cross_thread', event)) return;
   const authority = store.native(message);
-  if (authority?.state !== 'eligible' || authority.chat !== chat || authority.revision !== event.nativeRevision) return;
+  if (authority?.state !== 'eligible' || authority.chat !== chat || authority.revision !== event.nativeRevision
+    || !delegableFor(grant.grant, event, authority)) return;
   return { message, chat, revision: authority.revision };
 }
 
