@@ -4,6 +4,7 @@
  */
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  hasUnresolvedMentionPlaceholder,
   acquireReverifySlot,
   contentHasMentionPlaceholder,
   mentionPlaceholdersSettled,
@@ -186,5 +187,19 @@ describe('reverify slot registry', () => {
     expect(acquireReverifySlot('cli:om_0')).toBe('busy');
     releaseReverifySlot('cli:om_0');
     expect(reverifyPendingCount()).toBe(0);
+  });
+});
+
+describe('hasUnresolvedMentionPlaceholder', () => {
+  const text = (value: string) => JSON.stringify({ text: value });
+  it('ignores placeholders the mention list resolves, as every Feishu @ has one', () => {
+    expect(hasUnresolvedMentionPlaceholder({ content: text('@_user_1 please check'),
+      mentions: [{ key: '@_user_1', id: { open_id: 'ou_other' } }] })).toBe(false);
+  });
+  it('reports a placeholder no mention resolves', () => {
+    expect(hasUnresolvedMentionPlaceholder({ content: text('@_user_1 and @_user_2'),
+      mentions: [{ key: '@_user_1', id: { open_id: 'ou_other' } }] })).toBe(true);
+    expect(hasUnresolvedMentionPlaceholder({ content: text('@_user_1 hi'), mentions: [] })).toBe(true);
+    expect(hasUnresolvedMentionPlaceholder({ content: text('no mention') })).toBe(false);
   });
 });
