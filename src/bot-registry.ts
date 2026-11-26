@@ -2433,6 +2433,16 @@ export interface BotConfig {
   silentTurnReactions?: boolean;
   /** Post an automatic text receipt for unanswered explicit mentions. Defaults to on. */
   silentTurnReceipt?: boolean;
+  /** Publish assistant replies to IM only through explicit `botmux send`: the
+   * automatic forward of a turn's final answer is suppressed. HTTP callers
+   * still receive the final output. Defaults to off. Where it takes effect,
+   * `durableImReplies` does not apply. Refused with an explicit
+   * `replyDelivery: "transcript"` or `promptInjection: "none"`; a CLI whose
+   * default delivery is transcript keeps forwarding finals (see
+   * core/explicit-send-only.ts). */
+  explicitSendOnly?: boolean;
+  /** Per-chat override of `explicitSendOnly` (chat ID → on/off). */
+  chatExplicitSendOnly?: { [chatId: string]: boolean };
   /** Failed-turn and exhausted-recovery card destination (default group). */
   turnFailureNotice?: TurnFailureNoticeMode;
   /**
@@ -5122,6 +5132,15 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       silentTurnReactions: entry.silentTurnReactions === true || undefined,
       silentTurnReceipt: typeof entry.silentTurnReceipt === 'boolean' ? entry.silentTurnReceipt : undefined,
+      explicitSendOnly: entry.explicitSendOnly === true || undefined,
+      chatExplicitSendOnly: entry.chatExplicitSendOnly && typeof entry.chatExplicitSendOnly === 'object'
+        && !Array.isArray(entry.chatExplicitSendOnly)
+        ? (() => {
+          const out = Object.fromEntries(Object.entries(entry.chatExplicitSendOnly)
+            .filter((pair): pair is [string, boolean] => !!pair[0].trim() && typeof pair[1] === 'boolean'));
+          return Object.keys(out).length ? out : undefined;
+        })()
+        : undefined,
       turnFailureNotice: normalizeTurnFailureNoticeMode(entry.turnFailureNotice),
       receivedReactionEmoji: typeof entry.receivedReactionEmoji === 'string' && entry.receivedReactionEmoji.trim()
         ? entry.receivedReactionEmoji.trim() : undefined,
