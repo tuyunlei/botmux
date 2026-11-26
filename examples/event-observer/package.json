@@ -1,0 +1,17 @@
+{
+  "name": "botmux-plugin-event-observer-example",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": { "build": "mkdir -p dist && cp -R service dist/ && printf '{\"type\":\"module\"}\\n' > dist/package.json" },
+  "keywords": ["botmux-plugin"],
+  "botmux": {
+    "id": "event-observer-example",
+    "service": { "mode": "manual" },
+    "events": [{
+      "source": "feishu",
+      "types": ["im.message.receive_v1", "im.message.reaction.created_v1"],
+      "mode": "observe",
+      "endpoint": "/botmux/events/v1"
+    }]
+  }
+}

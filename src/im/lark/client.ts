@@ -11,6 +11,8 @@ import { loadBotConfigs, LARK_REQUEST_TIMEOUT_MS } from '../../bot-registry.js';
 import { config } from '../../config.js';
 import { emitHookEvent, type ManagedHookOrigin } from '../../services/hook-runner.js';
 import { logger } from '../../utils/logger.js';
+import { publishDeliveryConfirmed } from '../../core/plugins/events/lifecycle.js';
+import type { EventV1 } from '../../core/plugins/events/contract.js';
 import { BoundedMap } from '../../utils/bounded-map.js';
 import { resolveUserTokenWithScopes } from '../../utils/user-token.js';
 import { RESOURCE_DOWNLOAD_OAUTH_SCOPES } from '../../utils/lark-scope-catalog.js';
@@ -251,6 +253,8 @@ const listBotsApiFailures = new Map<string, { reason: string; expiresAt: number 
  * retries inside this call cannot post the message twice.
  */
 export interface OutboundMessageOptions {
+  /** Proven host turn lineage for a confirmed provider write. */
+  receiptCorrelation?: EventV1['correlation'];
   /** Revalidate the frozen source immediately before every provider attempt. */
   beforeWrite?: (topicMessageLookup?: TopicMessageLookup) => void | Promise<void>;
   /** Exact native author, supplied only for model-authored public content. */
@@ -424,6 +428,8 @@ export async function sendMessage(
 
     const messageId = res.data?.message_id;
     if (!messageId) throw new Error('No message_id in response');
+    await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId, chatId,
+      messageType: msgType, correlation: options?.receiptCorrelation });
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
     await emitOutboundHookIfAllowed(options, 'outbound.send', {
@@ -497,6 +503,9 @@ export async function replyMessage(
 
     const replyId = res.data?.message_id;
     if (!replyId) throw new Error('No message_id in reply response');
+    await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId: replyId, parentId: messageId,
+      chatId: res.data?.chat_id, threadId: res.data?.thread_id, messageType: msgType,
+      correlation: options?.receiptCorrelation });
     logger.info(`Replied ${replyId} to message ${messageId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: messageId }, body, msgType,
       typeof hookContext?.chatId === 'string' ? hookContext.chatId : undefined, options?.groupContextAuthorOrigin,
@@ -580,6 +589,8 @@ export async function mergeForwardMessages(larkAppId: string, messageIds: string
     if (response.code !== 0) throw larkApiError('merge forward messages', response);
     const messageId = response.data?.message?.message_id;
     if (!messageId) throw new Error('No message_id in merge forward response');
+    await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId, chatId,
+      messageType: 'merge_forward' });
     return { messageId, invalidMessageIds: response.data?.invalid_message_id_list ?? [] };
   });
 }
@@ -617,15 +628,18 @@ export async function forwardMessage(
 
     const forwardedId = res.data?.message_id;
     if (!forwardedId) throw new Error('No message_id in forward response');
+    await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId: forwardedId, chatId,
+      messageType: 'forward' });
     logger.info(`Forwarded message ${messageId} to chat ${chatId} as ${forwardedId}`);
     return forwardedId;
   });
 }
 
-export async function addReaction(larkAppId: string, messageId: string, emojiType: string): Promise<string> {
+export async function addReaction(larkAppId: string, messageId: string, emojiType: string, beforeWrite?: () => void): Promise<string> {
   assertLarkTransport(larkAppId, 'addReaction');
   return executeWithLarkGate(larkAppId, 'addReaction', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
+    beforeWrite?.();
     const c = getBotClient(larkAppId);
     const res = await (c as any).im.v1.messageReaction.create({
       path: { message_id: messageId },
@@ -637,12 +651,16 @@ export async function addReaction(larkAppId: string, messageId: string, emojiTyp
     const reactionId = res.data?.reaction_id;
     logger.info(`Added reaction ${emojiType} (${reactionId}) to message ${messageId}`);
     return reactionId ?? '';
-  });
+  }, beforeWrite ? { retryMaxAttempts: 0 } : undefined);
 }
 
-export async function removeReaction(larkAppId: string, messageId: string, reactionId: string): Promise<void> {
+export async function removeReaction(larkAppId: string, messageId: string, reactionId: string, beforeWrite?: () => void): Promise<void> {
   assertLarkTransport(larkAppId, 'removeReaction');
   return executeWithLarkGate(larkAppId, 'removeReaction', async () => {
+    if (beforeWrite) {
+      await assertMessageWriteAllowed(larkAppId, messageId);
+      beforeWrite();
+    }
     const c = getBotClient(larkAppId);
     const res = await (c as any).im.v1.messageReaction.delete({
       path: { message_id: messageId, reaction_id: reactionId },
@@ -651,7 +669,7 @@ export async function removeReaction(larkAppId: string, messageId: string, react
       throw larkApiError('remove reaction', res);
     }
     logger.info(`Removed reaction ${reactionId} from message ${messageId}`);
-  });
+  }, beforeWrite ? { retryMaxAttempts: 0 } : undefined);
 }
 
 /**
@@ -1538,17 +1556,19 @@ export async function deleteEphemeralCard(larkAppId: string, messageId: string, 
 }
 
 export interface MessageUpdateAcknowledgement { update_time?: string | number }
+type MessageUpdateOptions = Pick<OutboundMessageOptions, 'beforeWrite' | 'receiptCorrelation'> & { retry?: false };
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string): Promise<void>;
-export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: Pick<OutboundMessageOptions, 'beforeWrite'>): Promise<void>;
+export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: MessageUpdateOptions): Promise<void>;
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string, returnAcknowledgement: true): Promise<MessageUpdateAcknowledgement | undefined>;
-export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: Pick<OutboundMessageOptions, 'beforeWrite'> & { returnAcknowledgement: true }): Promise<MessageUpdateAcknowledgement | undefined>;
+export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: MessageUpdateOptions & { returnAcknowledgement: true }): Promise<MessageUpdateAcknowledgement | undefined>;
 export async function updateMessage(
   larkAppId: string, messageId: string, cardJson: string,
-  optionsOrAck: (Pick<OutboundMessageOptions, 'beforeWrite'> & { returnAcknowledgement?: boolean }) | boolean = {},
+  optionsOrAck: (MessageUpdateOptions & { returnAcknowledgement?: boolean }) | boolean = {},
 ): Promise<MessageUpdateAcknowledgement | void> {
   const beforeWrite = typeof optionsOrAck === 'object' ? optionsOrAck.beforeWrite : undefined;
   const returnAcknowledgement = optionsOrAck === true || (typeof optionsOrAck === 'object' && optionsOrAck.returnAcknowledgement === true);
   assertLarkTransport(larkAppId, 'updateMessage');
+  let operationId: string | undefined;
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
   return executeWithLarkGate(larkAppId, 'updateMessage', async () => {
     const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
@@ -1576,8 +1596,11 @@ export async function updateMessage(
       if (res.code === LARK_CODE_MESSAGE_UPDATE_EXPIRED) throw new MessageUpdateExpiredError(messageId);
       throw larkApiError('update message', res);
     }
+    await publishDeliveryConfirmed({ appId: larkAppId, operation: 'update', messageId,
+      operationId: operationId ??= randomUUID(), revision: res.data?.update_time,
+      correlation: typeof optionsOrAck === 'object' ? optionsOrAck.receiptCorrelation : undefined });
     if (returnAcknowledgement) return res.data;
-  });
+  }, typeof optionsOrAck === 'object' && optionsOrAck.retry === false ? { retryMaxAttempts: 0 } : undefined);
 }
 
 export async function updateInteractiveCardByToken(
@@ -1664,6 +1687,9 @@ export async function updateCardJson(larkAppId: string, cardId: string, messageI
       if (response.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, messageId);
       throw larkApiError('update CardKit card', response);
     }
+    await publishDeliveryConfirmed({ appId: larkAppId, operation: 'update', messageId,
+      operationId: uuid, revision: sequence, messageType: 'interactive',
+      correlation: options?.receiptCorrelation });
   });
 }
 
