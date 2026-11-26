@@ -17150,6 +17150,10 @@ async function cmdSend(
             }
           : dispatchAfterOriginGate,
         beforeWrite: fenceScheduledProviderWrite,
+        // A quoted primary is a reply: it must carry the same turn receipt as
+        // an unquoted send, or reactions to it cannot find the sending session.
+        ...(outboundMessageOptions().receiptCorrelation
+          ? { receiptCorrelation: outboundMessageOptions().receiptCorrelation } : {}),
         beforeEffect: originAlreadyRevalidated
           ? undefined
           : fenceIsolatedOrigin,

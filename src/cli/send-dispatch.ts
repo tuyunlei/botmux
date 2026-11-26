@@ -356,6 +356,8 @@ export type DispatchPrimaryOptions = {
   beforeQuoteFallback?: () => void | Promise<void>;
   /** Passed into the transport gate, including its queued retries. */
   beforeWrite?: () => void | Promise<void>;
+  /** The turn that sent this message, for the delivery receipt (see OutboundMessageOptions). */
+  receiptCorrelation?: OutboundMessageOptions['receiptCorrelation'];
   /** Revalidate managed authority immediately before each provider call. */
   beforeEffect?: () => void | Promise<void>;
   onQuoteWithdrawn?: (messageId: string) => void;
@@ -382,7 +384,8 @@ export async function dispatchPrimaryMessage(
     };
   }
 
-  const hookOptions: OutboundMessageOptions | undefined = opts.suppressHook || opts.beforeHook || opts.groupContextAuthorOrigin || opts.beforeWrite
+  const hookOptions: OutboundMessageOptions | undefined = opts.suppressHook || opts.beforeHook || opts.groupContextAuthorOrigin
+    || opts.beforeWrite || opts.receiptCorrelation
     ? {
         ...(opts.suppressHook ? { suppressHook: true } : opts.beforeHook ? {
           beforeHook: opts.beforeHook,
@@ -390,6 +393,7 @@ export async function dispatchPrimaryMessage(
         } : {}),
         ...(opts.groupContextAuthorOrigin ? { groupContextAuthorOrigin: opts.groupContextAuthorOrigin } : {}),
         ...(opts.beforeWrite ? { beforeWrite: opts.beforeWrite } : {}),
+        ...(opts.receiptCorrelation ? { receiptCorrelation: opts.receiptCorrelation } : {}),
       }
     : undefined;
   try {
