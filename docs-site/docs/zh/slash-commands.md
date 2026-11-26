@@ -330,6 +330,7 @@ Dashboard 的「Bot 配置 → 权限与安全 → Slash 命令」还有一个�
 | `/botconfig get` | 查看本机器人当前运营配置 |
 | `/botconfig set <字段> <值>` | 改 model/cli/lang/开关等；`/botconfig help` 看全部字段 |
 | `/botconfig set silentTurnReceipt off\|on` | 控制被 @ 后未回复时的自动文字回执，默认开启，按机器人配置并立即生效。用 `/botconfig unset silentTurnReceipt` 恢复默认。 |
+| `/botconfig set turnFailureNotice group\|owner\|off` | 按机器人设置执行失败和自动恢复停止卡片的投递位置。默认 `group` 发到原会话，`owner` 发到机器人主人的私聊，`off` 关闭；立即生效。私聊卡片上的重试仍指向原轮次。答复交还调用方的 Webhook 或 Agent 触发轮次，在 `group` 下仍会在原会话发出脱敏的运行失败提示和卡片；`owner` 与 `off` 下该失败只留给调用方。 |
 | `/skills ...` | 查看/管理本 bot 的技能策略（`attach`/`detach` 需 owner） |
 
 ## 🆕 一键新建会话群

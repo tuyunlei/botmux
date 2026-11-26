@@ -1255,7 +1255,9 @@ export interface Session {
   /** The latest failure card posted to the chat, and the turn it reports.
    *  A turn that re-sends that failed input reuses the card when it fails
    *  the same way (services/failed-turn-rewind.ts). */
-  lastFailureCard?: { turnId: string; messageId: string };
+  lastFailureCard?: { turnId: string; messageId: string; ownerOpenId?: string };
+  /** Exact external turns whose failures stay with their caller, including recovery after restart. */
+  suppressedTriggerFailureTurns?: Record<string, number>;
   /** A failed input that was cut from the transcript and re-sent (alone or
    *  ahead of a newer input) as `turnId`. While that turn keeps failing
    *  without output, the chain's one card is updated in place with the count
@@ -1268,6 +1270,7 @@ export interface Session {
     /** Consecutive failures of this input before `turnId` (the first is 1). */
     failures: number;
     cardMessageId?: string;
+    cardOwnerOpenId?: string;
   };
   /** Exact automatic recovery turn and its original, daemon-authenticated principal. */
   failedTurnRecovery?: {

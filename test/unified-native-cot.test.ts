@@ -782,6 +782,10 @@ describe('unified replies with an independent native CoT channel', () => {
     const notice = loadWorkerPoolFunction<(ds: DaemonSession, msg: unknown, owns: () => boolean) => Promise<void>>('sendTurnNotice', {
       randomUUID: () => 'notice_id', sessionAnchorId: () => 'om_root',
       requireCallbacks: () => ({ sessionReply: async (...args: any[]) => { owned = false; args[5].beforeWrite(); wrote(); } }),
+      // turnFailureNotice routes every notice through postTurnNotice; for a
+      // non-failure notice it is the plain session reply.
+      postTurnNotice: (_ds: unknown, n: any, uuid: string, beforeWrite?: () => void) =>
+        (async () => { owned = false; beforeWrite?.(); wrote(); void n; void uuid; })(),
     });
     await notice(ds, { kind: 'user_notify', turnId: 'om_turn', msgType: 'text', content: 'Transcript unavailable' }, () => owned);
     expect(wrote).not.toHaveBeenCalled();

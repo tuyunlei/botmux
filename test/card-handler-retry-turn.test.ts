@@ -662,6 +662,18 @@ describe('retry_recovery_turn — routing', () => {
     expect(sendWorkerInputMock).not.toHaveBeenCalled();
   });
 
+  it('routes an owner DM callback to the original session and failure', async () => {
+    recoveryRetryClickMock.mockClear();
+    const ds = makeDs();
+    const click = recoveryClick(OWNER);
+    click.context.open_chat_id = 'oc_private_dm';
+    const result = await handleCardAction(click, depsWith(ds), LARK_APP_ID);
+    expect(result?.toast?.type).toBe('success');
+    expect(recoveryRetryClickMock).toHaveBeenCalledWith(ds, {
+      logicalTurnId: 'om_A', operatorOpenId: OWNER, operatorUnionId: 'on_operator',
+    });
+  });
+
   it('answers a click on a card whose session is gone without dispatching anything', async () => {
     recoveryRetryClickMock.mockClear();
     const res = await handleCardAction(recoveryClick('ou_asker'), depsWith(undefined), LARK_APP_ID);

@@ -98,6 +98,22 @@ export function isTriggerFinalSuppressed(
   return false;
 }
 
+/** Persist the failure-visibility decision before input admission. Recovery
+ * notices can outlive the process and the in-memory final-output registry. */
+export function recordTriggerFailureSuppression(ds: DaemonSession, turnId: string, now = Date.now()): void {
+  const current = ds.session.suppressedTriggerFailureTurns;
+  const recent = Object.entries(current ?? {}).filter(([, at]) => now - at <= SUPPRESS_TTL_MS);
+  ds.session.suppressedTriggerFailureTurns = Object.fromEntries([
+    ...recent.filter(([id]) => id !== turnId).slice(-(MAX_SUPPRESSED_TURNS_PER_SESSION - 1)),
+    [turnId, now],
+  ]);
+}
+
+export function isTriggerFailureSuppressed(ds: DaemonSession, turnId: string | undefined): boolean {
+  return !!turnId && (Object.hasOwn(ds.session.suppressedTriggerFailureTurns ?? {}, turnId)
+    || isTriggerFinalSuppressed(ds, turnId));
+}
+
 export function disarmTriggerFinalSuppression(ds: DaemonSession, turnId: string): void {
   ds.suppressedTriggerFinalTurns?.delete(turnId);
   if (ds.suppressedTriggerFinalTurns?.size === 0) ds.suppressedTriggerFinalTurns = undefined;
