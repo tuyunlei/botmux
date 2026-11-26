@@ -1,0 +1,125 @@
+import { createHash } from 'node:crypto';
+import { HOST_DELIVERY_EVENT, HOST_TURN_EVENTS, WEBHOOK_EVENT, type EventScope, type EventV1 } from './contract.js';
+import type { FeishuMessageLocation } from './feishu.js';
+import { proposalIdFromTurnId } from './proposal-contract.js';
+
+type Correlation = NonNullable<EventV1['correlation']>;
+type Draft = Omit<EventV1, 'seq'>;
+export type TurnStage = keyof typeof HOST_TURN_EVENTS;
+
+/**
+ * A host event as plain data, so a process that does not own the journal can
+ * hand it to the daemon that does. The daemon builds the stored event from it.
+ * Host acknowledgements are metadata: no prompts, outputs or credentials.
+ */
+export type HostEventRequest =
+  | {
+    op: 'turn'; appId: string; stage: TurnStage; sessionId: string; scope: EventScope;
+    turnId: string; dispatchAttempt?: number; status?: string; completedAtMs?: number; sourceMessageId?: string;
+  }
+  | {
+    op: 'delivery'; appId: string; operation: 'send' | 'update'; messageId: string;
+    chatId?: string; threadId?: string; parentId?: string; operationId?: string;
+    revision?: string | number; messageType?: string; correlation?: Correlation;
+  }
+  | { op: 'webhook'; appId: string; event: Draft; fingerprint: string };
+/** Turn and delivery acknowledgements, built by the daemon from the request. */
+export type HostReceipt = Exclude<HostEventRequest, { op: 'webhook' }>;
+
+export function eventId(...parts: (string | number | undefined)[]): string {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+export function chatScope(chatId?: string, threadId?: string): EventScope {
+  return chatId?.startsWith('oc_')
+    ? { kind: 'chat', id: chatId, ...(threadId?.startsWith('om_') ? { threadId } : {}) }
+    : { kind: 'unresolved' };
+}
+
+function partition(appId: string, scope: EventScope, sessionId?: string): string {
+  return JSON.stringify([appId, 'host', scope.kind, 'id' in scope ? scope.id : sessionId]);
+}
+
+export function hostEventType(request: HostReceipt): string {
+  return request.op === 'turn' ? HOST_TURN_EVENTS[request.stage] : HOST_DELIVERY_EVENT;
+}
+
+export function buildHostEvent(
+  request: HostReceipt,
+  locate: (tenant: string, message: string) => FeishuMessageLocation | undefined,
+): Draft {
+  const { appId } = request;
+  if (request.op === 'turn') {
+    const { stage, sessionId, scope, turnId, dispatchAttempt, status, completedAtMs, sourceMessageId } = request;
+    const providerType = HOST_TURN_EVENTS[stage];
+    return {
+      id: eventId(appId, providerType, sessionId, turnId, dispatchAttempt),
+      schemaVersion: 1, source: { kind: 'host', appId }, scope, providerType,
+      kind: { admitted: 'turn.admitted', committed: 'turn.input_committed', terminal: 'turn.terminal' }[stage],
+      partition: partition(appId, scope, sessionId), receivedAt: Date.now(), provenance: 'live',
+      ...(stage === 'terminal' && completedAtMs ? { occurredAt: completedAtMs } : {}),
+      subject: { kind: 'turn', id: turnId },
+      correlation: { sessionId, turnId, dispatchAttempt,
+        ...(sourceMessageId ? { sourceMessageId } : {}),
+        ...(proposalIdFromTurnId(turnId) ? { proposalId: proposalIdFromTurnId(turnId) } : {}),
+      },
+      data: stage === 'terminal' ? { status } : stage === 'committed' ? { evidence: 'worker_queue_commit' } : {},
+    };
+  }
+  const { operation, messageId, parentId, correlation, revision } = request;
+  const location = request.chatId ? undefined : locate('', parentId ?? messageId);
+  const scope = chatScope(request.chatId ?? location?.chatId, request.threadId ?? location?.threadId);
+  return {
+    id: eventId(appId, HOST_DELIVERY_EVENT, operation, messageId,
+      operation === 'update' ? request.operationId : undefined),
+    schemaVersion: 1, source: { kind: 'host', appId }, scope, kind: 'delivery.confirmed',
+    providerType: HOST_DELIVERY_EVENT, partition: partition(appId, scope, correlation?.sessionId),
+    receivedAt: Date.now(), provenance: 'live', subject: { kind: 'message', id: messageId }, correlation,
+    data: { operation, messageType: request.messageType, parentId, revision },
+  };
+}
+
+const record = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === 'object' && !Array.isArray(value);
+const text = (value: unknown, max = 256): value is string =>
+  typeof value === 'string' && value.length > 0 && value.length <= max;
+const optional = (value: unknown, check: (value: unknown) => boolean) => value === undefined || check(value);
+const count = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0;
+
+function parseScope(value: unknown): EventScope | undefined {
+  if (!record(value)) return;
+  if (value.kind === 'unresolved') return { kind: 'unresolved' };
+  if (value.kind === 'chat' && text(value.id) && optional(value.threadId, text)) return value as EventScope;
+}
+
+function parseCorrelation(value: unknown): boolean {
+  return record(value) && optional(value.sessionId, text) && optional(value.turnId, text)
+    && optional(value.dispatchAttempt, count) && optional(value.sourceMessageId, text)
+    && optional(value.proposalId, text);
+}
+
+/** Validate a request received over IPC. Returns undefined for any other shape. */
+export function parseHostEventRequest(raw: unknown): HostEventRequest | undefined {
+  if (!record(raw) || !text(raw.appId)) return;
+  if (raw.op === 'turn') {
+    if (typeof raw.stage !== 'string' || !Object.hasOwn(HOST_TURN_EVENTS, raw.stage) || !text(raw.sessionId) || !text(raw.turnId)
+      || !parseScope(raw.scope) || !optional(raw.dispatchAttempt, count) || !optional(raw.status, text)
+      || !optional(raw.completedAtMs, count) || !optional(raw.sourceMessageId, text)) return;
+    return raw as HostEventRequest;
+  }
+  if (raw.op === 'delivery') {
+    if (!['send', 'update'].includes(raw.operation as string) || !text(raw.messageId)
+      || !optional(raw.chatId, text) || !optional(raw.threadId, text) || !optional(raw.parentId, text)
+      || !optional(raw.operationId, text) || !optional(raw.messageType, text)
+      || !optional(raw.revision, value => text(value) || count(value))
+      || !optional(raw.correlation, parseCorrelation)) return;
+    return raw as HostEventRequest;
+  }
+  if (raw.op === 'webhook') {
+    const event = raw.event;
+    if (!text(raw.fingerprint, 128) || !record(event) || !record(event.source) || event.source.kind !== 'webhook'
+      || event.source.appId !== raw.appId || event.providerType !== WEBHOOK_EVENT || !text(event.id)
+      || !text(event.partition, 4096) || !parseScope(event.scope) || !count(event.receivedAt)) return;
+    return raw as HostEventRequest;
+  }
+}
