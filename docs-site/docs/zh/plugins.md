@@ -460,7 +460,7 @@ export default {
 ```
 
 - 作用域：`chats`、`documents`、`meetings` 取 `"all"` 或 ID 列表；`exceptChats` 从中剔除群（`"all"` 也一样），所以 Bot 之后加入的群无需改授权即被覆盖。`connectors` 指定规则覆盖哪些 Webhook 连接器的入站事件。`unresolved: true` 覆盖宿主无法归属的事件。
-- 能力：`observe`、`raw`（脱敏后的原始事件）、`turn.start`、`turn.start.cross_thread`（在别的话题或会话发起）、`turn.start.quiet`（隐藏思考过程和自动最终答复）、`turn.start.untrusted`（没有对话权限的发送者，包括真人和其他 bot，也可发起）、`message.send`、`message.reply`、`reaction.add`、`reaction.remove`、`card.update`，以及不需要 `events` 的轮次能力 `turn.input` 和 `turn.input.externalize`。
+- 能力：`observe`、`raw`（脱敏后的原始事件）、`turn.start`、`turn.start.cross_thread`（在别的话题或会话发起）、`turn.start.quiet`（隐藏思考过程和自动最终答复）、`turn.start.untrusted`（没有对话权限的发送者，包括真人和其他 bot，也可发起）、`turn.start.mentions_other`（@ 了本 bot 以外其他人的消息也可发起）、`message.send`、`message.reply`、`reaction.add`、`reaction.remove`、`card.update`，以及不需要 `events` 的轮次能力 `turn.input` 和 `turn.input.externalize`。
 - 格式错误的规则整条忽略，并记录一次日志。
 - 只有当一个群里恰好一个插件能发起轮次时，消息才能委托给它。表情只能在发出被点表情消息的那个会话发起轮次，只对真人生效，并且插件必须同时观察表情移除。
 
@@ -468,7 +468,7 @@ export default {
 
 **发起轮次。** 被接受的 `start` 以触发来源 `plugin` 运行；输入全文由插件撰写，宿主不添加自己的措辞。这类轮次里的回复被点表情时，不会再唤醒插件轮次；其他 bot 回复这类消息时，也不能据此发起轮次。发送者的权限在执行 start 时检查：默认要求是有对话权限的真人；授予 `turn.start.untrusted` 后，除 bot 自己外的任何真人或其他 bot 都可以。被拉黑的发送者永远不能发起。
 
-**宿主怎么处理了这条消息。** `propose` 模式投递的消息事件带 `native`：宿主自己接收（直接 @、按 mention mode 免 @ 续话、命令）时为 `{ "disposition": "claimed" }`，否则为 `{ "disposition": "declined", "reason", "delegable", "talk", "revision" }`。原因是事实：`not_addressed`、`mentions_other`、`sender_not_allowed` 可以委派（插件可提议发起轮次）；`self`、`command`、`sender_blocked`、`mention_placeholder`、`bot_identity_unknown`、`grant_requested`、`yielded`、`p2p`、`dispatched`、`host_restart`、`edit_without_receive`、`unclassified` 不可以。`talk` 是宿主判定时发送者的对话权限。同一条消息的接收和编辑事件带同一个、最新的判定；start 绑定其 `revision`，期间若有宿主接手的编辑，start 失败。`addressing` 包含 `mentionsBot`、`mentionsAll`、其他被点名成员 `mentioned`，以及 `repliesTo`（`author` 为 `bot`、`other` 或 `unknown`；被回复的消息由插件发起的轮次发出时带 `pluginTurn`）。`nativeDisposition`（`claimed`、`eligible` 即「已拒绝且可委派」、`prohibited`）为旧插件保留。
+**宿主怎么处理了这条消息。** `propose` 模式投递的消息事件带 `native`：宿主自己接收（直接 @、按 mention mode 免 @ 续话、命令）时为 `{ "disposition": "claimed" }`，否则为 `{ "disposition": "declined", "reason", "delegable", "talk", "revision" }`。原因是事实，每个插件都能看到。`not_addressed`、`mentions_other`、`sender_not_allowed` 可以委派（插件可提议发起轮次），但对某个插件是否可委派取决于它的授权：默认与有这些原因之前一样，只有有对话权限的真人发出、没有点名任何人的消息（`not_addressed`）可委派；`turn.start.mentions_other` 加上 `mentions_other`，`turn.start.untrusted` 加上没有对话权限的发送者（`sender_not_allowed`）和其他 bot。`self`、`command`、`sender_blocked`、`mention_placeholder`、`bot_identity_unknown`、`grant_requested`、`yielded`、`p2p`、`dispatched`、`host_restart`、`edit_without_receive`、`unclassified` 不可以。`talk` 是宿主判定时发送者的对话权限。同一条消息的接收和编辑事件带同一个、最新的判定；start 绑定其 `revision`，期间若有宿主接手的编辑，start 失败。`addressing` 包含 `mentionsBot`、`mentionsAll`、其他被点名成员 `mentioned`，以及 `repliesTo`（`author` 为 `bot`、`other` 或 `unknown`；被回复的消息由插件发起的轮次发出时带 `pluginTurn`）。`nativeDisposition`（`claimed`、`eligible` 即「已拒绝且可委派给本插件」、`prohibited`）为旧插件保留。
 
 **轮次输入。** 一轮写入 CLI 之前，宿主对每个已授权的提供方每次尝试只询问一次。请求包含轮次、作用域、发言人的消息（前 2,048 个字符）、本轮已带的消息 ID 和资源句柄。答复按这次尝试冻结，重试和重启发送完全相同的输入。
 
