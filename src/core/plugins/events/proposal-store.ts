@@ -2,7 +2,7 @@ import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { openDatabaseSyncOrThrow } from '../../../services/sqlite-compat.js';
-import type { EventV1 } from './contract.js';
+import type { EventV1, NativeDeclineReason, NativeOutcomeV1 } from './contract.js';
 import type { ProposalResult, ProposalState, Submission } from './proposal-contract.js';
 import { proposalTtl } from './policy.js';
 
@@ -12,7 +12,12 @@ const RETENTION = 7 * 86_400_000;
 const MAX_QUEUED = 256;
 
 export type NativeDisposition = 'pending' | 'claimed' | 'eligible' | 'prohibited' | 'delegated' | 'recalled';
-interface NativeRow { state: NativeDisposition; chat: string; revision: number; providerAt: number | null; modified: number }
+export interface NativeRow {
+  state: NativeDisposition; chat: string; revision: number; providerAt: number | null; modified: number;
+  reason: NativeDeclineReason | null; talk: NativeOutcomeV1['talk'] | null;
+}
+/** What a decline records besides its state. */
+export interface NativeFacts { reason?: NativeDeclineReason; talk?: NativeOutcomeV1['talk'] }
 interface StoredEffect { id: string; plugin: string; submission: string; event: string; state: ProposalState; details: string | null; created: number }
 
 const pathFor = (dataDir: string, appId: string) => join(dataDir, 'plugin-proposals', digest(appId) + '.sqlite');
@@ -51,6 +56,9 @@ export class ProposalStore {
         DROP TABLE IF EXISTS attachments;
         DROP TABLE IF EXISTS attachment_snapshots;
       `);
+      const columns = new Set((this.db.prepare('PRAGMA table_info(native)').all() as Array<{ name: string }>).map(row => row.name));
+      if (!columns.has('reason')) this.db.exec('ALTER TABLE native ADD COLUMN reason TEXT');
+      if (!columns.has('talk')) this.db.exec('ALTER TABLE native ADD COLUMN talk TEXT');
     } catch (error) {
       this.db.close();
       throw error;
@@ -72,22 +80,42 @@ export class ProposalStore {
   }
 
   native(message: string): NativeRow | undefined {
-    return this.db.prepare('SELECT state,chat,revision,providerAt,modified FROM native WHERE message=?').get(message) as NativeRow | undefined;
+    return this.db.prepare('SELECT state,chat,revision,providerAt,modified,reason,talk FROM native WHERE message=?')
+      .get(message) as NativeRow | undefined;
   }
 
-  beginNative(message: string, chat: string, now: number): number | undefined {
-    this.db.prepare(`
-      INSERT INTO native VALUES (?,?,'pending',0,?,NULL)
-      ON CONFLICT(message) DO UPDATE SET state='pending',revision=native.revision+1,modified=excluded.modified,providerAt=NULL
-      WHERE native.state NOT IN ('claimed','delegated','recalled')
-    `).run(message, chat, now);
-    const row = this.native(message);
-    if (row?.state === 'pending') return row.revision;
+  /**
+   * Start a native decision for a receive or an edit and return its revision.
+   * The decision with the highest revision is the one that counts.
+   *
+   * An edit that arrives while another decision is still pending does not
+   * take over: the pending decision settles for the message, and the edit
+   * gets `owner: false`. Before, the edit bumped the revision, the receive
+   * could then no longer settle, and the edit settled from a state that was
+   * still pending, so a quickly edited message stayed undelegable for good.
+   */
+  beginNative(message: string, chat: string, now: number, kind: 'receive' | 'edit' = 'receive'):
+    { revision: number; owner: boolean; previous?: Pick<NativeRow, 'state' | 'reason' | 'talk'> } | undefined {
+    return this.transaction(() => {
+      const previous = this.native(message);
+      if (kind === 'edit' && previous?.state === 'pending') return { revision: previous.revision, owner: false };
+      this.db.prepare(`
+        INSERT INTO native(message,chat,state,revision,modified,providerAt) VALUES (?,?,'pending',0,?,NULL)
+        ON CONFLICT(message) DO UPDATE SET state='pending',revision=native.revision+1,modified=excluded.modified,providerAt=NULL
+        WHERE native.state NOT IN ('claimed','delegated','recalled')
+      `).run(message, chat, now);
+      const row = this.native(message);
+      if (row?.state !== 'pending') return;
+      return { revision: row.revision, owner: true,
+        ...(previous ? { previous: { state: previous.state, reason: previous.reason, talk: previous.talk } } : {}) };
+    });
   }
 
-  settleNative(message: string, state: 'claimed' | 'eligible' | 'prohibited', now: number, revision?: number, providerAt?: number): void {
-    this.db.prepare(`UPDATE native SET state=?,modified=?,providerAt=? WHERE message=? AND state NOT IN ('claimed','delegated','recalled')
-      AND (? IS NULL OR revision=?)`).run(state, now, providerAt ?? null, message, revision ?? null, revision ?? null);
+  settleNative(message: string, state: 'claimed' | 'eligible' | 'prohibited', now: number, revision?: number, providerAt?: number,
+    facts: NativeFacts = {}): void {
+    this.db.prepare(`UPDATE native SET state=?,modified=?,providerAt=?,reason=?,talk=? WHERE message=? AND state NOT IN ('claimed','delegated','recalled')
+      AND (? IS NULL OR revision=?)`).run(state, now, providerAt ?? null, state === 'claimed' ? null : facts.reason ?? null,
+      facts.talk ?? null, message, revision ?? null, revision ?? null);
   }
 
   claimNative(message: string, now: number): boolean {
@@ -101,7 +129,7 @@ export class ProposalStore {
 
   recall(message: string, chat: string, now: number): void {
     this.db.prepare(`
-      INSERT INTO native VALUES (?,?,'recalled',0,?,NULL)
+      INSERT INTO native(message,chat,state,revision,modified,providerAt) VALUES (?,?,'recalled',0,?,NULL)
       ON CONFLICT(message) DO UPDATE SET state='recalled',revision=native.revision+1,modified=excluded.modified
       WHERE native.chat=excluded.chat AND native.state NOT IN ('claimed','delegated')
     `).run(message, chat, now);
@@ -167,7 +195,7 @@ export class ProposalStore {
     // An external write may have succeeded before a receipt was committed.
     // A queued command never crossed that boundary and is safe to run.
     this.db.exec("UPDATE effects SET state='unknown' WHERE state='running'");
-    this.db.exec("UPDATE native SET state='prohibited' WHERE state='pending'");
+    this.db.exec("UPDATE native SET state='prohibited',reason='host_restart' WHERE state='pending'");
   }
 
   prune(now: number): void {
