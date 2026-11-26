@@ -110,14 +110,15 @@ export function resolveDeclaredServicePort(definition: PluginServiceDefinition):
   return parseValidTcpPort(definition.port) ?? parseValidTcpPort(definition.pm2.env?.PORT);
 }
 
-/** Card actions, Lark slash commands, webhooks and event observers are host →
- * plugin loopback calls: they require a fixed port and receive the per-plugin
+/** Card actions, Lark slash commands, webhooks, event observers and turn-input
+ * providers are host → plugin loopback calls: they require a fixed port and receive the per-plugin
  * bearer token. */
 const hostCallbackContributions = (record: InstalledPluginRecord): boolean =>
   !!record.contributions?.cardActions
   || !!record.contributions?.commands
   || !!record.contributions?.webhooks
-  || !!record.contributions?.events?.length;
+  || !!record.contributions?.events?.length
+  || !!record.contributions?.turnInput;
 
 const assertHostCallbackServicePort = (
   record: InstalledPluginRecord,
@@ -132,7 +133,9 @@ const assertHostCallbackServicePort = (
         ? `plugin_commands_fixed_port_required:${record.id}`
         : record.contributions?.webhooks
           ? `plugin_webhooks_fixed_port_required:${record.id}`
-          : `plugin_events_fixed_port_required:${record.id}`);
+          : record.contributions?.events?.length
+            ? `plugin_events_fixed_port_required:${record.id}`
+            : `plugin_turn_input_fixed_port_required:${record.id}`);
   }
   return fixedPort;
 };
