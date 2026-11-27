@@ -101,8 +101,11 @@ export async function drainProposals(
       // How fresh a reaction must be is the plugin's policy; the host only
       // requires that the reaction is still there.
       const currentReaction = () => !reaction || reactionActive?.(event) === true;
+      const appending = proposal.kind === 'start' && proposal.delivery === 'append';
       if (!grant || event.scope.kind !== 'chat' || event.receivedAt + proposalTtl() <= now()
-        || !currentReaction() || (reaction && proposal.kind !== 'start')) {
+        || !currentReaction() || (reaction && proposal.kind !== 'start')
+        // Joining a running turn is its own operator decision, off unless granted.
+        || (appending && (reaction || !eventAllows(grant.grant, 'turn.append', event)))) {
         store.finish(id, 'denied');
         continue;
       }
@@ -128,6 +131,7 @@ export async function drainProposals(
         const result = await host.start(proposal, event, id, plugin, quiet, () => {
           const current = findGrant();
           return host.ready() && !!current && startFlags(current) === flags
+            && (!appending || eventAllows(current.grant, 'turn.append', event))
             && event.scope.kind === 'chat' && isExclusive(event.scope.id)
             && currentReaction()
             && host.canStart(event, { untrusted }) && event.receivedAt + proposalTtl() > now();
