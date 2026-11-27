@@ -172,9 +172,11 @@ describe('redactChildEnv()', () => {
     const out = redactChildEnv({
       BOTMUX_LINK_REF_TURN_MODE: 'enabled',
       BOTMUX_HOST_RELAY_AUTHORIZED: '1',
+      BOTMUX_SEND_REQUEST_ID: 'sr_inherited_request',
+      BOTMUX_SEND_RETRY: '1',
       KEEP: 'v',
     });
-    for (const key of ['BOTMUX_LINK_REF_TURN_MODE', 'BOTMUX_HOST_RELAY_AUTHORIZED']) {
+    for (const key of ['BOTMUX_LINK_REF_TURN_MODE', 'BOTMUX_HOST_RELAY_AUTHORIZED', 'BOTMUX_SEND_REQUEST_ID', 'BOTMUX_SEND_RETRY']) {
       expect(key in out, key).toBe(false);
       expect(REDACTED_CHILD_ENV_KEYS, key).toContain(key);
     }
