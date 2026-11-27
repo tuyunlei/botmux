@@ -54,6 +54,9 @@ export interface InlineCardMentionResult {
 export function applyInlineMentions(
   text: string,
   mentions: NamedMention[],
+  /** Mention markup; defaults to the card form `<at id=…></at>`. Text and
+   *  post messages pass `imMentionTag` (`<at user_id="…">Name</at>`). */
+  render: (openId: string, name: string) => string = openId => `<at id=${openId}></at>`,
 ): InlineMentionResult {
   const usedIds = new Set<string>();
   const named = mentions.filter(m => m.name);
@@ -85,7 +88,7 @@ export function applyInlineMentions(
     const openId = map.get(name.toLowerCase());
     if (!openId) return full;
     usedIds.add(openId);
-    return `<at id=${openId}></at>`;
+    return render(openId, named.find(m => m.open_id === openId)?.name ?? name);
   });
 
   return { text: out, usedIds };
