@@ -433,6 +433,11 @@ export const PROMPT_FRAGMENT_CATALOG: readonly PromptFragmentSpec[] = [
   { key: 'ai.followup.reminder', block: 'followup', stage: 'followup', label: '续轮提醒（默认）', kind: 'editable' },
   { key: 'ai.followup.feishu_safe_emphasis', block: 'followup', stage: 'new', stages: ['followup'], label: '飞书安全强调格式', kind: 'editable' },
   {
+    key: 'ai.followup.send_format_auto', block: 'followup', stage: 'followup', kind: 'editable',
+    label: '飞书回复：消息格式自动选择（每轮一句）',
+    gateLabel: '仅当本群的 sendFormat 为 auto（bot 配置或 chatSendFormat）时随每轮飞书格式提示',
+  },
+  {
     key: 'ai.followup.reminder_hook', block: 'followup', stage: 'followup', kind: 'editable',
     label: '续轮提醒（Claude Code hook 离带注入版）',
     gateLabel: '仅 hook 模式：reminder 经 system-reminder 离带注入，使用描述式措辞',
