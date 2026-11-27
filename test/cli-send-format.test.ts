@@ -111,7 +111,18 @@ describe('botmux send with sendFormat auto', () => {
   it('puts --mention-back at the start when the body does not name them', () => {
     const run = runSend({ args: ['--mention-back', '已经合入。'], bot: AUTO });
     expect(run.msgType).toBe('text');
-    expect(run.content.text).toBe(`<at user_id="${HUMAN}"></at> 已经合入。`);
+    expect(run.content.text).toBe(`<at user_id="${HUMAN}">张三</at> 已经合入。`);
+  });
+
+  it('finds a --mention-back name the body writes and mentions them there', () => {
+    const run = runSend({ args: ['--mention-back', '已经合入，@张三 看下。'], bot: AUTO });
+    expect(run.content.text).toBe(`已经合入，<at user_id="${HUMAN}">张三</at> 看下。`);
+  });
+
+  it('finds the name of a bare --mention open_id from the session participants', () => {
+    const run = runSend({ args: ['--mention', HUMAN, '@张三 结论：\n\n- 可以上线'], bot: AUTO });
+    expect(run.msgType).toBe('post');
+    expect(run.content.zh_cn.content[0][0].text).toBe(`<at user_id="${HUMAN}">张三</at> 结论：\n\n- 可以上线`);
   });
 
   it('sends lists and bold as a post with an md paragraph and inline mention', () => {

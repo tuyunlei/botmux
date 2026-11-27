@@ -258,6 +258,7 @@ import { TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { repairCardStrongPunctuation } from './im/lark/card-strong-punctuation.js';
+import { getIdentity } from './im/lark/identity-cache.js';
 import { buildPostMessageContent, classifySendBody, imMentionTag, parseSendFormatFlag, prependMentions, resolvePostImages, sendFormatFor, type SendTier } from './im/lark/send-format.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
@@ -17092,7 +17093,24 @@ async function cmdSend(
         // recipient not written in the body goes at the start, where the card
         // would have put it on the footer line.
         const prepared = imTier === 'post' ? repairCardStrongPunctuation(cardText) : cardText;
-        const inline = applyInlineMentions(prepared, mentions, imMentionTag);
+        // `--mention <open_id>` and `--mention-back` carry no name. Fill it
+        // from the people this session has seen and the identity cache, so
+        // `@名字` written in the body is found and becomes the mention there.
+        const knownNames = new Map<string, string>();
+        for (const target of Object.values(s.replyTargets ?? {})) {
+          for (const participant of target?.participants ?? []) {
+            if (participant?.openId && participant.name && !knownNames.has(participant.openId)) {
+              knownNames.set(participant.openId, participant.name);
+            }
+          }
+        }
+        const namedMentions = mentions.map(mention => {
+          if (mention.name) return mention;
+          let name = knownNames.get(mention.open_id);
+          if (!name) { try { name = getIdentity(appId, mention.open_id)?.name; } catch { /* cache unavailable */ } }
+          return name ? { ...mention, name } : mention;
+        });
+        const inline = applyInlineMentions(prepared, namedMentions, imMentionTag);
         const leadIds = footerPolicy.recipients
           ? orderedFooterRecipients({
               sendTo: footerAddressing.sendTo,
@@ -17101,7 +17119,7 @@ async function cmdSend(
               inlinedIds: inline.usedIds,
             })
           : [];
-        const names = new Map(mentions.map(m => [m.open_id, m.name] as const));
+        const names = new Map(namedMentions.map(m => [m.open_id, m.name] as const));
         const lead = leadIds.map(id => imMentionTag(id, names.get(id)));
         let body = prependMentions(inline.text, lead, imTier);
         if (imTier === 'post') body = resolvePostImages(body, imageKeys);
