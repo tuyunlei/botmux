@@ -1,7 +1,13 @@
 import type { ProposalCapability } from '../grants.js';
 
+/** `append`: deliver the input into the target session's running turn, as a
+ * message a person sends mid-turn is (type-ahead or steer, where the session's
+ * CLI supports it). Needs `target.sessionId` and the `turn.append` grant. */
+export type StartDelivery = 'append';
+
 export type Proposal =
-  | { kind: 'start'; key: string; target: { rootMessageId?: string; sessionId?: string }; input: string }
+  | { kind: 'start'; key: string; target: { rootMessageId?: string; sessionId?: string }; input: string;
+      delivery?: StartDelivery }
   | { kind: 'action'; key: string; type: Exclude<ProposalCapability, 'turn.start'>;
       target: { messageId?: string }; args: { text?: string; emoji?: string; reactionId?: string; card?: string; revision?: string } };
 
@@ -38,8 +44,10 @@ export function parseSubmission(value: unknown): Submission {
       proposal = { kind: 'start', key, target: {
         ...(target.sessionId === undefined ? {} : { sessionId: id(target.sessionId) }),
         ...(target.rootMessageId === undefined ? {} : { rootMessageId: message(target.rootMessageId) }),
-      }, input: text(command.input, 92 * 1024) };
+      }, input: text(command.input, 92 * 1024),
+      ...(command.delivery === undefined ? {} : { delivery: command.delivery as StartDelivery }) };
       if (proposal.target.rootMessageId && proposal.target.sessionId) throw invalid();
+      if (command.delivery !== undefined && (command.delivery !== 'append' || !proposal.target.sessionId)) throw invalid();
       break;
     case 'action': {
       const args = object(command.args);
@@ -72,6 +80,21 @@ export function parseSubmission(value: unknown): Submission {
     default: throw invalid();
   }
   return { eventId, proposal };
+}
+
+/**
+ * How the host delivers an accepted start. An ordinary start (and an append
+ * whose session is not running a turn any more) is its own turn, queued after
+ * any running one. An append to a session that is running a turn goes in as a
+ * message a person sends mid-turn: the worker types it ahead into the running
+ * turn or steers it in where the CLI supports that, and otherwise runs it right
+ * after. The receipt names which: `appended` or `started`.
+ */
+export function startDeliveryPlan(delivery: StartDelivery | undefined, sessionRunningTurn: boolean):
+  { queueAfterActiveTurn: boolean; receipt?: 'appended' | 'started' } {
+  if (delivery !== 'append') return { queueAfterActiveTurn: true };
+  return sessionRunningTurn ? { queueAfterActiveTurn: false, receipt: 'appended' }
+    : { queueAfterActiveTurn: true, receipt: 'started' };
 }
 
 /** A turn the host started for an accepted proposal carries the proposal ID
