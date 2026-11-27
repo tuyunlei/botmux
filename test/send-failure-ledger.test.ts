@@ -23,6 +23,7 @@ import {
   type SendFailureInput,
 } from '../src/services/send-failure-ledger.js';
 import { classifySendFailure, resolveSendRequestId } from '../src/cli/send-failure-observer.js';
+import { TopicSendError } from '../src/cli/topic-send-guard.js';
 import { SendFailureNoticeTurns, sendFailureNoticeRequest } from '../src/core/send-failure-notice.js';
 import { validateTriggerRequest } from '../src/services/trigger-types.js';
 
@@ -86,6 +87,10 @@ describe('send failure classification', () => {
     expect(classifySendFailure(new Error('socket hang up'))).toBe('unknown');
     expect(classifySendFailure(Object.assign(new Error('withdrawn'), { code: 230011 }))).toBe('rejected');
     expect(classifySendFailure(new Error('message content audit failed'))).toBe('rejected');
+    const reset = Object.assign(new Error('read ECONNRESET'), { isAxiosError: true, code: 'ECONNRESET', config: {} });
+    expect(classifySendFailure(new TopicSendError('TOPIC_SEND_CHECK_FAILED', 'lookup failed', { cause: reset }))).toBe('unknown');
+    expect(classifySendFailure(new TopicSendError('TOPIC_SEND_CHECK_FAILED', 'state unknown'))).toBe('refused');
+    expect(classifySendFailure(new TopicSendError('TOPIC_SEND_BLOCKED', 'withdrawn', { cause: reset }))).toBe('refused');
   });
 });
 
