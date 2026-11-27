@@ -82,8 +82,18 @@ function feedbackResponseKindHint(locale?: Locale): string {
  *  was removed by maintainer decision in #4068: host-path/local-address safety
  *  is enforced by deterministic output sanitization (local-address policy and
  *  card-command sanitizers), not by model prose. */
-export function feishuReplyPresentationGuidance(locale?: Locale): string {
-  return t('ai.followup.feishu_safe_emphasis', undefined, locale);
+export function feishuReplyPresentationGuidance(locale?: Locale, sendFormatAuto = false): string {
+  return [
+    t('ai.followup.feishu_safe_emphasis', undefined, locale),
+    ...(sendFormatAuto ? [sendFormatAutoGuidance(locale)] : []),
+  ].join('\n');
+}
+
+/** The one line a chat whose `botmux send` picks text/post/card from the body
+ *  (sendFormat auto) carries on every turn: the setting is per chat and can
+ *  change mid-session, so it is not part of the once-per-session declaration. */
+export function sendFormatAutoGuidance(locale?: Locale): string {
+  return t('ai.followup.send_format_auto', undefined, locale);
 }
 
 /** Multiline/JSON-escaping rule plus a real, copy-pasteable quoted-heredoc
