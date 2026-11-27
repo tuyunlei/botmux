@@ -169,6 +169,9 @@ let providerFileUploadSequence = 0;
     console.log('CAPTURE_TOPIC=' + JSON.stringify({ id, count }));
     const state = states[id] ?? 'live';
     if (state === 'error') throw new Error('topic lookup unavailable');
+    if (state === 'reset') {
+      throw Object.assign(new Error('read ECONNRESET'), { isAxiosError: true, name: 'AxiosError', code: 'ECONNRESET', config });
+    }
     data = state === 'withdrawn-code' ? { code: 230011, msg: 'withdrawn' }
       : { code: 0, data: { items: state === 'missing' ? [] : [{ message_id: id, chat_id: 'oc_test',
         deleted: state === 'withdrawn' || (state === 'withdraw-after-preflight' && count > 1),
