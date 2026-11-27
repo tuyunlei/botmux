@@ -640,6 +640,8 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `chatExplicitSendOnly` | 按群覆盖 `explicitSendOnly`，例如 `{"oc_xxx": false}` |
 | `autoQuote` | 默认 `true`。设为 `false` 关闭普通群自动引用，包括通过会话回复发送的卡片、最终答复、回执和思考气泡。话题内仍留在原话题；要引用某条消息，用 `botmux send --quote <message_id>` 显式指定。 |
 | `chatAutoQuote` | 按聊天覆盖 `autoQuote`，例如 `{"oc_xxx": false}`。 |
+| `sendFormat` | 普通 `botmux send` 的消息类型。`card`（默认）：始终发交互卡片，和以前一样。`auto`：按正文的 Markdown 结构确定性地选择：只有文字、@ 和裸链接发成普通文本消息；粗体、斜体、删除线、行内代码、代码块、引用、列表、带文字的链接和 `--images` 图片发成富文本（post）；标题、表格、任务列表、HTML 式标签、图表、本机链接、指定尺寸或并排的图片，以及带卡片控件的消息（layout、反馈、完成后续、语音按钮、操作菜单、Oncall 按钮）仍发卡片；本轮会原地更新的实时回复卡也仍是卡片。普通消息和富文本里写在正文中的 `@名字` 会在原位置变成真正的 @；正文里没写到的收件人 @ 在开头。单条消息可用 `--format auto\|text\|post\|card` 强制类型。也可 `/botconfig set sendFormat auto` |
+| `chatSendFormat` | 按群覆盖 `sendFormat`，例如 `{"oc_xxx": "auto"}`。由消息发往的群决定，话题内发送同样适用。 |
 | `inlineInputBudgetMs` | 一轮输入键入 CLI 允许花费的毫秒数，超出后轮次输入插件可把长段落移到文件。覆盖适配器的实测值（Claude Code + tmux 为 8000）。见[插件](/plugins) |
 | `pluginGrants` | 本 Bot 上每个已启用插件允许做什么：事件类型、作用域和能力组成的规则。见[插件 → 事件、授权与轮次输入](/plugins) |
 | `turnResults` | 提供每一轮的结构化结果，供外部系统读取。见[单轮结果](/turn-results) |

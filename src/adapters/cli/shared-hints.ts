@@ -76,9 +76,10 @@ function feedbackResponseKindHint(locale?: Locale): string {
  *  follow-up carries these, so the local-address rule is one sentence here; the
  *  full rule rides once in the system prompt or opening routing hints. Both
  *  appear only for a bot that hides local addresses (BotConfig.hideLocalAddresses). */
-export function feishuReplyPresentationGuidance(locale?: Locale, hideLocalAddresses = false): string {
+export function feishuReplyPresentationGuidance(locale?: Locale, hideLocalAddresses = false, sendFormatAuto = false): string {
   return [
     t('ai.followup.feishu_safe_emphasis', undefined, locale),
+    ...(sendFormatAuto ? [t('ai.followup.send_format_auto', undefined, locale)] : []),
     ...(hideLocalAddresses ? [t('ai.followup.no_local_addresses', undefined, locale)] : []),
   ].join('\n');
 }

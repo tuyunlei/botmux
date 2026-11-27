@@ -2452,6 +2452,12 @@ export interface BotConfig {
   autoQuote?: boolean;
   /** Per-chat override of autoQuote (chat ID → on/off). */
   chatAutoQuote?: Record<string, boolean>;
+  /** Message type of an ordinary `botmux send`: `card` (default) always sends
+   *  an interactive card; `auto` sends plain text, rich text (post) or a card
+   *  depending on what the body needs. */
+  sendFormat?: 'card' | 'auto';
+  /** Per-chat override of sendFormat (chat ID → card/auto). */
+  chatSendFormat?: Record<string, 'card' | 'auto'>;
   /** Per-chat override of `explicitSendOnly` (chat ID → on/off). */
   chatExplicitSendOnly?: { [chatId: string]: boolean };
   /** Milliseconds typing one turn into the CLI may take before a turn-input
@@ -5171,6 +5177,11 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       silentTurnReceipt: typeof entry.silentTurnReceipt === 'boolean' ? entry.silentTurnReceipt : undefined,
       explicitSendOnly: entry.explicitSendOnly === true || undefined,
       autoQuote: typeof entry.autoQuote === 'boolean' ? entry.autoQuote : undefined,
+      sendFormat: entry.sendFormat === 'card' || entry.sendFormat === 'auto' ? entry.sendFormat : undefined,
+      chatSendFormat: entry.chatSendFormat && typeof entry.chatSendFormat === 'object' && !Array.isArray(entry.chatSendFormat)
+        ? Object.fromEntries(Object.entries(entry.chatSendFormat)
+          .filter((pair): pair is [string, 'card' | 'auto'] => pair[0].startsWith('oc_') && (pair[1] === 'card' || pair[1] === 'auto')))
+        : undefined,
       chatAutoQuote: entry.chatAutoQuote && typeof entry.chatAutoQuote === 'object' && !Array.isArray(entry.chatAutoQuote)
         ? Object.fromEntries(Object.entries(entry.chatAutoQuote)
           .filter((pair): pair is [string, boolean] => pair[0].startsWith('oc_') && typeof pair[1] === 'boolean'))
