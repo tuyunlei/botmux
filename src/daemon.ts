@@ -8,7 +8,7 @@ import { advancePendingStreamingCardTurn } from './core/streaming-card-post-slot
 import { resolveNativeScheduledControlActor } from './core/scheduled-control-actor.js';
 import { startBotEventObservers } from './core/plugins/events/runtime.js';
 import { feishuProposalAction } from './core/plugins/events/feishu-actions.js';
-import { proposalTurnId } from './core/plugins/events/proposal-contract.js';
+import { proposalTurnId, startDeliveryPlan } from './core/plugins/events/proposal-contract.js';
 import { publishTurnLifecycle } from './core/plugins/events/lifecycle.js';
 import { acceptHostEventRequest, claimEventJournal, HOST_EVENT_ROUTE } from './core/plugins/events/publisher.js';
 import { admitDelegatedSlashTurn, queuedOpeningHasTail, sessionDelegatedSlashCommands } from './core/remote-runner-slash.js';
@@ -37943,6 +37943,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           const { sessionId, rootMessageId } = intent.target;
           const target = sessionId ? findActiveBySessionId(sessionId) : undefined;
           if (sessionId && (!target || target.chatId !== chatId || target.larkAppId !== cfg.larkAppId)) return;
+          // An append joins the running turn of the session it names; with no
+          // turn running any more it starts one, like an ordinary start.
+          const plan = startDeliveryPlan(intent.delivery, !!target?.activeInteractiveTurn);
           // A topic reply in a regular group whose reply mode keeps one group
           // session (`chat`, `shared`) folds into that session, as a native @
           // in the topic does (maybeFoldMentionedRegularGroupThreadToChat). The
@@ -37962,12 +37965,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             presentation: { topicMessage: null, ...(quiet ? { thinking: 'hidden' } : {}) },
             ...(quiet ? { options: { suppressFinalOutput: true } } : {}),
           }, { larkAppId: cfg.larkAppId, activeSessions }, {
-            stableTurnId: proposalTurnId(id), atMostOnce: true, queueAfterActiveTurn: true,
+            stableTurnId: proposalTurnId(id), atMostOnce: true,
+            ...(plan.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
             delegatedMessage: { messageId, replyRootId, quoteOnly: !sourceRoot },
             validateBeforeDispatch: () => { if (!authorized()) throw new Error('event_proposal_grant_revoked'); },
           });
           if (result.ok && result.action !== 'ignored' && result.triggerId && result.target?.sessionId) {
-            return { turnId: result.triggerId, sessionId: result.target.sessionId, chatId };
+            return { turnId: result.triggerId, sessionId: result.target.sessionId, chatId,
+              ...(plan.receipt ? { delivery: plan.receipt } : {}) };
           }
           if (result.errorCode === 'trigger_failed' || result.errorCode === 'no_output') throw new Error('event_proposal_dispatch_unconfirmed');
         },
