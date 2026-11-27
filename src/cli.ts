@@ -257,6 +257,8 @@ import { CardStreamStore } from './services/card-stream-store.js';
 import { TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
+import { repairCardStrongPunctuation } from './im/lark/card-strong-punctuation.js';
+import { buildPostMessageContent, classifySendBody, imMentionTag, parseSendFormatFlag, prependMentions, resolvePostImages, sendFormatFor, type SendTier } from './im/lark/send-format.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
@@ -9267,6 +9269,8 @@ const SEND_HELP_BODY = [
   '       --quote <message_id>            引用指定消息（在话题内须选该话题的消息）',
   '       --reply-to <message_id>         按当前会话已接收消息的位置回复（不改变 final 轮次）',
   '       --no-quote                      禁止隐式引用，保留当前话题落点',
+  '       --format auto|text|post|card    消息类型；默认跟随本群 sendFormat（缺省 card）。auto 按正文选：',
+  '                                      纯文字/@/裸链接→普通消息，粗体/列表/代码/引用→富文本，表格/标题→卡片',
   '       --voice "<口语文字>"            合成语音气泡发出（需先 botmux voice 配置 TTS）',
   '       --top-level                     发顶层消息（不回复进当前话题）',
   '       --chat-id <oc_xxx>              指定目标群（默认当前话题所在群）',
@@ -11668,7 +11672,7 @@ import {
 } from './bot-registry.js';
 import type { ReplyCardPresentation, ReplyCardRenderSnapshot } from './services/reply-card-render.js';
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
-import { parseReplyFooterEnv } from './services/reply-footer.js';
+import { parseReplyFooterEnv, resolveReplyFooterPolicy } from './services/reply-footer.js';
 import { resolvePricingConfig, type ResolvedModelPricing } from './services/model-pricing.js';
 import { config } from './config.js';
 import { loadCompanionSecret } from './dashboard/companion-api.js';
@@ -11919,7 +11923,7 @@ async function relaySend(
   // and --session-id flags are dropped — content/attachments come from the
   // outbox and session-id is forced host-side.
   const FLAGS_NOVAL = new Set(['--mention-back', '--no-mention', '--no-quote', '--voice', '--slash', '--urgent', '--schedule-remove-self', '--top-level', '--follow-thread-at', '--no-follow-thread']);
-  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--chat-id', '--into', '--secretary-action', '--secretary-reason']);
+  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--chat-id', '--into', '--secretary-action', '--secretary-reason', '--format']);
   const flags: string[] = [];
   for (let i = 0; i < rest.length; i++) {
     const tok = rest[i];
@@ -13234,6 +13238,16 @@ async function cmdSend(
   }
   if (cardJsonArg !== undefined && cardFile !== undefined) {
     console.error('botmux send: --card-json 与 --card-file 不能同时使用');
+    process.exit(2);
+  }
+  const formatFlag = argValue(rest, '--format');
+  if (flagPresentButValueMissing(rest, '--format') || (formatFlag !== undefined && !parseSendFormatFlag(formatFlag))) {
+    console.error('botmux send: --format 仅支持 auto|text|post|card');
+    process.exit(2);
+  }
+  const requestedSendFormat = parseSendFormatFlag(formatFlag);
+  if ((requestedSendFormat === 'text' || requestedSendFormat === 'post') && customCardRequested) {
+    console.error(`botmux send: --format ${requestedSendFormat} 不能与 --card-file/--card-json/--diff 同用`);
     process.exit(2);
   }
   const imageMode = argValue(rest, '--image-mode') ?? 'fit_horizontal';
@@ -16780,6 +16794,9 @@ async function cmdSend(
     // assert "one id per requested attachment" instead of guessing.
     let attachmentMessageIds: string[] = [];
     let videoMessageIds: string[] = [];
+    // Message type of the primary message: 'card' unless `sendFormat: auto`
+    // (or --format) picked plain text or rich text for an ordinary body.
+    let primaryTier: SendTier = 'card';
     const pureFileSend = fileOnlyPrimaryRequested
       && !text.trim()
       && imageKeys.length === 0
@@ -17036,8 +17053,67 @@ async function cmdSend(
       });
       reportCardRenderDiagnostics(renderDiagnostics);
       if (!budget.fits) console.error(`botmux send: 卡片请求体约 ${budget.bytes} 字节，超过飞书 30KB 上限，可能被拒收`);
-      const withOncall = withOncallGroup(JSON.stringify(canonicalCard));
+      const canonicalCardJson = JSON.stringify(canonicalCard);
+      const withOncall = withOncallGroup(canonicalCardJson);
       const replyCardJson = withWorkflowEntry(withOncall);
+      // Plain text or rich text instead of the card, when this chat's
+      // sendFormat is auto (or --format asks) and nothing on the card needs a
+      // card: no interactive chrome, layout, sized image or managed meeting
+      // output. A turn's live reply card (patched in place) stays a card below.
+      const chatSendFormat = (() => {
+        try { return sendFormatFor(getBot(appId)?.config, targetChatId); } catch { return 'card' as const; }
+      })();
+      const footerPolicy = resolveReplyFooterPolicy(renderSnapshot.footerPreferences);
+      const cardOnlyChrome = [
+        replyLayout ? 'layout' : '',
+        imageKeys.length > 0 && imageMode !== 'fit_horizontal' ? 'image_mode' : '',
+        vcMeetingManagedSendOrigin ? 'meeting_output' : '',
+        effectiveResponseKind === 'final' && feedbackPolicy ? 'feedback' : '',
+        effectiveResponseKind === 'final' && completionProposalRecord ? 'completion_proposal' : '',
+        footerPolicy.voice && voiceButton ? 'voice_button' : '',
+        replyCardMenu ? 'action_menu' : '',
+        withOncall !== canonicalCardJson ? 'oncall_button' : '',
+        replyCardJson !== withOncall ? 'workflow_entry' : '',
+      ].filter(Boolean);
+      const forcedImTier = requestedSendFormat === 'text' || requestedSendFormat === 'post' ? requestedSendFormat : undefined;
+      if (forcedImTier && cardOnlyChrome.length > 0) {
+        console.error(`botmux send: --format ${forcedImTier} 不能用于需要卡片的消息（${cardOnlyChrome.join(', ')}）`);
+        process.exit(2);
+      }
+      let imTier: 'text' | 'post' | undefined = forcedImTier;
+      if (!imTier && requestedSendFormat !== 'card' && (requestedSendFormat === 'auto' || chatSendFormat === 'auto')
+        && !customReplyCard && cardOnlyChrome.length === 0) {
+        const decision = classifySendBody(cardText, { imageCount: imageKeys.length });
+        if (decision.tier !== 'card') imTier = decision.tier;
+      }
+      let imContent: string | undefined;
+      if (imTier) {
+        // Inline `@Name` becomes a real text/post mention at that spot; any
+        // recipient not written in the body goes at the start, where the card
+        // would have put it on the footer line.
+        const prepared = imTier === 'post' ? repairCardStrongPunctuation(cardText) : cardText;
+        const inline = applyInlineMentions(prepared, mentions, imMentionTag);
+        const leadIds = footerPolicy.recipients
+          ? orderedFooterRecipients({
+              sendTo: footerAddressing.sendTo,
+              mentionIds: mentions.map(m => m.open_id),
+              cc: footerAddressing.cc,
+              inlinedIds: inline.usedIds,
+            })
+          : [];
+        const names = new Map(mentions.map(m => [m.open_id, m.name] as const));
+        const lead = leadIds.map(id => imMentionTag(id, names.get(id)));
+        let body = prependMentions(inline.text, lead, imTier);
+        if (imTier === 'post') body = resolvePostImages(body, imageKeys);
+        // The Lark client wraps a text body into {"text": …} itself.
+        imContent = imTier === 'post' ? buildPostMessageContent(body) : body;
+        // Feishu's request limit for a post is 30KB; a longer body keeps the
+        // card, whose renderer already degrades long content.
+        if (imTier === 'post' && Buffer.byteLength(imContent, 'utf8') > 30_000) {
+          imTier = undefined;
+          imContent = undefined;
+        }
+      }
       if (feedbackBaseCard && oncallGroupCard) feedbackBaseCard = oncallGroupCard;
       if (feedbackBaseCard && replyCardJson !== withOncall) feedbackBaseCard = JSON.parse(replyCardJson);
       const replyStore = new TurnReplyCardStore(resolveDataDir());
@@ -17051,7 +17127,7 @@ async function cmdSend(
       // relay). Match the daemon's sandbox exclusion instead of reviving it.
       const replyCardSandboxed = s.sandbox === true || s.sandbox === 'oncall' || s.sandbox === 'scratch' || process.env.BOTMUX_READ_ISOLATION === '1'
         || sandboxEnabled();
-      const canUseReplyCard = replyKey && !durableCoordinationPrimary
+      const canUseReplyCard = replyKey && !durableCoordinationPrimary && !forcedImTier
         && !privateReplyEnabled(s) && !replyCardSandboxed && !sendTopLevel && !overrideChatId && !sendInto
         && !vcMeetingManagedSendOrigin && !attention.requested && !explicitQuote && !noQuote
         && effectiveResponseKind !== 'auxiliary' && onlyRequesterMentions && !containsLarkAtTag(text)
@@ -17131,6 +17207,11 @@ async function cmdSend(
           return;
         }
         messageId = replyDelivery.messageId;
+      } else if (imTier && imContent) {
+        // Text and post carry no group-context purpose marker: group context
+        // reads them as ordinary conversation messages.
+        primaryTier = imTier;
+        messageId = await dispatchPrimary(imContent, imTier, false, undefined, text, 'non_patchable');
       } else {
         const standaloneCard = responseKind === undefined ? replyCardJson
           : markGroupContextCardPurpose(replyCardJson, responseKind === 'progress' ? 'runtime' : 'message');
@@ -17342,7 +17423,7 @@ async function cmdSend(
             sentAtMs,
             messageId,
             text,
-            (!customCard || customFinal) && !pureFileSend && !pureVideoSend
+            (!customCard || customFinal) && !pureFileSend && !pureVideoSend && primaryTier === 'card'
               ? 'standard_reply_card'
               : 'non_patchable',
           );
@@ -17594,6 +17675,7 @@ async function cmdSend(
       sessionId: sid,
       quotedMessageId: primaryQuotedId,
       mentioned: mentions.map(m => ({ open_id: m.open_id, name: m.name })),
+      ...(primaryTier !== 'card' ? { msgType: primaryTier } : {}),
       ...(deferredTopicRootMessageIdForOutput
         ? { deferredTopicRootMessageId: deferredTopicRootMessageIdForOutput, turnId: currentTurnId }
         : {}),
