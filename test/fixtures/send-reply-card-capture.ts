@@ -155,6 +155,18 @@ let providerFileUploadSequence = 0;
     const threadId = process.env.BOTMUX_TEST_THREAD_ID;
     data = { code: 0, data: { items: [{ message_id: 'om_turn', body: { content: '{"text":"hello"}' },
       ...(threadId ? { thread_id: threadId } : {}) }] } };
+  } else if (url.pathname.endsWith('/members') && url.pathname.includes('/im/v1/chats/') && process.env.BOTMUX_TEST_CHAT_MEMBERS) {
+    // BOTMUX_TEST_CHAT_MEMBERS: JSON array of {member_id, name} (people only, as Feishu lists them);
+    // the string "fail" makes the member list unreadable.
+    console.log('CAPTURE_HTTP_MEMBERS=' + url.pathname);
+    data = process.env.BOTMUX_TEST_CHAT_MEMBERS === 'fail'
+      ? { code: 99991672, msg: 'no permission' }
+      : { code: 0, data: { has_more: false, page_token: '', items: JSON.parse(process.env.BOTMUX_TEST_CHAT_MEMBERS) } };
+  } else if (url.pathname.startsWith('/open-apis/contact/v3/users/') && process.env.BOTMUX_TEST_CONTACT_USERS) {
+    // BOTMUX_TEST_CONTACT_USERS: JSON map open_id → {name, en_name, nickname}.
+    const users = JSON.parse(process.env.BOTMUX_TEST_CONTACT_USERS);
+    const id = decodeURIComponent(url.pathname.split('/').pop() ?? '');
+    data = users[id] ? { code: 0, data: { user: { open_id: id, ...users[id] } } } : { code: 41050, msg: 'no user' };
   } else if (url.pathname.includes('/im/v1/chats/')) {
     data = { code: 0, data: { chat_mode: 'group', chat_type: 'private' } };
   } else {
