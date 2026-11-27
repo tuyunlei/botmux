@@ -86,7 +86,7 @@ import { isWecomFleetMemberName } from './im/wecom/config/fleet-member-name.js';
 import { hasLegacyDashboardJobs } from './cli/wecom/legacy-dashboard-jobs.js';
 import { isHttpVirtualSession, type TurnTerminalCarrierKind } from './core/types.js';
 import { dashboardSecretPath } from './core/dashboard-secret.js';
-import { acceptedDispatchBotAppIds, activeConversationBotOpenIds, buildDispatchCompletionBrief, buildProjectDispatchSyncAction, parseDispatchBotSpec, buildDispatchMessages, buildRepoPrimeText, buildReportContent, foldableChatSessionAppIds, offTopicSubBotTopic, resolveProseBotMentions, resolveReportPlacement, resolveReportRecipientForSession, resolveSendTarget, threadRootForReachability } from './core/dispatch.js';
+import { acceptedDispatchBotAppIds, activeConversationBotOpenIds, buildDispatchCompletionBrief, buildProjectDispatchSyncAction, parseDispatchBotSpec, buildDispatchMessages, buildRepoPrimeText, buildReportContent, foldableChatSessionAppIds, offTopicSubBotTopic, eligibleAutoMentionAliases, resolveProseBotMentions, resolveReportPlacement, resolveReportRecipientForSession, resolveSendTarget, threadRootForReachability } from './core/dispatch.js';
 import {
   persistDispatchLifecycle as persistDispatchLifecycleRecord,
   type DispatchAcceptanceState,
@@ -258,7 +258,7 @@ import { TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { repairCardStrongPunctuation } from './im/lark/card-strong-punctuation.js';
-import { getIdentity } from './im/lark/identity-cache.js';
+import { getIdentity, listIdentities } from './im/lark/identity-cache.js';
 import { buildPostMessageContent, classifySendBody, imMentionTag, parseSendFormatFlag, prependMentions, resolvePostImages, sendFormatFor, type SendTier } from './im/lark/send-format.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
@@ -11658,7 +11658,8 @@ import { attachOncallGroupButton, recordOncallGroupDelivery, prepareNativeOncall
 import { OncallGroupStore } from './services/oncall-group-store.js';
 import { attachWorkflowSidebarEntry, workflowNodeSessionEntry } from './im/lark/workflow-sidebar-entry.js';
 import { resolveWorkflowEntryLink } from './core/workflow-entry-link.js';
-import { applyInlineMentions, applyInlineMentionsToCard } from './im/lark/inline-mentions.js';
+import { applyInlineMentions, applyInlineMentionsToCard, cardMarkdownTexts, type NamedMention } from './im/lark/inline-mentions.js';
+import { hasWrittenMentionTokens, resolveWrittenMentions, wantsMoreNames, type MentionDirectoryEntry, type UnresolvedMention } from './im/lark/written-mentions.js';
 import { renderBrandTemplate } from './im/lark/brand-template.js';
 import {
   effectiveDefaultWorkingDir,
@@ -16771,9 +16772,119 @@ async function cmdSend(
       if (!name) { try { name = getIdentity(appId, mention.open_id)?.name; } catch { /* cache unavailable */ } }
       return name ? { ...mention, name } : mention;
     });
+    // `@名字` written in the body is explicit intent: resolve it against the
+    // destination chat's members (people and bots) and mention them in place,
+    // whatever --mention / --no-mention say (those only decide whom BotMux
+    // adds). Ambiguous or unknown names stay plain and are reported in
+    // `unresolvedMentions`. These mentions render inline only; they do not
+    // change the footer, the quote or the implicit reply target.
+    let writtenMentions: NamedMention[] = [];
+    let unresolvedMentions: UnresolvedMention[] = [];
+    const writtenMentionsEnabled = (() => {
+      try { return getBot(appId).config.writtenMentions !== false; } catch { return true; }
+    })();
+    const writtenTexts = customCard ? cardMarkdownTexts(customCard) : [text];
+    const explicitNamed = namedMentions.filter(m => !!m.name) as NamedMention[];
+    if (writtenMentionsEnabled && !isSlashSend && !vcMeetingManagedSendOrigin && hasWrittenMentionTokens(writtenTexts)
+      // Every written name is already a --mention recipient: nothing to look up.
+      && resolveWrittenMentions({ texts: writtenTexts, directory: [], explicit: explicitNamed }).unresolved.length > 0) {
+      const selfNames = new Set<string>();
+      for (const entry of botEntries) {
+        if (entry.larkAppId !== appId) continue;
+        for (const name of [entry.botName, entry.cliId]) if (name) selfNames.add(name);
+      }
+      const selfOpenIds = new Set<string>();
+      for (const name of selfNames) if (crossRef[name]) selfOpenIds.add(crossRef[name]);
+      const convoBotAppIds = new Set<string>();
+      for (const sess of loadSessions().values()) {
+        if (sess.status !== 'active' || !sess.larkAppId) continue;
+        const here = isChatScope ? sess.chatId === s.chatId : (!!s.rootMessageId && sess.rootMessageId === s.rootMessageId);
+        if (here) convoBotAppIds.add(sess.larkAppId);
+      }
+      const selfAliases = new Set([...selfNames].map(name => name.toLowerCase()));
+      // Bots: the app-scoped open_ids this bot has learned (cross-ref from
+      // mentions, identity cache from messages). The member API lists people only.
+      const botsById = new Map<string, Set<string>>();
+      const addBot = (openId: string | undefined, names: Array<string | undefined>) => {
+        if (!openId || selfOpenIds.has(openId)) return;
+        const set = botsById.get(openId) ?? new Set<string>();
+        for (const name of names) if (name && !selfAliases.has(name.toLowerCase())) set.add(name);
+        if (set.size > 0) botsById.set(openId, set);
+      };
+      for (const entry of botEntries) {
+        if (!entry.botName || entry.larkAppId === appId) continue;
+        addBot(crossRef[entry.botName], eligibleAutoMentionAliases({
+          botName: entry.botName, cliId: entry.cliId ?? undefined, larkAppId: entry.larkAppId ?? undefined,
+          selfAliases, convoBotAppIds,
+        }));
+      }
+      for (const [name, openId] of Object.entries(crossRef)) addBot(openId, [name]);
+      let identities: ReturnType<typeof listIdentities> = [];
+      try { identities = listIdentities(appId); } catch { /* cache unavailable */ }
+      for (const record of identities) if (record.type === 'bot' || record.type === 'app') addBot(record.openId, [record.name]);
+      // People: the destination chat's members. The member list is the
+      // authority on who is in the chat; names come from it, the identity
+      // cache and the session's participants.
+      const writtenChatId = overrideChatId ?? s.chatId;
+      let users: Array<{ openId: string; name?: string }> = [];
+      let membersUnavailable = false;
+      try {
+        const { listChatUserMembers } = await import('./im/lark/client.js');
+        users = await listChatUserMembers(appId, writtenChatId);
+      } catch (err) {
+        membersUnavailable = true;
+        console.error(`botmux send: 读取群 ${writtenChatId} 成员失败，正文里的 @名字 只按本会话见过的人匹配（${err instanceof Error ? err.message : String(err)}）`);
+        if (writtenChatId === s.chatId) {
+          users = [...knownNames].map(([openId, name]) => ({ openId, name }));
+        }
+      }
+      const userNames = new Map<string, Set<string>>();
+      for (const user of users) {
+        const set = new Set<string>();
+        for (const name of [user.name, knownNames.get(user.openId), identities.find(r => r.openId === user.openId)?.name]) if (name) set.add(name);
+        userNames.set(user.openId, set);
+      }
+      const directory = (): MentionDirectoryEntry[] => [
+        ...[...userNames].map(([openId, names]) => ({ openId, names: [...names], kind: 'user' as const })),
+        ...[...botsById].map(([openId, names]) => ({ openId, names: [...names], kind: 'bot' as const })),
+      ];
+      const resolveAll = () => resolveWrittenMentions({
+        texts: writtenTexts, directory: directory(), explicit: explicitNamed,
+        ignoreNames: selfNames, membersUnavailable,
+      });
+      let resolution = resolveAll();
+      // A name no display name matched may be someone's English name or
+      // nickname: read the members' profiles once and try again.
+      if (wantsMoreNames(resolution.unresolved) && users.length > 0 && users.length <= 200) {
+        try {
+          const { fetchUserMentionNames } = await import('./im/lark/client.js');
+          const aliases = await fetchUserMentionNames(appId, users.map(user => user.openId));
+          for (const [openId, names] of aliases) for (const name of names) userNames.get(openId)?.add(name);
+          resolution = resolveAll();
+        } catch { /* profiles unavailable: keep the display-name result */ }
+      }
+      writtenMentions = resolution.mentions;
+      unresolvedMentions = resolution.unresolved;
+      // Inside a `botmux dispatch` topic, @-ing the dispatcher starts a second,
+      // context-free dispatcher session (#1887); drop it here as for --mention.
+      if (dispatchDispatcherAppId && writtenMentions.length > 0) {
+        const keep = new Set(withoutDispatchDispatcherAddressing({
+          dispatcherAppId: dispatchDispatcherAppId, entries: botEntries, crossRef, selfAppId: appId,
+          mentionIds: writtenMentions.map(mention => mention.open_id),
+        }));
+        writtenMentions = writtenMentions.filter(mention => keep.has(mention.open_id));
+      }
+      if (unresolvedMentions.length > 0) {
+        const why: Record<UnresolvedMention['reason'], string> = {
+          unknown: '群里没有这个名字', ambiguous: '重名', needs_separator: '名字后面要空格或标点', unavailable: '读不到群成员',
+        };
+        console.error(`⚠️ 正文里这些 @ 没有变成真正的 @：${unresolvedMentions.map(item => `@${item.name}（${why[item.reason]}）`).join('、')}；要 @ 他们请用 --mention <open_id:名字>`);
+      }
+    }
+    const inlineMentionList: NamedMention[] = [...explicitNamed, ...writtenMentions];
     let customCardUsedIds = new Set<string>();
     if (customCard) {
-      const inlineResult = applyInlineMentionsToCard(customCard, namedMentions);
+      const inlineResult = applyInlineMentionsToCard(customCard, inlineMentionList);
       customCardUsedIds = inlineResult.usedIds;
       customCard = inlineResult.card;
       const mentionFooter = orderedFooterRecipients({
@@ -16949,7 +17060,7 @@ async function cmdSend(
         : undefined;
       const { text: md, usedIds } = customCard
         ? { text: '', usedIds: customCardUsedIds }
-        : applyInlineMentions(layoutBody.markdown, namedMentions);
+        : applyInlineMentions(layoutBody.markdown, inlineMentionList);
       // Non-inlined mentions are no longer dangled as a trailing @ block at the
       // body bottom — they're consolidated onto the footer `发送给：` line below
       // (human addressee first, then explicit targets). See orderedFooterRecipients.
@@ -17111,7 +17222,7 @@ async function cmdSend(
         // recipient not written in the body goes at the start, where the card
         // would have put it on the footer line.
         const prepared = imTier === 'post' ? repairCardStrongPunctuation(cardText) : cardText;
-        const inline = applyInlineMentions(prepared, namedMentions, imMentionTag);
+        const inline = applyInlineMentions(prepared, inlineMentionList, imMentionTag);
         const leadIds = footerPolicy.recipients
           ? orderedFooterRecipients({
               sendTo: footerAddressing.sendTo,
@@ -17150,6 +17261,8 @@ async function cmdSend(
         && !privateReplyEnabled(s) && !replyCardSandboxed && !sendTopLevel && !overrideChatId && !sendInto
         && !vcMeetingManagedSendOrigin && !attention.requested && !explicitQuote && !noQuote
         && effectiveResponseKind !== 'auxiliary' && onlyRequesterMentions && !containsLarkAtTag(text)
+        // A written mention must reach its person: never fold it into a PATCH.
+        && writtenMentions.length === 0
         && !containsLarkAtTag(customCardPayload)
         && (effectiveResponseKind === 'final' || (imageKeys.length === 0 && files.length === 0 && videoAttachments.length === 0));
       const replyRecord = canUseReplyCard ? replyStore.read(replyKey) : undefined;
@@ -17592,8 +17705,11 @@ async function cmdSend(
         + `（附件是独立消息，主消息 ${messageId} 上查不到它们）`,
       );
     }
-    const atSummary = mentions.length > 0
-      ? `@${mentions.map(m => m.name || m.open_id).join(',')}`
+    const mentionedAll = [...mentions.map(m => ({ open_id: m.open_id, name: m.name })), ...writtenMentions
+      .filter((m, i, all) => !mentions.some(x => x.open_id === m.open_id) && all.findIndex(x => x.open_id === m.open_id) === i)
+      .map(m => ({ open_id: m.open_id, name: m.name, written: true as const }))];
+    const atSummary = mentionedAll.length > 0
+      ? `@${mentionedAll.map(m => m.name || m.open_id).join(',')}`
       : '未@任何人';
     console.error(`✓ 已发送 ${messageId} ｜ ${primaryQuotedId ? `引用 ${primaryQuotedId}` : '未引用'} ｜ ${atSummary}`);
     // Sentinel guidance is surfaced HERE — in the send-success output the model
@@ -17693,7 +17809,8 @@ async function cmdSend(
       messageId,
       sessionId: sid,
       quotedMessageId: primaryQuotedId,
-      mentioned: mentions.map(m => ({ open_id: m.open_id, name: m.name })),
+      mentioned: mentionedAll,
+      ...(unresolvedMentions.length > 0 ? { unresolvedMentions } : {}),
       ...(primaryTier !== 'card' ? { msgType: primaryTier } : {}),
       ...(deferredTopicRootMessageIdForOutput
         ? { deferredTopicRootMessageId: deferredTopicRootMessageIdForOutput, turnId: currentTurnId }

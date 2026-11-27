@@ -21,9 +21,9 @@ const CHAT = 'oc_test';
 const HUMAN = 'ou_requester';
 const TURN = 'om_turn_1';
 
-interface Run { msgType: string; content: any; path: string; stdout: any; stderr: string }
+interface Run { msgType: string; content: any; path: string; stdout: any; stderr: string; raw: string }
 
-function runSend(input: { args: string[]; bot?: Record<string, unknown>; expectStatus?: number; env?: Record<string, string> }): Run {
+function runSend(input: { args: string[]; bot?: Record<string, unknown>; expectStatus?: number; env?: Record<string, string>; dataFiles?: Record<string, unknown> }): Run {
   const root = mkdtempSync(join(tmpdir(), 'botmux-send-format-'));
   const dataDir = join(root, 'data');
   try {
@@ -33,6 +33,7 @@ function runSend(input: { args: string[]; bot?: Record<string, unknown>; expectS
       larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'dsh', replyCardMode: 'legacy', ...input.bot,
     }]));
     writeFileSync(join(dataDir, 'bots-info.json'), JSON.stringify([{ larkAppId: APP, botName: 'Self', botOpenId: 'ou_self' }]));
+    for (const [name, value] of Object.entries(input.dataFiles ?? {})) writeFileSync(join(dataDir, name), JSON.stringify(value));
     seedPersistedSessionRows(dataDir, APP, {
       [SESSION]: {
         sessionId: SESSION, larkAppId: APP, chatId: CHAT, scope: 'chat', status: 'active', cliId: 'dsh',
@@ -70,7 +71,7 @@ function runSend(input: { args: string[]; bot?: Record<string, unknown>; expectS
     const stdout = String(result.stdout);
     expect(result.status, String(result.stderr) + stdout).toBe(input.expectStatus ?? 0);
     if ((input.expectStatus ?? 0) !== 0) {
-      return { msgType: '', content: undefined, path: '', stdout: undefined, stderr: String(result.stderr) };
+      return { msgType: '', content: undefined, path: '', stdout: undefined, stderr: String(result.stderr), raw: stdout };
     }
     const captured = stdout.split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
       .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)));
@@ -79,7 +80,7 @@ function runSend(input: { args: string[]; bot?: Record<string, unknown>; expectS
     const json = stdout.split('\n').reverse().find(line => line.startsWith('{"success"'));
     return {
       msgType: body.msg_type, content: JSON.parse(body.content), path,
-      stdout: json ? JSON.parse(json) : undefined, stderr: String(result.stderr),
+      stdout: json ? JSON.parse(json) : undefined, stderr: String(result.stderr), raw: stdout,
     };
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -166,5 +167,86 @@ describe('botmux send with sendFormat auto', () => {
     const run = runSend({ args: ['--no-mention', '--response-kind', 'final', '做完了。'], bot: AUTO });
     expect(run.msgType).toBe('text');
     expect(run.stdout).toMatchObject({ success: true, messageId: 'om_separate_message', msgType: 'text' });
+  });
+});
+
+const members = (items: Array<[string, string]>) => ({ BOTMUX_TEST_CHAT_MEMBERS: JSON.stringify(items.map(([member_id, name]) => ({ member_id, name, member_id_type: 'open_id' }))) });
+const cardBody = (run: Run) => (run.content.body.elements as any[])
+  .filter(element => element.tag === 'markdown' && element.element_id !== 'botmux_reply_footer')
+  .map(element => element.content).join('\n');
+
+describe('botmux send: @名字 written in the body', () => {
+  const people = members([['ou_li', '李四'], ['ou_alice', 'Alice']]);
+
+  it('mentions chat members named in a card body even with --no-mention', () => {
+    const run = runSend({ args: ['--no-mention', '@李四 @Alice 帮忙看下这个。'], env: people });
+    expect(run.msgType).toBe('interactive');
+    expect(cardBody(run)).toContain('<at id=ou_li></at> <at id=ou_alice></at> 帮忙看下这个。');
+    expect(run.stdout.mentioned).toEqual([
+      { open_id: 'ou_li', name: '李四', written: true },
+      { open_id: 'ou_alice', name: 'Alice', written: true },
+    ]);
+    expect(run.stdout.unresolvedMentions).toBeUndefined();
+  });
+
+  it('mentions them in a text body, case-insensitively for Latin names and before punctuation', () => {
+    const run = runSend({ args: ['--no-mention', '@李四，@alice看一下。'], bot: AUTO, env: people });
+    expect(run.msgType).toBe('text');
+    expect(run.content.text).toBe('<at user_id="ou_li">李四</at>，<at user_id="ou_alice">Alice</at>看一下。');
+  });
+
+  it('reports ambiguous, unknown and run-on names and leaves them plain', () => {
+    const run = runSend({
+      args: ['--no-mention', '@王五 @赵六 @李四看下'], bot: AUTO,
+      env: members([['ou_w1', '王五'], ['ou_w2', '王五'], ['ou_li', '李四']]),
+    });
+    expect(run.content.text).toBe('@王五 @赵六 @李四看下');
+    expect(run.stdout.unresolvedMentions).toEqual([
+      { name: '王五', reason: 'ambiguous', candidates: ['ou_w1', 'ou_w2'] },
+      { name: '赵六', reason: 'unknown' },
+      { name: '李四看下', reason: 'needs_separator', candidates: ['李四'] },
+    ]);
+    expect(run.stderr).toContain('@王五（重名）');
+  });
+
+  it('matches an English name or nickname from the contact profile', () => {
+    const run = runSend({
+      args: ['--no-mention', '@小艾 看下'], bot: AUTO,
+      env: { ...members([['ou_alice', 'Alice']]), BOTMUX_TEST_CONTACT_USERS: JSON.stringify({ ou_alice: { name: 'Alice', nickname: '小艾' } }) },
+    });
+    expect(run.content.text).toBe('<at user_id="ou_alice">小艾</at> 看下');
+  });
+
+  it('leaves emails, code and URLs alone without reading the members', () => {
+    const run = runSend({ args: ['--no-mention', '发 li@corp.com，`@李四` 和 https://x.com/@李四 不动'], bot: AUTO, env: people });
+    expect(run.msgType).toBe('post');
+    expect(run.content.zh_cn.content[0][0].text).toBe('发 li@corp.com，`@李四` 和 https://x.com/@李四 不动');
+    expect(run.raw).not.toContain('CAPTURE_HTTP_MEMBERS');
+  });
+
+  it('mentions a peer bot from the cross-ref, and never the sending bot itself', () => {
+    const run = runSend({
+      args: ['--no-mention', '@Robo 接一下，@Self 记录'], bot: AUTO, env: people,
+      dataFiles: { [`bot-openids-${APP}.json`]: { Robo: 'ou_robo', Self: 'ou_self_seen' } },
+    });
+    expect(run.content.text).toBe('<at user_id="ou_robo">Robo</at> 接一下，@Self 记录');
+    expect(run.stdout.unresolvedMentions).toBeUndefined();
+  });
+
+  it('falls back to the session participants when the member list cannot be read', () => {
+    const run = runSend({ args: ['--no-mention', '@张三 @李四 看下'], bot: AUTO, env: { BOTMUX_TEST_CHAT_MEMBERS: 'fail' } });
+    expect(run.content.text).toBe(`<at user_id="${HUMAN}">张三</at> @李四 看下`);
+    expect(run.stdout.unresolvedMentions).toEqual([{ name: '李四', reason: 'unavailable' }]);
+  });
+
+  it('stays plain text when writtenMentions is off', () => {
+    const run = runSend({ args: ['--no-mention', '@李四 看下'], bot: { ...AUTO, writtenMentions: false }, env: people });
+    expect(run.content.text).toBe('@李四 看下');
+    expect(run.raw).not.toContain('CAPTURE_HTTP_MEMBERS');
+  });
+
+  it('keeps --mention working next to a written member name', () => {
+    const run = runSend({ args: ['--mention', `${HUMAN}:张三`, '@张三 @李四 看下'], bot: AUTO, env: people });
+    expect(run.content.text).toBe(`<at user_id="${HUMAN}">张三</at> <at user_id="ou_li">李四</at> 看下`);
   });
 });
