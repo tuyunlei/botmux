@@ -40,7 +40,7 @@ For the full list see [CLI Commands](/en/cli-commands), or run `botmux --help` i
 |------|------|
 | `--mention-back` | @ the person who messaged you this turn. Use it when there's a result they should see or decide on |
 | `--mention <open_id>` | @ a specific person or bot. Can be repeated |
-| `--no-mention` | @ nobody. Good for plain notes or low-priority progress |
+| `--no-mention` | Add no @. Good for plain notes or low-priority progress. An `@Name` you write in the body still mentions that person |
 
 ```bash
 botmux send --mention-back <<'EOF'
@@ -51,6 +51,7 @@ EOF
 A few rules:
 
 - `--no-mention` can't be combined with the other two.
+- `@Name` written in the body becomes a real mention of the chat member (person or bot) with that display name, English name or nickname, whichever option you chose. Put a space or punctuation after the name. A name that matches nobody, or more than one member, stays plain text and is listed under `unresolvedMentions` in the send result; name that person with `--mention <open_id>` instead. `@` in code, URLs and email addresses is left alone. Turn this off per bot with `writtenMentions: false`.
 - If more than one person (or bot) took part in this turn, `--mention-back` can't tell who to @ and is rejected. Name someone with `--mention` instead, or use `--no-mention`.
 - With `--top-level` (post at the group's top level instead of into the topic), none of these checks apply.
 - To drop the "must pick one of three" requirement, set `BOTMUX_REQUIRE_MENTION_DECISION=false`.

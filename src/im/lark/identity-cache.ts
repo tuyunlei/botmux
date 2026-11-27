@@ -185,6 +185,11 @@ export function getIdentity(larkAppId: string, openId: string): IdentityRecord |
   return getStore(larkAppId).get(openId);
 }
 
+/** Every cached identity of one app (read-only snapshot). */
+export function listIdentities(larkAppId: string): IdentityRecord[] {
+  return [...getStore(larkAppId).values()];
+}
+
 /**
  * Best-effort name resolution. Returns the cached name on hit; on miss for a
  * user open_id, calls `contact.v3.user.get` with a budget and updates the
