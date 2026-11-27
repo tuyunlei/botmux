@@ -1,0 +1,110 @@
+import './helpers/require-fenced-data-dir.js';
+import { afterEach, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { ProposalStore } from '../src/core/plugins/events/proposal-store.js';
+import { drainProposals, submitProposals, type ProposalHost } from '../src/core/plugins/events/proposals.js';
+import { parseSubmission, startDeliveryPlan } from '../src/core/plugins/events/proposal-contract.js';
+import type { EventV1 } from '../src/core/plugins/events/contract.js';
+import type { EventObserver } from '../src/core/plugins/events/grants.js';
+import { readGrantRule } from '../src/core/plugins/grants.js';
+
+const app = 'cli_fixture';
+const chatId = 'oc_fixture';
+const message = 'om_fixture';
+const type = 'im.message.receive_v1';
+const pluginId = 'fixture-observer';
+const now = () => 1795555000000;
+const event: EventV1 = {
+  schemaVersion: 1, id: 'a'.repeat(64), seq: 1, source: { kind: 'feishu', appId: app },
+  scope: { kind: 'chat', id: chatId }, providerType: type, kind: 'message.received',
+  partition: chatId, receivedAt: now(), provenance: 'live',
+  actor: { kind: 'user', openId: 'ou_fixture' }, subject: { kind: 'message', id: message },
+  nativeDisposition: 'eligible', nativeRevision: 0, data: { messageId: message },
+};
+const startRule = { events: [type], scope: { chats: [chatId] },
+  capabilities: ['observe' as const, 'turn.start' as const, 'turn.start.cross_thread' as const] };
+const observer = (extra: EventObserver['grant'] = []): EventObserver => ({
+  pluginId, types: new Set([type]), proposeTypes: new Set([type]), grant: [startRule, ...extra],
+});
+const appendRule = { events: [type], scope: { chats: [chatId] }, capabilities: ['turn.append' as const] };
+const append = { eventId: event.id, proposal: { kind: 'start', key: 'append', target: { sessionId: 'session_fixture' },
+  input: 'same matter, one more detail', delivery: 'append' } };
+
+const cleanup: (() => void)[] = [];
+afterEach(() => { while (cleanup.length) cleanup.pop()!(); });
+
+function store() {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-append-'));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const value = new ProposalStore(dir, app);
+  cleanup.push(() => value.close());
+  value.beginNative(message, chatId, now());
+  value.settleNative(message, 'eligible', now(), 0, now());
+  value.permit(pluginId, event, now());
+  return value;
+}
+
+function host() {
+  return {
+    ready: () => true, canStart: () => true,
+    start: vi.fn<ProposalHost['start']>(async () => ({ turnId: 'trg_fixture', sessionId: 'session_fixture', delivery: 'appended' })),
+    action: vi.fn<ProposalHost['action']>(async () => undefined),
+  } satisfies ProposalHost;
+}
+
+it('parses an append only with a target session', () => {
+  expect(parseSubmission(append).proposal).toMatchObject({ kind: 'start', delivery: 'append',
+    target: { sessionId: 'session_fixture' } });
+  expect(() => parseSubmission({ ...append, proposal: { ...append.proposal, target: {} } })).toThrow('event_proposal_invalid');
+  expect(() => parseSubmission({ ...append, proposal: { ...append.proposal, target: { rootMessageId: message } } }))
+    .toThrow('event_proposal_invalid');
+  expect(() => parseSubmission({ ...append, proposal: { ...append.proposal, delivery: 'steer' } })).toThrow('event_proposal_invalid');
+  const plain = parseSubmission({ ...append, proposal: { kind: 'start', key: 'plain', target: {}, input: 'x' } }).proposal;
+  expect(plain).not.toHaveProperty('delivery');
+});
+
+it('is off unless the plugin is granted turn.append for that chat', async () => {
+  const proposals = store();
+  const adapter = host();
+  submitProposals(proposals, pluginId, [append], now());
+  await drainProposals(proposals, adapter, () => [observer()], now);
+  expect(adapter.start).not.toHaveBeenCalled();
+  expect(submitProposals(proposals, pluginId, [append], now())[0]?.state).toBe('denied');
+});
+
+it('a granted append reaches the host with its delivery and keeps the receipt', async () => {
+  const proposals = store();
+  const adapter = host();
+  submitProposals(proposals, pluginId, [append], now());
+  await drainProposals(proposals, adapter, () => [observer([appendRule])], now);
+  expect(adapter.start).toHaveBeenCalledOnce();
+  expect(adapter.start.mock.calls[0]![0]).toMatchObject({ delivery: 'append', target: { sessionId: 'session_fixture' } });
+  expect(submitProposals(proposals, pluginId, [append], now())[0]).toMatchObject({
+    state: 'accepted', details: { delivery: 'appended' } });
+});
+
+it('rechecks the append grant before dispatch', async () => {
+  const proposals = store();
+  const adapter = host();
+  let grants = [observer([appendRule])];
+  adapter.start.mockImplementationOnce(async (_intent, _event, _id, _plugin, _quiet, authorized) => {
+    grants = [observer()];
+    return authorized() ? { turnId: 'trg_fixture' } : undefined;
+  });
+  submitProposals(proposals, pluginId, [append], now());
+  await drainProposals(proposals, adapter, () => grants, now);
+  expect(submitProposals(proposals, pluginId, [append], now())[0]?.state).toBe('denied');
+});
+
+it('plans delivery: an append joins a running turn, otherwise it is an ordinary queued start', () => {
+  expect(startDeliveryPlan(undefined, true)).toEqual({ queueAfterActiveTurn: true });
+  expect(startDeliveryPlan(undefined, false)).toEqual({ queueAfterActiveTurn: true });
+  expect(startDeliveryPlan('append', true)).toEqual({ queueAfterActiveTurn: false, receipt: 'appended' });
+  expect(startDeliveryPlan('append', false)).toEqual({ queueAfterActiveTurn: true, receipt: 'started' });
+});
+
+it('accepts turn.append in an operator grant', () => {
+  expect(readGrantRule(appendRule, value => value === type)).toEqual(appendRule);
+});
