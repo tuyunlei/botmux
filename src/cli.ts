@@ -25952,10 +25952,9 @@ switch (command) {
       await sendWithFeedbackLease(process.argv.slice(3), sendPreflight);
     }
     catch (error) {
-      if (!(error instanceof TopicSendError)) {
-        noteEscapedSendFailure(error);
-        throw error;
-      }
+      // A topic check that failed on the network is a failed send, not a refusal.
+      noteEscapedSendFailure(error);
+      if (!(error instanceof TopicSendError)) throw error;
       console.error(`botmux send refused: ${error.message}`);
       process.exitCode = 2;
     }
