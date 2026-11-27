@@ -16753,9 +16753,27 @@ async function cmdSend(
         });
     let replyRenderSnapshot: ReplyCardRenderSnapshot | undefined;
     const readReplyRenderSnapshot = async () => replyRenderSnapshot ??= await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
+    // `--mention <open_id>` and `--mention-back` carry no name. Fill it from
+    // the people this session has seen and the identity cache, so `@名字`
+    // written in the body is found and becomes the mention at that spot (card,
+    // post and text alike) instead of only the footer/leading mention.
+    const knownNames = new Map<string, string>();
+    for (const target of Object.values(s.replyTargets ?? {})) {
+      for (const participant of target?.participants ?? []) {
+        if (participant?.openId && participant.name && !knownNames.has(participant.openId)) {
+          knownNames.set(participant.openId, participant.name);
+        }
+      }
+    }
+    const namedMentions = mentions.map(mention => {
+      if (mention.name) return mention;
+      let name = knownNames.get(mention.open_id);
+      if (!name) { try { name = getIdentity(appId, mention.open_id)?.name; } catch { /* cache unavailable */ } }
+      return name ? { ...mention, name } : mention;
+    });
     let customCardUsedIds = new Set<string>();
     if (customCard) {
-      const inlineResult = applyInlineMentionsToCard(customCard, mentions);
+      const inlineResult = applyInlineMentionsToCard(customCard, namedMentions);
       customCardUsedIds = inlineResult.usedIds;
       customCard = inlineResult.card;
       const mentionFooter = orderedFooterRecipients({
@@ -16931,7 +16949,7 @@ async function cmdSend(
         : undefined;
       const { text: md, usedIds } = customCard
         ? { text: '', usedIds: customCardUsedIds }
-        : applyInlineMentions(layoutBody.markdown, mentions);
+        : applyInlineMentions(layoutBody.markdown, namedMentions);
       // Non-inlined mentions are no longer dangled as a trailing @ block at the
       // body bottom — they're consolidated onto the footer `发送给：` line below
       // (human addressee first, then explicit targets). See orderedFooterRecipients.
@@ -17093,23 +17111,6 @@ async function cmdSend(
         // recipient not written in the body goes at the start, where the card
         // would have put it on the footer line.
         const prepared = imTier === 'post' ? repairCardStrongPunctuation(cardText) : cardText;
-        // `--mention <open_id>` and `--mention-back` carry no name. Fill it
-        // from the people this session has seen and the identity cache, so
-        // `@名字` written in the body is found and becomes the mention there.
-        const knownNames = new Map<string, string>();
-        for (const target of Object.values(s.replyTargets ?? {})) {
-          for (const participant of target?.participants ?? []) {
-            if (participant?.openId && participant.name && !knownNames.has(participant.openId)) {
-              knownNames.set(participant.openId, participant.name);
-            }
-          }
-        }
-        const namedMentions = mentions.map(mention => {
-          if (mention.name) return mention;
-          let name = knownNames.get(mention.open_id);
-          if (!name) { try { name = getIdentity(appId, mention.open_id)?.name; } catch { /* cache unavailable */ } }
-          return name ? { ...mention, name } : mention;
-        });
         const inline = applyInlineMentions(prepared, namedMentions, imMentionTag);
         const leadIds = footerPolicy.recipients
           ? orderedFooterRecipients({
