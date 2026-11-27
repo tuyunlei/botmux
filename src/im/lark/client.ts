@@ -3,6 +3,7 @@ import { closeSync, constants as fsConstants, openSync, readFileSync, writeFileS
 import { tmpdir } from 'node:os';
 import { dirname, extname, basename, join, sep } from 'node:path';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { sendRequestScopedUuid } from './send-request-scope.js';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import type { Client } from '@larksuiteoapi/node-sdk';
@@ -397,10 +398,16 @@ async function recordPublishedGroupContext(larkAppId: string, data: any, body: s
  */
 const FEISHU_WIRE_UUID_PATTERN = /^[A-Za-z0-9_-]{1,50}$/;
 
-function dedupeUuid(uuid?: string): string {
-  if (!uuid || !uuid.trim()) return randomUUID();
-  if (FEISHU_WIRE_UUID_PATTERN.test(uuid)) return uuid;
-  return `u_${createHash('sha256').update(`botmux.lark.wire-uuid.v1\0${uuid}`, 'utf8').digest('hex').slice(0, 32)}`;
+function dedupeUuid(uuid: string | undefined, op: string, target: string): string {
+  // Inside one `botmux send` request a missing uuid is derived from the
+  // request id, so the host's retry of that request reuses it (send-request-scope).
+  // Derived even when the caller supplies one, so the call is counted and the
+  // numbering of later calls does not depend on which callers pass a uuid.
+  const scoped = sendRequestScopedUuid(op, target);
+  const chosen = uuid && uuid.trim() ? uuid : scoped;
+  if (!chosen) return randomUUID();
+  if (FEISHU_WIRE_UUID_PATTERN.test(chosen)) return chosen;
+  return `u_${createHash('sha256').update(`botmux.lark.wire-uuid.v1\0${chosen}`, 'utf8').digest('hex').slice(0, 32)}`;
 }
 
 /** Durable automatic finals carry this host-owned marker across outbox waits.
@@ -426,7 +433,7 @@ export async function sendMessage(
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'sendMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
-  const wireUuid = dedupeUuid(uuid);
+  const wireUuid = dedupeUuid(uuid, 'message.create', chatId);
   return executeWithLarkGate(larkAppId, 'sendMessage', async () => {
     // A retry gets a new cache after the gate wait, never a previous attempt's
     // available result. Destination and source checks may share this lookup.
@@ -501,7 +508,7 @@ export async function replyMessage(
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'replyMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
-  const wireUuid = dedupeUuid(uuid);
+  const wireUuid = dedupeUuid(uuid, 'message.reply', messageId);
   let callbackFailure: { error: unknown } | undefined;
   const onReplyRejected = (error: unknown): void => {
     try { options?.onReplyRejected?.(error); }
@@ -635,7 +642,7 @@ export async function urgentMessage(
 export async function mergeForwardMessages(larkAppId: string, messageIds: string[], chatId: string, uuid?: string): Promise<{ messageId: string; invalidMessageIds: string[] }> {
   assertLarkTransport(larkAppId, 'mergeForwardMessages');
   if (!messageIds.length || messageIds.length > 100) throw new Error('Merge forwarding requires 1–100 messages');
-  const wireUuid = dedupeUuid(uuid);
+  const wireUuid = dedupeUuid(uuid, 'message.merge_forward', chatId);
   return executeWithLarkGate(larkAppId, 'mergeForwardMessages', async () => {
     for (const id of messageIds) await assertMessageWriteAllowed(larkAppId, id);
     const response = await getBotClient(larkAppId).im.v1.message.mergeForward({
@@ -671,7 +678,7 @@ export async function forwardMessageReceipt(
   mentions?: Array<{ key: string; name: string; id: string; id_type: string }>;
 }> {
   assertLarkTransport(larkAppId, 'forwardMessage');
-  const wireUuid = dedupeUuid(uuid);
+  const wireUuid = dedupeUuid(uuid, 'message.forward', `${messageId}>${receiver.id}`);
   return executeWithLarkGate(larkAppId, 'forwardMessage', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     await options?.beforeWrite?.();
@@ -1011,7 +1018,7 @@ export async function sendUserMessageReceipt(
 ): Promise<{ messageId: string; chatId?: string }> {
   assertLarkTransport(larkAppId, 'sendUserMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
-  const wireUuid = dedupeUuid(uuid);
+  const wireUuid = dedupeUuid(uuid, 'message.create_user', openId);
   return executeWithLarkGate(
     larkAppId,
     'sendUserMessage',
