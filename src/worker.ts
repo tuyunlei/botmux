@@ -15715,8 +15715,9 @@ const SEND_FAILURE_SETTLE_DELAY_MS = 1_500;
 const sendFailureSettlements = new Set<string>();
 function scheduleSendFailureSettlement(turnId: string, dispatchAttempt: number | undefined): void {
   const cfg = lastInitConfig;
+  if (!cfg?.larkAppId || !sessionId) return;
   const dataDir = process.env.SESSION_DATA_DIR;
-  if (!cfg?.larkAppId || !sessionId || !dataDir) return;
+  if (!dataDir) return;
   const key = { larkAppId: cfg.larkAppId, sessionId, turnId };
   let path: string;
   try { path = sendFailurePath(dataDir, key); } catch { return; }
