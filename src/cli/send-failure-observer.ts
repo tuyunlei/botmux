@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isRetryableLarkError, LarkCircuitOpenError } from '../im/lark/api-gate.js';
+import { TopicSendError } from './topic-send-guard.js';
 import { SEND_REQUEST_ID_ENV, SEND_REQUEST_ID_RE, sendRequestProviderCalls } from '../im/lark/send-request-scope.js';
 import { noteSendDelivered, recordSendFailure, sendFailureEntry } from '../services/send-failure-ledger.js';
 import type { TurnSendKind, TurnSendLedgerKey } from '../services/turn-send-ledger.js';
@@ -29,13 +30,24 @@ export function resolveSendRequestId(env: NodeJS.ProcessEnv = process.env): { re
 
 const TRANSPORT_ERROR_RE = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|ECONNABORTED|EPIPE|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ENOTFOUND|socket hang up|network|timed? ?out|aborted/i;
 
-/** `unknown` when the message may have landed or a retry may succeed;
- * `rejected` when the provider or BotMux refused it. */
-export function classifySendFailure(error: unknown): 'unknown' | 'rejected' {
-  if (error instanceof LarkCircuitOpenError || isRetryableLarkError(error)) return 'unknown';
+function isTransportFailure(error: unknown): boolean {
+  if (error instanceof LarkCircuitOpenError || isRetryableLarkError(error)) return true;
   const code = (error as { code?: unknown } | null)?.code;
   const text = `${typeof code === 'string' ? code : ''} ${error instanceof Error ? error.message : String(error)}`;
-  return TRANSPORT_ERROR_RE.test(text) ? 'unknown' : 'rejected';
+  return TRANSPORT_ERROR_RE.test(text);
+}
+
+/** `unknown` when the message may have landed or a retry may succeed;
+ * `rejected` when the provider or BotMux refused it; `refused` for a topic
+ * guard that stopped the send on purpose (withdrawn topic, unconfirmable
+ * state), which the agent must not route around and a retry cannot change. A
+ * topic check that failed only because the network did is `unknown`. */
+export function classifySendFailure(error: unknown): 'unknown' | 'rejected' | 'refused' {
+  if (error instanceof TopicSendError) {
+    return error.code === 'TOPIC_SEND_CHECK_FAILED' && error.cause !== undefined && isTransportFailure(error.cause)
+      ? 'unknown' : 'refused';
+  }
+  return isTransportFailure(error) ? 'unknown' : 'rejected';
 }
 
 export interface SendFailureObserverOptions {
@@ -88,7 +100,7 @@ export class SendFailureObserver {
       if (!this.failure && providerCalls === 0) return;
       const error = this.failure?.error ?? new Error(`botmux send exited ${code} after a provider call`);
       const outcome = this.failure ? classifySendFailure(error) : 'unknown';
-      if (outcome === 'rejected' && providerCalls === 0) return;
+      if (outcome === 'refused' || (outcome === 'rejected' && providerCalls === 0)) return;
       recordSendFailure(dataDir, key, sendFailureEntry({
         requestId,
         outcome,
