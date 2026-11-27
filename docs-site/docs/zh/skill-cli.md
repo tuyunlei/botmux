@@ -57,6 +57,16 @@ EOF
 - 想关掉「必须三选一」的要求：设环境变量 `BOTMUX_REQUIRE_MENTION_DECISION=false`。
 - 多行内容用 heredoc（如上例）或 `--content-file` 传，别写成 `"第一行\n第二行"`。
 
+### 发送失败时
+
+投递阶段失败（连接中断、超时、飞书拒收）时，`botmux send` 退出码非 0，stderr 给出这次的 request ID，BotMux 把它记在本轮名下：
+
+- 结果未知的（可能已经送达），本轮结束时 BotMux 用同一 request ID 重试一次。同一 ID 的每次飞书调用带同一个去重 uuid，已经送达的会返回原消息，不会再发一条。
+- 重试后仍未送达的，以及被飞书拒收的，BotMux 在下一轮把一条「消息未送达」事件交给会话：哪条没发出去（正文开头、错误、是否已重试）。AI 自己决定是否重发。这条事件不在群里显示，也不自动转发回答。
+- 想现在就重试：`BOTMUX_SEND_REQUEST_ID=<ID> botmux send …` 原样重跑同一命令。改了内容另发也行：本轮之后发到同一个群的消息一旦送达，BotMux 就不再重试前面失败的那条。
+- 发送前就被拒（参数不对、@ 没选、本轮 final 已发等）不记录：那时什么都没发出去，错误已经直接告诉了 AI。
+- 只对在本机、不进沙箱运行的会话自动重试；沙箱或远程会话只通知。按机器人调整：`sendFailureRecovery`（见 [bots.json 配置](/bots-json)）。
+
 ## 不想让 AI 自己发？
 
 有三种情况，最终回复由 botmux 自动发回飞书，AI 不用执行 `botmux send`：

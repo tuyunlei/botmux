@@ -57,6 +57,16 @@ A few rules:
 - To drop the "must pick one of three" requirement, set `BOTMUX_REQUIRE_MENTION_DECISION=false`.
 - Pass multi-line content with a heredoc (as above) or `--content-file`, not `"line one\nline two"`.
 
+### When a send fails
+
+When delivery fails (connection reset, timeout, rejected by Feishu), `botmux send` exits non-zero, prints the request ID on stderr, and BotMux records it against the turn:
+
+- If the outcome is unknown (the message may have landed), BotMux retries it once with the same request ID when the turn ends. Every Feishu call of one request ID carries the same deduplication uuid, so a message that did land is returned, not posted again.
+- What is still undelivered after the retry, and what Feishu rejected, is handed back to the session on its next turn as a "message not delivered" event: which message (start of the text, the error, whether it was retried). The AI decides whether to resend. The event is not shown in the chat and its answer is not forwarded automatically.
+- To retry right away, run the same command again as `BOTMUX_SEND_REQUEST_ID=<ID> botmux send …`. Sending a reworded message works too: once a later send of the turn to the same chat is delivered, BotMux no longer retries the earlier failure there.
+- A send refused before anything went out (bad arguments, no @ decision, the turn's final already sent) is not recorded: nothing was sent and the AI already saw the error.
+- Automatic retry runs only for sessions that run on this host unsandboxed; sandboxed and remote sessions are only notified. Per bot: `sendFailureRecovery` (see [bots.json](/en/bots-json)).
+
 ## Don't want the AI to send replies itself?
 
 In three cases botmux sends the final reply to Lark for you, and the AI doesn't need `botmux send`:
