@@ -57,7 +57,7 @@ import { cliSupportsConfigDir } from './cli-config-dir.js';
 import { plannedOpeningBackendType } from './opening-backend.js';
 import { resolveEffectivePluginIds } from './plugins/effective.js';
 import { collectProtectedHttpEgressPolicies } from './protected-http-egress.js';
-import { buildBotmuxShellHints, buildManagedLarkToolPromptBlocks, buildTurnSpeakersBlock, feishuReplyPresentationGuidance, nativeGatewayIdentityBlock, needsFollowUpSessionIdMarker, transcriptPromptTeachesSend } from '../adapters/cli/shared-hints.js';
+import { buildBotmuxShellHints, buildManagedLarkToolPromptBlocks, buildTurnSpeakersBlock, feishuReplyPresentationGuidance, sendFormatAutoGuidance, nativeGatewayIdentityBlock, needsFollowUpSessionIdMarker, transcriptPromptTeachesSend } from '../adapters/cli/shared-hints.js';
 export { needsFollowUpSessionIdMarker };
 import { usesLarkToolBinding } from './lark-tool-binding.js';
 import { effectiveReplyDelivery, type ReplyDelivery } from './reply-delivery.js';
@@ -89,6 +89,13 @@ import type { PersistentBackendTarget } from '../adapters/backend/types.js';
 import { adoptTargetLabel, validateAdoptTargetState } from './session-discovery.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
 import { getBot, getAllBots, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir } from '../bot-registry.js';
+import { sendFormatFor } from '../im/lark/send-format.js';
+
+/** Whether this chat's `botmux send` picks text/post/card from the body. */
+function sendFormatAutoFor(larkAppId: string | undefined, chatId: string | undefined): boolean {
+  if (!larkAppId) return false;
+  try { return sendFormatFor(getBot(larkAppId)?.config, chatId) === 'auto'; } catch { return false; }
+}
 import type { BotConfig } from '../bot-registry.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { sameRuntimeIdentity, type CliRuntimeConfig, type CliRuntimeSnapshot } from '../adapters/cli/runtime.js';
@@ -2200,10 +2207,11 @@ type FollowUpOpts = {
 };
 
 function followUpFormattingBlock(
-  opts: Pick<FollowUpOpts, 'cliId' | 'larkAppId' | 'locale' | 'isAdoptMode' | 'isRefork'> | undefined,
+  opts: Pick<FollowUpOpts, 'cliId' | 'larkAppId' | 'chatId' | 'locale' | 'isAdoptMode' | 'isRefork'> | undefined,
   state: { noTransport: boolean; injectsSessionContext: boolean },
 ): string {
   if (state.noTransport || opts?.cliId === 'mira') return '';
+  const sendFormatAuto = sendFormatAutoFor(opts?.larkAppId, opts?.chatId);
   // #4068 removed the opt-in hideLocalAddresses prompt reminder by maintainer
   // decision: host-path/local-address safety is owned by deterministic output
   // sanitization (local-address policy + card-command sanitizers), not prompt
@@ -2211,8 +2219,12 @@ function followUpFormattingBlock(
   // prompt routing for injectsSessionContext CLIs, the opening turn for the
   // rest) and is re-declared here only on a cold refork of a non-injecting CLI.
   if (opts?.isRefork && !opts.isAdoptMode && !state.injectsSessionContext) {
-    return `<botmux_formatting>${feishuReplyPresentationGuidance(opts?.locale)}</botmux_formatting>`;
+    return `<botmux_formatting>${feishuReplyPresentationGuidance(opts?.locale, sendFormatAuto)}</botmux_formatting>`;
   }
+  // A chat in sendFormat auto keeps its one line on every turn (the setting is
+  // per chat and live); a cold refork replaces this header block with the full
+  // declaration above, which carries the same line.
+  if (sendFormatAuto) return `<botmux_formatting>${sendFormatAutoGuidance(opts?.locale)}</botmux_formatting>`;
   return '';
 }
 
@@ -2388,7 +2400,7 @@ export function buildFollowUpContent(
   ) {
     const formattingGuidance = sessionIsNoTransport(opts.larkAppId, opts.chatId) || opts.cliId === 'mira'
       ? undefined
-      : feishuReplyPresentationGuidance(opts.locale);
+      : feishuReplyPresentationGuidance(opts.locale, sendFormatAutoFor(opts.larkAppId, opts.chatId));
     return buildServiceUserPrompt(
       [opts?.sharedGroupContext, content].filter(Boolean).join('\n\n'),
       formattingGuidance,
@@ -3167,7 +3179,7 @@ export function prepareFollowUpReforkInput(ds: DaemonSession, input: CliTurnPayl
   const hasSessionMarker = input.content.startsWith(sessionMarker)
     || (input.content.startsWith('<role') && leading.includes(sessionMarker));
   const formatting = followUpFormattingBlock({
-    cliId, larkAppId: ds.larkAppId, locale: localeForBot(ds.larkAppId), isAdoptMode: false, isRefork: true,
+    cliId, larkAppId: ds.larkAppId, chatId: ds.chatId, locale: localeForBot(ds.larkAppId), isAdoptMode: false, isRefork: true,
   }, { noTransport, injectsSessionContext: false });
   const formattingPattern = /<botmux_formatting>[\s\S]*?<\/botmux_formatting>/;
   const formattingMatch = formattingPattern.exec(input.content);
