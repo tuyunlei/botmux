@@ -1,0 +1,149 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import { spawnSyncTsScript } from './helpers/ts-runner.js';
+import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
+
+/**
+ * `sendFormat: auto` drives the real `botmux send` CLI: the chat's setting
+ * picks text, post or card from the body; quotes, mentions and the turn
+ * receipt behave as for a card.
+ */
+
+const fixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url));
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+
+const APP = 'cli_test';
+const SESSION = 'sid_format';
+const CHAT = 'oc_test';
+const HUMAN = 'ou_requester';
+const TURN = 'om_turn_1';
+
+interface Run { msgType: string; content: any; path: string; stdout: any; stderr: string }
+
+function runSend(input: { args: string[]; bot?: Record<string, unknown>; expectStatus?: number; env?: Record<string, string> }): Run {
+  const root = mkdtempSync(join(tmpdir(), 'botmux-send-format-'));
+  const dataDir = join(root, 'data');
+  try {
+    mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+    writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: SESSION, turnId: TURN }));
+    writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+      larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'dsh', replyCardMode: 'legacy', ...input.bot,
+    }]));
+    writeFileSync(join(dataDir, 'bots-info.json'), JSON.stringify([{ larkAppId: APP, botName: 'Self', botOpenId: 'ou_self' }]));
+    seedPersistedSessionRows(dataDir, APP, {
+      [SESSION]: {
+        sessionId: SESSION, larkAppId: APP, chatId: CHAT, scope: 'chat', status: 'active', cliId: 'dsh',
+        chatType: 'group', workingDir: root,
+        turnReplyContexts: {
+          [TURN]: {
+            target: { mode: 'plain', chatId: CHAT },
+            sourceMessageId: TURN,
+            quoteTargetId: TURN,
+            replyTargetSenderOpenId: HUMAN,
+            replyTargetSenderIsBot: false,
+          },
+        },
+        replyTargets: {
+          [TURN]: {
+            updatedAt: '2026-11-27T00:00:00.000Z',
+            senderOpenId: HUMAN,
+            participants: [{ openId: HUMAN, name: '张三', isBot: false }],
+            participantsIncomplete: false,
+          },
+        },
+      },
+    });
+    const result = spawnSyncTsScript(fixture, ['send', ...input.args], {
+      cwd: repoRoot,
+      env: {
+        PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir,
+        BOTS_CONFIG: join(root, 'bots.json'),
+        BOTMUX_SESSION_ID: SESSION, BOTMUX_LARK_APP_ID: APP, BOTMUX_TURN_ID: TURN,
+        BOTMUX_TEST_CAPTURE_HTTP: '1',
+        ...input.env,
+      },
+      encoding: 'utf8', timeout: 60_000,
+    });
+    const stdout = String(result.stdout);
+    expect(result.status, String(result.stderr) + stdout).toBe(input.expectStatus ?? 0);
+    if ((input.expectStatus ?? 0) !== 0) {
+      return { msgType: '', content: undefined, path: '', stdout: undefined, stderr: String(result.stderr) };
+    }
+    const captured = stdout.split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
+      .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)));
+    expect(captured.length, stdout).toBe(1);
+    const { body, path } = captured[0];
+    const json = stdout.split('\n').reverse().find(line => line.startsWith('{"success"'));
+    return {
+      msgType: body.msg_type, content: JSON.parse(body.content), path,
+      stdout: json ? JSON.parse(json) : undefined, stderr: String(result.stderr),
+    };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const AUTO = { chatSendFormat: { [CHAT]: 'auto' } };
+
+describe('botmux send with sendFormat auto', () => {
+  it('keeps the card by default', () => {
+    const run = runSend({ args: ['--no-mention', '好，我查一下。'] });
+    expect(run.msgType).toBe('interactive');
+  });
+
+  it('sends plain words as text in an auto chat, quoting the turn message', () => {
+    const run = runSend({ args: ['--no-mention', '--quote', TURN, '好，我查一下。'], bot: AUTO, env: { BOTMUX_TEST_PATCH_CHAT_ID: CHAT } });
+    expect(run.msgType).toBe('text');
+    expect(run.content).toEqual({ text: '好，我查一下。' });
+    expect(run.path).toContain(`/messages/${TURN}/reply`);
+    expect(run.stdout).toMatchObject({ success: true, msgType: 'text', quotedMessageId: TURN });
+  });
+
+  it('turns an inline @Name into a real text mention at that spot', () => {
+    const run = runSend({ args: ['--mention', `${HUMAN}:张三`, '收到，@张三 你看下这个。'], bot: AUTO });
+    expect(run.msgType).toBe('text');
+    expect(run.content.text).toBe(`收到，<at user_id="${HUMAN}">张三</at> 你看下这个。`);
+  });
+
+  it('puts --mention-back at the start when the body does not name them', () => {
+    const run = runSend({ args: ['--mention-back', '已经合入。'], bot: AUTO });
+    expect(run.msgType).toBe('text');
+    expect(run.content.text).toBe(`<at user_id="${HUMAN}"></at> 已经合入。`);
+  });
+
+  it('sends lists and bold as a post with an md paragraph and inline mention', () => {
+    const run = runSend({ args: ['--mention', `${HUMAN}:张三`, '@张三 结论：\n\n- **可以**上线\n- 回滚见 `report.md`'], bot: AUTO });
+    expect(run.msgType).toBe('post');
+    const md = run.content.zh_cn.content[0][0];
+    expect(md.tag).toBe('md');
+    expect(md.text).toBe(`<at user_id="${HUMAN}">张三</at> 结论：\n\n- **可以**上线\n- 回滚见 \`report.md\``);
+  });
+
+  it('keeps a card for a table', () => {
+    const run = runSend({ args: ['--no-mention', '| a | b |\n| --- | --- |\n| 1 | 2 |'], bot: AUTO });
+    expect(run.msgType).toBe('interactive');
+  });
+
+  it('keeps a card for --layout', () => {
+    const run = runSend({ args: ['--no-mention', '--layout', 'result', '好了'], bot: AUTO });
+    expect(run.msgType).toBe('interactive');
+  });
+
+  it('--format forces a type in a card chat and refuses card-only chrome', () => {
+    expect(runSend({ args: ['--no-mention', '--format', 'post', '好'] }).msgType).toBe('post');
+    expect(runSend({ args: ['--no-mention', '--format', 'auto', '好'] }).msgType).toBe('text');
+    expect(runSend({ args: ['--no-mention', '--format', 'card', '好'], bot: AUTO }).msgType).toBe('interactive');
+    const refused = runSend({ args: ['--no-mention', '--format', 'text', '--layout', 'result', '好'], expectStatus: 2 });
+    expect(refused.stderr).toContain('--format text');
+    expect(runSend({ args: ['--no-mention', '--format', 'html', '好'], expectStatus: 2 }).stderr).toContain('--format');
+  });
+
+  it('sends a final as text and reports the delivered message', () => {
+    const run = runSend({ args: ['--no-mention', '--response-kind', 'final', '做完了。'], bot: AUTO });
+    expect(run.msgType).toBe('text');
+    expect(run.stdout).toMatchObject({ success: true, messageId: 'om_separate_message', msgType: 'text' });
+  });
+});

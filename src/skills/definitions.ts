@@ -859,6 +859,7 @@ sandbox 内也可以用 \`--into <om_话题根消息id>\` 往已有话题追加�
 | \`--quote <message_id>\` | 引用你实际回答的消息；话题内须选同一话题的消息 |
 | \`--reply-to <message_id>\` | 按当前会话已接收消息的位置回复；不改变 final 归属。不能与显式 --quote / --top-level / --chat-id / --into 混用 |
 | \`--no-quote\` | 禁止隐式引用，保留话题落点 |
+| \`--format auto\|text\|post\|card\` | 消息类型。默认跟随本群配置（\`sendFormat\` / \`chatSendFormat\`，缺省 card）。auto：只有文字、@、裸链接→普通消息；粗体/斜体/列表/代码/引用/带文字链接/内联图→富文本；表格、标题、任务列表、HTML 标签、图表、按钮等→卡片。text/post 强制该类型（不能和自定义卡片、--diff、--layout、反馈等卡片元素同用） |
 | \`--urgent[=app\\|sms\\|phone]\` | 加急本轮触发者，必须与 \`--mention-back\` 同用；默认应用内加急 |
 | \`--top-level\` | 发顶层消息（不回复进当前话题）；自动跳过"发送给/cc" footer |
 | \`--chat-id <oc_xxx>\` | 指定目标群（默认当前会话所在群）；常和 \`--top-level\` 一起用做跨群发布 |
