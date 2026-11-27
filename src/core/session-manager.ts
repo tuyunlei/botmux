@@ -80,6 +80,13 @@ import { adoptTargetLabel, validateAdoptTargetState } from './session-discovery.
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
 import { getBot, getAllBots, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir } from '../bot-registry.js';
 import { hideLocalAddressesFor } from '../im/lark/local-address-switch.js';
+import { sendFormatFor } from '../im/lark/send-format.js';
+
+/** Whether this chat's `botmux send` picks text/post/card from the body. */
+function sendFormatAutoFor(larkAppId: string | undefined, chatId: string | undefined): boolean {
+  if (!larkAppId) return false;
+  try { return sendFormatFor(getBot(larkAppId)?.config, chatId) === 'auto'; } catch { return false; }
+}
 import type { BotConfig } from '../bot-registry.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { sameRuntimeIdentity, type CliRuntimeConfig, type CliRuntimeSnapshot } from '../adapters/cli/runtime.js';
@@ -2149,7 +2156,7 @@ function buildFollowUpBlocks(
   });
   const summaryMemoryBlock = renderSummaryMemoryBlock(opts?.larkAppId, opts?.locale);
   const formattingBlock = opts?.cliId !== 'mira' && !noTransport
-    ? `<botmux_formatting>${feishuReplyPresentationGuidance(opts?.locale, hideLocalAddressesFor(opts?.larkAppId))}</botmux_formatting>`
+    ? `<botmux_formatting>${feishuReplyPresentationGuidance(opts?.locale, hideLocalAddressesFor(opts?.larkAppId), sendFormatAutoFor(opts?.larkAppId, opts?.chatId))}</botmux_formatting>`
     : '';
   const skipSessionId = opts?.isAdoptMode || (opts?.cliId
     ? createCliAdapterSync(opts.cliId, opts.cliPathOverride).injectsSessionContext
@@ -2271,7 +2278,7 @@ export function buildFollowUpContent(
   ) {
     const formattingGuidance = sessionIsNoTransport(opts.larkAppId, opts.chatId) || opts.cliId === 'mira'
       ? undefined
-      : feishuReplyPresentationGuidance(opts.locale, hideLocalAddressesFor(opts.larkAppId));
+      : feishuReplyPresentationGuidance(opts.locale, hideLocalAddressesFor(opts.larkAppId), sendFormatAutoFor(opts.larkAppId, opts.chatId));
     return buildServiceUserPrompt(
       [opts?.sharedGroupContext, content].filter(Boolean).join('\n\n'),
       formattingGuidance,
@@ -2776,7 +2783,7 @@ export function buildFollowUpCliInput(
   const roleBlock = renderApplicationRoleBlock(opts.larkAppId, opts.chatId, { followUp: true });
   const formattingBlock = sessionIsNoTransport(opts.larkAppId, opts.chatId)
     ? ''
-    : `<botmux_formatting>${feishuReplyPresentationGuidance(opts.locale, hideLocalAddressesFor(opts.larkAppId))}</botmux_formatting>`;
+    : `<botmux_formatting>${feishuReplyPresentationGuidance(opts.locale, hideLocalAddressesFor(opts.larkAppId), sendFormatAutoFor(opts.larkAppId, opts.chatId))}</botmux_formatting>`;
   const whiteboardBlock = renderWhiteboardBlock({
     whiteboardId: opts.whiteboardId,
     noTransport: sessionIsNoTransport(opts.larkAppId, opts.chatId),

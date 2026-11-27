@@ -1895,6 +1895,7 @@ const RELAY_FLAGS_VAL = new Set([
   '--as',
   '--layout',
   '--plugin-card-action',
+  '--format',
 ]);
 
 /** Read-only session tools a sandbox may ask the host to run for it. The
@@ -2103,6 +2104,9 @@ export function validateRelayRequest(
       if (v.startsWith('--')) return { ok: false, error: `flag ${f} value must not be a flag` };
       if (f === '--response-kind' && !['progress', 'final', 'auxiliary'].includes(v)) {
         return { ok: false, error: 'flag --response-kind must be progress, final, or auxiliary' };
+      }
+      if (f === '--format' && !['auto', 'text', 'post', 'card'].includes(v)) {
+        return { ok: false, error: 'flag --format must be auto, text, post, or card' };
       }
       if (f === '--expected-link') {
         if (v.length > 8192) return { ok: false, error: 'flag --expected-link must be an http(s) URL' };
