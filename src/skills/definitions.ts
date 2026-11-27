@@ -756,7 +756,7 @@ botmux send --mention ou_xxx "帮忙看下这段代码"
 |---|---|
 | \`--mention <ou_xxx:Name>\` | 点名某人/某 bot（可重复） |
 | \`--mention-back\` | @ 回**本轮触发消息的发送者**（open_id 自动从会话取，你不用记） |
-| \`--no-mention\` | 明确声明本条不 @ 任何人 |
+| \`--no-mention\` | 明确声明本条不额外 @ 任何人（正文里写的 \`@名字\` 仍会 @） |
 
 > ⚠️ \`--mention-back\` / \`--no-mention\` 是开关，后面不跟任何参数；要 @ 具体的人用 \`--mention <open_id:名字>\`。正文来源按 \`--content-file > 位置参数 > stdin\` 选择，多行正文推荐只放在 heredoc/stdin 中。
 
@@ -855,7 +855,7 @@ sandbox 内也可以用 \`--into <om_话题根消息id>\` 往已有话题追加�
 | \`--completion-proposal-file <path>\` | 仅与标准 final 同用；附一个 requester-only、24h 有效的二选一可选后续 |
 | \`--mention <open_id[:name]>\` | @mention，可重复。带 \`:name\` 时文本里的 \`@name\` 会被替换成 \<at\> 标签；只传 open_id 则在消息末尾追加 @。用 \`botmux bots list\` 查 open_id |
 | \`--mention-back\` | @ 回本次回复目标消息的发送者（open_id 自动从会话取，保留多参与者歧义检查）。满足 @ 硬门 |
-| \`--no-mention\` | 明确声明本条不 @ 任何人。满足 @ 硬门 |
+| \`--no-mention\` | 明确声明本条不额外 @ 任何人（正文里写的 \`@名字\` 仍会 @）。满足 @ 硬门 |
 | \`--quote <message_id>\` | 引用你实际回答的消息；话题内须选同一话题的消息 |
 | \`--reply-to <message_id>\` | 按当前会话已接收消息的位置回复；不改变 final 归属。不能与显式 --quote / --top-level / --chat-id / --into 混用 |
 | \`--no-quote\` | 禁止隐式引用，保留话题落点 |
@@ -873,7 +873,9 @@ sandbox 内也可以用 \`--into <om_话题根消息id>\` 往已有话题追加�
 成功返回 JSON: \`{"success":true,"messageId":"om_xxx","sessionId":"...","quotedMessageId":"om_yyy 或 null","mentioned":[{"open_id":"ou_x","name":"Codex"}]}\`
 正文与文件/视频附件会关联为交付记录，成功输出的 \`replyDeliveryId\` 标识这次附件交付；后续 quoted 主消息可找到各附件的真实 messageId。返回 \`failedAttachments\` / \`failedVideoAttachments\` 时，应向用户说明具体失败项；\`attachmentTrackingErrors\` 表示关联记录未完整保存，已成功发送的正文和附件仍然有效，请勿因此重发。
 
-其中 \`quotedMessageId\` 是实际引用的消息（纯发为 null），\`mentioned\` 是实际 @ 的对象。stderr 另给一行人类可读摘要。
+其中 \`quotedMessageId\` 是实际引用的消息（纯发为 null），\`mentioned\` 是实际 @ 的对象（正文里写的 @ 带 \`"written":true\`）。stderr 另给一行人类可读摘要。
+
+**正文里写的 \`@名字\` 就是真 @**：按本群成员（人和机器人）的显示名、英文名、昵称匹配，不需要任何参数，\`--no-mention\` 也一样。名字后面留空格或标点（\`@张三 看下\`、\`@张三，\`）。找不到、重名或名字后面直接接字的，保持纯文字并列在 \`unresolvedMentions\`（\`reason\`: unknown / ambiguous / needs_separator / unavailable，ambiguous 带候选 open_id），stderr 也会提示；这时改用 \`--mention <open_id:名字>\`。代码、链接、邮箱里的 @ 不动。只是提到某人、不想通知时别写 @。
 失败 exit 1；**未做 @ 决策 exit 2**（按提示补 \`--mention\`/\`--mention-back\`/\`--no-mention\`）。
 `;
 
