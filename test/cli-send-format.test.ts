@@ -133,6 +133,16 @@ describe('botmux send with sendFormat auto', () => {
     expect(md.text).toBe(`<at user_id="${HUMAN}">张三</at> 结论：\n\n- **可以**上线\n- 回滚见 \`report.md\``);
   });
 
+  it('inlines a --mention-back name written in a card body instead of only the footer', () => {
+    const run = runSend({ args: ['--mention-back', '已经合入，@张三 看下。'] });
+    expect(run.msgType).toBe('interactive');
+    const elements: any[] = run.content.body.elements;
+    const body = elements.find(element => element.tag === 'markdown' && element.element_id !== 'botmux_reply_footer');
+    const footer = elements.find(element => element.element_id === 'botmux_reply_footer');
+    expect(body.content).toContain(`已经合入，<at id=${HUMAN}></at> 看下。`);
+    expect(footer?.content ?? '').not.toContain(`<at id=${HUMAN}>`);
+  });
+
   it('keeps a card for a table', () => {
     const run = runSend({ args: ['--no-mention', '| a | b |\n| --- | --- |\n| 1 | 2 |'], bot: AUTO });
     expect(run.msgType).toBe('interactive');
