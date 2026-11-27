@@ -8,13 +8,15 @@
  * The open_ids that were inlined are returned so the caller can drop them from
  * the footer `发送给：` addressing line (no double @).
  *
- * Boundary mirrors the `@BotName` auto-injection matcher in cli.ts:
+ * Boundary (see `mentionNamePattern`):
  *   - lookbehind `(?<![A-Za-z0-9_])` blocks only ASCII word chars, so an
  *     email-/handle-like `user@Owner` / `a@张三` is rejected, while a natural
  *     `负责人 @张三` and a CJK-prefixed `看看@张三` are accepted (CJK isn't an
  *     ASCII word char);
- *   - lookahead `(?![\p{L}\p{N}_])` (needs the `u` flag) blocks any Unicode
- *     letter/digit so `@Owner2` won't half-match name "Owner".
+ *   - after a name ending in CJK, no letter/digit may follow, so `@张三丰` won't
+ *     half-match name "张三"; after a name ending in a Latin letter/digit, no
+ *     non-CJK letter/digit may follow, so `@Owner2` won't half-match "Owner"
+ *     while `@Alice看一下` still names "Alice" (the script change ends the name).
  *
  * Prefix collisions (one registered name is a string-prefix of another, e.g.
  * `Claude` / `Claude-Code`) are resolved by trying the LONGER name first — the
@@ -24,9 +26,10 @@
  * separator is `-`/space/emoji (`@Claude-Code`) the short name's lookahead would
  * otherwise pass and win, @-ing the wrong target and footer-mismatching.
  *
- * Markdown code (inline spans and fenced blocks, see `codeSpanRanges`) is left
- * verbatim: an `@Name` quoted in code is an example, not a mention, and the
- * prose scanner already ignores it when deciding whom to auto-mention.
+ * Markdown code (inline spans and fenced blocks, see `codeSpanRanges`), URLs,
+ * email addresses and existing `<at>` tags are left verbatim: an `@Name` quoted
+ * in code is an example, not a mention, and the prose scanner already ignores it
+ * when deciding whom to auto-mention.
  *
  * This replaces the previous `@(name)\b` matcher whose `\b` word boundary never
  * matched after a CJK character — pure-Chinese display names (`@张三`) silently
@@ -51,6 +54,61 @@ export interface InlineCardMentionResult {
   usedIds: Set<string>;
 }
 
+/** Han, kana and Hangul: scripts written without spaces between words. */
+const CJK = '\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}';
+const CJK_CHAR = new RegExp(`[${CJK}]`, 'u');
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * The boundary after a name. A name ending in a CJK character may not be
+ * followed by any letter or digit (`@张三丰` is not `@张三`); a name ending in a
+ * Latin letter or digit may not be followed by another one (`@Owner2` is not
+ * `@Owner`), but a CJK character after it is a script change and ends the name
+ * (`@Alice看一下`).
+ */
+function nameBoundary(name: string): string {
+  return CJK_CHAR.test(name.slice(-1))
+    ? '(?![\\p{L}\\p{N}_])'
+    : `(?!(?![${CJK}])[\\p{L}\\p{N}_])`;
+}
+
+/**
+ * One regex matching `@` + any of `names`, longest first (see the prefix
+ * collision note above), each with its own trailing boundary. The `@` may not
+ * follow an ASCII word character (`user@Owner`, `a@张三`). The whole match is
+ * `@` + the name as written; the boundaries are zero-width.
+ */
+export function mentionNamePattern(names: Iterable<string>): RegExp | undefined {
+  const unique = [...new Set([...names].map(name => name.trim()).filter(Boolean))]
+    .sort((a, b) => b.length - a.length);
+  if (unique.length === 0) return undefined;
+  const alternation = unique.map(name => `${escapeRegExp(name)}${nameBoundary(name)}`).join('|');
+  return new RegExp(`(?<![A-Za-z0-9_])@(?:${alternation})`, 'giu');
+}
+
+const URL_PATTERN = /\b(?:https?|ftp):\/\/[^\s<>"'`]+|\bwww\.[^\s<>"'`]+/gi;
+const EMAIL_PATTERN = /[\p{L}\p{N}._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/gu;
+const AT_TAG_PATTERN = /<at\b[^>]*>[\s\S]*?<\/at>/gi;
+
+/**
+ * `[start, end)` ranges where an `@` is never a mention: Markdown code (inline
+ * spans and fenced blocks), URLs, email addresses and existing `<at>` tags.
+ */
+export function mentionProtectedRanges(text: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [...codeSpanRanges(text)];
+  for (const pattern of [URL_PATTERN, EMAIL_PATTERN, AT_TAG_PATTERN]) {
+    for (const m of text.matchAll(pattern)) ranges.push([m.index, m.index + m[0].length]);
+  }
+  return ranges.sort((a, b) => a[0] - b[0]);
+}
+
+export function rangeTouches(ranges: Array<[number, number]>, from: number, to: number): boolean {
+  return ranges.some(([start, end]) => from < end && to > start);
+}
+
 export function applyInlineMentions(
   text: string,
   mentions: NamedMention[],
@@ -59,39 +117,45 @@ export function applyInlineMentions(
   render: (openId: string, name: string) => string = openId => `<at id=${openId}></at>`,
 ): InlineMentionResult {
   const usedIds = new Set<string>();
-  const named = mentions.filter(m => m.name);
+  const named = mentions.filter(m => m.name?.trim());
   if (named.length === 0 || !text.includes('@')) return { text, usedIds };
 
   // Lowercased lookup map; the `i` flag means the matched text may differ in
-  // case from the registered name.
-  const map = new Map<string, string>();
-  for (const m of named) map.set(m.name.toLowerCase(), m.open_id);
+  // case from the registered name. The first mention registering a name wins.
+  const map = new Map<string, NamedMention>();
+  for (const m of named) {
+    const key = m.name.trim().toLowerCase();
+    if (!map.has(key)) map.set(key, m);
+  }
+  const pattern = mentionNamePattern(named.map(m => m.name))!;
 
-  // Length-descending so a longer name wins over a shorter one it has as a
-  // prefix (`Claude-Code` before `Claude`); see the prefix-collision note above.
-  const alternation = [...named]
-    .sort((a, b) => b.name.length - a.name.length)
-    .map(m => m.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-    .join('|');
-  const pattern = new RegExp(
-    `(?<![A-Za-z0-9_])@(${alternation})(?![\\p{L}\\p{N}_])`,
-    'giu',
-  );
-
-  // Match the whole text and drop any match that touches code. Code ranges
-  // start and end on a backtick/tilde, which neither boundary assertion treats
-  // as a word char, so this equals matching each prose segment on its own.
-  const code = codeSpanRanges(text);
-  const touchesCode = (from: number, to: number) => code.some(([start, end]) => from < end && to > start);
-  const out = text.replace(pattern, (full: string, name: string, offset: number) => {
-    if (touchesCode(offset, offset + full.length)) return full;
-    const openId = map.get(name.toLowerCase());
-    if (!openId) return full;
-    usedIds.add(openId);
-    return render(openId, named.find(m => m.open_id === openId)?.name ?? name);
+  // Match the whole text and drop any match that touches code, a URL, an email
+  // address or an existing <at> tag.
+  const protectedRanges = mentionProtectedRanges(text);
+  const out = text.replace(pattern, (full: string, offset: number) => {
+    if (rangeTouches(protectedRanges, offset, offset + full.length)) return full;
+    const mention = map.get(full.slice(1).toLowerCase());
+    if (!mention) return full;
+    usedIds.add(mention.open_id);
+    const displayName = named.find(m => m.open_id === mention.open_id)?.name ?? mention.name;
+    return render(mention.open_id, displayName);
   });
 
   return { text: out, usedIds };
+}
+
+/** Text of every Markdown node in a custom card (Card 2.0 `markdown`, legacy `lark_md`). */
+export function cardMarkdownTexts(card: unknown): string[] {
+  const out: string[] = [];
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) { for (const item of value) visit(item); return; }
+    if (!value || typeof value !== 'object') return;
+    const node = value as Record<string, unknown>;
+    if ((node.tag === 'markdown' || node.tag === 'lark_md') && typeof node.content === 'string') out.push(node.content);
+    for (const child of Object.values(node)) visit(child);
+  };
+  visit(card);
+  return out;
 }
 
 /**

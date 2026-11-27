@@ -2458,6 +2458,11 @@ export interface BotConfig {
   sendFormat?: 'card' | 'auto';
   /** Per-chat override of sendFormat (chat ID → card/auto). */
   chatSendFormat?: Record<string, 'card' | 'auto'>;
+  /** `@名字` written in a `botmux send` body becomes a real mention of the chat
+   *  member (person or bot) it names, whatever `--mention` / `--no-mention`
+   *  say. Default on; `false` leaves written names as plain text unless they
+   *  match a `--mention` recipient. */
+  writtenMentions?: boolean;
   /** Per-chat override of `explicitSendOnly` (chat ID → on/off). */
   chatExplicitSendOnly?: { [chatId: string]: boolean };
   /** Milliseconds typing one turn into the CLI may take before a turn-input
@@ -5178,6 +5183,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       explicitSendOnly: entry.explicitSendOnly === true || undefined,
       autoQuote: typeof entry.autoQuote === 'boolean' ? entry.autoQuote : undefined,
       sendFormat: entry.sendFormat === 'card' || entry.sendFormat === 'auto' ? entry.sendFormat : undefined,
+      writtenMentions: typeof entry.writtenMentions === 'boolean' ? entry.writtenMentions : undefined,
       chatSendFormat: entry.chatSendFormat && typeof entry.chatSendFormat === 'object' && !Array.isArray(entry.chatSendFormat)
         ? Object.fromEntries(Object.entries(entry.chatSendFormat)
           .filter((pair): pair is [string, 'card' | 'auto'] => pair[0].startsWith('oc_') && (pair[1] === 'card' || pair[1] === 'auto')))

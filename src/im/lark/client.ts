@@ -1019,6 +1019,37 @@ export async function listChatMemberOpenIds(larkAppId: string, chatId: string): 
   return (await listChatUserMembers(larkAppId, chatId)).map(member => member.openId);
 }
 
+/**
+ * Every name each user goes by, from the contact API: `name`, `en_name` and
+ * `nickname`. Used to resolve an `@名字` written in a send body that matched no
+ * display name. Best-effort: a user whose profile cannot be read (scope,
+ * visibility, timeout) is simply absent from the result.
+ */
+export async function fetchUserMentionNames(
+  larkAppId: string,
+  openIds: readonly string[],
+  options: { concurrency?: number; timeoutMs?: number } = {},
+): Promise<Map<string, string[]>> {
+  const c = getBotClient(larkAppId);
+  const out = new Map<string, string[]>();
+  const queue = [...new Set(openIds)];
+  const worker = async () => {
+    for (let id = queue.shift(); id; id = queue.shift()) {
+      try {
+        const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(id)}`,
+          { user_id_type: 'open_id' }, { timeoutMs: options.timeoutMs ?? 2_500 });
+        const user = res?.code === 0 ? res.data?.user : undefined;
+        const names = [user?.name, user?.en_name, user?.nickname]
+          .filter((name): name is string => typeof name === 'string' && !!name.trim())
+          .map(name => name.trim());
+        if (names.length > 0) out.set(id, [...new Set(names)]);
+      } catch { /* this profile is unavailable */ }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(options.concurrency ?? 8, queue.length) }, worker));
+  return out;
+}
+
 /** Pages {@link findCurrentChatUserMembers} reads before giving up (100/page). */
 export const CURRENT_CHAT_USER_MEMBER_PAGE_CAP = 100;
 
