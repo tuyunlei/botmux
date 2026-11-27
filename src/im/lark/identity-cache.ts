@@ -192,6 +192,11 @@ export function getIdentity(larkAppId: string, openId: string): IdentityRecord |
   return getStore(larkAppId).get(openId);
 }
 
+/** Every cached identity of one app (read-only snapshot). */
+export function listIdentities(larkAppId: string): IdentityRecord[] {
+  return [...getStore(larkAppId).values()];
+}
+
 /**
  * Search only this app's already-cached identities. This deliberately never
  * calls Contact API: a picker can suggest recent contacts without turning an
