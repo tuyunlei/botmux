@@ -108,9 +108,44 @@ let providerFileUploadSequence = 0;
     data = { code: 0, data: { image_key: 'img_test_upload' } };
   } else if (url.pathname.includes('/im/v1/messages') && ['POST', 'PATCH'].includes(method)) {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
+    // BOTMUX_TEST_UUID_STORE: a file standing in for Feishu's uuid
+    // deduplication across processes (uuid → message_id). A repeated uuid
+    // returns the first message and posts nothing.
+    const uuid = method === 'POST' ? body?.uuid ?? url.searchParams.get('uuid') ?? undefined : undefined;
+    const uuidStore = process.env.BOTMUX_TEST_UUID_STORE;
+    const seen: Record<string, string> = uuidStore && fs.existsSync(uuidStore)
+      ? JSON.parse(fs.readFileSync(uuidStore, 'utf8')) : {};
+    if (uuid && seen[uuid]) {
+      console.log('CAPTURE_DEDUPED=' + JSON.stringify({ uuid, messageId: seen[uuid] }));
+      return { data: { code: 0, data: { message_id: seen[uuid] } }, status: 200, statusText: 'OK', headers: {}, config };
+    }
+    // BOTMUX_TEST_MESSAGE_FAULTS: a file holding a JSON list, one entry taken
+    // per message POST: "reset" fails before Feishu accepts the message,
+    // "landed-reset" accepts it and then loses the response, "ok" passes.
+    const faultsPath = process.env.BOTMUX_TEST_MESSAGE_FAULTS;
+    let fault: string | undefined;
+    if (faultsPath && method === 'POST') {
+      const faults = JSON.parse(fs.readFileSync(faultsPath, 'utf8')) as string[];
+      fault = faults.shift();
+      fs.writeFileSync(faultsPath, JSON.stringify(faults));
+    }
+    const connectionReset = () => Object.assign(new Error('read ECONNRESET'), {
+      isAxiosError: true, name: 'AxiosError', code: 'ECONNRESET', config,
+    });
+    if (fault === 'reset') {
+      console.log('CAPTURE_FAULT=' + JSON.stringify({ fault, uuid }));
+      throw connectionReset();
+    }
     console.log('CAPTURE_REPLY=' + JSON.stringify({ method, path: url.pathname, body }));
-    data = { code: 0, data: { message_id: process.env.BOTMUX_TEST_DISTINCT_MESSAGE_IDS === '1'
-      ? `om_sent_${++providerMessageSequence}` : 'om_separate_message' } };
+    const messageId = uuidStore && uuid ? `om_u_${uuid.slice(-16)}`
+      : process.env.BOTMUX_TEST_DISTINCT_MESSAGE_IDS === '1'
+        ? `om_sent_${++providerMessageSequence}` : 'om_separate_message';
+    if (uuid && uuidStore) fs.writeFileSync(uuidStore, JSON.stringify({ ...seen, [uuid]: messageId }));
+    if (fault === 'landed-reset') {
+      console.log('CAPTURE_FAULT=' + JSON.stringify({ fault, uuid }));
+      throw connectionReset();
+    }
+    data = { code: 0, data: { message_id: messageId } };
   } else if (url.pathname.includes('/cardkit/v1/cards/') && method === 'PUT') {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
     console.log('CAPTURE_REPLY=' + JSON.stringify({ method, path: url.pathname, body }));

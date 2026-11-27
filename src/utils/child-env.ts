@@ -465,6 +465,10 @@ export const REDACTED_CHILD_ENV_KEYS = [
   // exact live turn. An ordinary child must not inherit or replay either bit.
   'BOTMUX_LINK_REF_TURN_MODE',
   'BOTMUX_HOST_RELAY_AUTHORIZED',
+  // Set only on the worker's retry of one failed `botmux send`; a request id
+  // inherited by an ordinary child would make unrelated sends share uuids.
+  'BOTMUX_SEND_REQUEST_ID',
+  'BOTMUX_SEND_RETRY',
 ] as const;
 
 /**

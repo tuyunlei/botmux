@@ -326,6 +326,8 @@ import { parseScheduledTurnId } from './core/scheduled-turn-provenance.js';
 import { recordSessionTurnInput, updateSessionTurnNativeAnchor } from './services/session-turns.js';
 import { remoteWorkerShutdownInputBlocker } from './core/remote-worker-shutdown-readiness.js';
 import { sendRemoteRunnerOutboundMessage } from './services/remote-runner-outbound-send.js';
+import { pruneSendFailures, resolveSendFailureRecoveryMode, sendFailurePath, settleSendFailures, undeliveredSendNotice } from './services/send-failure-ledger.js';
+import { retryRecordedSend } from './services/send-failure-retry.js';
 import { runRemoteRunnerSessionTool } from './services/remote-runner-session-tool.js';
 import { ReadyGate, shouldArmReadyGate } from './utils/ready-gate.js';
 import { shouldRunStartupCommandsOnSpawn, shouldDeferInitialPromptForStartup, shouldDeferInitialPromptForReattach, judgeStartupCommandAck, STARTUP_COMMAND_ACK_TIMEOUT_MS } from './core/startup-commands.js';
@@ -434,6 +436,7 @@ import {
   resolveUsageDisplay,
   resolveShowUsageQuota,
   resolveReplyFooterPreferences,
+  readBotSendFailureRecovery,
   type BotConfig,
 } from './bot-registry.js';
 import { HIDE_LOCAL_ADDRESSES_ENV, hideLocalAddressesEnvValue } from './im/lark/local-address-switch.js';
@@ -15681,6 +15684,76 @@ function deliverRemoteTurnFinal(
   log(`Remote final bridge delivered ${postContent.length} chars for turn ${turnId.substring(0, 12)}`);
 }
 
+/** Environment of a `botmux send` the worker runs itself as a host relay
+ * child: this session's bot, chat, reply style and pinned bot config. */
+function hostRelaySendEnv(cfg: NonNullable<typeof lastInitConfig>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    SESSION_DATA_DIR: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+    BOTMUX_LARK_APP_ID: cfg.larkAppId,
+    BOTMUX_CHAT_ID: cfg.chatId,
+    BOTMUX_SESSION_SCOPE: cfg.rootMessageId?.startsWith('om_') ? 'thread' : 'chat',
+    BOTMUX_ROOT_MESSAGE_ID: cfg.rootMessageId,
+    BOTMUX_REPLY_STYLE: JSON.stringify(cfg.replyStyle ?? {}),
+    BOTMUX_REPLY_FOOTER: JSON.stringify(resolveReplyFooterPreferences(cfg.larkAppId)),
+    BOTMUX_SHOW_USAGE_QUOTA: resolveShowUsageQuota(cfg.larkAppId) ? 'true' : 'false',
+  };
+  const pinnedConfig = resolveChildBotsConfig(
+    cfg.loadedBotsConfigPath,
+    cfg.loadedBotsConfigProvenance,
+  );
+  if (pinnedConfig) env.BOTS_CONFIG = pinnedConfig;
+  else delete env.BOTS_CONFIG;
+  return env;
+}
+
+/** Failed sends of an ended turn (send-failure-ledger): retry each once when
+ * this session runs unsandboxed on the host, then report what is still
+ * undelivered so the daemon can hand it back to the session. The short delay
+ * lets a send that finished just before the terminal land its record. */
+const SEND_FAILURE_SETTLE_DELAY_MS = 1_500;
+const sendFailureSettlements = new Set<string>();
+function scheduleSendFailureSettlement(turnId: string, dispatchAttempt: number | undefined): void {
+  const cfg = lastInitConfig;
+  const dataDir = process.env.SESSION_DATA_DIR;
+  if (!cfg?.larkAppId || !sessionId || !dataDir) return;
+  const key = { larkAppId: cfg.larkAppId, sessionId, turnId };
+  let path: string;
+  try { path = sendFailurePath(dataDir, key); } catch { return; }
+  if (sendFailureSettlements.has(path)) return;
+  const timer = setTimeout(() => {
+    if (!existsSync(path)) return;
+    sendFailureSettlements.add(path);
+    const mode = resolveSendFailureRecoveryMode(readBotSendFailureRecovery(cfg.larkAppId));
+    const hostRetryAllowed = !sandboxBoolValue(cfg.sandbox) && !sandboxEnabled() && !cfg.readIsolation
+      && !isRemoteBackendType(cfg.backendType);
+    const ownSessionId = sessionId!;
+    void settleSendFailures({
+      dataDir, key, mode, hostRetryAllowed,
+      retry: entry => retryRecordedSend(entry, {
+        sessionId: ownSessionId, turnId,
+        ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+        env: hostRelaySendEnv(cfg),
+      }),
+      log,
+    }).then(undelivered => {
+      try { pruneSendFailures(dataDir, ownSessionId); } catch { /* retention is best-effort */ }
+      if (!undelivered.length) return;
+      log(`[send-failure] ${undelivered.length} send(s) of turn ${turnId.slice(0, 12)} still undelivered; notifying the session`);
+      send({
+        type: 'send_delivery_failed',
+        sessionId: ownSessionId,
+        turnId,
+        ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+        failures: undelivered.map(undeliveredSendNotice),
+      });
+    }).catch(error => {
+      log(`[send-failure] settlement failed for turn ${turnId.slice(0, 12)}: ${error instanceof Error ? error.message : String(error)}`);
+    }).finally(() => sendFailureSettlements.delete(path));
+  }, SEND_FAILURE_SETTLE_DELAY_MS);
+  timer.unref?.();
+}
+
 async function deliverRemoteRunnerOutboundMessage(
   message: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerOutboundMessage,
   linkRefMode?: 'observe' | 'enabled',
@@ -15698,23 +15771,7 @@ async function deliverRemoteRunnerOutboundMessage(
     };
   }
 
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    SESSION_DATA_DIR: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
-    BOTMUX_LARK_APP_ID: lastInitConfig.larkAppId,
-    BOTMUX_CHAT_ID: lastInitConfig.chatId,
-    BOTMUX_SESSION_SCOPE: lastInitConfig.rootMessageId?.startsWith('om_') ? 'thread' : 'chat',
-    BOTMUX_ROOT_MESSAGE_ID: lastInitConfig.rootMessageId,
-    BOTMUX_REPLY_STYLE: JSON.stringify(lastInitConfig.replyStyle ?? {}),
-    BOTMUX_REPLY_FOOTER: JSON.stringify(resolveReplyFooterPreferences(lastInitConfig.larkAppId)),
-    BOTMUX_SHOW_USAGE_QUOTA: resolveShowUsageQuota(lastInitConfig.larkAppId) ? 'true' : 'false',
-  };
-  const pinnedConfig = resolveChildBotsConfig(
-    lastInitConfig.loadedBotsConfigPath,
-    lastInitConfig.loadedBotsConfigProvenance,
-  );
-  if (pinnedConfig) env.BOTS_CONFIG = pinnedConfig;
-  else delete env.BOTS_CONFIG;
+  const env = hostRelaySendEnv(lastInitConfig);
 
   return sendRemoteRunnerOutboundMessage(message, {
     sessionId,
@@ -49536,6 +49593,7 @@ function emitTurnTerminal(
     scheduleConsumedQueuedTurnAdvance();
   }
   retireTerminatedQueuedTurn(turnId, dispatchAttempt, status);
+  scheduleSendFailureSettlement(turnId, dispatchAttempt);
   // After the terminal is on the wire, re-drive the exact attempt's busy
   // deferral through the fenced readiness probe. Never force a live composer.
   recoverDeferredPromptReadyAtTurnTerminal({ turnId, dispatchAttempt });

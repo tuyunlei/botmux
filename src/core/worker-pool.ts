@@ -1652,6 +1652,12 @@ export interface WorkerPoolCallbacks {
     ds: DaemonSession,
     context: { turnId: string; reason: string; messageKey: string },
   ) => void;
+  /** The worker could not deliver some `botmux send` requests of an ended
+   * turn, even after its retry. Optional: without it nothing is reported. */
+  onSendDeliveryFailed?: (
+    ds: DaemonSession,
+    report: Extract<WorkerToDaemon, { type: 'send_delivery_failed' }>,
+  ) => void | Promise<void>;
   /** A scheduled turn can reconcile delivery (and reclaim hidden sessions)
    * once settled. Screen-only/remote adapters use the debounced idle edge. */
   onDeferredScheduleTurnSettled?: (
@@ -28594,6 +28600,14 @@ function setupWorkerHandlers(
         }
         if (msg.editable && !editableSuggestionIsCurrent(ds, msg)) break;
         noteNextStepSuggestion(ds, msg.turnId, msg.text, nextStepIo, msg.editable === true);
+        break;
+      }
+
+      case 'send_delivery_failed': {
+        if (!ownsLifecycleMutation() || msg.sessionId !== ds.session.sessionId) break;
+        void Promise.resolve(cb.onSendDeliveryFailed?.(ds, msg)).catch(error => {
+          logger.warn(`[send-failure] notice handler failed for ${ds.session.sessionId.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`);
+        });
         break;
       }
 

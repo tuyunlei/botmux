@@ -73,6 +73,7 @@ import { stripDispatchCompletionProtocol } from './core/dispatch.js';
 import { withConfiguredBotOwner } from './core/bot-owner-attribution.js';
 import { readCanonicalBotActorOwnerBindings } from './core/bot-actor-owner-binding.js';
 import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicitAskCardRoot, invalidateExplicitAsk, setExplicitAskSessionChecker, retireExplicitAsk, explicitAskSnapshot } from './core/ask-broker.js';
+import { SendFailureNoticeTurns, sendFailureNoticeRequest } from './core/send-failure-notice.js';
 import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitAskSessionBound } from './core/explicit-ask-continuation.js';
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
 import { canSafelyReclaimWorkerForInstallChange, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
@@ -12394,6 +12395,8 @@ for (const sessionRelayMutation of V3_SESSION_RUN_MUTATIONS) {
 export function __testOnly_setScheduleAuthorityStore(store: ScheduleAuthorityStore | null): ScheduleAuthorityStore | null {
   const previous = scheduleAuthorityStore; scheduleAuthorityStore = store; return previous;
 }
+
+const sendFailureNoticeTurns = new SendFailureNoticeTurns();
 
 const explicitAskContinuation = createExplicitAskContinuation({
   dir: join(config.session.dataDir, 'explicit-ask-receipts'),
@@ -36935,6 +36938,21 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     onDeferredScheduleTurnSettled(ds, context) {
       scheduleDeferredScheduleSettlement(ds, context);
+    },
+    async onSendDeliveryFailed(ds, report) {
+      const sessionId = ds.session.sessionId.slice(0, 8);
+      const summary = report.failures.map(f => `${f.requestId}${f.retried ? `:retry=${f.retryOutcome ?? '?'}` : `:${f.notRetriedReason ?? 'not_retried'}`}`).join(',');
+      if (sendFailureNoticeTurns.has(report.turnId)) {
+        logger.warn(`[send-failure] turn ${report.turnId.slice(0, 12)} of ${sessionId} was itself a notice; not notifying again (${summary})`);
+        return;
+      }
+      const result = await triggerSessionTurn(
+        sendFailureNoticeRequest(report),
+        { larkAppId: ds.larkAppId, activeSessions },
+      );
+      if (result.ok && result.triggerId) sendFailureNoticeTurns.add(result.triggerId);
+      logger.info(`[send-failure] notice for turn ${report.turnId.slice(0, 12)} of ${sessionId}: `
+        + `${result.ok ? `${result.action ?? 'queued'} ${result.triggerId ?? ''}` : `failed ${result.errorCode ?? ''} ${result.error ?? ''}`} (${summary})`);
     },
     // Workflow node sessions only (verified handoff marker): tell the main
     // bot's daemon the node was accepted / the turn stopped without a valid
