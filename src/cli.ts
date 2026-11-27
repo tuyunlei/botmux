@@ -17590,10 +17590,28 @@ async function cmdSend(
       && (!defaultFollowedThreadMention || followedThreadRequester?.isBot === false)
       && !resolveReplyFooterPolicy((await readReplyRenderSnapshot()).footerPreferences).recipients;
     const renderMentionInBody = (openId: string) => followedThreadMentionsInBody || bodyBotOpenIds.has(openId);
+    // `--mention <open_id>` and `--mention-back` carry no name. Fill it from
+    // the people this session has seen and the identity cache, so `@名字`
+    // written in the body is found and becomes the mention at that spot (card,
+    // post and text alike) instead of only the footer/leading mention.
+    const knownNames = new Map<string, string>();
+    for (const target of Object.values(s.replyTargets ?? {})) {
+      for (const participant of target?.participants ?? []) {
+        if (participant?.openId && participant.name && !knownNames.has(participant.openId)) {
+          knownNames.set(participant.openId, participant.name);
+        }
+      }
+    }
+    const namedMentions = mentions.map(mention => {
+      if (mention.name) return mention;
+      let name = knownNames.get(mention.open_id);
+      if (!name) { try { name = getIdentity(appId, mention.open_id)?.name; } catch { /* cache unavailable */ } }
+      return name ? { ...mention, name } : mention;
+    });
     let customCardUsedIds = new Set<string>();
     if (customCard) {
       if (!noAutoMention) {
-        const inlineResult = applyInlineMentionsToCard(customCard, mentions);
+        const inlineResult = applyInlineMentionsToCard(customCard, namedMentions);
         customCardUsedIds = inlineResult.usedIds;
         customCard = inlineResult.card;
       }
@@ -17789,7 +17807,7 @@ async function cmdSend(
         : undefined;
       const inlineLayoutMentions = customCard
         ? { text: '', usedIds: customCardUsedIds }
-        : applyInlineMentions(layoutBody.markdown, noAutoMention ? [] : mentions);
+        : applyInlineMentions(layoutBody.markdown, noAutoMention ? [] : namedMentions);
       // Dedupe by open_id (first occurrence wins) so repeated --mention args
       // do not render the same bot @ twice in the body prefix.
       const bodyBotMentions = customCard ? [] : [...new Map(mentions
@@ -17974,24 +17992,7 @@ async function cmdSend(
         // recipient not written in the body goes at the start, where the card
         // would have put it on the footer line.
         const prepared = imTier === 'post' ? repairCardStrongPunctuation(cardText) : cardText;
-        // `--mention <open_id>` and `--mention-back` carry no name. Fill it
-        // from the people this session has seen and the identity cache, so
-        // `@名字` written in the body is found and becomes the mention there.
-        const knownNames = new Map<string, string>();
-        for (const target of Object.values(s.replyTargets ?? {})) {
-          for (const participant of target?.participants ?? []) {
-            if (participant?.openId && participant.name && !knownNames.has(participant.openId)) {
-              knownNames.set(participant.openId, participant.name);
-            }
-          }
-        }
-        const namedMentions = mentions.map(mention => {
-          if (mention.name) return mention;
-          let name = knownNames.get(mention.open_id);
-          if (!name) { try { name = getIdentity(appId, mention.open_id)?.name; } catch { /* cache unavailable */ } }
-          return name ? { ...mention, name } : mention;
-        });
-        const inline = applyInlineMentions(prepared, namedMentions, imMentionTag);
+        const inline = applyInlineMentions(prepared, noAutoMention ? [] : namedMentions, imMentionTag);
         const leadIds = footerPolicy.recipients
           ? orderedFooterRecipients({
               sendTo: footerAddressing.sendTo,
