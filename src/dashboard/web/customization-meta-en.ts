@@ -154,6 +154,7 @@ export const CUSTOMIZATION_FRAGMENT_LABEL_EN: Record<string, string> = {
   'wecom.task.forwarded_chat': 'Channel and audience: forwarded group-chat record',
   'ai.native_gateway.ask_hint': 'Ask hint (native-channel gateway session)',
   'ai.followup.reminder_native_gateway': 'Per-turn system reminder (native gateway version)',
+  'ai.followup.send_format_auto': 'Feishu reply: automatic message format selection (one line per turn)',
 };
 
 export const CUSTOMIZATION_GATE_NOTE_EN: Record<string, string> = {
@@ -203,6 +204,7 @@ export const CUSTOMIZATION_GATE_NOTE_EN: Record<string, string> = {
   'ai.whiteboard.hint_send_system': 'Injected with the first-turn system-prompt hint when whiteboard is on',
   'ai.whiteboard.hint_transcript_system': 'Whiteboard on + transcript; first-turn system-prompt hint',
   'ai.followup.reminder_hook': 'Hook mode only: the reminder is delivered out-of-band via system-reminder and uses descriptive wording',
+  'ai.followup.send_format_auto': 'Injected with each turn’s Feishu formatting hint only when sendFormat is auto for this chat (bot config or chatSendFormat)',
   'ai.followup.reminder_no_resend': 'Replaces the default version when the “no visible output resend guard” experiment is on; the dropdown can also force on/off',
   'ai.followup.reminder_no_transport': 'No-transport sessions only (HTTP virtual sessions / apiOnly bots)',
   'ai.followup.attention_unsupported': 'Injected only when the current turn does not support attention-send; overrides the earlier always-on raise-hand guidance; no-transport uses the dedicated reminder above',
