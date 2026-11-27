@@ -642,6 +642,7 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `chatAutoQuote` | 按聊天覆盖 `autoQuote`，例如 `{"oc_xxx": false}`。 |
 | `sendFormat` | 普通 `botmux send` 的消息类型。`card`（默认）：始终发交互卡片，和以前一样。`auto`：按正文的 Markdown 结构确定性地选择：只有文字、@ 和裸链接发成普通文本消息；粗体、斜体、删除线、行内代码、代码块、引用、列表、带文字的链接和 `--images` 图片发成富文本（post）；标题、表格、任务列表、HTML 式标签、图表、本机链接、指定尺寸或并排的图片，以及带卡片控件的消息（layout、反馈、完成后续、语音按钮、操作菜单、Oncall 按钮）仍发卡片；本轮会原地更新的实时回复卡也仍是卡片。普通消息和富文本里写在正文中的 `@名字` 会在原位置变成真正的 @；正文里没写到的收件人 @ 在开头。单条消息可用 `--format auto\|text\|post\|card` 强制类型。也可 `/botconfig set sendFormat auto` |
 | `writtenMentions` | 默认 `true`：`botmux send` 正文里写的 `@名字` 会变成对目标群成员（人或机器人）的真正 @，按显示名、英文名、昵称匹配，卡片、富文本、普通消息都一样，不管 `--mention` / `--no-mention` 怎么选（它们只决定 BotMux 额外 @ 谁）。名字精确匹配（英文不区分大小写），长名字优先；名字后面的空格或标点结束名字。代码、链接、邮箱和已有 `<at>` 标签里的 `@` 不动。找不到或重名的保持纯文字，并列在发送结果的 `unresolvedMentions` 里。设为 `false` 时，只有和 `--mention` 收件人同名的才会 @。也可 `/botconfig set writtenMentions off` |
+| `sendFailureRecovery` | `botmux send` 在投递阶段失败（连接中断、超时、飞书拒收）时怎么办。`retry`（默认）：本轮结束时，结果未知的那条用同一 request ID 重试一次，已经送达的不会重复；仍未送达的，下一轮作为「消息未送达」事件交给会话。`notify`：不重试，只给事件。`off`：什么都不记（加这个选项之前的行为）。只对本机、不进沙箱的会话重试，其余只通知。每次发送和每轮结束时读取，不用重启。也可 `/botconfig set sendFailureRecovery notify` |
 | `chatSendFormat` | 按群覆盖 `sendFormat`，例如 `{"oc_xxx": "auto"}`。由消息发往的群决定，话题内发送同样适用。 |
 | `inlineInputBudgetMs` | 一轮输入键入 CLI 允许花费的毫秒数，超出后轮次输入插件可把长段落移到文件。覆盖适配器的实测值（Claude Code + tmux 为 8000）。见[插件](/plugins) |
 | `pluginGrants` | 本 Bot 上每个已启用插件允许做什么：事件类型、作用域和能力组成的规则。见[插件 → 事件、授权与轮次输入](/plugins) |

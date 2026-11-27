@@ -3365,6 +3365,16 @@ export type WorkerToDaemonBase =
       entries: Array<Pick<CodexAppDispatchLedgerEntry, 'dispatchId' | 'turnId' | 'dispatchAttempt'>>;
     }
   | { type: 'codex_app_generation_active'; sessionId: string; generation: string; fresh: boolean }
+  /** Sends of an ended turn that the worker could not deliver, after its
+   * one retry (services/send-failure-ledger). The daemon hands them back to
+   * the session as its next input. */
+  | {
+      type: 'send_delivery_failed';
+      sessionId: string;
+      turnId: string;
+      dispatchAttempt?: number;
+      failures: import('./services/send-failure-ledger.js').UndeliveredSendNotice[];
+    }
   | WorkerFinalOutput
   | {
       type: 'turn_terminal';

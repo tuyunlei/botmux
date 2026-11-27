@@ -877,6 +877,8 @@ sandbox 内也可以用 \`--into <om_话题根消息id>\` 往已有话题追加�
 
 **正文里写的 \`@名字\` 就是真 @**：按本群成员（人和机器人）的显示名、英文名、昵称匹配，不需要任何参数，\`--no-mention\` 也一样。名字后面留空格或标点（\`@张三 看下\`、\`@张三，\`）。找不到、重名或名字后面直接接字的，保持纯文字并列在 \`unresolvedMentions\`（\`reason\`: unknown / ambiguous / needs_separator / unavailable，ambiguous 带候选 open_id），stderr 也会提示；这时改用 \`--mention <open_id:名字>\`。代码、链接、邮箱里的 @ 不动。只是提到某人、不想通知时别写 @。
 失败 exit 1；**未做 @ 决策 exit 2**（按提示补 \`--mention\`/\`--mention-back\`/\`--no-mention\`）。
+
+**发送失败不会悄悄丢**：投递阶段失败（连接中断、超时、飞书拒收）时 stderr 会给出 request ID。结果未知的，本轮结束时 BotMux 会用同一 request ID 自动重试一次（已经送达的不会重复）；仍未送达，下一轮你会收到一条「消息未送达」事件，列出哪条没发出去，由你决定是否重发。要现在就重试，用 \`BOTMUX_SEND_REQUEST_ID=<stderr 里的 ID> botmux send …\` 原样重跑同一命令；改了内容另发也可以，之后发到同一个群的消息会让 BotMux 不再重试前面那条。
 `;
 
 const BOTS_SKILL = `---

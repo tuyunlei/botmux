@@ -2463,6 +2463,13 @@ export interface BotConfig {
    *  say. Default on; `false` leaves written names as plain text unless they
    *  match a `--mention` recipient. */
   writtenMentions?: boolean;
+  /** What BotMux does when a `botmux send` of a turn fails (not delivered, or
+   *  the outcome is unknown). `retry` (default): when the turn ends, retry it
+   *  once with the same request id (provider deduplication keeps a message
+   *  that did land from being posted twice), then tell the session about
+   *  whatever is still undelivered. `notify`: no retry, only tell the
+   *  session. `off`: record nothing (the behaviour before this option). */
+  sendFailureRecovery?: 'retry' | 'notify' | 'off';
   /** Per-chat override of `explicitSendOnly` (chat ID → on/off). */
   chatExplicitSendOnly?: { [chatId: string]: boolean };
   /** Milliseconds typing one turn into the CLI may take before a turn-input
@@ -5184,6 +5191,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       autoQuote: typeof entry.autoQuote === 'boolean' ? entry.autoQuote : undefined,
       sendFormat: entry.sendFormat === 'card' || entry.sendFormat === 'auto' ? entry.sendFormat : undefined,
       writtenMentions: typeof entry.writtenMentions === 'boolean' ? entry.writtenMentions : undefined,
+      sendFailureRecovery: entry.sendFailureRecovery === 'retry' || entry.sendFailureRecovery === 'notify'
+        || entry.sendFailureRecovery === 'off' ? entry.sendFailureRecovery : undefined,
       chatSendFormat: entry.chatSendFormat && typeof entry.chatSendFormat === 'object' && !Array.isArray(entry.chatSendFormat)
         ? Object.fromEntries(Object.entries(entry.chatSendFormat)
           .filter((pair): pair is [string, 'card' | 'auto'] => pair[0].startsWith('oc_') && (pair[1] === 'card' || pair[1] === 'auto')))
@@ -5407,6 +5416,22 @@ export function readBotSkillPolicy(raw: unknown): BotSkillPolicy | undefined {
  */
 export function normalizeCotEnabled(entry?: { cotEnabled?: unknown; thinkingCard?: unknown }): boolean {
   return typeof entry?.cotEnabled === 'boolean' ? entry.cotEnabled : entry?.thinkingCard !== false;
+}
+
+/** A bot's `sendFailureRecovery` as `bots.json` says now (disk first, so a
+ * long-lived worker sees a change without a restart; registry otherwise). */
+export function readBotSendFailureRecovery(larkAppId: string): BotConfig['sendFailureRecovery'] {
+  const path = loadedConfigPath ?? botsConfigDiskPath();
+  if (path) {
+    try {
+      const entries = JSON.parse(readFileSync(path, 'utf-8'));
+      if (Array.isArray(entries)) {
+        const entry = entries.find(e => e?.larkAppId === larkAppId);
+        if (entry) return ['retry', 'notify', 'off'].includes(entry.sendFailureRecovery) ? entry.sendFailureRecovery : undefined;
+      }
+    } catch { /* unreadable: fall back to the registry */ }
+  }
+  return bots.get(larkAppId)?.config.sendFailureRecovery;
 }
 
 /** Live registry first, disk second, own-bot spawn snapshot for isolated sends. */
