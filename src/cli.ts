@@ -15163,10 +15163,11 @@ async function cmdSend(
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
   // A failed send of this turn is recorded for the worker, which retries it
   // once when the turn ends and tells the session if it is still undelivered.
-  // The worker's own retry reports to the worker instead.
+  // The worker's own retry reports to the worker instead, and a Remote Runner
+  // relay returns its outcome to the runner, which owns it.
   let sendFailureRecovery: SendFailureRecoveryMode = 'retry';
   try { sendFailureRecovery = resolveSendFailureRecoveryMode(getBot(appId).config.sendFailureRecovery); } catch { /* unregistered bot: default */ }
-  const sendFailureObserver = turnSendKey && !sendRequest.retry && sendFailureRecovery !== 'off'
+  const sendFailureObserver = turnSendKey && !sendRequest.retry && !remoteRunnerOutbound && sendFailureRecovery !== 'off'
     ? new SendFailureObserver({
         dataDir,
         key: turnSendKey,
