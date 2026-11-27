@@ -421,6 +421,9 @@ import {
 } from './core/managed-origin-attestation.js';
 import { rejectLikelyWindowsStdinMojibake, decodeStdinBytes } from './cli/stdin-encoding.js';
 import { classifySendStdin, describeEmptySendStdin, readSendStdin, sendStdinPolicy } from './cli/send-stdin.js';
+import { noteEscapedSendFailure, resolveSendRequestId, SendFailureObserver } from './cli/send-failure-observer.js';
+import { enterSendRequestScope, sendRequestScopedUuid } from './im/lark/send-request-scope.js';
+import { resolveSendFailureRecoveryMode, type SendFailureRecoveryMode } from './services/send-failure-ledger.js';
 import {
   collaborationHelp,
   formatBotInfoEntriesForCli,
@@ -13280,6 +13283,12 @@ async function cmdSend(
     await sendDryRun(rest, sendPlan);
     return;
   }
+  // One invocation is one request: every provider call without its own uuid
+  // derives one from this id, so the worker's retry of a failed request
+  // (same id) cannot post a message that already landed a second time.
+  const sendRequest = resolveSendRequestId();
+  if (sendRequest.error) console.error(`botmux send: ${sendRequest.error}`);
+  enterSendRequestScope(sendRequest.requestId);
   const ancestorCtx = findAncestorSessionContext();
   // Workflow subagents cannot own chat-facing effects: those belong to a
   // hostExecutor so retries/resumes can reconcile them. Keep this gate ahead
@@ -15875,6 +15884,28 @@ async function cmdSend(
   const { registerBot, loadBotConfigs, findOncallChatForAnyBot, getBot } = await import('./bot-registry.js');
   try { for (const cfg of loadBotConfigs()) registerBot(cfg); } catch { /* */ }
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
+  // A failed send of this turn is recorded for the worker, which retries it
+  // once when the turn ends and tells the session if it is still undelivered.
+  // The worker's own retry reports to the worker instead.
+  let sendFailureRecovery: SendFailureRecoveryMode = 'retry';
+  try { sendFailureRecovery = resolveSendFailureRecoveryMode(getBot(appId).config.sendFailureRecovery); } catch { /* unregistered bot: default */ }
+  const sendFailureObserver = turnSendKey && !sendRequest.retry && sendFailureRecovery !== 'off'
+    ? new SendFailureObserver({
+        dataDir,
+        key: turnSendKey,
+        requestId: sendRequest.requestId,
+        argv: rest,
+        cwd: process.cwd(),
+        ...(sendPlan.invocation.bodySource === 'stdin' && sendPlan.stdinContent
+          ? { stdin: sendPlan.stdinContent } : {}),
+        responseKind: () => effectiveResponseKind,
+      })
+    : undefined;
+  if (sendFailureObserver) {
+    sendFailureObserver.content = content;
+    if (replyMessageId) sendFailureObserver.replyMessageId = replyMessageId;
+    sendFailureObserver.install();
+  }
 
   if ([originSession, s].some(session => session?.larkAppId && session.chatType !== 'p2p'
     && oncallPrivateIntakeEnabled(getBot(session.larkAppId).config.oncallGroup, session.chatId))) {
@@ -15925,6 +15956,7 @@ async function cmdSend(
   await checkSendTopics();
   // Effective target chat for top-level mode (defaults to session's chat)
   const targetChatId = overrideChatId ?? s.chatId;
+  if (sendFailureObserver) sendFailureObserver.chatId = targetChatId;
   // Chat-scope sessions (普通群整群一会话) post to chatId without
   // reply_in_thread, otherwise Lark would force every reply into a fresh
   // topic — defeating the whole point of chat-scope routing.
@@ -16287,6 +16319,7 @@ async function cmdSend(
     } catch (e: any) {
       if (dir) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* */ } }
       if (e instanceof TopicSendError) throw e;
+      sendFailureObserver?.fail(e);
       console.error(`语音发送失败：${describeSendFailure(e)}`);
       process.exit(1);
     }
@@ -17086,7 +17119,7 @@ async function cmdSend(
               anchor: s.scope === 'chat' ? s.chatId : s.rootMessageId,
               turnId: currentTurnId,
             })
-          : uuid ?? `dms_${randomUUID().replace(/-/g, '')}`,
+          : uuid ?? sendRequestScopedUuid('session.durable_send', sid) ?? `dms_${randomUUID().replace(/-/g, '')}`,
         hookContext,
       });
       primaryQuotedId = canonicalOutput.quoteTargetId ?? null;
@@ -18806,6 +18839,7 @@ async function cmdSend(
   } catch (err: any) {
     if (err instanceof TopicSendError) throw err;
     try { if (effectiveResponseKind === 'final') scheduledSendAttempt?.fail(err); } catch { /* best-effort */ }
+    sendFailureObserver?.fail(err);
     console.error(`发送失败: ${describeSendFailure(err)}`);
     process.exit(1);
   }
@@ -27046,7 +27080,10 @@ switch (command) {
       await sendWithFeedbackLease(process.argv.slice(3), sendPreflight);
     }
     catch (error) {
-      if (!(error instanceof TopicSendError)) throw error;
+      if (!(error instanceof TopicSendError)) {
+        noteEscapedSendFailure(error);
+        throw error;
+      }
       console.error(`botmux send refused: ${error.message}`);
       process.exitCode = 2;
     }
