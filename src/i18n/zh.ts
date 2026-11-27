@@ -1946,6 +1946,7 @@ export const messages: Record<string, string> = {
   'ai.followup.reminder_hook': '本会话通过 botmux 桥接飞书，用户看不到终端输出。需要回复的请求，结束前必须用 botmux send --response-kind final 交付完整结果或具体阻碍并核验成功；查询完成、发过进度不等于交付。本轮完整答复已成功交付、整条消息不是发给你，或只是明确无需答复/确认且没有新任务、问题或待决事项的机器人结果回执时，让 final 只输出 BOTMUX_NOTHING_TO_SEND，不要留空。只禁止重发已成功交付的答复；发送结果未知先核对，明确未送达才重试。需要处理的新请求不能用静默标记省略。',
   'ai.followup.reminder_no_resend': '需要回复的请求，结束前必须用 botmux send --response-kind final 交付完整结果或具体阻碍并核验成功；查询完成、发过进度不等于交付。本轮完整答复已成功交付、整条消息不是发给你，或只是明确无需答复/确认且没有新任务、问题或待决事项的机器人结果回执时，让 final 只输出 BOTMUX_NOTHING_TO_SEND，不要留空。只禁止重发已成功交付的答复；发送结果未知先核对，明确未送达才重试。需要处理的新请求不能用静默标记省略。',
   'ai.followup.feishu_safe_emphasis': '短进度优先纯文本；强调仅包短词或无中文标点的短语，标点和后文放在 `**` 外。',
+  'ai.followup.send_format_auto': '本群消息格式按正文自动选：只有文字、@ 和链接就发成普通消息；粗体、列表、代码、引用发成富文本；表格和标题会变成卡片，没必要就别用。',
   // No-transport 续轮（apiOnly bot / HTTP 虚拟会话）：这是程序发起的请求-应答，无飞书
   // 会话、无其它 bot 协作，也不该 botmux send。哨兵语义只在本轮内容里的
   // <botmux_http_response_mode> 出现一次（迁移不删，#808 async settle 依赖它），
