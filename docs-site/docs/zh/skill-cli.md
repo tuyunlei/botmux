@@ -40,7 +40,7 @@
 |------|------|
 | `--mention-back` | @ 回本轮发消息给你的人。有结论、要对方看或拍板时用 |
 | `--mention <open_id>` | 点名 @ 某人或某个机器人，可以写多个 |
-| `--no-mention` | 不 @ 任何人。适合纯记录、低优先级的进度 |
+| `--no-mention` | 不额外 @ 任何人。适合纯记录、低优先级的进度。正文里自己写的 `@名字` 仍会 @ 到那个人 |
 
 ```bash
 botmux send --mention-back <<'EOF'
@@ -51,6 +51,7 @@ EOF
 几条规则：
 
 - `--no-mention` 不能和另外两个一起用。
+- 正文里写的 `@名字` 会变成真正的 @：按本群成员（人和机器人）的名字、英文名、昵称匹配，不管选的是哪个选项。名字后面留空格或标点。找不到或重名的保持纯文字，并列在发送结果的 `unresolvedMentions` 里；要 @ 这样的人改用 `--mention <open_id>`。代码、链接、邮箱里的 `@` 不动。按机器人关闭：`writtenMentions: false`。
 - 本轮不止一个人（或机器人）参与时，`--mention-back` 不知道该 @ 谁，会被拒绝；这时改用 `--mention` 点名，或 `--no-mention`。
 - 加 `--top-level`（发到群顶层，不回进话题）时，上面这些检查都不做。
 - 想关掉「必须三选一」的要求：设环境变量 `BOTMUX_REQUIRE_MENTION_DECISION=false`。
