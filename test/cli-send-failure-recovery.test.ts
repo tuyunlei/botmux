@@ -16,7 +16,7 @@ import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 const fixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url));
 const repo = fileURLToPath(new URL('..', import.meta.url));
 
-function createFixture(bot: Record<string, unknown> = {}) {
+function createFixture(bot: Record<string, unknown> = {}, extraEnv: Record<string, string> = {}) {
   const root = mkdtempSync(join(tmpdir(), 'botmux-send-failure-cli-'));
   const dataDir = join(root, 'data');
   const sessionId = 'sid_send_failure';
@@ -42,6 +42,7 @@ function createFixture(bot: Record<string, unknown> = {}) {
     BOTS_CONFIG: join(root, 'bots.json'), BOTMUX_LARK_APP_ID: 'cli_test',
     BOTMUX_TEST_MESSAGE_FAULTS: faults, BOTMUX_TEST_UUID_STORE: uuids,
     BOTMUX_LARK_GATE_RETRY_MAX_ATTEMPTS: '0',
+    ...extraEnv,
   };
   const key = { larkAppId: 'cli_test', sessionId, turnId };
   const lines = (stdout: string, prefix: string) => stdout.split('\n')
@@ -60,7 +61,7 @@ function createFixture(bot: Record<string, unknown> = {}) {
       posts: lines(stdout, 'CAPTURE_REPLY='), dedupes: lines(stdout, 'CAPTURE_DEDUPED='), failed: lines(stdout, 'CAPTURE_FAULT=') };
   };
   // What the worker does when the turn ends.
-  const settle = async (retryFaults: string[] = []) => {
+  const settle = async (retryFaults: string[] = [], retryEnv: Record<string, string> = {}) => {
     writeFileSync(faults, JSON.stringify(retryFaults));
     // The worker is no CLI pane: its retry child finds no turn marker among
     // its ancestors and is authenticated only as the worker's host relay.
@@ -69,7 +70,7 @@ function createFixture(bot: Record<string, unknown> = {}) {
     const undelivered = await settleSendFailures({
       dataDir, key, mode: 'retry', hostRetryAllowed: true,
       retry: entry => retryRecordedSend(entry, {
-        sessionId, turnId, env,
+        sessionId, turnId, env: { ...env, ...retryEnv },
         invocation: { command, args: [...prefixArgs, fixture] },
         timeoutMs: 30_000,
       }),
@@ -192,6 +193,27 @@ describe('botmux send failure recovery', () => {
       expect(refused.posts).toHaveLength(0);
       expect(readSendFailures(f.dataDir, f.key)).toBeUndefined();
     } finally { rmSync(f.root, { recursive: true, force: true }); }
+  }, 60_000);
+
+  it('records a topic check that failed on the network, and not a withdrawn topic', async () => {
+    const f = createFixture({ topicUnavailablePolicy: 'stop' }, { BOTMUX_TEST_TOPIC_STATES: JSON.stringify({ om_root: 'reset' }) });
+    try {
+      const first = f.send(['--response-kind', 'progress', '进度：话题查询断了']);
+      expect(first.result.status).not.toBe(0);
+      expect(first.stderr).toContain('TOPIC_SEND_CHECK_FAILED');
+      expect(first.posts).toHaveLength(0);
+      expect(readSendFailures(f.dataDir, f.key)!.entries[0]).toMatchObject({ outcome: 'unknown', state: 'pending' });
+      const { undelivered, file } = await f.settle([], { BOTMUX_TEST_TOPIC_STATES: JSON.stringify({ om_root: 'live' }) });
+      expect(undelivered).toEqual([]);
+      expect(file.entries[0]!.state).toBe('retried_delivered');
+      expect(Object.keys(f.storedUuids())).toHaveLength(1);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+    const withdrawn = createFixture({ topicUnavailablePolicy: 'stop' }, { BOTMUX_TEST_TOPIC_STATES: JSON.stringify({ om_root: 'withdrawn' }) });
+    try {
+      const refused = withdrawn.send(['--response-kind', 'progress', '进度']);
+      expect(refused.stderr).toContain('TOPIC_SEND_BLOCKED');
+      expect(readSendFailures(withdrawn.dataDir, withdrawn.key)).toBeUndefined();
+    } finally { rmSync(withdrawn.root, { recursive: true, force: true }); }
   }, 60_000);
 
   it('records nothing when the bot turns recovery off', () => {
