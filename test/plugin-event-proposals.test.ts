@@ -171,7 +171,7 @@ it('binds a reaction start to the sending session, cancels removal and admits on
   const run = () => drainProposals(store,adapter,() => [observer],now,item => journal.reactionActive(item));
   await run();
   expect(adapter.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({target:{sessionId:'session_fixture'}}),
-    eligible, expect.any(String), pluginId, false, expect.any(Function));
+    eligible, expect.any(String), pluginId, { quiet: false, trusted: false }, expect.any(Function));
   submit({...eligible,id:'f'.repeat(64),occurredAt:now()+4});
   await run();
   expect(adapter.start).toHaveBeenCalledOnce();
@@ -224,7 +224,7 @@ it('delivers a human wake on a plugin reply and keeps app reactions observation-
       .toEqual([['app', false, false], ['app', false, false], ['user', true, true], ['user', true, false]]);
     for (const delivery of delivered) expect(delivery.event.correlation).toEqual({ ...sender, proposalId });
     expect(adapter.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target: { sessionId: sender.sessionId } }),
-      delivered[2]?.event, expect.any(String), pluginId, false, expect.any(Function));
+      delivered[2]?.event, expect.any(String), pluginId, { quiet: false, trusted: false }, expect.any(Function));
   } finally {
     await runtime.close();
   }
@@ -245,7 +245,29 @@ it('takes quiet and cross-thread starts from the rule covering the event', async
   submitProposals(store, pluginId, [start], now());
   await drainProposals(store, adapter, () => [quiet], now);
   expect(adapter.start).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.anything(), expect.any(String),
-    pluginId, true, expect.any(Function));
+    pluginId, { quiet: true, trusted: false }, expect.any(Function));
+});
+
+it.each([chatId, 'oc_other'])('requires matching owner trust at dispatch (grant chat %s)', async (grantedChat) => {
+  const { store } = fixture();
+  const adapter = host();
+  const rule: EventObserver['grant'][number] = {
+    events: [type], scope: { chats: [grantedChat] }, capabilities: ['turn.start.trusted'],
+  };
+  let observer: EventObserver = { ...proposer, grant: [...proposer.grant, rule] };
+  const trusted = grantedChat === chatId;
+  const checks: boolean[] = [];
+  adapter.start.mockImplementationOnce(async (_intent, _event, _id, _plugin, _options, authorized) => {
+    checks.push(authorized());
+    observer = proposer;
+    checks.push(authorized());
+    return checks[1] ? { turnId: 'trg_fixture' } : undefined;
+  });
+  submitProposals(store, pluginId, [start], now());
+  await drainProposals(store, adapter, () => [observer], now);
+  expect(adapter.start).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.anything(), expect.any(String),
+    pluginId, { quiet: false, trusted }, expect.any(Function));
+  expect(checks).toEqual([true, !trusted]);
 });
 
 it('keeps a real mention on the native path when the proposal store cannot answer', async () => {
