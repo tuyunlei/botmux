@@ -1,3 +1,4 @@
+import { isAttentionRecipient } from '../core/plugins/events/host-events.js';
 import type { SendMessageFn, ReplyMessageFn } from '../cli/send-dispatch.js';
 import { describeSendFailure } from '../cli/send-dispatch.js';
 import type { ManagedHookOrigin } from './hook-runner.js';
@@ -34,6 +35,7 @@ export interface DurableLarkOutboxEnvelope {
   msgType: string;
   providerUuid: string;
   hookContext?: { [key: string]: DurableJson };
+  needsAttentionFrom?: string;
 }
 
 export interface DurableLarkOutboxInput {
@@ -45,6 +47,7 @@ export interface DurableLarkOutboxInput {
   msgType?: string;
   providerUuid: string;
   hookContext?: Record<string, unknown>;
+  needsAttentionFrom?: string;
   visibleAt?: number;
   createdAt?: number;
 }
@@ -151,12 +154,18 @@ function envelope(value: unknown): DurableLarkOutboxEnvelope {
   const larkAppId = nonempty(item.larkAppId, 'durable Lark app id', 256);
   if (!larkAppId.startsWith('cli_')) throw new Error('durable Lark app id is invalid');
   const msgType = nonempty(item.msgType, 'durable Lark message type', 64);
+  const deliveryTarget = target(item.target);
+  const recipient = item.needsAttentionFrom;
+  if (recipient !== undefined && (!isAttentionRecipient(recipient) || deliveryTarget.kind === 'update')) {
+    throw new Error('durable Lark attention recipient requires a new message and a valid open_id');
+  }
   return {
     version: DURABLE_LARK_OUTBOX_VERSION,
     type: 'botmux.lark.outbound',
     messageId,
     larkAppId,
-    target: target(item.target),
+    target: deliveryTarget,
+    ...(recipient === undefined ? {} : { needsAttentionFrom: recipient }),
     content: content(item.content),
     msgType,
     providerUuid: providerUuid(item.providerUuid),
@@ -178,6 +187,7 @@ export function durableLarkOutboxMessage(input: DurableLarkOutboxInput): Durable
     content: input.content,
     msgType: input.msgType ?? 'text',
     providerUuid: input.providerUuid,
+    ...(input.needsAttentionFrom ? { needsAttentionFrom: input.needsAttentionFrom } : {}),
     ...(input.hookContext ? { hookContext: input.hookContext } : {}),
   });
   return {
@@ -269,12 +279,14 @@ export async function deliverDurableLarkOutbox(
   }
 
   const hookContext = parsed.hookContext as Record<string, unknown> | undefined;
-  const outboundOptions = context.attempt.attempt > 1 || !hookAuthority
+  const hookOptions = context.attempt.attempt > 1 || !hookAuthority
     ? { suppressHook: true as const }
     : {
         beforeHook: hookAuthority.beforeHook,
         ...(hookAuthority.hookOrigin ? { hookOrigin: hookAuthority.hookOrigin } : {}),
       };
+  const outboundOptions = { ...hookOptions,
+    ...(parsed.needsAttentionFrom ? { needsAttentionFrom: parsed.needsAttentionFrom } : {}) };
 
   try {
     const providerMessageId = parsed.target.kind === 'send'

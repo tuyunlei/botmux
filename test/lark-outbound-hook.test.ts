@@ -86,6 +86,22 @@ describe('Lark outbound hook provider replay suppression', () => {
     expect(mocks.publishDelivery).toHaveBeenCalledTimes(2);
   });
 
+  it('publishes attention metadata on new chat, reply, and direct sends only', async () => {
+    const needsAttentionFrom = 'ou_recipient';
+    const options = { needsAttentionFrom };
+    mocks.create.mockResolvedValue({ code: 0, data: { message_id: 'om_send', chat_id: 'oc_chat' } });
+    await sendMessage('app', 'oc_chat', 'answer', 'text', undefined, undefined, options);
+    await replyMessage('app', 'om_root', 'answer', 'text', true, undefined, undefined, options);
+    await sendUserMessage('app', 'ou_recipient', 'answer', 'text', undefined, undefined, options);
+    await sendMessage('app', 'oc_chat', 'routine');
+    await updateMessage('app', 'om_send', '{}');
+    const receipts = mocks.publishDelivery.mock.calls.map(([receipt]) => receipt);
+    expect(receipts.map(receipt => receipt.needsAttentionFrom)).toEqual([
+      needsAttentionFrom, needsAttentionFrom, needsAttentionFrom, undefined, undefined,
+    ]);
+    expect(receipts[2]).toMatchObject({ operation: 'send', chatId: 'oc_chat' });
+  });
+
   it('records published content without relying on self-message echo only when opted in', async () => {
     await sendMessage('app', 'oc_chat', 'not recorded');
     expect(mocks.observePublished).not.toHaveBeenCalled();
