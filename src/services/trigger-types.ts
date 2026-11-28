@@ -67,11 +67,10 @@ export interface TriggerRequest {
   // OUTSIDE envelope so it is never serialized into the untrusted event JSON;
   // the prompt builder renders it as a trusted directive above the event data.
   instruction?: string;
-  /** Connector-owner opt-in (`promptEnvelope.trustPayload`): the envelope came
-   * from an authenticated caller whose body IS the task, so the prompt renders
-   * it as a trusted task request instead of untrusted event data. Webhook turns
-   * only; absent = the default untrusted rendering, byte-for-byte. Kept outside
-   * `envelope`, which stays `trusted: false` as the schema invariant. */
+  /** Owner opt-in to rendering the payload as a trusted task. Set by the
+   * authenticated webhook connector or by the host for a granted plugin
+   * start. The trigger API validator only accepts it for webhook turns.
+   * The envelope itself retains `trusted: false` as a schema invariant. */
   payloadTrusted?: true;
   /** Trusted presentation chosen by the connector owner. Undefined keeps the
    * localized default topic seed; null suppresses the seed entirely. */
