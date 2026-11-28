@@ -277,6 +277,7 @@ describe('trigger request contract', () => {
       (r: any) => { r.payloadTrusted = false; },
       (r: any) => { r.payloadTrusted = 1; },
       (r: any) => { r.payloadTrusted = true; r.source.type = 'headless'; },
+      (r: any) => { r.payloadTrusted = true; r.source.type = 'plugin'; },
       (r: any) => { r.payloadTrusted = true; r.source.type = 'vc_meeting'; },
       (r: any) => { r.payloadTrusted = true; r.source.type = 'ui'; },
       (r: any) => { r.payloadTrusted = true; r.target = { kind: 'workflow', botId: 'app1', chatId: 'oc_1', workflowId: 'w' }; },
