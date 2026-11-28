@@ -307,6 +307,8 @@ export interface OutboundMessageOptions {
   singleAttempt?: boolean;
   /** Proven host turn lineage for a confirmed provider write. */
   receiptCorrelation?: EventV1['correlation'];
+  /** Participant whose attention the author requests for this new message. */
+  needsAttentionFrom?: string;
   /** Revalidate the frozen source immediately before every provider attempt. */
   beforeWrite?: (topicMessageLookup?: TopicMessageLookup) => void | Promise<void>;
   onReplyRejected?: (error: unknown) => void;
@@ -495,7 +497,8 @@ export async function sendMessage(
     threadPositionCache.observeMessage(larkAppId, res.data?.thread_id, messageId);
     if (msgType === 'interactive') recordCardSnapshot(messageId, body, { larkAppId, chatId });
     await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId, chatId,
-      messageType: msgType, correlation: options?.receiptCorrelation });
+      messageType: msgType, correlation: options?.receiptCorrelation,
+      ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
     await emitOutboundHookIfAllowed(options, 'outbound.send', {
@@ -661,7 +664,8 @@ export async function replyMessage(
     }
     await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId: replyId, parentId: effectiveTargetId,
       chatId: res.data?.chat_id, threadId: res.data?.thread_id, messageType: msgType,
-      correlation: options?.receiptCorrelation });
+      correlation: options?.receiptCorrelation,
+      ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
     logger.info(`Replied ${replyId} to message ${effectiveTargetId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: effectiveTargetId }, body, msgType,
       typeof hookContext?.chatId === 'string' ? hookContext.chatId : undefined, options?.groupContextAuthorOrigin,
@@ -1097,7 +1101,7 @@ export async function sendUserMessage(
   msgType: string = 'text',
   uuid?: string,
   requestOptions?: LarkRequestOptions,
-  options?: Pick<OutboundMessageOptions, 'beforeWrite'>,
+  options?: Pick<OutboundMessageOptions, 'beforeWrite' | 'needsAttentionFrom'>,
 ): Promise<string> {
   return (await sendUserMessageReceipt(larkAppId, openId, content, msgType, uuid, requestOptions, options)).messageId;
 }
@@ -1109,7 +1113,7 @@ export async function sendUserMessageReceipt(
   msgType = 'text',
   uuid?: string,
   requestOptions?: LarkRequestOptions,
-  options?: Pick<OutboundMessageOptions, 'beforeWrite'>,
+  options?: Pick<OutboundMessageOptions, 'beforeWrite' | 'needsAttentionFrom'>,
 ): Promise<{ messageId: string; chatId?: string }> {
   assertLarkTransport(larkAppId, 'sendUserMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
@@ -1161,6 +1165,9 @@ export async function sendUserMessageReceipt(
       if (!messageId) throw new Error('No message_id in response');
       threadPositionCache.markDirty(larkAppId, res.data?.thread_id);
       threadPositionCache.observeMessage(larkAppId, res.data?.thread_id, messageId);
+      await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId,
+        chatId: res.data?.chat_id, messageType: msgType,
+        ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
       logger.info(`Sent DM ${messageId} to user ${openId}`);
       return { messageId, chatId: res.data?.chat_id };
     },
