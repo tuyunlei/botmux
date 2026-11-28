@@ -99,7 +99,7 @@ export function startDeliveryPlan(delivery: StartDelivery | undefined, sessionRu
 
 /** A turn the host started for an accepted proposal carries the proposal ID
  * in its turn ID. Receipts of that turn's replies then name the proposal, and
- * a reaction to such a reply never starts another plugin turn (no loops). */
+ * observers can keep the reply's sending turn and its origin. */
 const PROPOSAL_TURN_PREFIX = 'trg_proposal_';
 export const proposalTurnId = (proposalId: string): string => PROPOSAL_TURN_PREFIX + proposalId;
 export const proposalIdFromTurnId = (turnId: string | undefined): string | undefined =>
