@@ -100,9 +100,13 @@ it('indexes the sender of a confirmed send without journaling an unobserved rece
   } satisfies EventObserver];
   await publishDeliveryConfirmed({ appId, chatId, operation: 'send', messageId: 'om_reply', correlation });
   await publishDeliveryConfirmed({ appId, chatId, operation: 'send', messageId: 'om_unattributed' });
+  state.config = {};
+  state.observers = [];
+  await publishDeliveryConfirmed({ appId, chatId, operation: 'send', messageId: 'om_before_grant', correlation });
   const journal = ownedEventJournal(appId);
   expect(journal.confirmedSender(chatId, 'om_reply')).toEqual(correlation);
   expect(journal.confirmedSender(chatId, 'om_unattributed')).toBeUndefined();
+  expect(journal.confirmedSender(chatId, 'om_before_grant')).toEqual(correlation);
   const db = openDatabaseSyncOrThrow(join(dir, 'plugin-events',
     (await import('node:crypto')).createHash('sha256').update(appId).digest('hex') + '.sqlite'));
   try { expect(db.prepare('SELECT count(*) AS count FROM events').get()).toEqual({ count: 0 }); }

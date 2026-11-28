@@ -175,18 +175,21 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
         if (!known) return;
         if (resolved) store.rememberLocation(tenant, messageId, resolved, receivedAt);
         const author = known.target?.author;
-        // The sending session is a fact about the reacted message. It is
-        // attached wherever it is known; whether a reaction may start a turn
-        // is still decided by the grant (canPropose).
-        if (options.proposals && event.actor?.kind === 'user'
-            && author?.kind === 'app' && (author.appId === options.appId
-              || (!!author.openId && author.openId === projection.botOpenId))
-            && reactionStartProposers(observers, known.chatId).length <= 1) {
+        let startEligible = false;
+        if (author?.kind === 'app' && (author.appId === options.appId
+          || (!!author.openId && author.openId === projection.botOpenId))) {
           const sender = store.confirmedSender(known.chatId, messageId);
-          if (sender?.sessionId && !sender.proposalId && !proposalIdFromTurnId(sender.turnId)) {
-            event.correlation = sender;
+          if (sender?.sessionId) {
+            const proposalId = sender.proposalId ?? proposalIdFromTurnId(sender.turnId);
+            event.correlation = proposalId ? { ...sender, proposalId } : sender;
+            const [proposer, competing] = reactionStartProposers(observers, known.chatId);
+            // Removals use the same classification to cancel a pending batch.
+            if (options.proposals && proposer && !competing) {
+              startEligible = canPropose(proposer, { ...event, providerType: REACTION_CREATED });
+            }
           }
         }
+        event.reactionStartEligible = startEligible;
       }
       if (options.proposals && isMessageEvent(type)) {
         const addressing = messageAddressing(event, options.appId, projection.botOpenId,
