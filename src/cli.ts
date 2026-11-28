@@ -10165,6 +10165,7 @@ const SEND_HELP_BODY = [
   '                                       显式允许该已启用插件声明的 callback action',
   '       --layout result|progress|risk|blocked|handoff',
   '                                       可选回复卡卡头薄壳；只在关键结果/进度/风险/阻塞/交接节点显式使用',
+  '       --needs-attention <open_id>   声明此消息需要该收件人知悉或答复',
   '       --response-kind progress|final|auxiliary  可选；未声明按 progress/非 final，只有 final 挂反馈与页脚签名',
   '       --footer-extra <文本>           可选；向本条回复页脚追加单行自定义信息（模板中对应 {extra}，≤128 字）',
   '       --schedule-remove-self          scheduled turn 的 final 成功投递后删除当前任务',
@@ -13280,7 +13281,7 @@ async function relaySend(
   // and --session-id flags are dropped — content/attachments come from the
   // outbox and session-id is forced host-side.
   const FLAGS_NOVAL = new Set(['--mention-back', '--no-mention', '--no-auto-mention', '--no-quote', '--voice', '--slash', '--urgent', '--schedule-remove-self', '--top-level', '--follow-thread-at', '--no-follow-thread']);
-  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--footer-extra', '--chat-id', '--into', '--format']);
+  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--needs-attention', '--expected-link', '--as', '--plugin-card-action', '--footer-extra', '--chat-id', '--into', '--format']);
   const flags: string[] = [];
   for (let i = 0; i < rest.length; i++) {
     const tok = rest[i];
@@ -14093,6 +14094,7 @@ async function cmdSend(
     process.exit(2);
   }
   const sendPlan = resolved.plan;
+  const needsAttentionFrom = sendPlan.invocation.flags['--needs-attention']?.[0];
   const remoteRunnerOutbound = rest.includes('--remote-runner-outbound');
   // Defense in depth for direct callers that pass a plan; the earliest gate
   // already enforces this before help/dry-run.
@@ -15599,7 +15601,7 @@ async function cmdSend(
   // behavior, but bind it to a fresh challenge of this command's original
   // protected claim. The Lark client treats fence failure as hook-only loss so
   // an already-delivered primary is never reported failed and duplicated.
-  const outboundMessageOptions = (suppressHook = false) => {
+  const outboundMessageOptions = (suppressHook = false, titleOnly = false) => {
     const hookOptions = suppressHook
       ? { suppressHook: true as const }
       : isolatedAttestationContext
@@ -15610,6 +15612,7 @@ async function cmdSend(
     return {
       beforeWrite: fenceScheduledProviderWrite,
       ...(hookOptions ?? {}),
+      ...(!titleOnly && needsAttentionFrom ? { needsAttentionFrom } : {}),
       ...(groupContextAuthorOrigin ? { groupContextAuthorOrigin } : {}),
       ...(originSessionId === sid && originTurnId && !sendInto && (!overrideChatId || overrideChatId === s.chatId)
         ? { receiptCorrelation: { sessionId: sid, turnId: originTurnId, dispatchAttempt: originDispatchAttempt,
@@ -15708,6 +15711,7 @@ async function cmdSend(
       || videoCovers.length > 0
       || customCardRequested
       || attention.requested
+      || needsAttentionFrom
       || urgent.requested
       || explicitQuote !== undefined
       || noQuote) {
@@ -17312,7 +17316,7 @@ async function cmdSend(
           const privateDeliveryTargetOpenId = pickTurnReplyTarget(s, currentTurnId)?.senderOpenId;
           const privateMessageId = !explicitQuote && !sendInto && !overrideChatId
             ? await sendPrivateReply(s, currentTurnId, canonicalOutput.content, canonicalOutput.msgType, deliveryUuid,
-                { beforeWrite: fenceScheduledProviderWrite, responseKind: effectiveResponseKind })
+                { beforeWrite: fenceScheduledProviderWrite, responseKind: effectiveResponseKind, needsAttentionFrom })
             : undefined;
           if (privateMessageId !== undefined) {
             privateReplyDeliveredRecipient = privateDeliveryTargetOpenId ?? '';
@@ -17336,7 +17340,7 @@ async function cmdSend(
                 },
                 sendTitleSeed: async (title, uuid, onRootTopic) => {
                   await revalidateIsolatedOrigin();
-                  return sendMessage(appId, targetChatId, title, 'text', uuid, undefined, { ...outboundMessageOptions(true), onRootTopic });
+                  return sendMessage(appId, targetChatId, title, 'text', uuid, undefined, { ...outboundMessageOptions(true, true), onRootTopic });
                 },
                 replyRoot: async (root, body, type, uuid) => {
                   await revalidateIsolatedOrigin();
@@ -18061,7 +18065,7 @@ async function cmdSend(
     if (!sendInto && !overrideChatId) {
       const privateDeliveryTargetOpenId = pickTurnReplyTarget(s, currentTurnId)?.senderOpenId;
       const privateMessageId = await sendPrivateReply(s, currentTurnId, content, msgType, uuid,
-        { beforeWrite: fenceScheduledProviderWrite, responseKind: effectiveResponseKind });
+        { beforeWrite: fenceScheduledProviderWrite, responseKind: effectiveResponseKind, needsAttentionFrom });
       if (privateMessageId !== undefined) {
         privateReplyDeliveredRecipient = privateDeliveryTargetOpenId ?? '';
         return privateMessageId;
@@ -18095,7 +18099,7 @@ async function cmdSend(
         // only seed text; the alert itself still goes through the hook path.
         sendTitleSeed: async (title, rootUuid, onRootTopic) => {
           await revalidateIsolatedOrigin();
-          return sendMessage(appId, targetChatId, title, 'text', rootUuid, undefined, { ...outboundMessageOptions(true), onRootTopic });
+          return sendMessage(appId, targetChatId, title, 'text', rootUuid, undefined, { ...outboundMessageOptions(true, true), onRootTopic });
         },
         replyRoot: async (root, body, type, replyUuid) => {
           await revalidateIsolatedOrigin();
@@ -18345,6 +18349,7 @@ async function cmdSend(
             })
           : uuid ?? sendRequestScopedUuid('session.durable_send', sid) ?? `dms_${randomUUID().replace(/-/g, '')}`,
         hookContext,
+        needsAttentionFrom,
       });
       primaryQuotedId = canonicalOutput.quoteTargetId ?? null;
       return messageId;
@@ -18413,6 +18418,7 @@ async function cmdSend(
         // an unquoted send, or reactions to it cannot find the sending session.
         ...(outboundMessageOptions().receiptCorrelation
           ? { receiptCorrelation: outboundMessageOptions().receiptCorrelation } : {}),
+        ...(needsAttentionFrom ? { needsAttentionFrom } : {}),
         beforeEffect: originAlreadyRevalidated
           ? undefined
           : fenceIsolatedOrigin,
@@ -19454,7 +19460,7 @@ async function cmdSend(
         || sandboxEnabled();
       const canUseReplyCard = replyKey && !durableCoordinationPrimary && !forcedImTier
         && !privateReplyEnabled(s, currentTurnId) && !replyCardSandboxed && !sendTopLevel && !overrideChatId && !sendInto
-        && !vcMeetingManagedSendOrigin && !attention.requested && !explicitQuote && !noQuote
+        && !vcMeetingManagedSendOrigin && !attention.requested && !needsAttentionFrom && !explicitQuote && !noQuote
         && effectiveResponseKind !== 'auxiliary' && onlyRequesterMentions && !containsLarkAtTag(text)
         // A written mention must reach its person: never fold it into a PATCH.
         && writtenMentions.length === 0
