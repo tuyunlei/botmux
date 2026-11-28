@@ -141,8 +141,8 @@ const event: EventV1 = {
   nativeDisposition: 'eligible', nativeRevision: 0, data: { messageId: message },
 };
 
-it('never lets another bot answering a plugin-started reply start another plugin turn', () => {
-  expect(canPropose(observer, event)).toBe(true);
+it('only gives people a start permit regardless of the replied-to turn', () => {
+  expect(canPropose(observer, event)).toBe(false);
   expect(canPropose(observer, { ...event, addressing: { mentionsBot: false, mentionsAll: false, mentioned: [],
     repliesTo: { messageId: 'om_reply', author: 'bot', pluginTurn: true } } })).toBe(false);
   // A person answering the same reply still may.
@@ -180,10 +180,10 @@ async function propose(store: ProposalStore, letter: string /* one hex digit */,
 it('checks the sender at start, without talk permission only when the grant says so', async () => {
   const store = startStore();
   const bot = { kind: 'app' as const, appId: 'cli_other_bot' };
-  // Another bot: delegable, and checked as untrusted, only with the opt-in.
+  // The untrusted grant widens talk permissions for people only.
   expect(await propose(store, 'b', observer.grant, { reason: 'not_addressed', talk: 'allowed' }, bot)).toEqual({ started: false });
   expect(await propose(store, 'c', optIn('turn.start.untrusted'), { reason: 'not_addressed', talk: 'allowed' }, bot))
-    .toEqual({ started: true, untrusted: { untrusted: true } });
+    .toEqual({ started: false });
   // A person allowed to talk who addressed nobody: delegable to every grant.
   expect(await propose(store, 'd', observer.grant, { reason: 'not_addressed', talk: 'allowed' }))
     .toEqual({ started: true, untrusted: { untrusted: false } });
