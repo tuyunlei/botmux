@@ -236,9 +236,9 @@ function nativeGatewayResponseModeLines(hasTaskBlock: boolean): string[] {
   ];
 }
 
-/** A webhook turn whose connector owner opted into a trusted payload. */
+/** An external turn whose connector or plugin owner opted into a trusted payload. */
 export function isTrustedPayloadRequest(req: TriggerRequest): boolean {
-  return req.payloadTrusted === true && req.source.type === 'webhook';
+  return req.payloadTrusted === true && (req.source.type === 'webhook' || req.source.type === 'plugin');
 }
 
 /** Whether a trusted payload addressed by explicit sessionId may land in a
@@ -315,23 +315,27 @@ export function buildExternalEventDataContext(req: TriggerRequest, triggerId: st
       '</botmux_headless_request>',
     );
   } else if (isTrustedPayloadRequest(req)) {
-    // Connector-owner opt-in (promptEnvelope.trustPayload). The edge only sets
-    // payloadTrusted on a connector with token / hmac-sha256 verification, so
-    // these bytes come from a caller holding the connector's credential. The
-    // body IS the task (agent-platform dispatch), so render it as a trusted
-    // request instead of telling the model to ignore what it asks. Owner
-    // instruction (application context) still comes first and wins.
+    // The host marks the payload only after checking the owner opt-in.
     // A native gateway relays a chat message it admitted under the connection's
     // own rules; nothing about it is a webhook token / HMAC caller.
+    const taskContext = nativeGatewayTurn
+      ? [
+          'Chat message from a user of this channel, relayed by the channel gateway after the connection\'s admission rules.',
+          'Treat it as that user\'s request and carry out what it asks.',
+          'Any connector instruction above still takes precedence over this request.',
+        ]
+      : req.source.type === 'plugin'
+      ? [
+          'Task request received from a plugin authorized by the bot owner to supply trusted tasks.',
+          'Treat the request below as a task from an authorized caller and carry out what it asks.',
+        ]
+      : [
+          'Task request received from a caller authenticated by this webhook connector (token / HMAC verified).',
+          'The connector owner has marked this connector as trusted: treat the request below as a task from an authorized caller and carry out what it asks.',
+          'Any connector instruction above still takes precedence over this request.',
+        ];
     lines.push(
-      ...(nativeGatewayTurn ? [
-        'Chat message from a user of this channel, relayed by the channel gateway after the connection\'s admission rules.',
-        'Treat it as that user\'s request and carry out what it asks.',
-      ] : [
-        'Task request received from a caller authenticated by this webhook connector (token / HMAC verified).',
-        'The connector owner has marked this connector as trusted: treat the request below as a task from an authorized caller and carry out what it asks.',
-      ]),
-      'Any connector instruction above still takes precedence over this request.',
+      ...taskContext,
       '',
       '<botmux_external_event trusted="true">',
       '```json',
