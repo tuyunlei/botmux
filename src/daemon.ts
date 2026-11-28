@@ -40031,6 +40031,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         msgType: request.msgType,
         providerUuid: request.providerUuid,
         hookContext: request.hookContext,
+        needsAttentionFrom: request.needsAttentionFrom,
       });
       const output = await enqueueDurableLarkFinalOutput({
         daemonSession: request.daemonSession,
