@@ -61,6 +61,7 @@ import { gatewayMergedTurnsEnabled, isCoreOnlyProcess, isNativeGatewayCoreProces
 import {projectCoreOnlyReminderState} from './core-only-reminder-state.js';
 import { getTerminalAdvertisedPort } from './terminal-url.js';
 import { readDurableProcessIdentity } from '../utils/process-identity.js';
+import { isAttentionRecipient } from './plugins/events/host-events.js';
 import { isFeedGroupSelection, setChatFeedGroup } from '../services/chat-feed-groups.js';
 import { readOncallDeploymentEnv } from '../services/oncall-deployment-config.js';
 import { loadOncallPresetOptions } from '../services/oncall-preset-options.js';
@@ -822,6 +823,7 @@ export interface DurableSessionSendRequest {
   msgType: string;
   providerUuid: string;
   hookContext?: Record<string, unknown>;
+  needsAttentionFrom?: string;
 }
 
 export type DurableSessionSendResult =
@@ -3865,6 +3867,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/durable-send', async (req, res, param
       || typeof body.content !== 'string'
       || typeof body.msgType !== 'string'
       || typeof body.providerUuid !== 'string'
+      || (body.needsAttentionFrom !== undefined && !isAttentionRecipient(body.needsAttentionFrom))
       || !target || typeof target !== 'object' || Array.isArray(target)
       || (hookContext !== undefined
         && (!hookContext || typeof hookContext !== 'object' || Array.isArray(hookContext)))) {
@@ -3881,6 +3884,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/durable-send', async (req, res, param
       content: body.content,
       msgType: body.msgType,
       providerUuid: body.providerUuid,
+      ...(isAttentionRecipient(body.needsAttentionFrom) ? { needsAttentionFrom: body.needsAttentionFrom } : {}),
       ...(hookContext === undefined ? {} : { hookContext: hookContext as Record<string, unknown> }),
     });
     return result.kind === 'delivered'
