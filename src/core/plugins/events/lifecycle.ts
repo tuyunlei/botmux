@@ -43,6 +43,7 @@ export function publishDeliveryConfirmed(input: {
   operationId?: string;
   revision?: string | number;
   messageType?: string;
+  needsAttentionFrom?: string;
   correlation?: Correlation;
 }): Promise<void> {
   return publishHostEvent({ op: 'delivery', ...input });
