@@ -375,6 +375,8 @@ export interface OutboundMessageOptions {
   signal?: AbortSignal;
   /** Proven host turn lineage for a confirmed provider write. */
   receiptCorrelation?: EventV1['correlation'];
+  /** Participant whose attention the author requests for this new message. */
+  needsAttentionFrom?: string;
   /** Revalidate the frozen source immediately before every provider attempt. */
   beforeWrite?: (topicMessageLookup?: TopicMessageLookup) => void | Promise<void>;
   /** Invoked when a wire message POST/PATCH succeeds or fails with a commit-unknown outcome (never on deterministic 4xx/429/230050/230011 rejections). */
@@ -815,7 +817,7 @@ function observeOutboundHistoryMessage(
   } catch { /* cache observation is strictly non-fatal */ }
 }
 
-type DirectMessageOptions = Pick<OutboundMessageOptions, 'beforeWrite' | 'onPossibleCommit' | 'signal'> & {
+type DirectMessageOptions = Pick<OutboundMessageOptions, 'needsAttentionFrom' | 'beforeWrite' | 'onPossibleCommit' | 'signal'> & {
   /** Goes to the Bot's owner, who has to see exactly what they decide on. */
   toOwner?: true;
 };
@@ -937,7 +939,8 @@ export async function sendMessage(
     );
     noteReplyFooterHomeMessage(chatId, messageId);
     await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId, chatId,
-      messageType: msgType, correlation: options?.receiptCorrelation });
+      messageType: msgType, correlation: options?.receiptCorrelation,
+      ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
     await emitOutboundHookIfAllowed(options, 'outbound.send', {
@@ -1209,7 +1212,8 @@ export async function replyMessage(
     if (effectiveTargetId !== messageId) noteReplyFooterHomeReply(messageId, replyId);
     await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId: replyId, parentId: effectiveTargetId,
       chatId: res.data?.chat_id, threadId: res.data?.thread_id, messageType: msgType,
-      correlation: options?.receiptCorrelation });
+      correlation: options?.receiptCorrelation,
+      ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
     logger.info(`Replied ${replyId} to message ${effectiveTargetId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: effectiveTargetId }, body, msgType,
       typeof hookContext?.chatId === 'string' ? hookContext.chatId : undefined, options?.groupContextAuthorOrigin,
@@ -1795,6 +1799,9 @@ export async function sendUserMessageReceipt(
       if (!messageId) throw new Error('No message_id in response');
       threadPositionCache.markDirty(larkAppId, res.data?.thread_id);
       threadPositionCache.observeMessage(larkAppId, res.data?.thread_id, messageId);
+      await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId,
+        chatId: res.data?.chat_id, messageType: msgType,
+        ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
       logger.info(`Sent DM ${messageId} to user ${openId}`);
       return { messageId, chatId: res.data?.chat_id };
     },

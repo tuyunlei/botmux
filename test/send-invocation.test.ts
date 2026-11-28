@@ -219,3 +219,11 @@ it('keeps reply format out of the body and rejects malformed choices', () => {
   expect(client(['--reply-format', 'unknown', 'hello']).ok).toBe(false);
   expect(client(['--reply-format', 'post', '--reply-format', 'card', 'hello']).ok).toBe(false);
 });
+it('validates the single attention recipient separately from the message body', () => {
+  const plan = (argv: string[]) => validateClientSendInvocation(parseSendInvocation(argv), { cwd: '/repo' });
+  expect(plan(['--needs-attention', 'ou_recipient', 'body'])).toMatchObject({
+    ok: true, plan: { invocation: { positionals: ['body'], flags: { '--needs-attention': ['ou_recipient'] } } },
+  });
+  expect(plan(['--needs-attention', 'on_union', 'body']).ok).toBe(false);
+  expect(plan(['--needs-attention=ou_first', '--needs-attention=ou_second', 'body']).ok).toBe(false);
+});

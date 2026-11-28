@@ -27,7 +27,7 @@ export function privateReplyEnabled(s: Pick<ReplySession, 'larkAppId' | 'chatId'
 export async function sendPrivateReply(
   s: ReplySession, turnId: string | undefined, content: string, msgType = 'text', uuid?: string,
   options?: { senderOpenId?: string; senderIsBot?: boolean; failClosed?: boolean;
-    beforeWrite?: () => void | Promise<void>; onPossibleCommit?: () => void; responseKind?: TurnSendKind },
+    beforeWrite?: () => void | Promise<void>; onPossibleCommit?: () => void; responseKind?: TurnSendKind; needsAttentionFrom?: string },
 ): Promise<string | undefined> {
   // 出口兜底：这里只往定时结果目标或提问人私聊发，卡片页脚的会话名换回短 ID。
   content = msgType === 'interactive' ? stripReplyFooterSessionName(content, replyFooterShortSessionId(s.sessionId)) : content;
@@ -42,8 +42,9 @@ export async function sendPrivateReply(
   let messageId: string;
   try {
     const args = [s.larkAppId!, sender, content, msgType, uuid] as const;
-    const dmOptions = options?.beforeWrite || options?.onPossibleCommit
+    const dmOptions = options?.beforeWrite || options?.onPossibleCommit || options?.needsAttentionFrom
       ? {
+          ...(options.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}),
           ...(options.beforeWrite ? { beforeWrite: options.beforeWrite } : {}),
           ...(options.onPossibleCommit ? { onPossibleCommit: options.onPossibleCommit } : {}),
         }
