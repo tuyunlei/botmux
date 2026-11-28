@@ -37950,17 +37950,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       pluginProposals: {
         ready: () => sessionsRestored,
         canStart: (event, options) => {
-          if (event.scope.kind !== 'chat' || !event.actor) return false;
+          if (event.scope.kind !== 'chat' || event.actor?.kind !== 'user' || !event.actor.openId) return false;
           const actor = event.actor;
           const self = actor.appId === cfg.larkAppId || (!!actor.openId && actor.openId === getBot(cfg.larkAppId).botOpenId);
           if (self) return false;
           // Who may make the bot act is checked here, where a turn starts,
           // not where a message is judged. Blocked senders never start one.
-          if (actor.kind === 'user' && actor.openId
-            && evaluateTalk(cfg.larkAppId, event.scope.id, actor.openId).reason === 'blocked') return false;
-          if (options?.untrusted) return actor.kind === 'user' || actor.kind === 'app';
-          return actor.kind === 'user'
-            && evaluateTalk(cfg.larkAppId, event.scope.id, actor.openId, undefined, actor.unionId, 'group').allowed;
+          if (evaluateTalk(cfg.larkAppId, event.scope.id, actor.openId).reason === 'blocked') return false;
+          return options?.untrusted === true
+            || evaluateTalk(cfg.larkAppId, event.scope.id, actor.openId, undefined, actor.unionId, 'group').allowed;
         },
         start: async (intent, event, id, plugin, quiet, authorized) => {
           if (event.scope.kind !== 'chat' || !event.subject || !authorized()) return;

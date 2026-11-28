@@ -11,9 +11,8 @@ export interface ProposalHost {
   ready(): boolean;
   start(input: Extract<Proposal, { kind: 'start' }>, event: EventV1, id: string,
     plugin: string, quiet: boolean, authorized: () => boolean): Promise<Record<string, string> | undefined>;
-  /** Whether the event's sender may start a turn. With `untrusted`, the
-   * operator granted starts for senders without talk permission too (people
-   * and other bots); the host still refuses its own messages. */
+  /** Whether the person who acted may start a turn. With `untrusted`,
+   * the operator also granted starts for people without talk permission. */
   canStart(event: EventV1, options?: { untrusted?: boolean }): boolean;
   action(input: Extract<Proposal, { kind: 'action' }>, event: EventV1, id: string, authorized: () => boolean):
     Promise<Record<string, string> | undefined>;
@@ -25,18 +24,22 @@ const chatEvent = (type: string, chat: string) => ({
 
 /** Whether this plugin may answer this event with some proposal. */
 export function canPropose(observer: EventObserver, event: Omit<EventV1, 'seq'>): boolean {
-  // Another bot answering a reply that a plugin-started turn sent never
-  // starts another plugin turn either: no bot-to-bot ping-pong.
+  const reaction = event.providerType === REACTION_CREATED;
+  const human = event.actor?.kind === 'user' && !!event.actor.openId;
+  // Preserve the action guard for bot-to-bot replies. Starts require a human
+  // regardless of the parent message's origin.
   if (event.actor?.kind === 'app' && event.addressing?.repliesTo?.pluginTurn) return false;
-  if (event.provenance !== 'live' || event.correlation?.proposalId || event.scope.kind !== 'chat'
+  if (event.provenance !== 'live' || (!reaction && event.correlation?.proposalId) || event.scope.kind !== 'chat'
     || observer.proposeTypes?.has(event.providerType) !== true || !eventAllows(observer.grant, 'observe', event)
-    || !PROPOSAL_CAPABILITIES.some(capability => eventAllows(observer.grant, capability, event))) return false;
+    || !PROPOSAL_CAPABILITIES.some(capability => (capability !== 'turn.start' || human)
+      && eventAllows(observer.grant, capability, event))) return false;
   // A reaction may only start a turn, in the session that sent the reacted
   // message, for a real user, and only while the plugin also sees removals.
-  return event.providerType !== REACTION_CREATED || (event.actor?.kind === 'user' && !!event.actor.openId
-    && !!event.occurredAt && !!event.correlation?.sessionId
+  if (!reaction) return true;
+  return human && !!event.occurredAt && !!event.correlation?.sessionId
+    && event.reactionStartEligible !== false
     && eventAllows(observer.grant, 'turn.start', event)
-    && eventAllows(observer.grant, 'observe', { ...event, providerType: REACTION_DELETED }));
+    && eventAllows(observer.grant, 'observe', { ...event, providerType: REACTION_DELETED });
 }
 
 /**
@@ -46,16 +49,15 @@ export function canPropose(observer: EventObserver, event: Omit<EventV1, 'seq'>)
  * may answer with a start depends on its grant. By default it is what it was
  * before the host reported reasons: a person allowed to talk to the bot, who
  * addressed nobody. `turn.start.mentions_other` adds messages that @ someone
- * else; `turn.start.untrusted` adds senders without talk permission and other
- * bots. An existing grant keeps its old behaviour after an upgrade.
+ * else. `turn.start.untrusted` adds human senders without talk permission.
  */
 export function delegableFor(
   grant: PluginGrant, event: Omit<EventV1, 'seq'>, native: Pick<NativeRow, 'state' | 'reason' | 'talk'> | undefined,
 ): boolean {
-  if (native?.state !== 'eligible') return false;
+  if (native?.state !== 'eligible' || event.actor?.kind !== 'user' || !event.actor.openId
+    || native.talk === 'blocked') return false;
   if (native.reason === 'mentions_other' && !eventAllows(grant, 'turn.start.mentions_other', event)) return false;
-  const trusted = event.actor?.kind === 'user' && native.reason !== 'sender_not_allowed'
-    && native.talk !== 'denied' && native.talk !== 'blocked';
+  const trusted = native.reason !== 'sender_not_allowed' && native.talk !== 'denied';
   return trusted || eventAllows(grant, 'turn.start.untrusted', event);
 }
 
@@ -158,7 +160,8 @@ function startSource(
   const { plugin, event, proposal } = job;
   if (event.scope.kind !== 'chat' || event.source.kind !== 'feishu' || event.subject?.kind !== 'message'
     || ![MESSAGE_RECEIVED, 'im.message.updated_v1'].includes(event.providerType)
-    || event.nativeDisposition !== 'eligible' || proposal.kind !== 'start') return;
+    || event.nativeDisposition !== 'eligible' || proposal.kind !== 'start'
+    || event.actor?.kind !== 'user' || !event.actor.openId) return;
   const chat = event.scope.id;
   const proposers = startProposers(observers, chat);
   if (proposers.length !== 1 || proposers[0]?.pluginId !== plugin) return;

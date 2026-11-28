@@ -9,12 +9,11 @@ import { logger } from '../../../utils/logger.js';
 import { fetchDaemonIpc } from '../../daemon-ipc-auth.js';
 import { grantedTypes } from '../grants.js';
 import { eventGranted, resolveEventObservers } from './grants.js';
-import { REACTION_CREATED } from './feishu.js';
-import { HOST_DELIVERY_EVENT, type EventV1 } from './contract.js';
+import type { EventV1 } from './contract.js';
 import { EventJournal } from './journal.js';
 import { pluginEventPolicy } from './policy.js';
 import { buildHostEvent, hostEventType, parseHostEventRequest, type HostEventRequest, type HostReceipt } from './host-events.js';
-import { canPropose, reactionStartProposers } from './proposals.js';
+import { canPropose } from './proposals.js';
 
 /** Daemon IPC route through which other processes hand host events to the
  * daemon that owns the bot's journal. */
@@ -104,10 +103,13 @@ function recipients(appId: string, event: Draft, bot: BotConfig) {
   return all.slice(0, 64).map(observer => observer.pluginId);
 }
 
-function wanted(bot: BotConfig | undefined, type: string, senderIndex: boolean): bot is BotConfig {
-  return !!bot?.pluginGrants && Object.values(bot.pluginGrants)
-    .some(grant => grantedTypes(grant, 'observe').has(type)
-      || (senderIndex && grantedTypes(grant, 'turn.start').has(REACTION_CREATED)));
+function observes(bot: BotConfig, type: string): boolean {
+  return !!bot.pluginGrants && Object.values(bot.pluginGrants)
+    .some(grant => grantedTypes(grant, 'observe').has(type));
+}
+
+function indexesSender(request: HostReceipt): boolean {
+  return request.op === 'delivery' && request.operation === 'send' && !!request.correlation?.sessionId;
 }
 
 /** Append a host event in the owning daemon. Throws on journal errors. */
@@ -115,25 +117,25 @@ function appendHostEvent(request: HostReceipt): void {
   const { appId } = request;
   const type = hostEventType(request);
   const index = request.op === 'delivery' && request.operation === 'send';
-  const senderIndex = index && type === HOST_DELIVERY_EVENT;
+  const senderIndex = indexesSender(request);
   let bot;
   try { bot = getBot(appId)?.config; } catch { return; }
-  if (!wanted(bot, type, senderIndex)) return;
-  // Skip the journal when no enabled plugin declares this grant.
-  const all = resolveEventObservers(bot, readGlobalConfig(), readPluginRegistryReadOnly());
-  const observers = all.filter(observer => observer.types.has(type));
-  if (!observers.length && !(senderIndex
-    && all.some(observer => grantedTypes(observer.grant, 'turn.start').has(REACTION_CREATED)))) return;
+  if (!bot) return;
+  const observers = observes(bot, type)
+    ? resolveEventObservers(bot, readGlobalConfig(), readPluginRegistryReadOnly())
+      .filter(observer => observer.types.has(type))
+    : [];
+  if (!observers.length && !senderIndex) return;
   const journal = ownedEventJournal(appId);
   const event = buildHostEvent(request, (tenant, message) => journal.locate(tenant, message));
   const eligible = observers.filter(observer => eventGranted(observer.grant, event));
-  // Reaction wake needs to know which session sent a bot message, even when
-  // no plugin observes delivery receipts. That goes to the sender index, not
-  // to the event ring buffer.
+  // Store the sending session independently of the grants in effect at send
+  // time. Only entitled observers receive the delivery event itself.
   const sender = senderIndex && event.scope.kind === 'chat' && event.subject?.kind === 'message'
-    && event.correlation?.sessionId && reactionStartProposers(all, event.scope.id).length === 1
+    && event.correlation?.sessionId
     ? { chat: event.scope.id, message: event.subject.id, correlation: event.correlation } : undefined;
   if (!eligible.length && !sender) return;
+  if (sender) journal.rememberSender(sender.chat, sender.message, sender.correlation, event.receivedAt);
   if (eligible.length) {
     if (eligible.length > 64) gap(appId, 'recipient_limit', eligible.length - 64);
     const bounded = eligible.slice(0, 64);
@@ -142,7 +144,6 @@ function appendHostEvent(request: HostReceipt): void {
       bounded.map(observer => observer.pluginId));
     if (lost) gap(appId, 'retention', lost);
   }
-  if (sender) journal.rememberSender(sender.chat, sender.message, sender.correlation, event.receivedAt);
   if (index) journal.index(event);
 }
 
@@ -160,8 +161,7 @@ export function publishHostEvent(request: HostReceipt): Promise<void> {
   }
   let bot;
   try { bot = getBot(appId)?.config; } catch { return Promise.resolve(); }
-  const senderIndex = request.op === 'delivery' && request.operation === 'send';
-  if (!wanted(bot, hostEventType(request), senderIndex)) return Promise.resolve();
+  if (!bot || (!indexesSender(request) && !observes(bot, hostEventType(request)))) return Promise.resolve();
   return forwardHostEvent(request).catch(error => gap(appId, 'host_forward_failed', 1, error));
 }
 
