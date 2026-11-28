@@ -460,13 +460,15 @@ export default {
 ```
 
 - 作用域：`chats`、`documents`、`meetings` 取 `"all"` 或 ID 列表；`exceptChats` 从中剔除群（`"all"` 也一样），所以 Bot 之后加入的群无需改授权即被覆盖。`connectors` 指定规则覆盖哪些 Webhook 连接器的入站事件。`unresolved: true` 覆盖宿主无法归属的事件。
-- 能力：`observe`、`raw`（脱敏后的原始事件）、`turn.start`、`turn.start.cross_thread`（在别的话题或会话发起）、`turn.start.quiet`（隐藏思考过程和自动最终答复）、`turn.start.untrusted`（没有对话权限的真人也可发起）、`turn.start.mentions_other`（@ 了本 bot 以外其他人的消息也可发起）、`turn.append`（把 start 投进目标会话正在运行的轮次，见下文）、`message.send`、`message.reply`、`reaction.add`、`reaction.remove`、`card.update`，以及不需要 `events` 的轮次能力 `turn.input` 和 `turn.input.externalize`。
+- 能力：`observe`、`raw`（脱敏后的原始事件）、`turn.start`、`turn.start.cross_thread`（在别的话题或会话发起）、`turn.start.quiet`（隐藏思考过程和自动最终答复）、`turn.start.untrusted`（没有对话权限的真人也可发起）、`turn.start.trusted`（将匹配的插件开轮输入渲染为可信任务）、`turn.start.mentions_other`（@ 了本 bot 以外其他人的消息也可发起）、`turn.append`（把 start 投进目标会话正在运行的轮次，见下文）、`message.send`、`message.reply`、`reaction.add`、`reaction.remove`、`card.update`，以及不需要 `events` 的轮次能力 `turn.input` 和 `turn.input.externalize`。
 - 格式错误的规则整条忽略，并记录一次日志。
 - 只有当一个群里恰好一个插件能发起轮次时，消息才能委托给它。表情只能在发出被点表情消息的那个会话发起轮次，只对真人生效，并且插件必须同时观察表情移除。
 
 **事件。** 宿主用插件的 Bearer 凭证把 `EventV1` 信封 POST 到 `/botmux/events/v1`。插件按 `event.id` 幂等提交并返回 `{"schemaVersion":1,"acceptedEventId":"<id>"}`；`propose` 订阅还可以返回提案。投递至少一次，按分区有序；每次请求最多 10 秒（BotMux 对插件指令请求的上限）。服务停机期间该通道暂停，每秒的巡检再试一次，不计尝试次数。运行中的服务持续拒绝的事件按倍增间隔重试，之后隔离。提案只在事件发生后的一段时间内执行。这些由 `config.json` → `pluginEvents` 设置：`maxAttempts`（默认 5）和 `retryBaseMs`（默认 1000，即 1+2+4+8 秒，足以区分一次崩溃重启和必然失败的事件），以及 `proposalTtlMs`（默认 30 分钟：够一次服务重启加一次较慢的判断，又不会回应早已结束的对话）。事件日志、发送者索引和提案记录保留七天，与 BotMux 轮次回执的保留期一致。宿主生命周期事件为 `host.turn.admitted_v1`、`host.turn.input_committed_v1`、`host.turn.terminal_v1` 和 `host.delivery.confirmed_v1`。事件内容一律视为不可信。
 
-**发起轮次。** 被接受的 `start` 以触发来源 `plugin` 运行；输入全文由插件撰写，宿主不添加自己的措辞。表情事件的 `correlation` 携带经确认的发送会话，插件轮次的回复也一样。`reactionStartEligible` 表示该表情是否有资格提议唤醒。真人现场添加的表情可唤醒发送会话，bot 的消息和表情均不能发起插件轮次。宿主在执行时检查真人的对话权限，`turn.start.untrusted` 可放行没有对话权限的真人。被拉黑的发送者永远不能发起。
+**发起轮次。** 被接受的 `start` 以触发来源 `plugin` 运行；输入由插件提供。表情事件的 `correlation` 携带经确认的发送会话，插件轮次的回复也一样。`reactionStartEligible` 表示该表情是否有资格提议唤醒。真人现场添加的表情可唤醒发送会话，bot 的消息和表情均不能发起插件轮次。宿主在执行时检查真人的对话权限，`turn.start.untrusted` 可放行没有对话权限的真人。被拉黑的发送者永远不能发起。
+
+插件开轮输入默认按不可信事件数据处理。机器人所有者可在 `pluginGrants` 中按插件、事件和范围授予 `turn.start.trusted`，使用与 webhook `promptEnvelope.trustPayload` 共用的可信任务渲染。授予前应确认插件提供的指令及其转发的内容都可信。开轮仍需 `turn.start`，并通过原有提案检查。
 
 **追加到正在运行的轮次。** 带 `"delivery": "append"` 和 `target.sessionId` 的 `start` 请宿主把输入投进该会话正在运行的轮次，和真人在轮次进行中发的消息一样投递：会话的 CLI 支持时，worker 把它预输入进当前轮次或以 steer 并入，否则在当前轮次结束后紧接着运行。除 `turn.start` 和 `turn.start.cross_thread` 外，还需要对该事件所在群授予 `turn.append`，否则提议被拒绝。默认关闭，按插件、按群授予。执行 start 时如果该会话没有正在运行的轮次，输入按普通 start 运行。被接受的回执里 `details.delivery` 说明实际情况：`appended` 或 `started`。追加的输入不持久化：和真人在轮次中发的消息一样，worker 在接收前退出就会丢失。表情反应不能追加。
 
