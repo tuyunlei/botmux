@@ -10,7 +10,7 @@ import { MESSAGE_RECEIVED, REACTION_CREATED, REACTION_DELETED } from './feishu.j
 export interface ProposalHost {
   ready(): boolean;
   start(input: Extract<Proposal, { kind: 'start' }>, event: EventV1, id: string,
-    plugin: string, quiet: boolean, authorized: () => boolean): Promise<Record<string, string> | undefined>;
+    plugin: string, options: { quiet: boolean; trusted: boolean }, authorized: () => boolean): Promise<Record<string, string> | undefined>;
   /** Whether the person who acted may start a turn. With `untrusted`,
    * the operator also granted starts for people without talk permission. */
   canStart(event: EventV1, options?: { untrusted?: boolean }): boolean;
@@ -96,6 +96,7 @@ export async function drainProposals(
     const startFlags = (observer: EventObserver | undefined) => observer ? [
       eventAllows(observer.grant, 'turn.start.cross_thread', event), eventAllows(observer.grant, 'turn.start.quiet', event),
       eventAllows(observer.grant, 'turn.start.untrusted', event), eventAllows(observer.grant, 'turn.start.mentions_other', event),
+      eventAllows(observer.grant, 'turn.start.trusted', event),
     ].join() : undefined;
     try {
       const grant = findGrant();
@@ -129,8 +130,11 @@ export async function drainProposals(
           continue;
         }
         const flags = startFlags(grant);
-        const quiet = eventAllows(grant.grant, 'turn.start.quiet', event);
-        const result = await host.start(proposal, event, id, plugin, quiet, () => {
+        const options = {
+          quiet: eventAllows(grant.grant, 'turn.start.quiet', event),
+          trusted: eventAllows(grant.grant, 'turn.start.trusted', event),
+        };
+        const result = await host.start(proposal, event, id, plugin, options, () => {
           const current = findGrant();
           return host.ready() && !!current && startFlags(current) === flags
             && (!appending || eventAllows(current.grant, 'turn.append', event))
