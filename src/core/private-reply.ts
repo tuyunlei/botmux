@@ -19,7 +19,7 @@ export function privateReplyEnabled(s: Pick<ReplySession, 'larkAppId' | 'chatId'
 
 /** Undefined resumes the existing group reply path, including when private delivery fails. */
 export async function sendPrivateReply(
-  s: ReplySession, turnId: string | undefined, content: string, msgType = 'text', uuid?: string, options?: { senderOpenId?: string; senderIsBot?: boolean; failClosed?: boolean; beforeWrite?: () => void | Promise<void> },
+  s: ReplySession, turnId: string | undefined, content: string, msgType = 'text', uuid?: string, options?: { senderOpenId?: string; senderIsBot?: boolean; failClosed?: boolean; needsAttentionFrom?: string; beforeWrite?: () => void | Promise<void> },
 ): Promise<string | undefined> {
   if (!privateReplyEnabled(s) || !turnId) return undefined;
   const sender = options?.senderOpenId ?? pickTurnReplyTarget(s, turnId)?.senderOpenId;
@@ -29,8 +29,8 @@ export async function sendPrivateReply(
   let messageId: string;
   try {
     const args = [s.larkAppId!, sender, content, msgType, uuid] as const;
-    messageId = options?.beforeWrite
-      ? await sendUserMessage(...args, undefined, { beforeWrite: options.beforeWrite })
+    messageId = options?.beforeWrite || options?.needsAttentionFrom
+      ? await sendUserMessage(...args, undefined, { beforeWrite: options.beforeWrite, needsAttentionFrom: options.needsAttentionFrom })
       : await sendUserMessage(...args);
   } catch (err) {
     // When the caller passed an explicit idempotency UUID and DM delivery ended
