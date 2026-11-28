@@ -20,11 +20,15 @@ export type HostEventRequest =
   | {
     op: 'delivery'; appId: string; operation: 'send' | 'update'; messageId: string;
     chatId?: string; threadId?: string; parentId?: string; operationId?: string;
-    revision?: string | number; messageType?: string; correlation?: Correlation;
+    revision?: string | number; messageType?: string; needsAttentionFrom?: string; correlation?: Correlation;
   }
   | { op: 'webhook'; appId: string; event: Draft; fingerprint: string };
 /** Turn and delivery acknowledgements, built by the daemon from the request. */
 export type HostReceipt = Exclude<HostEventRequest, { op: 'webhook' }>;
+
+export function isAttentionRecipient(value: unknown): value is string {
+  return typeof value === 'string' && /^ou_[a-zA-Z0-9_-]{1,128}$/.test(value);
+}
 
 export function eventId(...parts: (string | number | undefined)[]): string {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -75,7 +79,8 @@ export function buildHostEvent(
     schemaVersion: 1, source: { kind: 'host', appId }, scope, kind: 'delivery.confirmed',
     providerType: HOST_DELIVERY_EVENT, partition: partition(appId, scope, correlation?.sessionId),
     receivedAt: Date.now(), provenance: 'live', subject: { kind: 'message', id: messageId }, correlation,
-    data: { operation, messageType: request.messageType, parentId, revision },
+    data: { operation, messageType: request.messageType, parentId, revision,
+      ...(operation === 'send' && request.needsAttentionFrom ? { needsAttentionFrom: request.needsAttentionFrom } : {}) },
   };
 }
 
@@ -112,6 +117,7 @@ export function parseHostEventRequest(raw: unknown): HostEventRequest | undefine
       || !optional(raw.chatId, text) || !optional(raw.threadId, text) || !optional(raw.parentId, text)
       || !optional(raw.operationId, text) || !optional(raw.messageType, text)
       || !optional(raw.revision, value => text(value) || count(value))
+      || !optional(raw.needsAttentionFrom, value => raw.operation === 'send' && isAttentionRecipient(value))
       || !optional(raw.correlation, parseCorrelation)) return;
     return raw as HostEventRequest;
   }

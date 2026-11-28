@@ -1,3 +1,4 @@
+import { isAttentionRecipient } from '../core/plugins/events/host-events.js';
 import { statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
@@ -52,6 +53,7 @@ export const SEND_FLAG_SPECS: readonly SendFlagSpec[] = [
   { names: ['--expected-link'], kind: 'value' },
   { names: ['--layout'], kind: 'value' },
   { names: ['--response-kind'], kind: 'value' },
+  { names: ['--needs-attention'], kind: 'value' },
   { names: ['--image-mode'], kind: 'value' },
   { names: ['--format'], kind: 'value' },
   { names: ['--chat-id'], kind: 'value' },
@@ -321,6 +323,13 @@ export function validateClientSendInvocation(
   }
   if (invocation.arityErrors[0]) return { ok: false, message: `botmux send: ${invocation.arityErrors[0]}` };
 
+  const recipients = invocation.flags['--needs-attention'];
+  if (recipients && (recipients.length !== 1 || !isAttentionRecipient(recipients[0]))) {
+    return { ok: false, message: 'botmux send: --needs-attention 需要一个飞书 open_id。' };
+  }
+  if (recipients && Object.hasOwn(invocation.flags, '--slash')) {
+    return { ok: false, message: 'botmux send: --needs-attention 不支持 --slash。' };
+  }
   const imageMode = invocation.flags['--image-mode']?.[0];
   if (imageMode !== undefined && !['fit_horizontal', 'medium', 'small', 'tiny'].includes(imageMode)) {
     return { ok: false, message: 'botmux send: --image-mode 仅支持 fit_horizontal|medium|small|tiny。' };
