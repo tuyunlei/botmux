@@ -11,6 +11,7 @@ import type { EventObserver } from '../src/core/plugins/events/grants.js';
 import { REACTION_CREATED, REACTION_DELETED } from '../src/core/plugins/events/feishu.js';
 import { EventJournal } from '../src/core/plugins/events/journal.js';
 import { createEventObserverRuntime } from '../src/core/plugins/events/runtime.js';
+import { proposalTurnId } from '../src/core/plugins/events/proposal-contract.js';
 
 const app = 'cli_fixture';
 const chatId = 'oc_fixture';
@@ -175,6 +176,58 @@ it('binds a reaction start to the sending session, cancels removal and admits on
   await run();
   expect(adapter.start).toHaveBeenCalledOnce();
   expect(store.native(message)?.state).toBe('eligible');
+});
+
+it('delivers a human wake on a plugin reply and keeps app reactions observation-only', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-reaction-eligibility-'));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const journal = new EventJournal(':memory:');
+  const adapter = host();
+  const observer: EventObserver = {
+    ...proposer,
+    types: new Set([REACTION_CREATED, REACTION_DELETED]),
+    proposeTypes: new Set([REACTION_CREATED]),
+    grant: [
+      { events: [REACTION_CREATED, REACTION_DELETED], scope: { chats: [chatId] }, capabilities: ['observe'] },
+      { events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['turn.start'] },
+    ],
+  };
+  const proposalId = 'f'.repeat(64);
+  const sender = { sessionId: 'session_fixture', turnId: proposalTurnId(proposalId) };
+  journal.rememberSender(chatId, message, sender, now());
+  journal.rememberLocation('', message, { chatId, target: { author: { kind: 'app', appId: app } } }, now());
+  const delivered: { event: EventV1; propose?: boolean }[] = [];
+  const runtime = createEventObserverRuntime({
+    appId: app, observers: () => [observer], openJournal: () => journal, report: vi.fn(), now,
+    proposals: { dataDir: dir, host: adapter },
+    exchange: vi.fn(async () => []),
+    deliver: vi.fn(async (_plugin, projected, _signal, propose) => {
+      delivered.push({ event: projected, propose });
+      if (propose) return [{ ...start, eventId: projected.id, proposal: {
+        ...start.proposal, target: { sessionId: sender.sessionId },
+      } }];
+    }),
+  });
+  try {
+    const reaction = { message_id: message, action_time: now(), reaction_type: { emoji_type: 'OK' } };
+    for (const appId of [app, 'cli_peer']) {
+      runtime.tap(REACTION_CREATED, {
+        header: {}, event: { ...reaction, operator_type: 'app', app_id: appId },
+      }, { stableId: appId });
+    }
+    const human = { ...reaction, operator_type: 'user', user_id: { open_id: 'ou_fixture' } };
+    runtime.tap(REACTION_CREATED, human, { stableId: 'human' });
+    runtime.tap(REACTION_DELETED, { ...human, action_time: now() - 1 }, { stableId: 'older-removal' });
+    for (let i = 0; i < 4; i++) await runtime.tick();
+
+    expect(delivered.map(({ event, propose }) => [event.actor?.kind, event.reactionStartEligible, !!propose]))
+      .toEqual([['app', false, false], ['app', false, false], ['user', true, true], ['user', true, false]]);
+    for (const delivery of delivered) expect(delivery.event.correlation).toEqual({ ...sender, proposalId });
+    expect(adapter.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target: { sessionId: sender.sessionId } }),
+      delivered[2]?.event, expect.any(String), pluginId, false, expect.any(Function));
+  } finally {
+    await runtime.close();
+  }
 });
 
 it('rejects the removed attach proposal kind', () => {

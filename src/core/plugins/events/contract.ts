@@ -68,6 +68,9 @@ export interface EventV1 {
   actor?: { kind: 'app' | 'user' | 'unknown'; openId?: string; userId?: string; unionId?: string; appId?: string };
   subject?: { kind: string; id: string };
   correlation?: { sessionId?: string; turnId?: string; dispatchAttempt?: number; sourceMessageId?: string; proposalId?: string };
+  /** Whether the host permits a start on the reacted message. Also sent on removal
+   * so consumers can match it to the same reaction batch. Older hosts omit it. */
+  reactionStartEligible?: boolean;
   data: unknown;
   raw?: unknown;
   /** Legacy summary of `native`: `eligible` means declined and delegable. */
