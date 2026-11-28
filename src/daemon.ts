@@ -37960,7 +37960,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           return options?.untrusted === true
             || evaluateTalk(cfg.larkAppId, event.scope.id, actor.openId, undefined, actor.unionId, 'group').allowed;
         },
-        start: async (intent, event, id, plugin, quiet, authorized) => {
+        start: async (intent, event, id, plugin, { quiet, trusted }, authorized) => {
           if (event.scope.kind !== 'chat' || !event.subject || !authorized()) return;
           const chatId = event.scope.id;
           const reaction = event.kind === 'reaction.created';
@@ -37987,10 +37987,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           const root = rootMessageId ?? (foldsIntoChat ? undefined : sourceRoot);
           const replyRootId = sourceRoot ?? messageId;
           const result = await triggerSessionTurn({
-            // The plugin writes the whole input; the host adds no wording of its own.
+            // Trust comes from the host grant, never from the proposal.
             source: { type: 'plugin', connectorId: plugin, requestId: event.id },
             target: { kind: 'turn', chatId, ...(sessionId ? { sessionId } : root ? { rootMessageId: root } : {}) },
             envelope: { format: 'text', sourceName: plugin, trusted: false, payload: intent.input },
+            ...(trusted ? { payloadTrusted: true } : {}),
             presentation: { topicMessage: null, ...(quiet ? { thinking: 'hidden' } : {}) },
             ...(quiet ? { options: { suppressFinalOutput: true } } : {}),
           }, { larkAppId: cfg.larkAppId, activeSessions }, {

@@ -1941,10 +1941,12 @@ describe('triggerSessionTurn rootMessageId target', () => {
       return { ds, send };
     };
 
-    it('wires the trusted rendering and codex-app contexts into the existing-session dispatch', async () => {
+    it.each(['webhook', 'plugin'] as const)('wires trusted %s rendering and codex-app contexts into existing-session dispatch', async (type) => {
       const { ds, send } = liveDs(CHAT);
+      const request = trustedFollowUp({ chatId: CHAT, sessionId: 'sess_existing' });
+      request.source.type = type;
       const res = await triggerSessionTurn(
-        trustedFollowUp({ chatId: CHAT, sessionId: 'sess_existing' }),
+        request,
         { larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]) },
       );
       expect(res).toMatchObject({ ok: true, target: { sessionId: 'sess_existing' } });
