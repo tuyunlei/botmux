@@ -201,3 +201,12 @@ describe('validateHostSendInvocation', () => {
     expect(host(['--files', 'riff-upload:0', '/tmp/a'], ['a'])).toMatchObject({ ok: true });
   });
 });
+
+it('validates the single attention recipient separately from the message body', () => {
+  const plan = (argv: string[]) => validateClientSendInvocation(parseSendInvocation(argv), { cwd: '/repo' });
+  expect(plan(['--needs-attention', 'ou_recipient', 'body'])).toMatchObject({
+    ok: true, plan: { invocation: { positionals: ['body'], flags: { '--needs-attention': ['ou_recipient'] } } },
+  });
+  expect(plan(['--needs-attention', 'on_union', 'body']).ok).toBe(false);
+  expect(plan(['--needs-attention=ou_first', '--needs-attention=ou_second', 'body']).ok).toBe(false);
+});
