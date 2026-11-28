@@ -26,7 +26,7 @@ export function privateReplyEnabled(s: Pick<ReplySession, 'larkAppId' | 'chatId'
 export async function sendPrivateReply(
   s: ReplySession, turnId: string | undefined, content: string, msgType = 'text', uuid?: string,
   options?: { senderOpenId?: string; senderIsBot?: boolean; failClosed?: boolean;
-    beforeWrite?: () => void | Promise<void>; responseKind?: TurnSendKind },
+    beforeWrite?: () => void | Promise<void>; responseKind?: TurnSendKind; needsAttentionFrom?: string },
 ): Promise<string | undefined> {
   // 出口兜底：这里只往定时结果目标或提问人私聊发，卡片页脚的会话名换回短 ID。
   content = msgType === 'interactive' ? stripReplyFooterSessionName(content, replyFooterShortSessionId(s.sessionId)) : content;
@@ -41,8 +41,8 @@ export async function sendPrivateReply(
   let messageId: string;
   try {
     const args = [s.larkAppId!, sender, content, msgType, uuid] as const;
-    messageId = options?.beforeWrite
-      ? await sendUserMessage(...args, undefined, { beforeWrite: options.beforeWrite })
+    messageId = options?.beforeWrite || options?.needsAttentionFrom
+      ? await sendUserMessage(...args, undefined, { beforeWrite: options.beforeWrite, needsAttentionFrom: options.needsAttentionFrom })
       : await sendUserMessage(...args);
   } catch (err) {
     // When the caller passed an explicit idempotency UUID and DM delivery ended
