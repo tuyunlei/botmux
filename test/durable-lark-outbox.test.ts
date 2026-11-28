@@ -94,6 +94,18 @@ describe('durable Lark outbox adapter', () => {
       .toThrow(/identity/);
   });
 
+  it('retains an attention declaration through a persisted retry', async () => {
+    const record = row({ needsAttentionFrom: 'ou_recipient' });
+    const transport = deps();
+    const result = await deliverDurableLarkOutbox(record, context(record, 2), transport, { now: () => 2_000 });
+    expect(result.kind).toBe('delivered');
+    expect(transport.sendMessage.mock.calls[0]?.at(-1)).toMatchObject({
+      suppressHook: true, needsAttentionFrom: 'ou_recipient',
+    });
+    expect(() => row({ target: { kind: 'update', messageId: 'om_existing' }, needsAttentionFrom: 'ou_recipient' }))
+      .toThrow(/requires a new message/);
+  });
+
   it('sends with the stable UUID and a revalidated first-attempt hook fence', async () => {
     const record = row();
     const transport = deps();
