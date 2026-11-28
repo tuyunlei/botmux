@@ -493,6 +493,7 @@ export type DispatchPrimaryOptions = {
   onPossibleCommit?: () => void;
   /** The turn that sent this message, for the delivery receipt (see OutboundMessageOptions). */
   receiptCorrelation?: OutboundMessageOptions['receiptCorrelation'];
+  needsAttentionFrom?: string;
   /** Revalidate managed authority immediately before each provider call. */
   beforeEffect?: () => void | Promise<void>;
   onQuoteWithdrawn?: (messageId: string) => void;
@@ -520,7 +521,7 @@ export async function dispatchPrimaryMessage(
   }
 
   const hookOptions: OutboundMessageOptions | undefined = opts.suppressHook || opts.beforeHook || opts.groupContextAuthorOrigin
-    || opts.beforeWrite || opts.receiptCorrelation || opts.onPossibleCommit
+    || opts.beforeWrite || opts.receiptCorrelation || opts.onPossibleCommit || opts.needsAttentionFrom
     ? {
         ...(opts.suppressHook ? { suppressHook: true } : opts.beforeHook ? {
           beforeHook: opts.beforeHook,
@@ -530,6 +531,7 @@ export async function dispatchPrimaryMessage(
         ...(opts.beforeWrite ? { beforeWrite: opts.beforeWrite } : {}),
         ...(opts.onPossibleCommit ? { onPossibleCommit: opts.onPossibleCommit } : {}),
         ...(opts.receiptCorrelation ? { receiptCorrelation: opts.receiptCorrelation } : {}),
+        ...(opts.needsAttentionFrom ? { needsAttentionFrom: opts.needsAttentionFrom } : {}),
       }
     : undefined;
   try {

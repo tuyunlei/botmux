@@ -24,6 +24,7 @@ export interface DurableSessionSendInput {
   msgType: string;
   providerUuid: string;
   hookContext?: Record<string, unknown>;
+  needsAttentionFrom?: string;
 }
 
 export interface DurableSessionSendDeps {
@@ -64,6 +65,7 @@ export async function dispatchDurableSessionMessage(
     content: input.content,
     msgType: input.msgType,
     providerUuid: input.providerUuid,
+    ...(input.needsAttentionFrom ? { needsAttentionFrom: input.needsAttentionFrom } : {}),
     ...(input.hookContext ? { hookContext: input.hookContext } : {}),
   };
   let lastError = 'owning daemon did not return a response';
