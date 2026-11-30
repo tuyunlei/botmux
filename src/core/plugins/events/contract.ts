@@ -9,8 +9,11 @@ export const HOST_TURN_EVENTS = {
   terminal: 'host.turn.terminal_v1',
 } as const;
 export const HOST_DELIVERY_EVENT = 'host.delivery.confirmed_v1';
+/** Events of a lane this plugin will never receive (retention or quarantine),
+ * delivered in their place in the lane. See `DeliveryGapV1`. */
+export const HOST_GAP_EVENT = 'host.delivery.gap_v1';
 export const WEBHOOK_EVENT = 'webhook.ingress.received_v1';
-const HOST_EVENTS = new Set<string>([...Object.values(HOST_TURN_EVENTS), HOST_DELIVERY_EVENT]);
+const HOST_EVENTS = new Set<string>([...Object.values(HOST_TURN_EVENTS), HOST_DELIVERY_EVENT, HOST_GAP_EVENT]);
 
 export function eventSourceForType(type: string): PluginEventSubscription['source'] | undefined {
   if (HOST_EVENTS.has(type)) return 'host';
@@ -149,6 +152,28 @@ export interface MessageAddressingV1 {
     /** The replied-to message was sent by a turn a plugin proposal started. */
     pluginTurn?: boolean;
   };
+}
+
+/**
+ * `data` of a `host.delivery.gap_v1` event. The plugin will never receive the
+ * lane's events from `fromSeq` to `toSeq` that were addressed to it: retention
+ * removed them before they were acknowledged, or the plugin's service kept
+ * rejecting one until it was quarantined. The gap takes the place of the last
+ * of them in the lane, so it arrives after every earlier event of the lane and
+ * before every later one. A plugin that keeps a projection marks that stretch
+ * as unknown. The envelope's `seq` is `toSeq` and its `partition` is the lane.
+ */
+export interface DeliveryGapV1 {
+  reason: 'retention' | 'quarantine';
+  /** How many of this plugin's events in the lane are lost. */
+  lost: number;
+  fromSeq: number;
+  toSeq: number;
+  firstReceivedAt: number;
+  lastReceivedAt: number;
+  /** Quarantine only: the event the service rejected and the last error. */
+  eventId?: string;
+  error?: string;
 }
 
 /** Display projection of a Feishu message. Provider body and timestamps
