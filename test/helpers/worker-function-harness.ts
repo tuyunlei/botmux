@@ -140,6 +140,7 @@ import { sanitizeClaudeInput } from '../../src/adapters/cli/claude-code.js';
 import { removePromptContextForTurn, rekeyPromptContextWithFallback, writePromptContext } from '../../src/services/prompt-context-store.js';
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from '../../src/core/local-passthrough-turn.js';
 import { isLocalCliCommand } from '../../src/core/passthrough-commands.js';
+import { selectInputTransport } from '../../src/adapters/cli/input-transport.js';
 
 /** Failed-turn rewind wiring that emitTurnTerminal, flushPending and
  *  handleTermAction call into (see src/worker.ts startFailedTurnRewind):
@@ -498,6 +499,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
       return dependencies.get(key);
     }
     if (key === 'randomUUID') return randomUUID;
+    // Pure: picks the configured input transport (none unless a bot opts in).
+    if (key === 'selectInputTransport') return selectInputTransport;
     if (key === 'join') return join;
     if (key === 'readBackgroundTranscriptChain') return readBackgroundTranscriptChain;
     if (key === 'writeBackgroundTranscriptChain') return writeBackgroundTranscriptChain;

@@ -12,6 +12,7 @@ import type { LinkRefMode } from '../services/link-ref-types.js';
 
 export interface PendingCliInput {
   scheduledRun?: Session['scheduledRun'];
+  chatPrompt?: true;
   queueAfterActiveTurn?: true;
   /** Set by the daemon only when the bot→bot Queue rule alone made this input
    *  `queueAfterActiveTurn` (a foreign bot's message without `@steer`; never a

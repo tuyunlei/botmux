@@ -26,6 +26,7 @@ import { shellQuote } from '../../core/cli-launch-mode.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { detectClaudeModels } from './claude-model-catalog.js';
 import { resolveCommand } from './registry.js';
+import { createClaudeInboxTransport } from './claude-inbox-transport.js';
 import { claudeCompactionHookCommand, claudeStopFailureHookCommand, sessionReadyHookCommand, statuslineHookCommand, userPromptHookCommand } from '../hook-command.js';
 import type { CliAdapter, CliId, CliModelDetectionOptions, PtyHandle } from './types.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE, findJsonlContainingFingerprint, jsonlContainsFingerprint, normaliseForFingerprint } from '../../services/claude-transcript.js';
@@ -1125,6 +1126,9 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
     // Only the captured Claude billing notice; other family variants retain
     // their existing blocking-page policy. No permission mode is changed.
     ...(variant.id === 'claude-code' ? { stuckPageFamily: 'claude' as const } : {}),
+    ...(variant.id === 'claude-code' && (process.platform === 'darwin' || process.platform === 'linux')
+      ? { inputTransports: { inbox: createClaudeInboxTransport } }
+      : {}),
     mcpGateway: {
       configPath: variant.stateJsonPath,
       format: 'claude-json',
@@ -1207,7 +1211,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return discoverClaudeFamilySessions(variant.dataDir, limit, exclude);
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, disableCliBypass, cliVersion, skillPluginDir, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl }) {
+    buildArgs({ sessionId, inputTransport, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, disableCliBypass, cliVersion, skillPluginDir, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl }) {
       const args: string[] = [];
       if (resume) {
         const target = resumeSessionId ?? sessionId;
@@ -1260,7 +1264,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       //      新 prompt 证据，所以慢项目 hook 不会让首条消息提前落地。
       // 全局即足够：Claude（含 cjadk / aiden 等启动器跑的真 claude）默认读 ~/.claude/settings.json，
       // 与 askUserQuestion hook 同源同渠道，比进程级更稳（还覆盖 adopt / 剥 --settings 的场景）。
-      const inlineSettings: Record<string, unknown> = {};
+      const inlineSettings: Record<string, unknown> = { ...inputTransport?.settings };
       if (!disableCliBypass) {
         inlineSettings.skipDangerousModePermissionPrompt = true;
         inlineSettings.permissions = { defaultMode: 'bypassPermissions' };

@@ -31,5 +31,8 @@ export async function runSessionReady(): Promise<void> {
 
   if (!process.env.BOTMUX_SESSION_ID || !process.env.BOTMUX_LARK_APP_ID) return;
   const { postSessionScopedSignal } = await import('../core/session-scoped-signal.js');
-  await postSessionScopedSignal('/api/session-ready', { source, nativeSessionId });
+  const nonce = process.env.BOTMUX_INPUT_TRANSPORT_NONCE;
+  const address = process.env.CLAUDE_CODE_MESSAGING_SOCKET;
+  const inputEndpoint = nonce && address && nativeSessionId ? { nonce, address, nativeSessionId } : undefined;
+  await postSessionScopedSignal('/api/session-ready', { source, nativeSessionId, inputEndpoint });
 }
