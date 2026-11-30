@@ -15,6 +15,7 @@ import { afterEach, expect, it } from 'vitest';
 import { EventJournal } from '../src/core/plugins/events/journal.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { dueEventHeads } from './helpers/plugin-events.js';
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { while (cleanup.length) cleanup.pop()!(); });
@@ -76,7 +77,7 @@ it('keeps every write when several processes append while the owner prunes and d
   let ownerWrites = 0;
   while (running) {
     owner.prune(Date.now());
-    for (const head of owner.heads(Date.now(), 8)) owner.advance(head);
+    for (const head of dueEventHeads(owner, Date.now(), 8)) owner.advance(head);
     ownerWrites++;
     await new Promise(resolve => setTimeout(resolve, 1));
   }
@@ -86,7 +87,7 @@ it('keeps every write when several processes append while the owner prunes and d
   expect(ownerWrites).toBeGreaterThan(0);
 
   const delivered = new Map<string, number[]>();
-  for (let heads; (heads = owner.heads(Date.now(), 64)).length;) {
+  for (let heads; (heads = dueEventHeads(owner, Date.now(), 64)).length;) {
     for (const head of heads) {
       const lane = delivered.get(head.event.partition) ?? [];
       lane.push((head.event.data as { i: number }).i);
