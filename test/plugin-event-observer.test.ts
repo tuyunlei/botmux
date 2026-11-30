@@ -26,6 +26,7 @@ import { parseBotmuxManifest } from '../src/core/plugins/manifest.js';
 import { config } from '../src/config.js';
 import { parseDurableLarkMessageClaim } from '../src/services/durable-inbox-shadow.js';
 import type { InboxClaim } from '../src/services/durable-coordination.js';
+import { dueEventHeads } from './helpers/plugin-events.js';
 
 const appId = 'cli_fixture';
 const pluginId = 'event-observer-example';
@@ -193,7 +194,7 @@ describe('Feishu observe subscriptions', () => {
     await push(reactionType, { ...reaction, action_time: '1795667000000' }, 'r1');
     await push(reactionType, { ...reaction, message_id: 'om_denied', chat_id: chatId }, 'r2');
     await vi.waitFor(() => expect(readMessage).toHaveBeenCalledTimes(2));
-    const [pending] = journal.heads(Date.now(), 8);
+    const [pending] = dueEventHeads(journal, Date.now(), 8);
     expect(pending?.event).toMatchObject({
       scope: { kind: 'chat', id: chatId, threadId: 'omt_thread' },
       actor: { kind: 'user', openId: 'ou_fixture_sender' },
@@ -328,7 +329,7 @@ describe('Feishu observe subscriptions', () => {
     const journal = openEventJournal(dir, appId);
     cleanup.push(() => journal.close());
     const events: EventV1[] = [];
-    for (let next; (next = journal.heads(Date.now(), 1)[0]); journal.advance(next)) events.push(next.event);
+    for (let next; (next = dueEventHeads(journal, Date.now(), 1)[0]); journal.advance(next)) events.push(next.event);
     expect(events.map(event => event.providerType)).toEqual(types.concat(HOST_DELIVERY_EVENT));
     expect(events.every(event => event.correlation?.turnId === correlation.turnId
       && event.scope.kind === 'chat' && event.scope.id === chatId)).toBe(true);
