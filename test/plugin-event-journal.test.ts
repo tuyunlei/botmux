@@ -11,6 +11,7 @@ import { EventJournal } from '../src/core/plugins/events/journal.js';
 import { createEventObserverRuntime } from '../src/core/plugins/events/runtime.js';
 import { feishuEvent } from '../src/core/plugins/events/feishu.js';
 import { postPluginEvent } from '../src/core/plugins/events/service.js';
+import { sweep } from './helpers/plugin-events.js';
 
 const appId = 'cli_fixture';
 const pluginId = 'event-observer-example';
@@ -54,12 +55,12 @@ describe('observer journal and ACK', () => {
     });
     cleanup.push(runtime.close);
     runtime.tap(messageType, message);
-    await runtime.tick();
+    await sweep(runtime);
     now += 59_000;
-    await runtime.tick();
+    await sweep(runtime);
     expect(attempts).toHaveLength(1);
     now += 1000;
-    await runtime.tick();
+    await sweep(runtime);
     expect(attempts).toHaveLength(2);
     expect(report).toHaveBeenCalledWith(expect.stringContaining('quarantined=true'));
   });
@@ -80,20 +81,23 @@ describe('observer journal and ACK', () => {
     let runtime = build();
     runtime.tap(messageType, message);
     runtime.tap(reactionType, { ...reaction, event_id: 'r1' });
-    await runtime.tick();
-    await runtime.tick();
+    await sweep(runtime);
+    await sweep(runtime);
     expect(attempts).toEqual(['message.received']);
     await runtime.close();
     runtime = build();
     cleanup.push(runtime.close);
-    for (const delay of [1000, 2000, 4000, 8000]) {
+    for (const delay of [1000, 2000, 4000]) {
       now += delay;
-      await runtime.tick();
+      await sweep(runtime);
     }
-    expect(attempts).toEqual(Array(5).fill('message.received'));
+    expect(attempts).toEqual(Array(4).fill('message.received'));
+    now += 8000;
+    await sweep(runtime);
     expect(report).toHaveBeenCalledWith(expect.stringContaining('quarantined=true'));
-    await runtime.tick();
-    await runtime.tick();
+    // The lane goes on at once, and only once.
+    expect(attempts).toEqual([...Array(5).fill('message.received'), 'reaction.created']);
+    await sweep(runtime);
     expect(attempts.slice(5)).toEqual(['reaction.created']);
   });
 
@@ -108,11 +112,11 @@ describe('observer journal and ACK', () => {
     cleanup.push(runtime.close);
     runtime.tap(messageType, { ...message, header: { token: 'fixture-verification' } });
     current = [{ ...observer, grant: observeChats([...types], [chatId]) }];
-    await runtime.tick();
+    await sweep(runtime);
     expect(deliver.mock.calls[0]?.[1]).not.toHaveProperty('raw');
     runtime.tap(reactionType, { ...reaction, event_id: 'r1' });
     current = [];
-    await runtime.tick();
+    await sweep(runtime);
     expect(deliver).toHaveBeenCalledOnce();
 
     const failed = createEventObserverRuntime({
@@ -184,7 +188,7 @@ describe('observer journal and ACK', () => {
     cleanup.push(runtime.close);
     runtime.tap(messageType, message);
     now += 8 * 24 * 60 * 60 * 1000;
-    await runtime.tick();
+    await sweep(runtime);
     expect(report).toHaveBeenCalledWith(expect.stringContaining('coverage_gap reason=retention total=1'));
     expect(deliver).not.toHaveBeenCalled();
   });
