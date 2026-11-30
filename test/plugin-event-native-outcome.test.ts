@@ -10,6 +10,7 @@ import { ProposalStore } from '../src/core/plugins/events/proposal-store.js';
 import { canPropose, drainProposals, submitProposals, type ProposalHost } from '../src/core/plugins/events/proposals.js';
 import { createEventObserverRuntime } from '../src/core/plugins/events/runtime.js';
 import { proposalTurnId } from '../src/core/plugins/events/proposal-contract.js';
+import { sweep } from './helpers/plugin-events.js';
 
 const app = 'cli_fixture';
 const bot = 'ou_fixture_bot';
@@ -65,7 +66,7 @@ it('reports the reason, the sender permission and addressing to an old grant wit
   const disposition = value.native!.begin(message, chatId)!;
   value.tap(receive, feishuMessage());
   value.native!.decline(message, { reason: 'mentions_other', talk: 'allowed' }, disposition.revision, now() - 1000);
-  await value.tick();
+  await sweep(value);
   expect(delivered).toHaveLength(1);
   expect(delivered[0]).toMatchObject({
     nativeDisposition: 'prohibited', nativeRevision: 0,
@@ -80,7 +81,7 @@ it('reports a declined message with its reason, the sender permission and addres
   const disposition = value.native!.begin(message, chatId)!;
   value.tap(receive, feishuMessage({ parent_id: 'om_plugin_reply', root_id: 'om_plugin_reply' }));
   value.native!.decline(message, { reason: 'mentions_other', talk: 'denied' }, disposition.revision, now() - 1000);
-  await value.tick();
+  await sweep(value);
   expect(delivered).toHaveLength(1);
   expect(delivered[0]).toMatchObject({
     nativeDisposition: 'eligible', nativeRevision: 0,
@@ -98,7 +99,7 @@ it('keeps non-delegable declines out of proposals but still reports them', async
   const disposition = value.native!.begin(message, chatId)!;
   value.tap(receive, feishuMessage());
   value.native!.decline(message, { reason: 'command', talk: 'allowed' }, disposition.revision);
-  await value.tick();
+  await sweep(value);
   expect(delivered[0]).toMatchObject({ nativeDisposition: 'prohibited',
     native: { disposition: 'declined', reason: 'command', delegable: false } });
 });
@@ -111,7 +112,7 @@ it('lets the receive decide when an edit arrives first, and delivers the latest 
   expect(edited).toMatchObject({ owner: false, revision: 0 });
   value.native!.decline(message, { reason: 'not_addressed', talk: 'allowed' }, received.revision, now() - 1000);
   value.tap(receive, feishuMessage({ mentions: [] }));
-  await value.tick();
+  await sweep(value);
   expect(delivered[0]).toMatchObject({ nativeDisposition: 'eligible', native: { reason: 'not_addressed', delegable: true } });
   // A later edit carries the decline forward under a new revision.
   const later = value.native!.begin(message, chatId, 'edit')!;
@@ -195,7 +196,7 @@ it('keeps the old delegable set for an old grant and widens it only with the opt
     const disposition = value.native!.begin(message, chatId)!;
     value.tap(receive, feishuMessage(facts.reason === 'mentions_other' ? {} : { mentions: [] }));
     value.native!.decline(message, facts, disposition.revision, now() - 1000);
-    await value.tick();
+    await sweep(value);
     return { legacy: delivered[0]?.nativeDisposition, delegable: delivered[0]?.native?.delegable, reason: delivered[0]?.native?.reason };
   };
   const cc = { reason: 'mentions_other' as const, talk: 'allowed' as const };
