@@ -15,6 +15,7 @@ export interface PendingCliInput {
   /** Original user-visible text only. Never reconstruct from the prompt. */
   displayText?: string;
   scheduledRun?: Session['scheduledRun'];
+  chatPrompt?: true;
   queueAfterActiveTurn?: true;
   /** Conditional group mode provenance. Unlike queueAfterActiveTurn, this is
    * re-evaluated against the active principal at the actual write edge and is
