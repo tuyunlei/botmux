@@ -38,6 +38,7 @@ import { isJsonObject, readJsonFileSoft } from '../utils/json-file.js';
 import { canHandoffFinalOutput, type FinalOutputSnapshot } from './final-output-handoff.js';
 
 export interface BridgeTurnJournalEntry {
+  allowInbox?: boolean;
   turnId: string;
   /** Exact native user record already attributed before a persistent reattach. */
   nativeUserProof?: { uuid: string; hash: string; timestampMs: number; trajectoryOffset: number };

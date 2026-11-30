@@ -12,6 +12,7 @@ import type { LinkRefMode } from '../services/link-ref-types.js';
 
 export interface PendingCliInput {
   scheduledRun?: Session['scheduledRun'];
+  chatPrompt?: true;
   queueAfterActiveTurn?: true;
   content: string;
   /** Refreshed catalog parked for the TraeX RPC write edge; folded into

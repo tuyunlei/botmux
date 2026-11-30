@@ -21837,7 +21837,10 @@ async function cmdSessionReady(): Promise<void> {
     process.exit(0);
   }
 
-  await postSessionScopedSignal('/api/session-ready', { source, nativeSessionId });
+  const nonce = process.env.BOTMUX_INPUT_TRANSPORT_NONCE;
+  const address = process.env.CLAUDE_CODE_MESSAGING_SOCKET;
+  const inputEndpoint = nonce && address && nativeSessionId ? { nonce, address, nativeSessionId } : undefined;
+  await postSessionScopedSignal('/api/session-ready', { source, nativeSessionId, inputEndpoint });
   process.exit(0);
 }
 

@@ -13120,6 +13120,7 @@ async function handleSessionLifecycleSignal(req: IncomingMessage, res: ServerRes
   let raw: {
     runtimeBindingId?: unknown;
     nativeSessionId?: unknown;
+    inputEndpoint?: unknown;
     sessionId?: unknown;
     source?: unknown;
     startedAtMs?: unknown;
@@ -13171,6 +13172,19 @@ async function handleSessionLifecycleSignal(req: IncomingMessage, res: ServerRes
     }
   }
   if (ds?.worker) {
+    const candidate = raw.inputEndpoint as Partial<import('./adapters/cli/input-transport.js').InputTransportRegistration> | undefined;
+    if (!compaction && candidate && typeof candidate.nonce === 'string' && typeof candidate.address === 'string'
+      && typeof candidate.nativeSessionId === 'string' && candidate.nativeSessionId === raw.nativeSessionId) {
+      // The input registration has its own per-launch nonce fence. It must
+      // survive an early SessionStart on an as-yet unbound runtime, without
+      // weakening the generation checks for the normal readiness signal.
+      try {
+        ds.worker.send({
+          type: 'input_transport_ready',
+          endpoint: { nonce: candidate.nonce, address: candidate.address, nativeSessionId: candidate.nativeSessionId },
+        } satisfies DaemonToWorker, () => {});
+      } catch { /* worker disconnected */ }
+    }
     const signal = compaction ? 'claude-compaction-start' : 'session-ready';
     const controller = compaction ? undefined : controllerForSession(ds);
     const sessionCommand = controller?.nativeSignal(raw.runtimeBindingId, raw.nativeSessionId);
@@ -33362,8 +33376,6 @@ async function handleThreadReplyAdmitted(
 
   // codexAppSteerable was computed ONCE above (R5-B1-1), before every admission /
   // fork branch; reuse that frozen value for the live-worker / worker-null split.
-
-  // Send message to worker via IPC
   if (ds.worker && !ds.worker.killed) {
     const dsBotCfgForMsg = getBot(ds.larkAppId).config;
     // Adopt mode: the adopted CLI is the user's external process and was
@@ -33539,6 +33551,7 @@ async function handleThreadReplyAdmitted(
       }
       accepted = sendWorkerInput(ds, cliInput, parsed.messageId,
         {
+          ...(!promptContent.trimStart().startsWith('/') ? { chatPrompt: true as const } : {}),
           ...(ctx.durablePrimaryDispatch
             ? {
                 dispatchAttempt: ctx.durablePrimaryDispatch.attempt,
