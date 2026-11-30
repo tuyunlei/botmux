@@ -30,7 +30,9 @@ import { join } from 'node:path';
 import { config } from '../config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { unwrapClaudePastedContent } from '../utils/prompt-display-strip.js';
-import { CLAUDE_STRIPPED_INVISIBLE_RE, normaliseForFingerprint } from './claude-transcript.js';
+import { fingerprintPromptText, normalisePromptKeyText } from './claude-transcript.js';
+
+export { fingerprintPromptText };
 
 /** sidecar 保留上限：超出按 mtime 淘汰最旧的。 */
 const SIDECAR_MAX_FILES = 100;
@@ -39,23 +41,8 @@ const SIDECAR_TTL_MS = 24 * 60 * 60 * 1000;
 /** 前缀兜底匹配长度：与 makeSubmitFingerprint 一致，足以覆盖 paste 污染前的完好区。 */
 const PREFIX_FALLBACK_LEN = 30;
 
-/** 写侧/台账身份归一化：去除 Claude PTY 写入会剥离的不可见字符并折叠空白。
- *  刻意**不**在这里解包 `<pasted_content>`：用户真正输入的字面包装元素是逻辑
- *  正文，写 sidecar、rekey 与 WrittenInputLedger 必须保留它和壳内正文的区分，
- *  否则字面包装轮会与普通壳内正文轮共享指纹，导致跨轮误归属、rejectDuplicate
- *  误判 duplicate。Claude 的传输壳只在 hook 读回侧由 buildHookPromptKeyCandidates 生成的
- *  unwrapped 候选覆盖，raw 候选始终保留原文身份。 */
-function normalisePromptKeyText(text: string): string {
-  return normaliseForFingerprint(text.replace(CLAUDE_STRIPPED_INVISIBLE_RE, ''));
-}
-
 function sessionDir(sessionId: string, dataDir = config.session.dataDir): string {
   return join(dataDir, 'prompt-ctx', sessionId);
-}
-
-/** 全量指纹：去除 Claude PTY 会剥离的不可见字符并 normalise 后 sha256（hex）。主键，无前缀碰撞。 */
-export function fingerprintPromptText(text: string): string {
-  return createHash('sha256').update(normalisePromptKeyText(text), 'utf8').digest('hex');
 }
 
 /** 前缀指纹：与全量指纹同口径归一化后取前 N 字符。仅用于 paste 污染时的兜底匹配。 */

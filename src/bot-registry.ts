@@ -2600,6 +2600,9 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * default delivery is transcript keeps forwarding finals (see
    * core/explicit-send-only.ts). */
   explicitSendOnly?: boolean;
+  inputTransport?: import('./adapters/cli/input-transport.js').InputTransportName;
+  /** Optional chat allowlist for inputTransport. */
+  inputPolicyChatIds?: string[];
   /** Implicit IM turn quotes. Defaults to true for compatibility. */
   autoQuote?: boolean;
   /** Per-chat override of autoQuote (chat ID → on/off). */
@@ -5656,6 +5659,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true || undefined,
       silentTurnReceipt: typeof entry.silentTurnReceipt === 'boolean' ? entry.silentTurnReceipt : undefined,
       explicitSendOnly: entry.explicitSendOnly === true || undefined,
+      inputTransport: entry.inputTransport === 'inbox' || entry.inputTransport === 'tmux' ? entry.inputTransport : undefined,
+      inputPolicyChatIds: Array.isArray(entry.inputPolicyChatIds)
+        ? entry.inputPolicyChatIds.filter((id: unknown): id is string => typeof id === 'string' && id.length > 0)
+        : undefined,
       autoQuote: typeof entry.autoQuote === 'boolean' ? entry.autoQuote : undefined,
       sendFormat: entry.sendFormat === 'card' || entry.sendFormat === 'auto' ? entry.sendFormat : undefined,
       writtenMentions: typeof entry.writtenMentions === 'boolean' ? entry.writtenMentions : undefined,
