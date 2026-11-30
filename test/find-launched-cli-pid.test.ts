@@ -268,6 +268,9 @@ function runWorkerWiring(late: boolean, options: {
     // the slice) after it resolves the real CLI leaf. PID resolution is what
     // this suite covers; the lease bookkeeping is exercised elsewhere.
     attachTraexLeaseCli: vi.fn(),
+    // The slice also restores a re-attached pane's CLI input transport; that
+    // binding is covered by the input-transport tests, so it stays off here.
+    inputTransportEligible: false,
     scopePayloadLauncherActive: options.scopeLaunched ?? options.scopePayloadPid !== undefined,
     lastSpawnOuterBwrapActive: false, lastSpawnTraexLauncherActive: false, lastSpawnCodexLauncherActive: false,
     lastSpawnCodexExecutable: undefined,
