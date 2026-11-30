@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - master
+      - 'moree/candidate/**'
 
 permissions:
   contents: read
