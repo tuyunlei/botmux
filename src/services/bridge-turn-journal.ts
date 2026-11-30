@@ -38,6 +38,7 @@ import { isJsonObject, readJsonFileSoft } from '../utils/json-file.js';
 import { canHandoffFinalOutput, type FinalOutputSnapshot } from './final-output-handoff.js';
 
 export interface BridgeTurnJournalEntry {
+  inboxFingerprint?: string;
   turnId: string;
   /** Optional Antigravity file-generation cursor captured with the pending
    *  turn. Older journals omit it and retain byte-offset-only recovery. */
