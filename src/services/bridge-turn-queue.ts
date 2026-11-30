@@ -259,6 +259,7 @@ export interface BridgePendingTurn {
    *  delivered fallback with an "interrupted by restart" notice so the user
    *  can tell a recovered partial answer from a live one. */
   restoredFromJournal?: boolean;
+  allowInbox?: boolean;
   /** A turn carried out of an older transcript when an in-process rotation
    *  was discovered (/clear, /resume, pid/fingerprint switch). Its missing
    *  marker belongs to the old writer and can never arrive on the new file,
@@ -1184,6 +1185,7 @@ export class BridgeTurnQueue {
     opts?: {
       restoredFromJournal?: boolean;
       linkRefMode?: 'observe' | 'enabled';
+      allowInbox?: boolean;
       extraExactContents?: readonly string[];
     },
   ): string {
@@ -1197,6 +1199,7 @@ export class BridgeTurnQueue {
       contentNormalized,
       ...(opts?.extraExactContents?.length ? { extraExactContents: opts.extraExactContents } : {}),
       markTimeMs,
+      ...(opts?.allowInbox ? { allowInbox: true } : {}),
       ...(opts?.restoredFromJournal ? { restoredFromJournal: true } : {}),
     });
     return turnId;
@@ -1486,7 +1489,11 @@ export class BridgeTurnQueue {
           }
           continue;
         }
-        if (!isMeaningfulUserEvent(ev)) {
+        const pending = ev.isMeta === true && ev.promptSource === 'system' && (ev as { isSidechain?: boolean }).isSidechain !== true
+          ? this.queue.find(turn => !turn.started) : undefined;
+        const matchedInbox = pending?.allowInbox && pending.contentNormalized
+          && normaliseForFingerprint(extractTurnStartText(ev)).includes(pending.contentNormalized);
+        if (!matchedInbox && !isMeaningfulUserEvent(ev)) {
           // Pure tool_result events are intra-turn tool output — never a
           // turn boundary, but the CoT observer wants them for the tool
           // timeline of the currently-collecting turn (or an armed pre-text
