@@ -86,6 +86,7 @@ import {
  *   6. On 'close', kills CLI and exits
  *   7. On 'restart', kills CLI and re-spawns with --resume
  */
+import { selectInputTransport, submitCliInput, type InputTransport, type InputTransportBinding } from './adapters/cli/input-transport.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { accessSync, chmodSync, mkdirSync, writeFileSync, unlinkSync, rmdirSync, existsSync, statSync, lstatSync, readdirSync, readlinkSync, readFileSync, realpathSync, watch as fsWatch, constants as fsConstants, type FSWatcher } from 'node:fs';
 import { BoundedLogFile } from './utils/bounded-log-file.js';
@@ -4047,6 +4048,15 @@ let lastSpawnEffectiveResume = false;
 /** This spawn attached to a surviving persistent pane rather than launching a
  * fresh CLI. Native rename drafts may have survived the previous worker too. */
 let lastSpawnPersistentReattach = false;
+let inputTransportReceipt: { fingerprint: string; confirm: () => void } | undefined;
+let cliInputTransport: { generation: number; transport: InputTransport } | undefined;
+function inputTransportBindingPath(cfg: { larkAppId: string; sessionId: string }): string | undefined {
+  const dataDir = process.env.SESSION_DATA_DIR;
+  if (!dataDir) return undefined;
+  const identity = createHash('sha256').update(JSON.stringify([cfg.larkAppId, cfg.sessionId])).digest('hex');
+  return join(dataDir, 'input-transports', `${identity}.json`);
+}
+
 let lastSpawnEffectiveCliSessionId: string | undefined;
 /** Current native identity used by input-delivery recovery. Seeded from the
  * spawn's ACTUAL effective target (undefined after fresh demotion or while a
@@ -16012,6 +16022,23 @@ function journalBridgeTurnClear(turnId: string, dispatchAttempt?: number): void 
   }
 }
 
+function recordClaudeInboxWrite(turnId: string, dispatchAttempt: number | undefined, fingerprint: string): void {
+  if (!bridgeQueue.recordInboxWrite(turnId, dispatchAttempt, fingerprint) || dispatchAttempt !== undefined) return;
+  const path = bridgeTurnJournalFilePath();
+  if (!path) return;
+  try {
+    const pending = readBridgeTurnJournal(path);
+    const entry = pending.find(entry => entry.turnId === turnId && entry.dispatchAttempt === undefined);
+    if (!entry) return;
+    entry.inboxFingerprint = fingerprint;
+    const admission = finalHandoffAdmissions.get(turnId);
+    if (admission) admission.inboxFingerprint = fingerprint;
+    writeBridgeTurnJournal(path, pending);
+  } catch (err: any) {
+    log(`Bridge inbox fingerprint journal write failed (${err.message}) for turn ${turnId.substring(0, 8)}`);
+  }
+}
+
 /** A new CLI generation is starting in this worker process. The entries the
  *  retired one journaled are now this generation's to settle: its carryover
  *  or restart note re-delivers an interrupted turn (and marks it again) once
@@ -16828,7 +16855,7 @@ function tryRestoreInterruptedBridgeTurns(backgroundTasksCursor?: JsonlCursor): 
       entry.markTimeMs,
       entry.contentNormalized,
       entry.dispatchAttempt,
-      { restoredFromJournal: true, linkRefMode: entry.linkRefMode },
+      { restoredFromJournal: true, linkRefMode: entry.linkRefMode, inboxFingerprint: entry.inboxFingerprint },
     );
   }
   bridgeOffset = drained.newOffset;
@@ -35963,6 +35990,8 @@ async function flushPending(): Promise<void> {
             pendingMessages.unshift(item);
           }
           deferredQueueOwned = writeAdapter.writeInputDefersPreparation === true;
+          const transport = cliInputTransport?.generation === writeGeneration
+            ? cliInputTransport.transport : undefined;
           const transaction = await runAmbiguousSubmissionTransaction(
             writeBackend,
             () => runScheduledCliInputWrite(item, scheduledWriteIsCurrent,
@@ -35981,7 +36010,8 @@ async function flushPending(): Promise<void> {
                 // active turn or written marks preparation commits.
                 if (!deferredQueueOwned) prepareNormalWrite();
               } : () => {},
-              () => writeAdapter.writeInput(
+              () => {
+              const terminal = () => writeAdapter.writeInput(
               adapterInputHandle(writeBackend),
               msg,
               {
@@ -36030,7 +36060,29 @@ async function flushPending(): Promise<void> {
                 ...(item.codexAppSteerable ? { codexAppSteerable: true } : {}),
                 ...(submitGuard ? { submitGuard } : {}),
               },
-            ), recordScheduledHold),
+              );
+              if (!transport) return terminal();
+              const fingerprint = fingerprintPromptText(msg);
+              let timeout: ReturnType<typeof setTimeout> | undefined;
+              const accepted = new Promise<boolean>(resolve => {
+                inputTransportReceipt = { fingerprint, confirm: () => resolve(true) };
+                timeout = setTimeout(() => resolve(false), 5000);
+              });
+              return submitCliInput(
+                transport, item.chatPrompt ? 'prompt' : 'terminal-control', msg,
+                writeContinuationIsCurrent, terminal,
+                async () => {
+                  if (await accepted) return { submitted: true };
+                  return { submitted: false, submissionDisposition: 'dirty_unknown' as const };
+                },
+                () => {
+                  // Record proof before Claude can read the frame. An untouched
+                  // socket fallback must never arm peer attribution or disable replay.
+                  item.noReplay = true;
+                  if (bridgeTurnId) recordClaudeInboxWrite(bridgeTurnId, item.dispatchAttempt, fingerprint);
+                },
+              ).finally(() => { clearTimeout(timeout); inputTransportReceipt = undefined; });
+              }, recordScheduledHold),
             settleVerifiableSubmissionForJournal,
             (isScheduledWrite || writeAdapter.writeInputDefersPreparation === true || reattachSteerFence)
               ? undefined : prepareNormalWrite,
@@ -37010,6 +37062,7 @@ function sendToPty(
   opts: {
     scheduledRun?: import('./types.js').Session['scheduledRun'];
     queueAfterActiveTurn?: true;
+    chatPrompt?: true;
     codexAppInput?: CodexAppTurnInput;
     dispatchAttempt?: number;
     durablePrimaryInbox?: true;
@@ -37049,6 +37102,7 @@ function sendToPty(
     scheduledRun: opts.scheduledRun,
     content,
     turnId,
+    chatPrompt: opts.chatPrompt,
     // Tag only while the live pane is actually held by capacity. The
     // "structured terminal arrived but the composer has not" window is held
     // instead by resetTraexAutoModelBeforePendingTurn's flush gate, so an
@@ -42023,6 +42077,12 @@ async function spawnCliBody(
   // 在各模式下都一定能读的位置：数据重定向/沙盒下放有效 CLI 数据根（bwrap 已 bind
   // canonical 路径），其余放 per-bot BOT_HOME；密钥走 0600 文件而非 inline argv
   // （argv 可被 ps 读到）。wrapperCli 会剥 --settings，该场景自然退化为旧行为。
+  const inputTransportEligible = !cfg.adoptMode && !cfg.wrapperCli
+    && !sandboxRequested && !isRemoteBackendType(effectiveBackendType);
+  const spawnInputTransport = inputTransportEligible && !willReattachPersistent
+    ? selectInputTransport(cfg.inputTransport, cliAdapter.inputTransports, randomUUID())
+    : undefined;
+  cliInputTransport = spawnInputTransport ? { generation: spawnGeneration, transport: spawnInputTransport } : undefined;
   let perBotSettingsEnv: Record<string, string> | undefined;
   let perBotSettingsFilePath: string | undefined;
   if (cliAdapter.claudeDataDir && cfg.env && process.env.SESSION_DATA_DIR) {
@@ -42037,7 +42097,9 @@ async function spawnCliBody(
       if (sandboxRequested) {
         try { canonDir = realpathSync(settingsDir); } catch { /* 目录可能尚未创建，保留 lexical */ }
       }
-      perBotSettingsFilePath = join(canonDir, 'botmux-launch-settings.json');
+      perBotSettingsFilePath = join(canonDir, spawnInputTransport
+        ? `botmux-launch-settings-${spawnInputTransport.launch.id}.json`
+        : 'botmux-launch-settings.json');
 
     }
   }
@@ -42174,6 +42236,7 @@ async function spawnCliBody(
   }
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
+    inputTransport: spawnInputTransport?.launch,
     resume: effectiveResume,
     reattach: willReattachPersistent,
     workingDir: buildArgsWorkingDir,
@@ -42484,6 +42547,8 @@ async function spawnCliBody(
   // daemon socket, route the card back to this thread, and resolve the
   // approver allowlist against session.owner. Missing env → exit 2.
   childEnv.BOTMUX_SESSION_ID = cfg.sessionId;
+  if (spawnInputTransport) childEnv.BOTMUX_INPUT_TRANSPORT_NONCE = spawnInputTransport.launch.nonce;
+  else delete childEnv.BOTMUX_INPUT_TRANSPORT_NONCE;
   childEnv.BOTMUX_CHAT_ID = cfg.chatId;
   if (cfg.chatType) childEnv.BOTMUX_CHAT_TYPE = cfg.chatType;
   else delete childEnv.BOTMUX_CHAT_TYPE;
@@ -45182,6 +45247,23 @@ async function spawnCliBody(
     }
   } else {
     reattachedPaneReplyDelivery = undefined;
+  }
+  if (inputTransportEligible && willReattachPersistent && cliPid && cfg.inputTransport && cliAdapter.inputTransports) {
+    const bindingPath = inputTransportBindingPath(cfg);
+    const ownedStart = readProcessStartIdentity(cliPid);
+    if (bindingPath && ownedStart) {
+      try {
+        const binding = JSON.parse(readFileSync(bindingPath, 'utf8')) as InputTransportBinding;
+        if (binding.pid === cliPid && binding.processStart === ownedStart && binding.endpointIdentity
+          && binding.transportId === cfg.inputTransport && binding.endpoint.nativeSessionId === (effectiveCliSessionId ?? effectiveAdapterSessionId)) {
+          const restored = selectInputTransport(cfg.inputTransport, cliAdapter.inputTransports, binding.endpoint.nonce);
+          if (restored?.register(binding.endpoint, binding.endpointIdentity)) {
+            cliInputTransport = { generation: spawnGeneration, transport: restored };
+            log(`Restored CLI input transport ${restored.launch.id} for the same native process`);
+          }
+        }
+      } catch { /* no valid registration for this persistent pane */ }
+    }
   }
   if (cfg.existingAppServerEndpoint !== undefined) {
     // The local `codex --remote` client does not own the selected rollout fd;
@@ -53708,6 +53790,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           pendingMessages.unshift(...recoveredAcceptedInputs, ...predecessorUnsentInputs.splice(0), {
             scheduledRun: msg.scheduledRun,
             content: lastSpawnQueuedInitialPrompt ?? effectiveInitialPrompt,
+            ...(msg.turnId?.startsWith('om_') && !msg.prompt.trimStart().startsWith('/') ? { chatPrompt: true as const } : {}),
             ...(lastSpawnQueuedInitialPromptLogicalContent
               ? { logicalContent: lastSpawnQueuedInitialPromptLogicalContent }
               : {}),
@@ -54461,6 +54544,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           // turn's markTimeMs and falsely suppress its fallback.
           const inputCommitted = sendToPty(content, msg.turnId, {
             scheduledRun: msg.scheduledRun,
+            chatPrompt: msg.chatPrompt,
             ...(effectiveQueueAfterActiveTurn ? { queueAfterActiveTurn: true } : {}),
             codexAppInput,
             dispatchAttempt: msg.dispatchAttempt,
@@ -55375,6 +55459,29 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'input_transport_ready': {
+      if (cliInputTransport?.generation === cliSpawnGeneration) {
+        const transport = cliInputTransport.transport;
+        const endpointIdentity = transport.register(msg.endpoint);
+        if (endpointIdentity) log(`Registered CLI input transport ${transport.launch.id}`);
+        const pid = backend?.getChildPid?.();
+        const processStart = pid ? readProcessStartIdentity(pid) : undefined;
+        const bindingPath = lastInitConfig && inputTransportBindingPath(lastInitConfig);
+        if (endpointIdentity && pid && processStart && bindingPath) {
+          const binding: InputTransportBinding = {
+            transportId: transport.launch.id, endpoint: msg.endpoint, endpointIdentity, pid, processStart,
+          };
+          try {
+            mkdirSync(dirname(bindingPath), { recursive: true, mode: 0o700 });
+            atomicWriteFileSync(bindingPath, JSON.stringify(binding), { mode: 0o600, followTargetSymlink: false });
+          } catch (error) {
+            log(`Could not save CLI input registration: ${(error as Error).name}`);
+          }
+        }
+      }
+      break;
+    }
+
     case 'session_ready': {
       handleSessionReadySignal(msg);
       break;
@@ -55422,6 +55529,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'prompt_submitted': {
+      if (inputTransportReceipt && inputTransportReceipt.fingerprint === msg.fingerprint) {
+        inputTransportReceipt.confirm();
+      }
       const wasPromptReady = isPromptReady;
       revokePromptReadiness();
       // Attribution by content fingerprint, not arrival time: a keep-alive

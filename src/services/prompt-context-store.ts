@@ -29,7 +29,9 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, unl
 import { join } from 'node:path';
 import { config } from '../config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import { CLAUDE_STRIPPED_INVISIBLE_RE, normaliseForFingerprint } from './claude-transcript.js';
+import { fingerprintPromptText, normalisePromptKeyText } from './claude-transcript.js';
+
+export { fingerprintPromptText };
 
 /** sidecar 保留上限：超出按 mtime 淘汰最旧的。 */
 const SIDECAR_MAX_FILES = 100;
@@ -38,17 +40,8 @@ const SIDECAR_TTL_MS = 24 * 60 * 60 * 1000;
 /** 前缀兜底匹配长度：与 makeSubmitFingerprint 一致，足以覆盖 paste 污染前的完好区。 */
 const PREFIX_FALLBACK_LEN = 30;
 
-function normalisePromptKeyText(text: string): string {
-  return normaliseForFingerprint(text.replace(CLAUDE_STRIPPED_INVISIBLE_RE, ''));
-}
-
 function sessionDir(sessionId: string, dataDir = config.session.dataDir): string {
   return join(dataDir, 'prompt-ctx', sessionId);
-}
-
-/** 全量指纹：去除 Claude PTY 会剥离的不可见字符并 normalise 后 sha256（hex）。主键，无前缀碰撞。 */
-export function fingerprintPromptText(text: string): string {
-  return createHash('sha256').update(normalisePromptKeyText(text), 'utf8').digest('hex');
 }
 
 /** 前缀指纹：与全量指纹同口径归一化后取前 N 字符。仅用于 paste 污染时的兜底匹配。 */
