@@ -12,6 +12,7 @@ import { REACTION_CREATED, REACTION_DELETED } from '../src/core/plugins/events/f
 import { EventJournal } from '../src/core/plugins/events/journal.js';
 import { createEventObserverRuntime } from '../src/core/plugins/events/runtime.js';
 import { proposalTurnId } from '../src/core/plugins/events/proposal-contract.js';
+import { sweep } from './helpers/plugin-events.js';
 
 const app = 'cli_fixture';
 const chatId = 'oc_fixture';
@@ -218,7 +219,7 @@ it('delivers a human wake on a plugin reply and keeps app reactions observation-
     const human = { ...reaction, operator_type: 'user', user_id: { open_id: 'ou_fixture' } };
     runtime.tap(REACTION_CREATED, human, { stableId: 'human' });
     runtime.tap(REACTION_DELETED, { ...human, action_time: now() - 1 }, { stableId: 'older-removal' });
-    for (let i = 0; i < 4; i++) await runtime.tick();
+    for (let i = 0; i < 4; i++) await sweep(runtime);
 
     expect(delivered.map(({ event, propose }) => [event.actor?.kind, event.reactionStartEligible, !!propose]))
       .toEqual([['app', false, false], ['app', false, false], ['user', true, true], ['user', true, false]]);
