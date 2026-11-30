@@ -40,6 +40,8 @@ import {
   cronCreateAcks,
   isPureToolResultUserEvent,
   extractTurnStartText,
+  extractClaudeInboxPrompt,
+  fingerprintPromptText,
   isClaudeTurnTerminalEvent,
   isClaudeTurnDurationEvent,
   isClaudeUserInterruptEvent,
@@ -259,6 +261,7 @@ export interface BridgePendingTurn {
    *  delivered fallback with an "interrupted by restart" notice so the user
    *  can tell a recovered partial answer from a live one. */
   restoredFromJournal?: boolean;
+  inboxFingerprint?: string;
   /** A turn carried out of an older transcript when an in-process rotation
    *  was discovered (/clear, /resume, pid/fingerprint switch). Its missing
    *  marker belongs to the old writer and can never arrive on the new file,
@@ -1184,6 +1187,7 @@ export class BridgeTurnQueue {
     opts?: {
       restoredFromJournal?: boolean;
       linkRefMode?: 'observe' | 'enabled';
+      inboxFingerprint?: string;
       extraExactContents?: readonly string[];
     },
   ): string {
@@ -1197,9 +1201,35 @@ export class BridgeTurnQueue {
       contentNormalized,
       ...(opts?.extraExactContents?.length ? { extraExactContents: opts.extraExactContents } : {}),
       markTimeMs,
+      ...(opts?.inboxFingerprint ? { inboxFingerprint: opts.inboxFingerprint } : {}),
       ...(opts?.restoredFromJournal ? { restoredFromJournal: true } : {}),
     });
     return turnId;
+  }
+
+  recordInboxWrite(turnId: string, dispatchAttempt: number | undefined, fingerprint: string): boolean {
+    const turn = this.queue.find(turn => !turn.started
+      && turn.turnId === turnId && turn.dispatchAttempt === dispatchAttempt);
+    if (!turn) return false;
+    turn.inboxFingerprint = fingerprint;
+    return true;
+  }
+
+  private matchInboxInput(ev: TranscriptEvent): BridgePendingTurn | undefined {
+    const prompt = extractClaudeInboxPrompt(ev);
+    if (!prompt) return undefined;
+    const fingerprint = fingerprintPromptText(prompt);
+    return this.queue.find(turn => !turn.started && turn.inboxFingerprint === fingerprint);
+  }
+
+  /** A proven inbox write can enter the native transcript ahead of a pending
+   *  sibling. Keep completed native turns drainable in transcript order. */
+  private moveBeforeUnstarted(turn: BridgePendingTurn): void {
+    const firstUnstarted = this.queue.findIndex(candidate => !candidate.started);
+    const index = this.queue.indexOf(turn);
+    if (firstUnstarted < 0 || index <= firstUnstarted) return;
+    this.queue.splice(index, 1);
+    this.queue.splice(firstUnstarted, 0, turn);
   }
 
   private noteResidueConflict(turns: readonly BridgePendingTurn[], sinceMs: number): void {
@@ -1486,7 +1516,8 @@ export class BridgeTurnQueue {
           }
           continue;
         }
-        if (!isMeaningfulUserEvent(ev)) {
+        const matchedInbox = this.matchInboxInput(ev);
+        if (!matchedInbox && !isMeaningfulUserEvent(ev)) {
           // Pure tool_result events are intra-turn tool output — never a
           // turn boundary, but the CoT observer wants them for the tool
           // timeline of the currently-collecting turn (or an armed pre-text
@@ -1560,7 +1591,7 @@ export class BridgeTurnQueue {
           continue;
         }
         this.clearPendingBackgroundWake(pendingWakeObserver);
-        this.handleTurnStart(uuid, ev, sourceJsonlPath);
+        this.handleTurnStart(uuid, ev, sourceJsonlPath, matchedInbox);
       } else if (ev.type === 'attachment' && ev.attachment?.type === 'queued_command') {
         this.noteAbsorbedBackgroundNotice(ev);
         this.settleBackgroundTasksFromEvent(ev, false);
@@ -1573,7 +1604,8 @@ export class BridgeTurnQueue {
         // would skip queued_command events and the type-ahead'd turn's
         // assistant text would either be dropped or attributed to a
         // sibling turn.
-        if (isMidTurnAbsorbedQueuedCommand(ev)) {
+        const matchedInbox = this.matchInboxInput(ev);
+        if (matchedInbox || isMidTurnAbsorbedQueuedCommand(ev)) {
           // A human prompt folded into a Monitor wake turn means the model's
           // reply now answers the human too. Try binding a pending Lark mark
           // first (which promotes that Lark turn to `collecting` instead of
@@ -1582,7 +1614,7 @@ export class BridgeTurnQueue {
           // fail open by disarming the Monitor wake so its answer is delivered.
           const beforeHost = this.collecting;
           if (this.pendingBackgroundWake) this.pendingBackgroundWake.nonTerminalMonitor = false;
-          const matched = this.handleAbsorbedInput(ev, sourceJsonlPath, pendingWakeObserver);
+          const matched = this.handleAbsorbedInput(ev, sourceJsonlPath, pendingWakeObserver, matchedInbox);
           if (this.collecting === beforeHost) {
             this.disarmCollectingMonitorWake();
           }
@@ -2457,28 +2489,35 @@ export class BridgeTurnQueue {
     ev: TranscriptEvent,
     sourceJsonlPath?: string,
     pendingWakeObserver?: PendingWakeCotObserver,
+    matchedInbox?: BridgePendingTurn,
   ): boolean {
-    const next = this.queue.find(t => !t.started);
-    if (!next?.contentFingerprint) return false;
-    const evaluations = evaluateMarksAgainstTranscript(
-      this.attributionMatchTurns(this.queue.filter(turn => !turn.started)),
-      normaliseTranscriptFingerprintCandidates(extractTurnStartText(ev)),
-    );
-    const evaluation = evaluations.find(item => item.turn === next)!;
-    const tsParsed = ev.timestamp ? Date.parse(ev.timestamp) : NaN;
-    const eventTimeMs = Number.isFinite(tsParsed) ? tsParsed : Date.now();
-    const conflict = residueAttributionConflictTurns(evaluations, evaluation);
-    if (conflict.length > 0) this.noteResidueConflict(conflict, eventTimeMs);
-    if ((!evaluation.match.fingerprintMatch && !evaluation.match.truncationMatch)
-      || conflict.length > 0) return false;
-    const fullContentMatch = evaluation.match.legacyFullContentMatch;
-    const exactContentMatch = evaluation.match.legacyExactContentMatch;
+    const next = matchedInbox ?? this.queue.find(t => !t.started);
+    if (!next) return false;
+    const atMs = eventTimeMs(ev) ?? Date.now();
+    let fullContentMatch = true;
+    let exactContentMatch = true;
+    if (matchedInbox) {
+      this.moveBeforeUnstarted(next);
+    } else {
+      if (!next.contentFingerprint) return false;
+      const evaluations = evaluateMarksAgainstTranscript(
+        this.attributionMatchTurns(this.queue.filter(turn => !turn.started)),
+        normaliseTranscriptFingerprintCandidates(extractTurnStartText(ev)),
+      );
+      const evaluation = evaluations.find(item => item.turn === next)!;
+      const conflict = residueAttributionConflictTurns(evaluations, evaluation);
+      if (conflict.length > 0) this.noteResidueConflict(conflict, atMs);
+      if ((!evaluation.match.fingerprintMatch && !evaluation.match.truncationMatch)
+        || conflict.length > 0) return false;
+      fullContentMatch = evaluation.match.legacyFullContentMatch;
+      exactContentMatch = evaluation.match.legacyExactContentMatch;
+    }
     next.started = true;
     next.fullContentMatch = fullContentMatch;
     next.exactContentMatch = exactContentMatch;
     this.resolveResidueConflictFor(next);
     if (!next.sourceJsonlPath) next.sourceJsonlPath = sourceJsonlPath;
-    next.markTimeMs = eventTimeMs;
+    next.markTimeMs = atMs;
     const host = this.collecting;
     if (host && !host.terminalObserved
       && host.isLocal && !host.userUuid && (host.wakeNonTerminalMonitor || host.isBackgroundWake)) {
@@ -2565,7 +2604,9 @@ export class BridgeTurnQueue {
    *       suppression decision flips to the wrong turn (real reply
    *       suppressed, fallback shown — exactly what the type-ahead-disable
    *       in commit b2d9791 was protecting against). */
-  private handleTurnStart(uuid: string, ev: TranscriptEvent, sourceJsonlPath?: string): void {
+  private handleTurnStart(
+    uuid: string, ev: TranscriptEvent, sourceJsonlPath?: string, matchedInbox?: BridgePendingTurn,
+  ): void {
     this.pendingBackgroundWake = undefined;
     this.recentUnobservedTurn = null;
     // A following real user/queued-command event is itself a transcript-order
@@ -2603,12 +2644,19 @@ export class BridgeTurnQueue {
     }
     const tsParsed = ev.timestamp ? Date.parse(ev.timestamp) : NaN;
     const eventTimeMs = Number.isFinite(tsParsed) ? tsParsed : Date.now();
-    const next = this.queue.find(t => !t.started);
+    if (matchedInbox) this.moveBeforeUnstarted(matchedInbox);
+    const next = matchedInbox ?? this.queue.find(t => !t.started);
     let consumedNext = false;
     let fullContentMatch = false;
     let exactContentMatch = false;
     if (next) {
-      if (next.contentFingerprint) {
+      if (matchedInbox) {
+        next.started = true;
+        next.sourceJsonlPath ??= sourceJsonlPath;
+        next.markTimeMs = eventTimeMs;
+        this.collecting = next;
+        consumedNext = fullContentMatch = exactContentMatch = true;
+      } else if (next.contentFingerprint) {
         // The mark keeps its legacy identity. Transcript text additionally
         // gets a residue-tolerant candidate, but only the legacy candidate
         // can prove full-content consumption.
