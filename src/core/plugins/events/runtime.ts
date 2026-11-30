@@ -2,16 +2,18 @@ import { getBot, getBotOpenId } from '../../../bot-registry.js';
 import { readGlobalConfig } from '../../../global-config.js';
 import { readPluginRegistryReadOnly } from '../../../services/plugin-registry-store.js';
 import { logger } from '../../../utils/logger.js';
-import { eventSourceForType, isDelegableReason, type EventV1, type MessageAddressingV1 } from './contract.js';
+import { eventSourceForType, HOST_GAP_EVENT, isDelegableReason, type DeliveryGapV1, type EventV1, type MessageAddressingV1 } from './contract.js';
 import { claimEventJournal, errorSummary, ownedEventJournal } from './publisher.js';
 import { feishuEvent, MESSAGE_RECEIVED, REACTION_CREATED, REACTION_EVENTS, SPARSE_MESSAGE_EVENTS, type FeishuMessageLocation } from './feishu.js';
 import { grantHasCapability, grantReachesChats, PROPOSAL_CAPABILITIES } from '../grants.js';
 import { eventAllows, eventGranted, resolveEventObservers, type EventObserver } from './grants.js';
-import { EventJournal, type PendingEvent } from './journal.js';
+import { EventJournal, type DeliveryLane, type PendingEvent, type PendingGap } from './journal.js';
+import { createLaneScheduler, type DeliveryOutcome } from './delivery.js';
+import { eventId } from './host-events.js';
 import { deliverPluginEvent, exchangePluginProposals } from './service.js';
 import { canPropose, delegableFor, deliveryDisposition, drainProposals, reactionStartProposers, startProposers, submitProposals, type ProposalHost } from './proposals.js';
 import { hasProposalStore, ProposalStore, type NativeFacts } from './proposal-store.js';
-import { proposalTtl } from './policy.js';
+import { MAX_LANES_IN_FLIGHT, proposalTtl } from './policy.js';
 import { proposalIdFromTurnId } from './proposal-contract.js';
 
 export function eventObserversForBot(larkAppId: string): EventObserver[] {
@@ -42,6 +44,38 @@ interface RuntimeOptions {
   readMessageLocation?: ReadMessageLocation;
   proposals?: { dataDir: string; host: ProposalHost };
   exchange?: typeof exchangePluginProposals;
+  /** Lanes of one plugin in flight at once; defaults to MAX_LANES_IN_FLIGHT. */
+  maxLanesInFlight?: number;
+}
+
+/** Per-plugin delivery figures, reported once a minute when there were any. */
+class DeliveryStats {
+  private readonly plugins = new Map<string, { latencies: number[]; acked: number; retries: number; gaps: number; peak: number }>();
+  private entry(pluginId: string) {
+    let entry = this.plugins.get(pluginId);
+    if (!entry) this.plugins.set(pluginId, entry = { latencies: [], acked: 0, retries: 0, gaps: 0, peak: 0 });
+    return entry;
+  }
+  acked(pluginId: string, latency: number, inFlight: number) {
+    const entry = this.entry(pluginId);
+    entry.acked++;
+    if (entry.latencies.length < 4096) entry.latencies.push(Math.max(0, latency));
+    entry.peak = Math.max(entry.peak, inFlight);
+  }
+  retried(pluginId: string) { this.entry(pluginId).retries++; }
+  gap(pluginId: string) { this.entry(pluginId).gaps++; }
+  /** One line per plugin since the last call, then reset. */
+  drain(): string[] {
+    const lines: string[] = [];
+    for (const [pluginId, { latencies, acked, retries, gaps, peak }] of this.plugins) {
+      const sorted = latencies.sort((a, b) => a - b);
+      const at = (q: number) => sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : 0;
+      lines.push(`delivery plugin=${pluginId} acked=${acked} received_to_ack_ms=p50:${at(0.5)},p90:${at(0.9)},max:${sorted.at(-1) ?? 0}`
+        + ` lanes_in_flight_peak=${peak} retries=${retries} gaps=${gaps}`);
+    }
+    this.plugins.clear();
+    return lines;
+  }
 }
 
 
@@ -99,16 +133,24 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
   let lastStatus = '';
   let lastStatusLog = -Infinity;
   let lastGapLog = -Infinity;
+  let lastDeliveryLog = now();
   let gaps = 0;
   let proposalCursor = 0;
-  const paused = new Set<string>();
+  let unsubscribe: (() => void) | undefined;
+  const stats = new DeliveryStats();
   const coverageGap = (reason: string, count = 1, error?: unknown) => {
     gaps += count;
     if (now() - lastGapLog < 60_000) return;
     lastGapLog = now();
     options.report(`coverage_gap reason=${reason} total=${gaps}${error === undefined ? '' : ` error=${errorSummary(error)}`}`);
   };
-  const open = () => journal ??= options.openJournal();
+  const open = () => {
+    if (journal) return journal;
+    const opened = options.openJournal();
+    // The journal's single writer reports every commit: deliver at once.
+    unsubscribe = opened.onAppend(lanes => { for (const lane of lanes) scheduler.wake(lane); });
+    return journal = opened;
+  };
   const proposalStore = (create = false) => {
     if (!options.proposals) return;
     const { dataDir } = options.proposals;
@@ -219,16 +261,20 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
     }
   };
 
-  const send = async (store: EventJournal, pending: PendingEvent, observers: EventObserver[]) => {
+  /** Deliver a lane's head event. Journal writes settle it; the outcome says
+   * when the lane may go on. */
+  const send = async (store: EventJournal, pending: PendingEvent): Promise<DeliveryOutcome> => {
     const { pluginId, event } = pending;
+    const observers = options.observers();
     const observer = observers.find(o => o.pluginId === pluginId);
     if (!observer?.types.has(event.providerType) || !eventGranted(observer.grant, event)) {
       store.advance(pending);
-      return;
+      return { kind: 'done' };
     }
     const { raw, proposalRecipients, ...envelope } = event;
     const propose = !!options.proposals && proposalRecipients?.includes(pluginId) === true && canPropose(observer, envelope);
     let payload = raw !== undefined && eventAllows(observer.grant, 'raw', event) ? { ...envelope, raw } : envelope;
+    let submitted = false;
     try {
       if (propose) {
         const effects = proposalStore(true)!;
@@ -237,7 +283,9 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
           // decision. The revision binds a start to it: a newer decision
           // (an edit the host acts on) makes that start fail at commit.
           const disposition = effects.native(event.subject.id);
-          if (disposition?.state === 'pending' && disposition.modified + proposalTtl() > now()) return;
+          if (disposition?.state === 'pending' && disposition.modified + proposalTtl() > now()) {
+            return { kind: 'held', message: event.subject.id, until: disposition.modified + proposalTtl() };
+          }
           // The decline reason is a fact for every plugin; whether it is
           // delegable to this one depends on its grant (delegableFor).
           const shared = deliveryDisposition(disposition?.state) ?? 'prohibited';
@@ -263,9 +311,12 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
       const intents = propose
         ? await options.deliver(pluginId, payload, abort.signal, true)
         : await options.deliver(pluginId, payload, abort.signal);
-      if (propose && intents?.length) submitProposals(proposalStore(true)!, pluginId, intents, now());
+      if (propose && intents?.length) {
+        submitProposals(proposalStore(true)!, pluginId, intents, now());
+        submitted = true;
+      }
     } catch (error) {
-      if (abort.signal.aborted) return;
+      if (abort.signal.aborted) return { kind: 'stalled' };
       const reason = error instanceof Error && /^event_[a-z_]+$/.test(error.message)
         ? error.message : 'event_delivery_failed';
       if (reason === 'event_service_unavailable') {
@@ -273,21 +324,112 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
         // Hold the lane (later events wait behind its head) and keep the
         // attempt count, so only events the service rejects are quarantined.
         store.defer(pending, now(), reason);
-        if (!paused.has(pluginId)) {
-          paused.add(pluginId);
-          options.report(`plugin=${pluginId} paused reason=${reason}`);
-        }
-        return;
+        return { kind: 'paused' };
       }
-      const quarantined = store.fail(pending, now(), reason);
-      options.report(`plugin=${pluginId} seq=${event.seq} error=${reason} attempt=${pending.attempts + 1} quarantined=${quarantined}`);
-      return;
+      const failed = store.fail(pending, now(), reason);
+      options.report(`plugin=${pluginId} seq=${event.seq} error=${reason} attempt=${pending.attempts + 1} quarantined=${failed === 'quarantined'}`);
+      if (typeof failed === 'object') {
+        stats.retried(pluginId);
+        return { kind: 'retry', at: failed.retryAt };
+      }
+      return { kind: 'done' };
     }
-    if (abort.signal.aborted) return;
+    if (abort.signal.aborted) return { kind: 'stalled' };
     store.advance(pending);
-    if (paused.delete(pluginId)) options.report(`plugin=${pluginId} resumed`);
+    stats.acked(pluginId, now() - event.receivedAt, scheduler.inFlight(pluginId));
+    if (submitted) void runProposals(false);
+    return { kind: 'done' };
   };
 
+  /** Deliver a gap in its place in the lane, to a plugin that receives gaps. */
+  const sendGap = async (store: EventJournal, gap: PendingGap): Promise<DeliveryOutcome> => {
+    const event: EventV1 = {
+      schemaVersion: 1, id: eventId(options.appId, HOST_GAP_EVENT, gap.pluginId, gap.partition, gap.id, gap.toSeq, gap.lost),
+      source: { kind: 'host', appId: options.appId }, scope: gap.scope, kind: 'delivery.gap', providerType: HOST_GAP_EVENT,
+      receivedAt: gap.created, partition: gap.partition, seq: gap.toSeq, provenance: 'live',
+      data: {
+        reason: gap.reason, lost: gap.lost, fromSeq: gap.fromSeq, toSeq: gap.toSeq,
+        firstReceivedAt: gap.firstReceivedAt, lastReceivedAt: gap.lastReceivedAt,
+        ...(gap.eventId ? { eventId: gap.eventId } : {}), ...(gap.error ? { error: gap.error } : {}),
+      } satisfies DeliveryGapV1,
+    };
+    const observer = options.observers().find(o => o.pluginId === gap.pluginId);
+    if (!observer?.types.has(HOST_GAP_EVENT) || !eventGranted(observer.grant, event)) {
+      // The loss was logged as a coverage gap when it happened.
+      store.settleGap(gap);
+      return { kind: 'done' };
+    }
+    try {
+      await options.deliver(gap.pluginId, event, abort.signal);
+    } catch (error) {
+      if (abort.signal.aborted) return { kind: 'stalled' };
+      const reason = error instanceof Error && /^event_[a-z_]+$/.test(error.message)
+        ? error.message : 'event_delivery_failed';
+      if (reason === 'event_service_unavailable') {
+        store.deferGap(gap, now(), reason);
+        return { kind: 'paused' };
+      }
+      const failed = store.failGap(gap, now(), reason);
+      options.report(`plugin=${gap.pluginId} gap=${gap.fromSeq}-${gap.toSeq} error=${reason} attempt=${gap.attempts + 1} dropped=${failed === 'dropped'}`);
+      return failed === 'dropped' ? { kind: 'done' } : { kind: 'retry', at: failed.retryAt };
+    }
+    if (abort.signal.aborted) return { kind: 'stalled' };
+    store.settleGap(gap);
+    stats.gap(gap.pluginId);
+    return { kind: 'done' };
+  };
+
+  const scheduler = createLaneScheduler({
+    journal: open,
+    now,
+    maxLanesInFlight: options.maxLanesInFlight ?? MAX_LANES_IN_FLIGHT,
+    deliver: (_lane: DeliveryLane, head) => head.kind === 'event' ? send(open(), head.pending) : sendGap(open(), head.gap),
+    onPause: pluginId => options.report(`plugin=${pluginId} paused reason=event_service_unavailable`),
+    onResume: pluginId => options.report(`plugin=${pluginId} resumed`),
+    onError: error => coverageGap('cursor_write_failed', 1, error),
+  });
+
+  // Proposal work is serial: the sweep's exchange with plugins, and executing
+  // proposals that arrived with an event acknowledgement.
+  let proposalWork: Promise<void> = Promise.resolve();
+  const runProposals = (exchange: boolean): Promise<void> => {
+    const step = async () => {
+      const effects = proposalStore();
+      if (!effects || !options.proposals?.host.ready() || abort.signal.aborted) return;
+      const observers = options.observers();
+      if (exchange) {
+        const proposers = observers.filter(observer => observer.proposeTypes?.size
+          && PROPOSAL_CAPABILITIES.some(capability => grantHasCapability(observer.grant, capability)));
+        const exchangeWith = options.exchange ?? exchangePluginProposals;
+        const batch = Array.from({ length: Math.min(proposers.length, 8) },
+          (_, index) => proposers[(proposalCursor + index) % proposers.length]!);
+        if (proposers.length) proposalCursor = (proposalCursor + batch.length) % proposers.length;
+        const receipts = await Promise.allSettled(batch.map(async observer => {
+          const values = await exchangeWith(observer.pluginId, options.appId, abort.signal);
+          if (!values.length) return;
+          const receipts = submitProposals(effects, observer.pluginId, values, now());
+          await exchangeWith(observer.pluginId, options.appId, abort.signal, receipts);
+        }));
+        const failed = receipts.filter(result => result.status === 'rejected').length;
+        if (failed && !abort.signal.aborted) coverageGap('proposal_exchange_failed', failed);
+      }
+      const host = options.proposals.host;
+      const store = open();
+      await drainProposals(effects, { ...host, ready: () => !abort.signal.aborted && host.ready() }, options.observers, now,
+        event => store.reactionActive(event));
+      if (exchange) effects.prune(now());
+    };
+    const next = proposalWork.then(step);
+    proposalWork = next.catch(error => coverageGap('journal_unavailable', 1, error));
+    return next;
+  };
+
+  /**
+   * The one-second sweep, for what is timed rather than pushed: retention,
+   * probing paused services, waking any lane a missed wake left behind, the
+   * proposal exchange, and the status log. Delivery itself does not wait for
+   * it, and it does not wait for delivery.
+   */
   const sweep = async () => {
     if (abort.signal.aborted) return;
     try {
@@ -296,28 +438,11 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
       const store = open();
       const lost = store.prune(now());
       if (lost) coverageGap('retention', lost);
-      const results = await Promise.allSettled(store.heads(now(), 8).map(pending => send(store, pending, observers)));
-      if (results.some(result => result.status === 'rejected')) coverageGap('cursor_write_failed');
-      const effects = proposalStore();
-      if (effects && options.proposals?.host.ready()) {
-        const proposers = observers.filter(observer => observer.proposeTypes?.size
-          && PROPOSAL_CAPABILITIES.some(capability => grantHasCapability(observer.grant, capability)));
-        const exchange = options.exchange ?? exchangePluginProposals;
-        const batch = Array.from({ length: Math.min(proposers.length, 8) },
-          (_, index) => proposers[(proposalCursor + index) % proposers.length]!);
-        if (proposers.length) proposalCursor = (proposalCursor + batch.length) % proposers.length;
-        const receipts = await Promise.allSettled(batch.map(async observer => {
-          const values = await exchange(observer.pluginId, options.appId, abort.signal);
-          if (!values.length) return;
-          const receipts = submitProposals(effects, observer.pluginId, values, now());
-          await exchange(observer.pluginId, options.appId, abort.signal, receipts);
-        }));
-        const failed = receipts.filter(result => result.status === 'rejected').length;
-        if (failed && !abort.signal.aborted) coverageGap('proposal_exchange_failed', failed);
-        const host = options.proposals.host;
-        await drainProposals(effects, { ...host, ready: () => !abort.signal.aborted && host.ready() }, options.observers, now,
-          event => store.reactionActive(event));
-        effects.prune(now());
+      scheduler.sweep(store.pendingLanes());
+      await runProposals(true);
+      if (now() - lastDeliveryLog >= 60_000) {
+        lastDeliveryLog = now();
+        for (const line of stats.drain()) options.report(line);
       }
       const status = JSON.stringify({ plugins: store.status(), coverageGaps: gaps });
       if (status !== lastStatus && now() - lastStatusLog >= 30_000) {
@@ -334,6 +459,16 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
   return {
     tap,
     tick,
+    /** Resolves once no delivery is in flight and none can start now. */
+    settled: () => scheduler.settled(),
+    /**
+     * How far delivery has come: the journal's newest seq, and for a plugin
+     * the seq up to which everything addressed to it is settled (gaps too).
+     */
+    deliveryPosition: {
+      head: () => open().lastSeq(),
+      ackedThrough: (pluginId: string) => open().ackedThrough(pluginId),
+    },
     // Native handling is the host's own behaviour; delegation is an optional
     // plugin path layered on it. When the proposal store cannot answer, the
     // message stays native: a delegation can only be committed through the
@@ -347,6 +482,7 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
       claim(message: string) {
         try { return proposalStore()?.claimNative(message, now()) ?? true; }
         catch (error) { coverageGap('native_authority_unavailable', 1, error); return true; }
+        finally { scheduler.wakeHeld(message); }
       },
       recall(message: unknown, chat: unknown) {
         if (typeof message !== 'string' || typeof chat !== 'string' || !message || !chat) return;
@@ -355,6 +491,7 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
           const store = proposalStore(watched);
           if (store && (watched || store.native(message))) store.recall(message, chat, now());
         } catch (error) { coverageGap('native_authority_unavailable', 1, error); }
+        scheduler.wakeHeld(message);
       },
       begin(message: string | undefined, chat: string | undefined, kind: 'receive' | 'edit' = 'receive') {
         if (!message) return;
@@ -373,15 +510,19 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
           proposalStore()?.settleNative(message, isDelegableReason(facts.reason) ? 'eligible' : 'prohibited',
             now(), revision, providerAt, facts);
         } catch (error) { coverageGap('native_authority_unavailable', 1, error); }
+        scheduler.wakeHeld(message);
       },
       settle(message: string | undefined, state: 'claimed' | 'eligible' | 'prohibited', revision?: number, providerAt?: number) {
         if (!message) return;
         try { proposalStore()?.settleNative(message, state, now(), revision, providerAt); }
         catch (error) { coverageGap('native_authority_unavailable', 1, error); }
+        scheduler.wakeHeld(message);
       },
     } : undefined,
     start() {
       if (timer || abort.signal.aborted) return;
+      // Subscribe to the journal now, and deliver what a previous run left.
+      try { scheduler.sweep(open().pendingLanes()); } catch { /* the sweep retries and reports */ }
       // One-second cadence, like upstream's worker pollers (publishCliInputBacklog).
       timer = setInterval(() => { void tick(); }, 1000);
       timer.unref();
@@ -389,7 +530,9 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
     async close() {
       abort.abort();
       if (timer) clearInterval(timer);
-      await Promise.all([running, ...lookups]);
+      await Promise.all([running, scheduler.close(), proposalWork, ...lookups]);
+      unsubscribe?.();
+      unsubscribe = undefined;
       if (journal) (options.closeJournal ?? (value => value.close()))(journal);
       journal = undefined;
       proposals?.close();
