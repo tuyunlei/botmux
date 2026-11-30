@@ -19,6 +19,7 @@ import { createEventObserverRuntime } from '../src/core/plugins/events/runtime.j
 import { postPluginEvent } from '../src/core/plugins/events/service.js';
 import type { EventV1 } from '../src/core/plugins/events/contract.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { sweep } from './helpers/plugin-events.js';
 
 const appId = 'cli_fixture';
 const pluginId = 'event-observer-example';
@@ -64,7 +65,7 @@ it('pauses the lane through a long service outage and delivers everything in ord
   for (const id of ['om_a', 'om_b', 'om_c']) runtime.tap(messageType, message(id));
   // Ten minutes offline, swept every second like the daemon does.
   for (let second = 0; second < 600; second++) {
-    await runtime.tick();
+    await sweep(runtime);
     now += 1000;
   }
   expect(delivered).toEqual([]);
@@ -77,7 +78,7 @@ it('pauses the lane through a long service outage and delivers everything in ord
 
   online = true;
   for (let i = 0; i < 6; i++) {
-    await runtime.tick();
+    await sweep(runtime);
     now += 1000;
   }
   expect(delivered).toEqual(['om_a', 'om_b', 'om_c']);
@@ -100,7 +101,7 @@ it('still quarantines an event the running service keeps rejecting', async () =>
   runtime.tap(messageType, message('om_poison'));
   runtime.tap(messageType, message('om_next'));
   for (let second = 0; second < 40; second++) {
-    await runtime.tick();
+    await sweep(runtime);
     now += 1000;
   }
   expect(report).toHaveBeenCalledWith(expect.stringContaining('quarantined=true'));
