@@ -51,6 +51,7 @@ export interface DoubaoExportJournalState {
 }
 
 export interface BridgeTurnJournalEntry {
+  inboxFingerprint?: string;
   turnId: string;
   /** Optional Antigravity file-generation cursor captured with the pending
    *  turn. Older journals omit it and retain byte-offset-only recovery. */
