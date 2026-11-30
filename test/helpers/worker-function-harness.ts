@@ -271,6 +271,7 @@ import {
   fenceToGeneration,
   shouldUseBwrapArgsFile,
 } from '../../src/core/worker-lifecycle-seams.js';
+import { selectInputTransport } from '../../src/adapters/cli/input-transport.js';
 
 /** Failed-turn rewind wiring that emitTurnTerminal, flushPending and
  *  handleTermAction call into (see src/worker.ts startFailedTurnRewind):
@@ -750,6 +751,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // free identifier; wire the real pure helper for extracted-function scopes.
     if (key === 'codexAppResumeAppliesPinnedEffort') return codexAppResumeAppliesPinnedEffort;
     if (key === 'createHash') return createHash;
+    // Pure: picks the configured input transport (none unless a bot opts in).
+    if (key === 'selectInputTransport') return selectInputTransport;
     if (key === 'join') return join;
     if (key === 'findJsonlsContainingFingerprintAcrossProjects') return findJsonlsContainingFingerprintAcrossProjects;
     if (key === 'findOpenClaudeTranscriptPaths') return findOpenClaudeTranscriptPaths;
