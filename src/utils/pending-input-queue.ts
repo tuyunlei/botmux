@@ -15,6 +15,7 @@ export interface PendingCliInput {
   /** Original user-visible text only. Never reconstruct from the prompt. */
   displayText?: string;
   scheduledRun?: Session['scheduledRun'];
+  chatPrompt?: true;
   queueAfterActiveTurn?: true;
   /** Bot queue provenance. Followed replies still carry their own serial
    * constraint and remain excluded from isHeldBotInput. */

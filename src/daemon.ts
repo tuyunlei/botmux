@@ -16027,6 +16027,7 @@ async function handleSessionLifecycleSignal(req: IncomingMessage, res: ServerRes
   let raw: {
     runtimeBindingId?: unknown;
     nativeSessionId?: unknown;
+    inputEndpoint?: unknown;
     sessionId?: unknown;
     source?: unknown;
     startedAtMs?: unknown;
@@ -16078,6 +16079,19 @@ async function handleSessionLifecycleSignal(req: IncomingMessage, res: ServerRes
     }
   }
   if (ds?.worker) {
+    const candidate = raw.inputEndpoint as Partial<import('./adapters/cli/input-transport.js').InputTransportRegistration> | undefined;
+    if (!compaction && candidate && typeof candidate.nonce === 'string' && typeof candidate.address === 'string'
+      && typeof candidate.nativeSessionId === 'string' && candidate.nativeSessionId === raw.nativeSessionId) {
+      // The input registration has its own per-launch nonce fence. It must
+      // survive an early SessionStart on an as-yet unbound runtime, without
+      // weakening the generation checks for the normal readiness signal.
+      try {
+        ds.worker.send({
+          type: 'input_transport_ready',
+          endpoint: { nonce: candidate.nonce, address: candidate.address, nativeSessionId: candidate.nativeSessionId },
+        } satisfies DaemonToWorker, () => {});
+      } catch { /* worker disconnected */ }
+    }
     const signal = compaction ? 'claude-compaction-start' : 'session-ready';
     const controller = compaction ? undefined : controllerForSession(ds);
     const sessionCommand = controller?.nativeSignal(raw.runtimeBindingId, raw.nativeSessionId);
@@ -38587,6 +38601,7 @@ async function handleThreadReplyAdmittedInner(
           ...(ds.chatType === 'p2p' && parsed.senderType === 'user' && parsed.msgType === 'text'
             && !substituteTrigger && !ctx.messageListener && !ctx.crossChatThreadFollowUp
             ? { deliveryPreview: parsed.content.slice(0, 80) } : {}),
+          ...(!promptContent.trimStart().startsWith('/') ? { chatPrompt: true as const } : {}),
           ...(ctx.durablePrimaryDispatch
             ? {
                 dispatchAttempt: ctx.durablePrimaryDispatch.attempt,
