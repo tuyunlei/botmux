@@ -290,6 +290,7 @@ export interface CliAdapter {
   buildSessionWebUrl?(opts: { cliSessionId?: string }): string | null;
   /** A local launcher can delegate execution to an off-host workspace without sharing its cwd. */
   readonly remoteWorkspace?: boolean;
+  readonly inputTransports?: import('./input-transport.js').InputTransportFactories;
   /** Unique identifier */
   readonly id: string;
 
@@ -326,6 +327,7 @@ export interface CliAdapter {
    *  to stdin after idle detection. */
   buildArgs(opts: {
     sessionId: string;
+    inputTransport?: import('./input-transport.js').InputTransportLaunch;
     resume: boolean;
     workingDir?: string;
     /** CLI-native session id used for resume when it differs from botmux's session id. */

@@ -250,6 +250,7 @@ import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from '../
 import { isCompactCommandContent, isLocalCliCommand } from '../../src/core/passthrough-commands.js';
 import { sanitizeQoderRuntimeMode, validateQoderAvailableCommandsPayload } from '../../src/services/qoder-live-notifications.js';
 import { createLiveOwnerSendSignatureProvider } from '../../src/core/plugins/owner-send.js';
+import { selectInputTransport } from '../../src/adapters/cli/input-transport.js';
 
 /** Failed-turn rewind wiring that emitTurnTerminal, flushPending and
  *  handleTermAction call into (see src/worker.ts startFailedTurnRewind):
@@ -714,6 +715,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // free identifier; wire the real pure helper for extracted-function scopes.
     if (key === 'codexAppResumeAppliesPinnedEffort') return codexAppResumeAppliesPinnedEffort;
     if (key === 'createHash') return createHash;
+    // Pure: picks the configured input transport (none unless a bot opts in).
+    if (key === 'selectInputTransport') return selectInputTransport;
     if (key === 'join') return join;
     if (key === 'findJsonlsContainingFingerprintAcrossProjects') return findJsonlsContainingFingerprintAcrossProjects;
     if (key === 'findOpenClaudeTranscriptPaths') return findOpenClaudeTranscriptPaths;
