@@ -633,6 +633,8 @@ Edit it visually in Dashboard "Bot Config → Message Cards → Final answer fee
 | `hideLocalAddresses` | Off by default: model replies reach Feishu as written. When on, host paths and local service addresses are kept out of replies. See [Hide development host addresses](#hide-local-addresses) below |
 | `promptInjection` | `"default"` (default) or `"none"`. `none` is zero-injection mode: botmux adds no system prompt or reminders, passes only the task and attachments, and forwards the final answer automatically. See below |
 | `topicUnavailablePolicy` | What to do when the original topic is unavailable. See [Topic unavailable policy](/en/topic-unavailable-policy) |
+| `inputTransport` | Defaults to `tmux` (the session's existing terminal input). `inbox` opts new local Claude Code processes into their native inbox. The terminal stays attached for slash commands and approvals. |
+| `inputPolicyChatIds` | Optional chat allowlist for `inputTransport`. Omit it to apply the transport setting to the bot's eligible conversations. |
 | `explicitSendOnly` | `true`: assistant replies reach Feishu only through `botmux send`; the automatic forward of a turn's final answer is suppressed. HTTP callers still get the final output. Off by default. Also `/botconfig set explicitSendOnly on`. In a chat where it takes effect, `durableImReplies` does not apply. It cannot be set together with an explicit `replyDelivery: "transcript"` or `promptInjection: "none"`, which would leave every turn silent; where the CLI's default delivery is transcript (Doubao) it does not take effect and BotMux logs a warning once |
 | `chatExplicitSendOnly` | Per-chat override of `explicitSendOnly`, e.g. `{"oc_xxx": false}` |
 | `autoQuote` | Defaults to `true`. Set to `false` to disable implicit chat quotes, including cards, finals, receipts, and thinking bubbles sent as session replies. Topic replies stay in their topic. Use `botmux send --quote <message_id>` to quote a specific message. |
@@ -661,6 +663,15 @@ Enable both fields in the selected bot entry and reload that bot. The setting ap
 `durableImReplies` tracks receipts for turns that require a reply. `imEmptyReplyRecovery` defaults to off. When a human DM or an explicit group mention ends with an empty Codex answer, Botmux first checks for a delivered or pending original reply. A complete final text attributable to that exact turn can be delivered once to the original destination. With partial evidence, the user sees verified progress and delivery remains incomplete. Recovery uses existing evidence and never reruns the original task. It skips automatic delivery when a human starts a newer turn, a previous delivery has an unknown outcome, or background work is still running.
 
 Delivering recovered text and reporting verified progress both work without a model. To rank multiple progress items, configure a bot-specific loopback model proxy under `<dataDir>/im-delivery-model-proxy/<larkAppId>/`. Bind the proxy to `127.0.0.1`. Its `config.json` must restrict that client to the alias `im-delivery-<larkAppId>` mapped to the original model. Store its private client credential in `client-token` and set both files to mode `0600`.
+
+### Claude chat input
+
+The inbox is available on supported local Claude Code launches on macOS and Linux. The
+new process receives its own `crossSessionInbound: "accept"` launch setting. On these
+platforms, other processes running as the same OS user can write to that Claude inbox.
+Images and files use the existing local attachment paths. Choose `tmux` and restart
+the affected Claude processes to remove the inbox launch setting.
+Inbox prompts go through the same `UserPromptSubmit` hook as typed ones, so per-turn context still arrives by hook.
 
 ### Auto-forward final reply (`replyDelivery: "transcript"`)
 
