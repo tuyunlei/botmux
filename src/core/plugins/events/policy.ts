@@ -30,3 +30,13 @@ export function pluginEventPolicy(): PluginEventPolicy {
 }
 
 export const proposalTtl = (): number => pluginEventPolicy().proposalTtlMs;
+
+/**
+ * How many lanes of one plugin may have a delivery in flight at once. Each
+ * delivery is one request of up to 10 s, and plugin services are often
+ * single-threaded (an `http.server` without threads), so more concurrent
+ * requests would only queue in the service's socket. 8 is the number the
+ * one-second sweep used to share across all plugins; it is now per plugin, so
+ * a slow plugin only slows itself.
+ */
+export const MAX_LANES_IN_FLIGHT = 8;

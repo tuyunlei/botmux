@@ -464,7 +464,11 @@ export default {
 - 格式错误的规则整条忽略，并记录一次日志。
 - 只有当一个群里恰好一个插件能发起轮次时，消息才能委托给它。表情只能在发出被点表情消息的那个会话发起轮次，只对真人生效，并且插件必须同时观察表情移除。
 
-**事件。** 宿主用插件的 Bearer 凭证把 `EventV1` 信封 POST 到 `/botmux/events/v1`。插件按 `event.id` 幂等提交并返回 `{"schemaVersion":1,"acceptedEventId":"<id>"}`；`propose` 订阅还可以返回提案。投递至少一次，按分区有序；每次请求最多 10 秒（BotMux 对插件指令请求的上限）。服务停机期间该通道暂停，每秒的巡检再试一次，不计尝试次数。运行中的服务持续拒绝的事件按倍增间隔重试，之后隔离。提案只在事件发生后的一段时间内执行。这些由 `config.json` → `pluginEvents` 设置：`maxAttempts`（默认 5）和 `retryBaseMs`（默认 1000，即 1+2+4+8 秒，足以区分一次崩溃重启和必然失败的事件），以及 `proposalTtlMs`（默认 30 分钟：够一次服务重启加一次较慢的判断，又不会回应早已结束的对话）。事件日志、发送者索引和提案记录保留七天，与 BotMux 轮次回执的保留期一致。宿主生命周期事件为 `host.turn.admitted_v1`、`host.turn.input_committed_v1`、`host.turn.terminal_v1` 和 `host.delivery.confirmed_v1`。事件内容一律视为不可信。
+**事件。** 宿主用插件的 Bearer 凭证把 `EventV1` 信封 POST 到 `/botmux/events/v1`。插件按 `event.id` 幂等提交并返回 `{"schemaVersion":1,"acceptedEventId":"<id>"}`；`propose` 订阅还可以返回提案。投递至少一次，按分区有序；每次请求最多 10 秒（BotMux 对插件指令请求的上限）。提案只在事件发生后的一段时间内执行。宿主生命周期事件为 `host.turn.admitted_v1`、`host.turn.input_committed_v1`、`host.turn.terminal_v1` 和 `host.delivery.confirmed_v1`。事件内容一律视为不可信。
+
+**投递。** 一个插件的一个分区是一条道。事件写进日志就投，不等巡检：同一条道同一时间只有一次投递在路上，插件确认了才投下一条；不同的道并行，每个插件最多同时投 8 条道，所以一个慢插件只拖慢自己。服务停机期间（拒绝连接或回 502–504），这个插件的道暂停，不计尝试次数，每秒的巡检试一次，服务回来就恢复全部的道。运行中的服务持续拒绝的事件按倍增间隔重试，之后隔离，这条道接着往下投。`propose` 订阅的消息事件等宿主对这条消息的原生判定落定再投，最多等 `proposalTtlMs`。每秒的巡检只管要定时的事：暂停的服务、保留期清理、和插件交换提案，以及兜底漏掉的唤醒。这些由 `config.json` → `pluginEvents` 设置：`maxAttempts`（默认 5）和 `retryBaseMs`（默认 1000，即 1+2+4+8 秒，足以区分一次崩溃重启和必然失败的事件），以及 `proposalTtlMs`（默认 30 分钟：够一次服务重启加一次较慢的判断，又不会回应早已结束的对话）。事件日志保留七天、最多 2,048 行，发送者索引和提案记录保留七天，与 BotMux 轮次回执的保留期一致。
+
+**缺口。** 插件还没确认的事件被保留期清掉，或者被隔离，插件就再也收不到它们了。订了 `host.delivery.gap_v1` 的插件会在那条道上原来的位置收到一个缺口：排在这条道更早的事件之后、更晚的事件之前，没确认就不投后面的事件。缺口的 `data` 是 `reason`（`retention` 或 `quarantine`）、丢了几条（`lost`）、序号范围（`fromSeq`、`toSeq`）和写进日志的时间范围；隔离的还带被拒的事件 ID 和最后的错误。信封的 `seq` 是 `toSeq`，`partition` 是这条道。缺口单独存，不随事件轮转；同一条道接连丢的合成一个。没订的插件照旧只在日志里记一行 `coverage_gap`。
 
 **发起轮次。** 被接受的 `start` 以触发来源 `plugin` 运行；输入由插件提供。表情事件的 `correlation` 携带经确认的发送会话，插件轮次的回复也一样。`reactionStartEligible` 表示该表情是否有资格提议唤醒。真人现场添加的表情可唤醒发送会话，bot 的消息和表情均不能发起插件轮次。宿主在执行时检查真人的对话权限，`turn.start.untrusted` 可放行没有对话权限的真人。被拉黑的发送者永远不能发起。
 
