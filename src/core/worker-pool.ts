@@ -20090,6 +20090,7 @@ export function sendWorkerInput(
   opts: {
     dispatchAttempt?: number;
     durablePrimaryInbox?: true;
+    chatPrompt?: true;
     /** A command handler may own its single rejection reply. */
     notifyRejection?: false;
     /** Explicit positive steer authorization (ordinary human input or a correlated human answer).
@@ -20293,6 +20294,7 @@ export function sendWorkerInput(
     type: 'message',
     scheduledRun: scheduledRunForWorker(ds, effectiveTurnId),
     content: normalized.content,
+    ...(opts.chatPrompt ? { chatPrompt: true as const } : {}),
     ...(failedTurnRewind ? { failedTurnRewind } : {}),
     // A parked (crash-loop stopped) worker respawns the CLI from INSIDE the
     // worker when this message arrives, and that path has no restart IPC to
@@ -23849,6 +23851,8 @@ function forkWorkerPrepared(
     // adopt init 不带它：adopt 的失败兜底本就由 adoptMode 门禁抑制。
     ...(botCfg.suppressDeliveredFinalFailureNotice === true ? { suppressDeliveredFinalFailureNotice: true } : {}),
     promptInjection: sessionPromptInjection(ds),
+    ...(botCfg.inputTransport && (!botCfg.inputPolicyChatIds || botCfg.inputPolicyChatIds.includes(ds.chatId))
+      ? { inputTransport: botCfg.inputTransport } : {}),
     // Claude Code prompt-cache lifetime (global promptCache ⊕ bot override),
     // frozen at spawn; the adapter writes it into its process-level --settings.
     ...(() => {

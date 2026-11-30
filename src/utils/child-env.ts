@@ -715,6 +715,7 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // read ~/.botmux/config.json, so the daemon must project the resolved value.
   'BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED',
   'BOTMUX_READY_COMMAND',
+  'BOTMUX_INPUT_TRANSPORT_NONCE',
   // Structured end-of-turn idle report command, injected per session for
   // adapters that opt in (dsh-tui). Not a credential and not fatal when absent.
   'BOTMUX_TURN_IDLE_COMMAND',
