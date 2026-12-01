@@ -460,11 +460,13 @@ export default {
 ```
 
 - 作用域：`chats`、`documents`、`meetings` 取 `"all"` 或 ID 列表；`exceptChats` 从中剔除群（`"all"` 也一样），所以 Bot 之后加入的群无需改授权即被覆盖。`connectors` 指定规则覆盖哪些 Webhook 连接器的入站事件。`unresolved: true` 覆盖宿主无法归属的事件。
-- 能力：`observe`、`raw`（脱敏后的原始事件）、`turn.start`、`turn.start.cross_thread`（在别的话题或会话发起）、`turn.start.quiet`（隐藏思考过程和自动最终答复）、`turn.start.untrusted`（没有对话权限的真人也可发起）、`turn.start.trusted`（将匹配的插件开轮输入渲染为可信任务）、`turn.start.mentions_other`（@ 了本 bot 以外其他人的消息也可发起）、`turn.append`（把 start 投进目标会话正在运行的轮次，见下文）、`message.send`、`message.reply`、`reaction.add`、`reaction.remove`、`card.update`，以及不需要 `events` 的轮次能力 `turn.input` 和 `turn.input.externalize`。
+- 能力：`observe`、`raw`（脱敏后的原始事件）、`turn.start`、`turn.start.cross_thread`（在别的话题或会话发起）、`turn.start.quiet`（隐藏思考过程和自动最终答复）、`turn.start.untrusted`（没有对话权限的真人也可发起）、`turn.start.trusted`（将匹配的插件开轮输入渲染为可信任务）、`turn.start.mentions_other`（@ 了本 bot 以外其他人的消息也可发起）、`turn.append`（把 start 投进目标会话正在运行的轮次，见下文）、`message.send`、`message.reply`、`reaction.add`、`reaction.remove`、`card.update`，以及不需要 `events` 的轮次能力 `turn.input`、`turn.input.externalize` 和飞书读取能力 `lark.read`、`lark.read.serve`（见下文两节）。
 - 格式错误的规则整条忽略，并记录一次日志。
 - 只有当一个群里恰好一个插件能发起轮次时，消息才能委托给它。表情只能在发出被点表情消息的那个会话发起轮次，只对真人生效，并且插件必须同时观察表情移除。
 
-**事件。** 宿主用插件的 Bearer 凭证把 `EventV1` 信封 POST 到 `/botmux/events/v1`。插件按 `event.id` 幂等提交并返回 `{"schemaVersion":1,"acceptedEventId":"<id>"}`；`propose` 订阅还可以返回提案。投递至少一次，按分区有序；每次请求最多 10 秒（BotMux 对插件指令请求的上限）。提案只在事件发生后的一段时间内执行。宿主生命周期事件为 `host.turn.admitted_v1`、`host.turn.input_committed_v1`、`host.turn.terminal_v1` 和 `host.delivery.confirmed_v1`。事件内容一律视为不可信。
+**事件。** 宿主用插件的 Bearer 凭证把 `EventV1` 信封 POST 到 `/botmux/events/v1`。插件按 `event.id` 幂等提交并返回 `{"schemaVersion":1,"acceptedEventId":"<id>"}`；`propose` 订阅还可以返回提案。投递至少一次，按分区有序；每次请求最多 10 秒（BotMux 对插件指令请求的上限）。提案只在事件发生后的一段时间内执行。宿主生命周期事件为 `host.turn.admitted_v1`、`host.turn.input_committed_v1`、`host.turn.terminal_v1` 和 `host.delivery.confirmed_v1`。事件内容一律视为不可信。每次投递还带两个请求头：`X-Botmux-Host`（插件经宿主读飞书用的地址）和 `X-Botmux-Ingress`（`state=<connecting|connected|reconnecting|failed|disconnected>; since=<ms>; inbound=<ms 或 0>`，宿主长连接此刻的状态）。
+
+**宿主和飞书的往来。** `host.lark.exchange_v1` 是宿主自己和飞书的一次请求与应答：成功的 IM 写（发送、回复、编辑、更新卡片、撤回、转发、合并转发、表情、Pin、CardKit 更新），以及本该由回答读取的插件答、却直连了飞书的读（`direct`：`live` 是按定义要问飞书本身的读，`fallback` 是插件不在、超时或回答被丢）。`data` 是 `exchangeId`、`at`、`method`、`path`、`query`（重复的键用逗号连起来）、写的 `requestBody`、`status`、飞书的 JSON 应答 `response`、`operation`、`messageId`、`chatId`；超过上限的正文换成 `{omitted: true, bytes}`。它在调用方拿到结果之前写进日志（`botmux` CLI 里经 daemon 写，连不上就写进本机待补文件，daemon 在转读取之前补进日志），归到**这个群飞书事件的那条道**，所以插件收到一条消息时，宿主在那之前发到这个群的消息它都已经收到。CardKit 流式更新按卡片合并：第一条马上写，之后 2 秒最多一条，终态（`streaming.final`）必写。往来记录单独计保留名额（4,096 行），不挤掉别的事件。鉴权接口、上传的字节和请求头一律不记。
 
 **投递。** 一个插件的一个分区是一条道。事件写进日志就投，不等巡检：同一条道同一时间只有一次投递在路上，插件确认了才投下一条；不同的道并行，每个插件最多同时投 8 条道，所以一个慢插件只拖慢自己。服务停机期间（拒绝连接或回 502–504），这个插件的道暂停，不计尝试次数，每秒的巡检试一次，服务回来就恢复全部的道。运行中的服务持续拒绝的事件按倍增间隔重试，之后隔离，这条道接着往下投。`propose` 订阅的消息事件等宿主对这条消息的原生判定落定再投，最多等 `proposalTtlMs`。每秒的巡检只管要定时的事：暂停的服务、保留期清理、和插件交换提案，以及兜底漏掉的唤醒。这些由 `config.json` → `pluginEvents` 设置：`maxAttempts`（默认 5）和 `retryBaseMs`（默认 1000，即 1+2+4+8 秒，足以区分一次崩溃重启和必然失败的事件），以及 `proposalTtlMs`（默认 30 分钟：够一次服务重启加一次较慢的判断，又不会回应早已结束的对话）。事件日志保留七天、最多 2,048 行，发送者索引和提案记录保留七天，与 BotMux 轮次回执的保留期一致。
 
@@ -484,6 +486,62 @@ export default {
 - 有 `turn.input.externalize` 时，请求还列出本轮自身的 `segments`（发言人的 `message` 和 `group_history`）及其大小，以及传输信息：`estimatedInputMs` 是适配器估计的本轮键入耗时，`inlineBudgetMs` 是它实测的耗时预算或 Bot 的 `inlineInputBudgetMs`。提供方可以答复 `externalize: ["message"]`，宿主随即把该段写进自己管理的文件（目录 0700、文件 0600、保留七天），CLI 收到一个引用，要求先把文件读到最后一行。只有会话能读宿主文件（本机、未开沙箱、未开读隔离）且适配器能估算键入耗时，才提供分段，否则正文照常内联。路径由宿主决定，插件无法指定。
 
   Claude Code + tmux 把每行切成至多 96 字节的块逐块键入，每块间隔 30 ms，每个换行需要两次按键。2026-11-26 实测（Claude Code 2.1.332，tmux），每次按键发送约 45 ms：单行文本约 2 KB/s，短行文本不到 0.5 KB/s，冷启动首轮约再慢一半。直到 24 KB 的测试内容都完整送达，限制来自耗时而非可靠性。适配器预算定为 8 秒，约合 16 KB 单行文本或 4 KB 短行文本；超过这个时长，键入比让模型读文件更慢。
+
+### 插件经宿主读飞书
+
+只有宿主连飞书、持有密钥。有 `lark.read` 的插件经宿主读飞书，路径、参数、应答都和飞书开放接口一样，只换基础地址：
+
+```
+GET <X-Botmux-Host>/api/plugins/lark/v1/open-apis/im/v1/messages?container_id_type=chat&container_id=oc_…
+Authorization: Bearer <插件的服务令牌>
+X-Botmux-Plugin: <插件 ID>
+X-Lark-App-Id: <应用>
+X-Botmux-Read-Reason: waiting | arrival | refresh | hourly | repair | shadow   （可选，默认 waiting）
+X-Botmux-Seen: om_…,om_…   （可选，见下节）
+Cache-Control: no-cache    （可选）
+```
+
+- 只能读这些 GET：消息列表、`messages/mget`、单条消息、消息里的文件（`Range` 照转、按流返回）、表情、`chats`、群信息、群成员、`is_in_chat`、群里的机器人、`contact/v3/users/{user_id}`。只用应用身份。
+- 授权：规则的 `scope` 决定能读哪些群。请求里写明群的，先核对；按消息 ID 读的，拿到应答再核对每条消息的群，范围外的不交回；文件先查清消息在哪个群再取字节。用户资料不属于任何群，需要规则里有 `unresolved: true`。
+- 拒绝时回 `403`，`X-Botmux-Denied: <原因>`，正文 `{"code":-1,"msg":"read_denied:<原因>"}`。带 `Origin` 的请求一律拒绝。
+- 应答原样：飞书的 HTTP 状态码、`{code,msg,data}`（业务错误也原样）、`content-type`、`content-disposition` 和 `x-ogw-ratelimit-*`。飞书连不上时回 `502` 和 `X-Botmux-Upstream: unreachable`。
+- 每次读都过宿主的飞书限流闸，记一行调用账本（`<数据目录>/lark-calls/<sha256(应用)>.jsonl`：时间、插件、接口模板、原因、排队和耗时、状态码、业务码）。读者在等的（`waiting`）排队、不重试；其余的在闸前等不及就回 `429`、`X-Botmux-Throttled: 1` 和 `Retry-After`，稍后再来。
+- 这个机器人有回答读取的插件（下节）时：那个插件自己的读直接到飞书；别的插件的读交给它，和宿主自己的读一样，它答不了才直连；带 `Cache-Control: no-cache` 的直接到飞书，应答作为往来记录抄给回答读取的插件。
+
+### 插件回答宿主的飞书读取
+
+一个插件可以按飞书开放接口的样子回答宿主自己的读取（开轮补历史、`botmux history` / `quoted`、群信息、成员……），比如一个本地镜像。宿主把读原样转过去，**不等**插件追上什么；插件答不了，宿主就直接读飞书，调用方看到的和直连一样。
+
+**声明。** 清单加 `larkReads`：
+
+```json
+"larkReads": { "schemaVersion": 1, "basePath": "/botmux/lark/v1",
+  "routes": ["GET /open-apis/im/v1/messages", "GET /open-apis/im/v1/messages/{message_id}"] }
+```
+
+`routes` 只能取上节的读取清单。示例见 `examples/lark-read-server/`。
+
+**授权。** `lark.read.serve`，和 `turn.input` 一样不写 `events`，按群的范围给。同一个机器人的同一个群只能有一个插件回答读取；配了多个，宿主不启用并记日志。回答读取的插件必须观察 `host.delivery.gap_v1`：投丢的事件要让它知道，否则宿主不启用。通常还要观察这些群的飞书消息事件和 `host.lark.exchange_v1`，以及 `lark.read`，没命中时经宿主去查。
+
+**宿主发来的读取。** `GET <服务地址><basePath><飞书路径>?<飞书参数>`，请求头：`Authorization: Bearer <服务令牌>`、`X-Lark-App-Id`、`X-Botmux-Host`、`X-Botmux-Ingress`、`X-Botmux-Deadline-Ms`（插件能用的时间；宿主已经留出一次直连的时间，`config.json` → `pluginEvents.readDirectReserveMs`，默认 5 秒，最多留一半）、`X-Mirror-Consumer`（谁读的，只为记账：`botmux:daemon`、`cli:history`、`plugin:<id>`……）、`Range`（文件），以及可选的 `X-Botmux-Seen`。不带任何飞书令牌。
+
+**触发消息。** 由一条消息引起的列表读（开轮补历史，以及 `botmux history` 用当前这一轮的消息）带 `X-Botmux-Seen: <消息 ID>`：读的人已经见过它，回答不能比它旧。插件没有这条消息，就当没命中、去查；消息在别的群，就当没带。宿主收到消息事件先写进日志再处理，同一个群的事件和宿主发出的往来同一条道、按序投递，所以插件有触发消息，就有宿主在它之前收到和发出的这个群的全部消息；投丢的那段它会收到缺口。
+
+**应答。** 必须像飞书：状态码、`{code,msg,data}` JSON（或文件流），回答里的每个群都在授权范围里。可以加 `X-Mirror-Served: local | live | joined | shadow`，宿主只计数。飞书的业务错误原样交给调用方。
+
+| 情况 | 宿主怎么做 |
+|---|---|
+| 没有插件有 `lark.read.serve` | 和原版一样，飞书请求序列不变 |
+| 用户令牌的读、写、不在 `routes` 里的接口、插件运行时自己的读 | 直连 |
+| 宿主用来发现「事件里没有的变化」的读（编辑后回读、@ 晚落定复核、消息监听轮询、重连补扫） | 直连，应答作为往来记录（`direct: live`）抄给插件 |
+| 插件不在线、超时、回答不像飞书或带了范围外的群 | 丢掉回答，用留下的时间直连（`direct: fallback`） |
+| 插件回 `502` + `X-Mirror-Upstream: unreachable`（它经宿主读飞书时飞书连不上） | 把网络错误交给调用方，不再直连 |
+| 插件回 `502` + `X-Mirror-Upstream: host-unreachable` | 直连 |
+| 连续 5 次连不上、超时或回答被丢 | 30 秒内全部直连，之后再试 |
+
+**续页标记。** 插件自己答的列表页，`page_token` 用 `bmx1.` 加 base64url（无填充）的 JSON：`{v:1, ct:'chat'|'thread', cid, sort, t, g, st, et, ps}`。`t` 是给出的最后一条的 `create_time`（毫秒），`g` 是给出过的、`create_time` 恰为 `t` 的消息 ID，`st`/`et` 是请求的时间窗（秒），`ps` 是页大小。续页就是排序上在 `t` 之后、时间窗之内的消息，加上 `t` 上不在 `g` 里的。插件中途不在了，宿主把它换成飞书的读：群容器用从 `t` 起的时间窗，话题容器（飞书不支持时间窗）从头再列；都跳过已给过的，翻到够 `ps` 条或列表结束，返回页带飞书自己的 `page_token`。不以 `bmx1.` 开头的标记是飞书的。
+
+**CLI。** `botmux history`、`quoted` 等在 CLI 进程里的读，机器人有回答读取的插件时经 daemon 转读（本机受信 IPC），带上当前这一轮的消息 ID（这一轮由消息开启时）。连不上 daemon、或读隔离的会话，CLI 照旧直连。
 
 ### 飞书斜杠指令
 

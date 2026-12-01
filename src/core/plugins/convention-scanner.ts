@@ -377,6 +377,7 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   const service = scanService(runtimeDir, manifest.service?.mode);
   if (manifest.events && !service) throw new Error('plugin_events_service_required');
   if (manifest.turnInput && !service) throw new Error('plugin_turn_input_service_required');
+  if (manifest.larkReads && !service) throw new Error('plugin_lark_reads_service_required');
   const cardActions = scanCardActions(runtimeDir, service);
   const commands = scanCommands(runtimeDir, service);
   const webhooks = scanWebhooks(runtimeDir, service);
@@ -406,6 +407,7 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   if (imUserBridge) contributions.imUserBridge = imUserBridge;
   if (manifest.events) contributions.events = manifest.events;
   if (manifest.turnInput) contributions.turnInput = manifest.turnInput;
+  if (manifest.larkReads) contributions.larkReads = manifest.larkReads;
   return Object.keys(contributions).length > 0 ? contributions : undefined;
 }
 
