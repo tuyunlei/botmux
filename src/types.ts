@@ -1673,6 +1673,13 @@ export interface Session {
    * skips redundant liveness probes. Cleared once a live worker is re-established.
    */
   suspendedColdResume?: boolean;
+  /** Previous backing during a tmux → hc cold launch. Kept until ready so a
+   * failed start can restore the old stamp, including after a daemon restart. */
+  coldResumePreviousTmux?: Extract<PersistentBackendTarget, { backendType: 'tmux' }>;
+  /** Operator opt-in (`botmux session switch-backend`): with the bot's
+   * `resumeFollowsBotBackend`, the next cold resume may move tmux → hc.
+   * Consumed by that resume whether it switches or keeps tmux. */
+  coldResumeBackendOptIn?: true;
   /** CLI used to spawn this session, frozen at creation so bot-level CLI edits only affect new sessions. */
   cliId?: import('./adapters/cli/types.js').CliId;
   /** Set at creation or by an explicit bulk update; historical absence means default. */
@@ -3039,6 +3046,7 @@ type DaemonToWorkerBase =
   /** daemon 已持久化真实后端与 target，worker 此时才允许创建终端。 */
   | { type: 'persistent_backend_target_ack'; persistId: string }
   | ({ type: 'internal_parent_park' } & import('./core/internal-parent-park-control.js').InternalParkControlRequest)
+  | { type: 'turn_input_result'; requestId: string; /** Frozen `TurnInputResult` JSON. */ result: string }
   | { type: 'goal_update_ack'; signature: string }
   /** The turn's last reply card settled and the bot has replyCardRecap on:
    *  once the CLI sits idle, report its terminal unfocused so that Claude Code
@@ -3254,6 +3262,7 @@ type DaemonToWorkerBase =
   // daemon。requestId 让 daemon 等到 worker 已清掉启动选择器留下的旧 prompt
   // 证据再回复 hook，避免 Claude 在 worker 重置前继续渲染真正输入框。
   // source = SessionStart 的 startup/resume/… 。
+  | { type: 'input_transport_ready'; endpoint: import('./adapters/cli/input-transport.js').InputTransportRegistration }
   | { type: 'session_ready'; source?: string; requestId?: string }
   | { type: 'claude_compaction_start'; startedAtMs: number; requestId?: string }
   // 结构化「回合空闲」信号：CLI 进程内的集成（当前只有 dsh-tui 的 cordis
@@ -3496,6 +3505,7 @@ export type WorkerToDaemonBase =
   | { type: 'internal_parent_park_result'; requestId: string; turnId: string; dispatchAttempt?: number; outcome: 'confirmed' | 'refused' | 'unknown'; reason?: string }
   | { type: 'observe_terminal_tail_result'; requestId: string; sessionId: string; lines?: string[] }
   | { type: 'bytedcli_containment'; report: import('./core/bytedcli-broker-containment.js').BytedcliContainmentReport }
+  | { type: 'turn_input_request'; requestId: string; turnId: string; dispatchAttempt?: number; transport: { writeBytes: number; estimatedInputMs?: number; inlineBudgetMs?: number; files: boolean } }
   | { type: 'traex_model_pool_prune'; requestId: string; expectedPolicyKey: string; availableModels: string[]; turnId?: string; dispatchAttempt?: number; expectedReadContextKey?: string; readCliBin?: string }
   | { type: 'traex_model_load_read'; requestId: string; purpose: import('./services/traex-model-load-cache.js').TraexModelLoadPurpose; timeoutMs: number; cliBin?: string }
   | { type: 'traex_model_load_abort'; requestId: string }
