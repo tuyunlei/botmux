@@ -3,7 +3,7 @@ import { readGlobalConfig } from '../../../global-config.js';
 import { readPluginRegistryReadOnly } from '../../../services/plugin-registry-store.js';
 import { logger } from '../../../utils/logger.js';
 import { eventSourceForType, HOST_GAP_EVENT, isDelegableReason, type DeliveryGapV1, type EventV1, type MessageAddressingV1 } from './contract.js';
-import { claimEventJournal, errorSummary, ownedEventJournal } from './publisher.js';
+import { claimEventJournal, drainOwnedExchangeSpool, errorSummary, ownedEventJournal } from './publisher.js';
 import { feishuEvent, MESSAGE_RECEIVED, REACTION_CREATED, REACTION_EVENTS, SPARSE_MESSAGE_EVENTS, type FeishuMessageLocation } from './feishu.js';
 import { grantHasCapability, grantReachesChats, PROPOSAL_CAPABILITIES } from '../grants.js';
 import { eventAllows, eventGranted, resolveEventObservers, type EventObserver } from './grants.js';
@@ -543,6 +543,8 @@ export function startBotEventObservers(appId: string, dataDir: string, proposalH
   const report = (message: string) => logger.warn(`[plugin-events] app=${appId} ${message}`);
   // This daemon serves the bot, so it is the journal's single writer.
   claimEventJournal(appId, dataDir);
+  // What CLI processes spooled while no daemon took it goes in first.
+  drainOwnedExchangeSpool(appId);
   let initial: EventObserver[];
   try { initial = eventObserversForBot(appId); } catch {
     report('coverage_gap reason=observer_configuration_unavailable');
