@@ -4,7 +4,7 @@
  */
 import './helpers/require-fenced-data-dir.js';
 import { createServer } from 'node:http';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -14,7 +14,7 @@ import type { EventObserver } from '../src/core/plugins/events/grants.js';
 import { EventJournal } from '../src/core/plugins/events/journal.js';
 import {
   appendLarkExchange, buildExchangeEvent, createExchangeRecorder, createStreamingCoalescer, drainLarkExchangeSpool,
-  exchangeSpoolPath, feishuLane, STREAMING_INTERVAL_MS,
+  exchangeSpoolPath, exchangeSpoolPending, feishuLane, STREAMING_INTERVAL_MS,
 } from '../src/core/plugins/events/lark-exchange.js';
 import { feishuEvent } from '../src/core/plugins/events/feishu.js';
 import { parseHostEventRequest } from '../src/core/plugins/events/host-events.js';
@@ -256,5 +256,129 @@ describe('event delivery headers', () => {
     await postPluginEvent((server.address() as AddressInfo).port, 'token', event, new AbortController().signal);
     expect(seen[0]?.['x-botmux-host']).toBe('http://127.0.0.1:41234');
     expect(seen[0]?.['x-botmux-ingress']).toBe('state=connected; since=1000; inbound=2000');
+  });
+});
+
+describe('review: exchanges that must not go missing', () => {
+  it('a write whose answer never came is reported as an unknown outcome in its chat lane', async () => {
+    const base = {
+      defaults: {}, interceptors: {},
+      async request() { throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); },
+    };
+    const records: LarkExchange[] = [];
+    cleanup.push(onLarkExchange(record => { records.push(record); }));
+    const client = wrapLarkHttpInstance(appId, base);
+    await expect(client.request({ method: 'post', url: '/open-apis/im/v1/messages', params: { receive_id_type: 'chat_id', receive_id: chat },
+      data: { receive_id: chat, msg_type: 'text', content: '{"text":"x"}' } })).rejects.toThrow('socket hang up');
+    expect(records).toEqual([expect.objectContaining({ operation: 'send', status: 0, response: { outcome: 'unknown' }, chatId: chat })]);
+  });
+
+  it('the host\'s own sends are remembered, so a later edit of one lands in its chat', () => {
+    const journal = new EventJournal(':memory:');
+    cleanup.push(() => journal.close());
+    const observers = [observer('mirror', [HOST_EXCHANGE_EVENT])];
+    appendLarkExchange(journal, appId, observers, exchange({ messageId: 'om_mine', chatId: chat }));
+    appendLarkExchange(journal, appId, observers, exchange({ method: 'PUT', path: '/open-apis/im/v1/messages/om_mine',
+      operation: 'edit', messageId: 'om_mine', chatId: undefined, response: { code: 0 } }));
+    const head = journal.head({ pluginId: 'mirror', partition: feishuLane(appId, chat) });
+    expect(head?.kind).toBe('event');
+    if (head?.kind === 'event') journal.advance(head.pending);
+    const edit = journal.head({ pluginId: 'mirror', partition: feishuLane(appId, chat) });
+    expect(edit?.kind === 'event' && (edit.pending.event.data as LarkExchangeV1).operation).toBe('edit');
+  });
+
+  it('cards stay bound to their messages across a restart', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lark-cards-'));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const first = new EventJournal(join(dir, 'j.sqlite'));
+    first.rememberCard('card_1', 'om_card', 1);
+    first.close();
+    const second = new EventJournal(join(dir, 'j.sqlite'));
+    cleanup.push(() => second.close());
+    expect(second.cardMessage('card_1')).toBe('om_card');
+  });
+});
+
+describe('review: the spool', () => {
+  const tempDir = () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lark-spool-'));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  };
+
+  it('a failed append keeps the rest, in order, for the next drain', async () => {
+    const dataDir = tempDir();
+    const record = createExchangeRecorder({
+      owns: () => false, appendLocally: () => {}, forward: async () => { throw new Error('event_journal_owner_offline'); },
+      dataDir: () => dataDir,
+    });
+    for (const id of ['a', 'b', 'c']) await record(appId, exchange({ exchangeId: id }));
+    const appended: string[] = [];
+    expect(() => drainLarkExchangeSpool(dataDir, appId, value => {
+      if (value.exchangeId === 'b') throw new Error('SQLITE_BUSY');
+      appended.push(value.exchangeId);
+    })).toThrow('SQLITE_BUSY');
+    expect(exchangeSpoolPending(dataDir, appId)).toBe(true);
+    drainLarkExchangeSpool(dataDir, appId, value => { appended.push(value.exchangeId); });
+    expect(appended).toEqual(['a', 'b', 'c']);
+    expect(exchangeSpoolPending(dataDir, appId)).toBe(false);
+  });
+
+  it('a batch a crash left half drained is picked up first', async () => {
+    const dataDir = tempDir();
+    const record = createExchangeRecorder({
+      owns: () => false, appendLocally: () => {}, forward: async () => { throw new Error('offline'); }, dataDir: () => dataDir,
+    });
+    await record(appId, exchange({ exchangeId: 'old' }));
+    const spool = exchangeSpoolPath(dataDir, appId);
+    renameSync(spool, `${spool}.000000000000001-99999.draining`);
+    expect(exchangeSpoolPending(dataDir, appId)).toBe(true);
+    const appended: string[] = [];
+    drainLarkExchangeSpool(dataDir, appId, value => { appended.push(value.exchangeId); });
+    await record(appId, exchange({ exchangeId: 'new' }));
+    drainLarkExchangeSpool(dataDir, appId, value => { appended.push(value.exchangeId); });
+    expect(appended).toEqual(['old', 'new']);
+  });
+
+  it('the daemon spools an exchange it could not append, and drains again later', async () => {
+    const dataDir = tempDir();
+    const record = createExchangeRecorder({
+      owns: () => true, appendLocally: () => { throw new Error('SQLITE_FULL'); },
+      forward: async () => { throw new Error('unused'); }, dataDir: () => dataDir,
+    });
+    await record(appId, exchange({ exchangeId: 'kept' }));
+    expect(exchangeSpoolPending(dataDir, appId)).toBe(true);
+  });
+});
+
+describe('review: writes this host cannot see', () => {
+  it('a sandboxed turn leaves an unknown-outcome marker in its chat lane; an unsandboxed one does not', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'lark-unobserved-home-'));
+    const dataDir = mkdtempSync(join(tmpdir(), 'lark-unobserved-data-'));
+    cleanup.push(() => { rmSync(home, { recursive: true, force: true }); rmSync(dataDir, { recursive: true, force: true }); });
+    vi.stubEnv('HOME', home);
+    cleanup.push(() => vi.unstubAllEnvs());
+    const { writePluginRegistry } = await import('../src/services/plugin-registry-store.js');
+    const { registerBot } = await import('../src/bot-registry.js');
+    const { claimEventJournal, ownedEventJournal, releaseEventJournal } = await import('../src/core/plugins/events/publisher.js');
+    const { publishTurnLifecycle } = await import('../src/core/plugins/events/lifecycle.js');
+    const app = 'cli_fixture_unobserved';
+    writePluginRegistry({ schemaVersion: 1, plugins: { mirror: {
+      id: 'mirror', packageName: 'mirror', version: '1.0.0', manifest: {},
+      contributions: { service: {}, events: [{ source: 'host', mode: 'observe', endpoint: '/botmux/events/v1', types: [HOST_EXCHANGE_EVENT] }] },
+    } as never } });
+    registerBot({ larkAppId: app, larkAppSecret: 'fixture', cliId: 'claude-code', plugins: ['mirror'],
+      pluginGrants: { mirror: observeChats([HOST_EXCHANGE_EVENT], [chat]) } } as never);
+    claimEventJournal(app, dataDir);
+    cleanup.push(() => releaseEventJournal(app));
+    const owner = (sandboxEngaged: boolean) => ({ larkAppId: app, chatId: chat, session: { sessionId: 's1' },
+      reportedIdentityModel: { sandboxEngaged } });
+    publishTurnLifecycle(owner(false), 'terminal', { turnId: 'om_turn_host' });
+    const lane = { pluginId: 'mirror', partition: feishuLane(app, chat) };
+    expect(ownedEventJournal(app).head(lane)).toBeUndefined();
+    publishTurnLifecycle(owner(true), 'terminal', { turnId: 'om_turn_sandboxed' });
+    const head = ownedEventJournal(app).head(lane);
+    expect(head?.kind === 'event' && head.pending.event.data).toMatchObject({ status: 0,
+      response: { outcome: 'unknown', reason: 'unobserved_writer', turnId: 'om_turn_sandboxed' } });
   });
 });
