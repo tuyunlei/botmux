@@ -14,7 +14,7 @@ import { EventJournal } from './journal.js';
 import { pluginEventPolicy } from './policy.js';
 import { buildHostEvent, hostEventType, parseHostEventRequest, type HostEventRequest, type HostReceipt } from './host-events.js';
 import { canPropose } from './proposals.js';
-import { appendLarkExchange, exchangeObservers } from './lark-exchange.js';
+import { appendLarkExchange, defaultDataDir, drainLarkExchangeSpool, exchangeObservers } from './lark-exchange.js';
 
 /** Daemon IPC route through which other processes hand host events to the
  * daemon that owns the bot's journal. */
@@ -191,6 +191,7 @@ export function acceptHostEventRequest(raw: unknown): HostEventIpcResult {
   if (!ownsEventJournal(request.appId)) return { status: 409, body: { ok: false, error: 'event_journal_not_owned' } };
   try {
     if (request.op === 'exchange') {
+      drainOwnedExchangeSpool(request.appId);
       const lost = appendLarkExchange(ownedEventJournal(request.appId), request.appId,
         exchangeObservers(request.appId), request.exchange);
       if (lost) gap(request.appId, 'retention', lost);
@@ -239,4 +240,24 @@ export async function appendWebhookEvent(event: Draft, fingerprint: string, prox
     throw new Error(`event_journal_unavailable status=${response.status}`);
   }
   return body.accepted;
+}
+
+/**
+ * Append exchanges spooled while this daemon could not take them, before
+ * anything newer of this bot is appended or any read is routed. Returns
+ * whether the spool is empty now (false: appending failed; the rest waits).
+ */
+export function drainOwnedExchangeSpool(appId: string, dataDir = defaultDataDir()): boolean {
+  if (!ownsEventJournal(appId)) return true;
+  try {
+    const count = drainLarkExchangeSpool(dataDir, appId, exchange => {
+      const lost = appendLarkExchange(ownedEventJournal(appId), appId, exchangeObservers(appId), exchange);
+      if (lost) gap(appId, 'retention', lost);
+    });
+    if (count) logger.info(`[plugin-events] app=${appId} appended ${count} spooled exchange(s)`);
+    return true;
+  } catch (error) {
+    gap(appId, 'exchange_spool_unappended', 1, error);
+    return false;
+  }
 }

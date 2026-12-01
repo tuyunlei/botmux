@@ -13,12 +13,14 @@ import { readPluginGrants, type PluginGrant } from '../src/core/plugins/grants.j
 import { readLarkReadsContribution } from '../src/core/plugins/lark/contract.js';
 import { handlePluginLarkRead, type HostApiDeps } from '../src/core/plugins/lark/host-api.js';
 import { installPluginLarkReads } from '../src/core/plugins/lark/install.js';
-import { decodePageToken, encodePageToken } from '../src/core/plugins/lark/page-token.js';
+import { decodePageToken, encodePageToken } from '../src/im/lark/transport/page-token.js';
+import { probeAxiosError, sdkAxios, type FakeFeishuReply } from './helpers/lark-axios.js';
 import { BREAKER_FAILURES, BREAKER_OPEN_MS, createLarkReadRouter, type ReadRouterDeps, type ReadServer } from '../src/core/plugins/lark/read-router.js';
 import { createCliRelayRouter } from '../src/core/plugins/lark/relay.js';
 import { loopbackFetch } from '../src/core/loopback-fetch.js';
 import {
-  onLarkExchange, setLarkReadRouter, withLiveLarkRead, withSeenMessages, withUnroutedLarkRead, wrapLarkHttpInstance,
+  onLarkExchange, setLarkReadRouter, withLarkReadDeadline, withLiveLarkRead, withSeenMessages, withUnroutedLarkRead,
+  wrapLarkHttpInstance,
   type LarkExchange, type LarkGet,
 } from '../src/im/lark/transport/hooks.js';
 // @ts-expect-error plain JS example plugin
@@ -39,21 +41,10 @@ afterEach(async () => {
 const grant = (rules: object[]): PluginGrant => readPluginGrants({ p: rules }, isEventType)!.p!;
 const serveGrant = (chats: string[] = [chat]) => grant([{ scope: { chats }, capabilities: ['lark.read', 'lark.read.serve'] }]);
 
-/** The SDK's axios as the wrapper sees it: answers "from Feishu", records each config. */
-function feishu(answer: (config: any) => { status: number; data: unknown } = () => ({ status: 200, data: { code: 0, msg: 'success', data: { items: [] } } })) {
-  const configs: any[] = [];
-  const base = {
-    defaults: { timeout: 15_000 },
-    interceptors: {},
-    async request(config: any) {
-      configs.push(config);
-      const { status, data } = answer(config);
-      const ok = config.validateStatus ? config.validateStatus(status) : status >= 200 && status < 300;
-      if (!ok) throw Object.assign(new Error(`status ${status}`), { isAxiosError: true, response: { status, data, headers: {} } });
-      return config.$return_headers ? { data, headers: {} } : data;
-    },
-  };
-  return { client: wrapLarkHttpInstance(appId, base), configs };
+/** The SDK's real axios over a fake Feishu; `configs` are the requests that reached Feishu. */
+function feishu(answer: (config: any) => FakeFeishuReply | Promise<FakeFeishuReply> = () => ({ status: 200, data: { code: 0, msg: 'success', data: { items: [] } } })) {
+  const { instance, calls } = sdkAxios(answer);
+  return { client: wrapLarkHttpInstance(appId, instance), configs: calls, instance };
 }
 
 async function listen(server: Server): Promise<number> {
@@ -78,7 +69,7 @@ async function plugin(answer: (req: { url: string; headers: Record<string, any> 
 }
 
 const server = (overrides: Partial<ReadServer> = {}): ReadServer => ({
-  pluginId: 'reader', basePath: '/botmux/lark/v1', grant: serveGrant(), receivesGaps: true,
+  pluginId: 'reader', basePath: '/botmux/lark/v1', grant: serveGrant(), receivesGaps: () => true,
   routes: ['GET /open-apis/im/v1/messages', 'GET /open-apis/im/v1/messages/{message_id}', 'GET /open-apis/im/v1/chats/{chat_id}'],
   ...overrides,
 });
@@ -88,8 +79,7 @@ function router(port: number | undefined, overrides: Partial<ReadRouterDeps> = {
   const value = createLarkReadRouter({
     servers: () => [server()],
     service: () => port === undefined ? undefined : { port, token },
-    locateChat: () => undefined,
-    readDirect: async () => ({ kind: 'unreachable' }),
+    locateChat: () => chat,
     hostHeaders: () => ({ 'x-botmux-host': 'http://127.0.0.1:1', 'x-botmux-ingress': 'state=connected; since=1; inbound=2' }),
     reserveMs: () => 5000,
     fetch: (url, init) => loopbackFetch(url, init),
@@ -107,9 +97,12 @@ describe('without a read server', () => {
   it('sends exactly the requests the caller made, with the same results', async () => {
     registerBot({ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'claude-code' } as never);
     installPluginLarkReads({ ipcRoute: () => {} });
-    const { client, configs } = feishu(config => config.method === 'post'
+    const { client, instance } = feishu(config => config.method === 'post'
       ? { status: 200, data: { code: 0, data: { message_id: 'om_new', chat_id: chat } } }
       : { status: 200, data: feishuAnswer() });
+    const configs: unknown[] = [];
+    const original = instance.request.bind(instance);
+    instance.request = (config: unknown) => { configs.push(config); return original(config); };
     const calls = [
       { method: 'get', url: chatList },
       { method: 'get', url: '/open-apis/im/v1/messages/om_a', params: { user_id_type: 'open_id' } },
@@ -138,8 +131,11 @@ describe('claimed reads', () => {
     expect(reads.requests[0]!.headers).toMatchObject({
       authorization: `Bearer ${token}`, 'x-lark-app-id': appId, 'x-botmux-seen': 'om_t1',
       'x-botmux-ingress': 'state=connected; since=1; inbound=2', 'x-botmux-host': 'http://127.0.0.1:1',
-      'x-botmux-deadline-ms': '10000', 'x-mirror-consumer': 'botmux:daemon',
+      'x-mirror-consumer': 'botmux:daemon',
     });
+    // 15 s transport timeout, 5 s kept back for a direct read.
+    expect(Number(reads.requests[0]!.headers['x-botmux-deadline-ms'])).toBeGreaterThan(9_000);
+    expect(Number(reads.requests[0]!.headers['x-botmux-deadline-ms'])).toBeLessThanOrEqual(10_000);
     expect(value.counts(appId)).toMatchObject({ served_local: 1 });
   });
 
@@ -189,8 +185,11 @@ describe('claimed reads', () => {
     const reads = await plugin(() => ({ status: 400, body: { code: 230002, msg: 'bot not in chat' } }));
     router(reads.port);
     const { client, configs } = feishu();
-    await expect(client.request({ method: 'get', url: `/open-apis/im/v1/chats/${chat}` }))
-      .rejects.toMatchObject({ isAxiosError: true, response: { status: 400, data: { code: 230002, msg: 'bot not in chat' } } });
+    const error = await client.request({ method: 'get', url: `/open-apis/im/v1/chats/${chat}` }).catch((caught: unknown) => caught);
+    // axios's own AxiosError with AxiosHeaders, as a direct read would throw.
+    expect(error).toBeInstanceOf(await probeAxiosError(client));
+    expect(error).toMatchObject({ code: 'ERR_BAD_REQUEST', response: { status: 400, data: { code: 230002, msg: 'bot not in chat' } } });
+    expect(typeof (error as { response: { headers: { get?: unknown } } }).response.headers.get).toBe('function');
     expect(configs).toEqual([]);
   });
 });
@@ -261,7 +260,7 @@ describe('who serves', () => {
     const { client } = feishu();
     await client.request({ method: 'get', url: chatList });
     expect(two.lines.some(line => line.includes('several_read_servers'))).toBe(true);
-    const deaf = router(reads.port, { servers: () => [server({ receivesGaps: false })] });
+    const deaf = router(reads.port, { servers: () => [server({ receivesGaps: () => false })] });
     await client.request({ method: 'get', url: chatList });
     expect(deaf.lines.some(line => line.includes('no_gap_grant'))).toBe(true);
     expect(reads.requests).toEqual([]);
@@ -288,35 +287,69 @@ describe('who serves', () => {
 });
 
 describe('continuation tokens', () => {
+  const page = (items: unknown[], next?: string): FakeFeishuReply => ({ status: 200,
+    data: { code: 0, msg: 'success', data: { items, has_more: !!next, ...(next ? { page_token: next } : {}) } } });
+  const listUrl = (token: string, size = 2) =>
+    `/open-apis/im/v1/messages?container_id_type=chat&container_id=${chat}&sort_type=ByCreateTimeDesc&page_size=${size}&page_token=${token}`;
+
   it('a server\'s page token is translated into a Feishu time window when the server is gone', async () => {
     const token = encodePageToken({ v: 1, ct: 'chat', cid: chat, sort: 'ByCreateTimeDesc', t: 1_700_000_005_500,
       g: ['om_tie_given'], st: 1_699_999_000, et: null, ps: 2 });
-    const searches: string[] = [];
-    const page = (items: unknown[], next?: string) => ({ kind: 'response' as const, response: { status: 200, headers: {},
-      body: { code: 0, msg: 'success', data: { items, has_more: !!next, ...(next ? { page_token: next } : {}) } } } });
-    router(undefined, {
-      readDirect: async request => {
-        searches.push(request.search);
-        return searches.length === 1
-          ? page([
-            { message_id: 'om_newer', create_time: '1700000005900', chat_id: chat },
-            { message_id: 'om_tie_given', create_time: '1700000005500', chat_id: chat },
-            { message_id: 'om_tie_new', create_time: '1700000005500', chat_id: chat },
-          ], 'feishu-next')
-          : page([{ message_id: 'om_older', create_time: '1700000004000', chat_id: chat }], 'feishu-last');
-      },
-    });
-    const { client, configs } = feishu();
-    const body = await client.request({ method: 'get',
-      url: `/open-apis/im/v1/messages?container_id_type=chat&container_id=${chat}&sort_type=ByCreateTimeDesc&page_size=2&page_token=${token}` });
-    expect(configs).toEqual([]);
-    const first = new URLSearchParams(searches[0]);
-    expect(first.get('end_time')).toBe('1700000005');
-    expect(first.get('start_time')).toBe('1699999000');
-    expect(first.get('page_token')).toBeNull();
-    expect(new URLSearchParams(searches[1]).get('page_token')).toBe('feishu-next');
+    router(undefined);
+    const { client, configs } = feishu(config => configs.length === 1
+      ? page([
+        { message_id: 'om_newer', create_time: '1700000005900', chat_id: chat },
+        { message_id: 'om_tie_given', create_time: '1700000005500', chat_id: chat },
+        { message_id: 'om_tie_new', create_time: '1700000005500', chat_id: chat },
+      ], 'feishu-next')
+      : page([{ message_id: 'om_older', create_time: '1700000004000', chat_id: chat }], 'feishu-last'));
+    const body = await client.request({ method: 'get', url: listUrl(token) });
+    const searches = configs.map(config => new URL(config.url, 'http://x').searchParams);
+    expect(searches[0]!.get('end_time')).toBe('1700000005');
+    expect(searches[0]!.get('start_time')).toBe('1699999000');
+    expect(searches[0]!.get('page_token')).toBeNull();
+    expect(searches[0]!.get('page_size')).toBe('2');
+    expect(searches).toHaveLength(2);
+    // Only the one row still missing is asked for next.
+    expect(searches[1]!.get('page_size')).toBe('1');
+    expect(searches[1]!.get('page_token')).toBe('feishu-next');
     expect(body.data.items.map((item: { message_id: string }) => item.message_id)).toEqual(['om_tie_new', 'om_older']);
     expect(body.data.page_token).toBe('feishu-last');
+  });
+
+  it('never returns more rows than the page size', async () => {
+    const token = encodePageToken({ v: 1, ct: 'chat', cid: chat, sort: 'ByCreateTimeDesc', t: 1_700_000_005_000,
+      g: [], st: null, et: null, ps: 2 });
+    router(undefined);
+    const { client } = feishu(config => {
+      const size = Number(new URL(config.url, 'http://x').searchParams.get('page_size'));
+      const rows = [1, 2, 3].map(n => ({ message_id: `om_${n}`, create_time: String(1_700_000_004_000 - n), chat_id: chat }));
+      return page(rows.slice(0, size), 'more');
+    });
+    const body = await client.request({ method: 'get', url: listUrl(token) });
+    expect(body.data.items).toHaveLength(2);
+  });
+
+  it('a thread relist that cannot reach the position fails, it does not look like the end', async () => {
+    const token = encodePageToken({ v: 1, ct: 'thread', cid: 'omt_x', sort: 'ByCreateTimeAsc', t: 9_000_000_000_000,
+      g: [], st: null, et: null, ps: 2 });
+    router(undefined);
+    const { client } = feishu(() => page([{ message_id: 'om_early', create_time: '1', chat_id: chat }], 'more'));
+    await expect(client.request({ method: 'get',
+      url: `/open-apis/im/v1/messages?container_id_type=thread&container_id=omt_x&sort_type=ByCreateTimeAsc&page_token=${token}` }))
+      .rejects.toMatchObject({ response: { status: 503 } });
+  });
+
+  it('a token for another list is refused, and a token never reaches Feishu on any direct path', async () => {
+    const token = encodePageToken({ v: 1, ct: 'chat', cid: 'oc_other_list', sort: 'ByCreateTimeDesc', t: 5, g: [], st: null, et: null, ps: 2 });
+    const { client, configs } = feishu(() => page([]));
+    // No router at all, a live read, and an unrouted read: none sends the token.
+    await expect(client.request({ method: 'get', url: listUrl(token) })).rejects.toMatchObject({ response: { status: 400 } });
+    const own = encodePageToken({ v: 1, ct: 'chat', cid: chat, sort: 'ByCreateTimeDesc', t: 5_000, g: [], st: null, et: null, ps: 2 });
+    await withLiveLarkRead(() => client.request({ method: 'get', url: listUrl(own) }));
+    await withUnroutedLarkRead(() => client.request({ method: 'get', url: listUrl(own) }));
+    expect(configs.every(config => !String(config.url).includes('bmx1.'))).toBe(true);
+    expect(configs).toHaveLength(2);
   });
 
   it('round-trips and rejects foreign tokens', () => {
@@ -356,20 +389,20 @@ describe('the CLI relay', () => {
 });
 
 describe('plugins reading through the host while a server serves', () => {
-  const deps = (route: HostApiDeps['route'], reportLive = vi.fn()) => {
+  const deps = (route: HostApiDeps['route'], reportDirect = vi.fn()) => {
     const direct = vi.fn(async () => ({ kind: 'response' as const, response: { status: 200, headers: {}, body: feishuAnswer() } }));
     const value: HostApiDeps = {
       servesApp: () => true, grant: () => grant([{ scope: { chats: [chat] }, capabilities: ['lark.read'] }]),
       tokenMatches: () => true, readDirect: direct, chatOfMessage: async () => chat, ledger: () => {},
-      servingPlugin: () => 'server', route, reportLive,
+      servingPlugin: () => 'server', route, reportDirect,
     };
-    return { value, direct, reportLive };
+    return { value, direct, reportDirect };
   };
   const req = (plugin: string, headers: Record<string, string> = {}) => ({ method: 'GET',
     url: `/api/plugins/lark/v1${chatList}`, headers: { authorization: 'Bearer t', 'x-botmux-plugin': plugin, 'x-lark-app-id': appId, ...headers } }) as never;
 
   it('another plugin is answered by the server; the server itself and no-cache reads go to Feishu', async () => {
-    const route = vi.fn(async (_request: LarkGet) => ({ kind: 'answer' as const,
+    const route = vi.fn(async (_request: LarkGet, _budget: unknown) => ({ kind: 'answer' as const,
       response: { status: 200, headers: { 'content-type': 'application/json' }, body: feishuAnswer([{ message_id: 'om_s', chat_id: chat }]) } }));
     const other = deps(route);
     const routed = await handlePluginLarkRead(req('other'), other.value);
@@ -382,7 +415,7 @@ describe('plugins reading through the host while a server serves', () => {
     const fresh = deps(route);
     await handlePluginLarkRead(req('other', { 'cache-control': 'no-cache' }), fresh.value);
     expect(fresh.direct).toHaveBeenCalledTimes(1);
-    expect(fresh.reportLive).toHaveBeenCalledTimes(1);
+    expect(fresh.reportDirect).toHaveBeenCalledWith(expect.objectContaining({ path: '/open-apis/im/v1/messages' }), expect.anything(), 'live');
     expect(route).toHaveBeenCalledTimes(1);
   });
 });

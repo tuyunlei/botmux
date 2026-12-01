@@ -1,3 +1,4 @@
+import { withLarkReadDeadline } from '../im/lark/transport/hooks.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, extname, join } from 'node:path';
 import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
@@ -140,7 +141,13 @@ function ingestHistory(record: GroupContextRenderMessage, appId: string): boolea
   return true;
 }
 
-async function backfill(request: GroupContextTurnRequest, signal: AbortSignal) {
+const BACKFILL_TIMEOUT_MS = 3_000;
+/** Every Feishu read of a backfill shares its deadline and signal. */
+function backfill(request: GroupContextTurnRequest, signal: AbortSignal) {
+  return withLarkReadDeadline(Date.now() + BACKFILL_TIMEOUT_MS, signal, () => backfillFromFeishu(request, signal));
+}
+
+async function backfillFromFeishu(request: GroupContextTurnRequest, signal: AbortSignal) {
   const started = Date.now();
   const enrichmentDeadline = started + 2700;
   const settings = getGroupContextSettings(request.appId, request.chatId);
@@ -350,7 +357,7 @@ export const prepareGroupContextForTurn = createGroupContextPreparer({
   readLocal,
   deliveredSeqs: getDeliveredGroupContextSeqs,
   resolveAttachments,
-  timeoutMs: 3_000,
+  timeoutMs: BACKFILL_TIMEOUT_MS,
 });
 
 /** Capture the version actually present in the admitted input, never a later
