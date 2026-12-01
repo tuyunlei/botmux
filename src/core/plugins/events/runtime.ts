@@ -16,6 +16,7 @@ import { hasProposalStore, ProposalStore, type NativeFacts } from './proposal-st
 import { MAX_LANES_IN_FLIGHT, proposalTtl } from './policy.js';
 import { proposalIdFromTurnId } from './proposal-contract.js';
 import { withUnroutedLarkRead } from '../../../im/lark/transport/hooks.js';
+import { exchangeObserved } from './lark-exchange.js';
 
 export function eventObserversForBot(larkAppId: string): EventObserver[] {
   let bot;
@@ -543,8 +544,9 @@ export function startBotEventObservers(appId: string, dataDir: string, proposalH
   const report = (message: string) => logger.warn(`[plugin-events] app=${appId} ${message}`);
   // This daemon serves the bot, so it is the journal's single writer.
   claimEventJournal(appId, dataDir);
-  // What CLI processes spooled while no daemon took it goes in first.
-  drainOwnedExchangeSpool(appId);
+  // What CLI processes spooled while no daemon took it goes in first. A bot
+  // nobody observes exchanges of has no spool to look at.
+  if (exchangeObserved(appId)) drainOwnedExchangeSpool(appId);
   let initial: EventObserver[];
   try { initial = eventObserversForBot(appId); } catch {
     report('coverage_gap reason=observer_configuration_unavailable');
