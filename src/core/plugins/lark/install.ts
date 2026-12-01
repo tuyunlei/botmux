@@ -37,6 +37,7 @@ import { getBot } from '../../../bot-registry.js';
 import { readPluginCardActionToken } from '../card-actions/auth.js';
 import { appendLarkCallLedger, chatOfMessageDirect, readFeishuDirect } from './direct-read.js';
 import { resolveSessionContext } from '../../session-marker.js';
+import { handlePluginEventLanes, PLUGIN_EVENT_LANES_ROUTE } from '../events/lanes-api.js';
 import { constantTimeEqual, handlePluginLarkRead, PLUGIN_LARK_READ_PREFIX, writeHostApiResult, type HostApiDeps } from './host-api.js';
 
 export type IpcRoute = (
@@ -194,6 +195,13 @@ export function installPluginLarkReads(options: { ipcRoute: IpcRoute }): void {
     const gone = new AbortController();
     res.on('close', () => { if (!res.writableFinished) gone.abort(new Error('plugin_reader_gone')); });
     writeHostApiResult(res, await handlePluginLarkRead(req, deps, gone.signal));
+  });
+  // A plugin asks which of its event lanes still owe it something.
+  options.ipcRoute('GET', PLUGIN_EVENT_LANES_ROUTE, async (req, res) => {
+    writeHostApiResult(res, handlePluginEventLanes(req, {
+      servesApp: deps.servesApp, tokenMatches: deps.tokenMatches,
+      laneStatus: (appId, pluginId) => ownedEventJournal(appId).laneStatus(pluginId),
+    }));
   });
   // CLI reads; the server-wide trusted-host check already ran.
   options.ipcRoute('POST', LARK_READ_RELAY_ROUTE, async (req, res) => {
