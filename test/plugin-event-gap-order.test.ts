@@ -82,3 +82,19 @@ describe('retention gaps', () => {
     expect(describeHead(store.head(lane))).toBe('gap:1-1');
   });
 });
+
+describe('merging a new loss into an older gap', () => {
+  it('does not merge across a quarantine gap in between', () => {
+    const store = journal(1);
+    const now = 100 * DAY;
+    store.append(event('om_old_1', 1), ['mirror']);
+    store.prune(now);
+    store.append(event('om_rejected', now), ['mirror']);
+    // The service rejects om_rejected for good (one attempt): a quarantine gap at seq 2.
+    const rejected = { pluginId: 'mirror', attempts: 0, event: { ...event('om_rejected', now), seq: 2 } };
+    expect(store.fail(rejected, now, 'event_delivery_unconfirmed')).toBe('quarantined');
+    store.append(event('om_old_3', 1), ['mirror']);
+    store.prune(now);
+    expect(drain(store)).toEqual(['gap:1-1', 'gap:2-2', 'gap:3-3']);
+  });
+});
