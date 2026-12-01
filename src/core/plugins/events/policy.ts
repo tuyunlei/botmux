@@ -15,10 +15,16 @@ import { readGlobalConfig } from '../../../global-config.js';
  *   use attempts; what remains is usually deterministic, so a short series
  *   separates a crash-and-restart blip from a poison event.
  */
-export interface PluginEventPolicy { proposalTtlMs: number; maxAttempts: number; retryBaseMs: number }
+export interface PluginEventPolicy { proposalTtlMs: number; maxAttempts: number; retryBaseMs: number; readDirectReserveMs: number }
 
+/**
+ * - `readDirectReserveMs` (5 s): of a host read's deadline, the time kept back
+ *   for one direct Feishu read when the plugin that serves reads is down,
+ *   slow, or answers badly. Feishu reads take well under a second; 5 s covers
+ *   a slow one. The plugin gets the rest.
+ */
 export const DEFAULT_PLUGIN_EVENT_POLICY: PluginEventPolicy = {
-  proposalTtlMs: 30 * 60_000, maxAttempts: 5, retryBaseMs: 1000,
+  proposalTtlMs: 30 * 60_000, maxAttempts: 5, retryBaseMs: 1000, readDirectReserveMs: 5000,
 };
 
 export function pluginEventPolicy(): PluginEventPolicy {
