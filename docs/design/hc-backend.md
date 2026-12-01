@@ -222,6 +222,18 @@ pane 脚本还要做三件事：
   - 先确认该 bot 的活跃会话都已带 `backendType: 'tmux'` stamp。无 stamp 的旧行会跟随 bot 类型变成 hc，reattach 时就丢失 pane；缺的先补。
 - **切默认**（另起 PR）：先给所有未关闭且无 stamp 的行补 `'tmux'`；让 tmux reaper 和启动检查与 `config.daemon.backendType` 解耦；补上 ensure-hc 的自动安装（manifest 加 sha256）；最后改 `detectDefaultBackend()`。
 
+### 挂起的 Claude Code 会话随 bot 切到 hc
+
+在 bot 的 `bots.json` 条目中设置 `"resumeFollowsBotBackend": true`，再将该 bot 的
+`"backendType"` 设置为 `"hc"`。开关默认关闭。用 `botmux suspend <session-id>`
+挂起所选会话，等待 worker 退出。下一次收到消息时，Botmux 会核实旧 tmux pane 和 worker
+已经退出，并用同一个 Claude 会话 ID 在 hc 恢复。已运行或正重挂的会话继续使用已保存的后端。
+
+这个开关目前适用于从 tmux 切到 hc 的已挂起受管 Claude Code 会话，原生 ID 仍由普通恢复逻辑解析。
+hc 无法通过启动前检查时，本轮用 tmux 恢复并给出提示。hc 在启动途中失败时，若能确认它没有
+留下 pane，Botmux 恢复原 tmux 记录，下一轮可继续。若 hc pane 仍存活或探测结果不确定，
+保存的 hc 地址会继续用于重挂，避免两边同时运行同一份原生会话。
+
 ## 10. 上游（herdrdev/herdr-core）
 
 - bug 走 PR（先复现、带测试）：
