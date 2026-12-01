@@ -12,8 +12,13 @@ export const HOST_DELIVERY_EVENT = 'host.delivery.confirmed_v1';
 /** Events of a lane this plugin will never receive (retention or quarantine),
  * delivered in their place in the lane. See `DeliveryGapV1`. */
 export const HOST_GAP_EVENT = 'host.delivery.gap_v1';
+/** One request/response pair between the host and Feishu, in the chat's
+ * Feishu lane. See `LarkExchangeV1`. */
+export const HOST_EXCHANGE_EVENT = 'host.lark.exchange_v1';
 export const WEBHOOK_EVENT = 'webhook.ingress.received_v1';
-const HOST_EVENTS = new Set<string>([...Object.values(HOST_TURN_EVENTS), HOST_DELIVERY_EVENT, HOST_GAP_EVENT]);
+const HOST_EVENTS = new Set<string>([
+  ...Object.values(HOST_TURN_EVENTS), HOST_DELIVERY_EVENT, HOST_GAP_EVENT, HOST_EXCHANGE_EVENT,
+]);
 
 export function eventSourceForType(type: string): PluginEventSubscription['source'] | undefined {
   if (HOST_EVENTS.has(type)) return 'host';
@@ -188,3 +193,39 @@ export type FeishuMessagePresentationV1 =
     resources?: Array<{ type: string; key: string; name?: string }>;
     cardProjected?: boolean;
   };
+
+/**
+ * `data` of a `host.lark.exchange_v1` event: one request and Feishu's answer,
+ * written to the journal before the caller got the result. Successful IM
+ * writes, and reads a read server would have answered that went to Feishu
+ * directly (`direct`). Never auth endpoints, upload bytes or request headers.
+ * The event's `partition` is the chat's Feishu lane, so a plugin receives it
+ * in order with that chat's Feishu events.
+ */
+export interface LarkExchangeV1 {
+  /** Stable per exchange; the event ID is derived from it. */
+  exchangeId: string;
+  /** ms, when the response arrived. */
+  at: number;
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  /** `/open-apis/…`, path parameters interpolated. */
+  path: string;
+  /** Repeated keys joined with `,`. */
+  query: Record<string, string>;
+  /** Writes only. `{omitted: true, bytes}` when over the size bound. */
+  requestBody?: unknown;
+  status: number;
+  /** Feishu's JSON body; `{omitted: true, bytes}` when over the size bound or a file. */
+  response: unknown;
+  operation?: 'send' | 'reply' | 'edit' | 'update_card' | 'recall' | 'forward' | 'merge_forward'
+    | 'reaction_add' | 'reaction_remove' | 'pin' | 'unpin' | 'cardkit_update' | 'read';
+  messageId?: string;
+  chatId?: string;
+  /** CardKit updates: the card. */
+  cardId?: string;
+  /** CardKit streaming updates are coalesced: the first at once, then at most
+   * one per card per 2 s, and always the final one. */
+  streaming?: { final: boolean };
+  /** Why a read that a read server would answer went to Feishu directly. */
+  direct?: 'live' | 'fallback' | 'unrouted';
+}
