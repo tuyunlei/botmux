@@ -227,6 +227,18 @@ pane 脚本还要做三件事：
 - **老配置**：`backendType: 'pty'` 在 bots.json、历史 session 与 `BACKEND_TYPE` 入口统一映射为 hc；新增/编辑配置与 Dashboard 不再提供 pty。局部 PTY attach（宿主网页终端、tmux/zellij/herdr/hc attach、program-status relay）改用 Bun.Terminal，不再加载任何 `.node` PTY addon。
 - **沙盒边界**：hc 的 pane 通过 botmux 私有 launch file 承载完整 bwrap/unshare 命令，因此文件沙盒及目标 IP 网络策略可支持 hc；tmux 仍受自身命令长度/控制面约束，目标 IP 网络策略只对新建的本地 hc 会话开放。
 
+### 挂起的 Claude Code 会话随 bot 切到 hc
+
+在 bot 的 `bots.json` 条目中设置 `"resumeFollowsBotBackend": true`，再将该 bot 的
+`"backendType"` 设置为 `"hc"`。开关默认关闭。用 `botmux suspend <session-id>`
+挂起所选会话，等待 worker 退出。下一次收到消息时，Botmux 会核实旧 tmux pane 和 worker
+已经退出，并用同一个 Claude 会话 ID 在 hc 恢复。已运行或正重挂的会话继续使用已保存的后端。
+
+这个开关目前适用于从 tmux 切到 hc 的已挂起受管 Claude Code 会话，原生 ID 仍由普通恢复逻辑解析。
+hc 无法通过启动前检查时，本轮用 tmux 恢复并给出提示。hc 在启动途中失败时，若能确认它没有
+留下 pane，Botmux 恢复原 tmux 记录，下一轮可继续。若 hc pane 仍存活或探测结果不确定，
+保存的 hc 地址会继续用于重挂，避免两边同时运行同一份原生会话。
+
 ## 10. 上游（herdrdev/herdr-core）
 
 - bug 走 PR（先复现、带测试）：
