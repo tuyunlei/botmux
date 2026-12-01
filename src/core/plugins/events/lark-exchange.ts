@@ -16,9 +16,9 @@
  * order with the chat's messages. Nothing is recorded for a bot unless some
  * plugin is granted to observe this type.
  */
-import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { getBot, type BotConfig } from '../../../bot-registry.js';
 import { config } from '../../../config.js';
 import { readGlobalConfig } from '../../../global-config.js';
@@ -146,73 +146,63 @@ function warn(appId: string, reason: string, error?: unknown): void {
   logger.warn(`[plugin-events] app=${appId} ${reason}${cause}`);
 }
 
+/**
+ * The spool is a directory, one file per exchange. A writer publishes its file
+ * with a rename, so a reader sees a whole record or nothing, and no writer can
+ * write into a file the drain has already taken. Names sort by time of
+ * writing, then by process and sequence: the drain appends in that order and
+ * stops at the first record it cannot append, which stays in place (the
+ * record itself is the progress marker). Newer records sort behind it.
+ */
 export function exchangeSpoolPath(dataDir: string, appId: string): string {
-  return join(dataDir, 'plugin-events', `${createHash('sha256').update(appId).digest('hex')}.exchanges.jsonl`);
+  return join(dataDir, 'plugin-events', `${createHash('sha256').update(appId).digest('hex')}.exchanges`);
 }
 
-function spool(dataDir: string, appId: string, exchange: LarkExchangeV1): void {
-  const file = exchangeSpoolPath(dataDir, appId);
-  mkdirSync(join(dataDir, 'plugin-events'), { recursive: true, mode: 0o700 });
-  // One line per write with O_APPEND; concurrent CLI processes do not interleave.
-  appendFileSync(file, JSON.stringify({ appId, exchange }) + '\n', { mode: 0o600 });
+let spoolSequence = 0;
+export function spoolLarkExchange(dataDir: string, appId: string, exchange: LarkExchangeV1): void {
+  const dir = exchangeSpoolPath(dataDir, appId);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const name = `${Date.now().toString().padStart(15, '0')}-${process.pid.toString().padStart(10, '0')}-${(spoolSequence++).toString().padStart(10, '0')}`;
+  const draft = join(dir, `.${name}.${randomBytes(6).toString('hex')}.tmp`);
+  writeFileSync(draft, JSON.stringify({ appId, exchange }), { mode: 0o600, flag: 'wx' });
+  renameSync(draft, join(dir, `${name}.json`));
 }
 
-/** Whether exchanges wait in the spool (or a batch a crash left half done). */
-export function exchangeSpoolPending(dataDir: string, appId: string): boolean {
-  const file = exchangeSpoolPath(dataDir, appId);
-  try {
-    if (existsSync(file) && statSync(file).size > 0) return true;
-    const dir = dirname(file);
-    const prefix = `${basename(file)}.`;
-    return readdirSync(dir).some(name => name.startsWith(prefix) && name.endsWith('.draining'));
-  } catch {
-    return false;
-  }
+const spoolRecords = (dir: string) => readdirSync(dir).filter(name => name.endsWith('.json')).sort();
+
+/**
+ * Whether exchanges wait in the spool. `unreadable`: the spool exists but
+ * cannot be listed; the caller must treat it as pending and report it.
+ */
+export function exchangeSpoolPending(dataDir: string, appId: string): boolean | 'unreadable' {
+  const dir = exchangeSpoolPath(dataDir, appId);
+  if (!existsSync(dir)) return false;
+  try { return spoolRecords(dir).length > 0; } catch { return 'unreadable'; }
 }
 
 /**
- * Append what was spooled while the daemon could not take it. Batches a crash
- * left behind (`*.draining`) go first, then the spool. A line that cannot be
- * appended stops the drain: it and every line after it go back to the spool,
- * in order, and the error is thrown. Lines that do not parse are dropped.
- * Cheap when there is nothing to do (one stat).
+ * Append what was spooled, oldest first. Each record is removed only after
+ * it was appended. A record that cannot be appended stops the drain and stays;
+ * the error is thrown. A record that does not parse is set aside (`.bad`).
+ * Returns how many records were appended.
  */
 export function drainLarkExchangeSpool(
   dataDir: string, appId: string, append: (exchange: LarkExchangeV1) => void,
 ): number {
-  if (!exchangeSpoolPending(dataDir, appId)) return 0;
-  const file = exchangeSpoolPath(dataDir, appId);
-  const prefix = `${basename(file)}.`;
-  const batches = readdirSync(dirname(file))
-    .filter(name => name.startsWith(prefix) && name.endsWith('.draining')).sort()
-    .map(name => join(dirname(file), name));
-  try {
-    if (existsSync(file) && statSync(file).size > 0) {
-      const taken = `${file}.${Date.now().toString().padStart(15, '0')}-${process.pid}.draining`;
-      renameSync(file, taken);
-      batches.push(taken);
-    }
-  } catch { /* drained by the batches alone */ }
+  const dir = exchangeSpoolPath(dataDir, appId);
+  if (!existsSync(dir)) return 0;
   let count = 0;
-  for (const batch of batches) {
-    const lines = readFileSync(batch, 'utf8').split('\n').filter(line => line.trim());
-    for (let index = 0; index < lines.length; index++) {
-      let entry: { appId?: unknown; exchange?: unknown };
-      try { entry = JSON.parse(lines[index]!); } catch { continue; }
-      if (entry.appId !== appId || !parseLarkExchange(entry.exchange)) continue;
-      try {
-        append(entry.exchange);
-      } catch (error) {
-        // Keep the unappended tail, including later batches, for the next drain.
-        const rest = [...lines.slice(index), ...batches.slice(batches.indexOf(batch) + 1)
-          .flatMap(next => readFileSync(next, 'utf8').split('\n').filter(line => line.trim()))];
-        appendFileSync(file, rest.map(line => line + '\n').join(''), { mode: 0o600 });
-        for (const done of batches.slice(batches.indexOf(batch))) { try { unlinkSync(done); } catch { /* gone */ } }
-        throw error;
-      }
-      count++;
+  for (const name of spoolRecords(dir)) {
+    const file = join(dir, name);
+    let entry: { appId?: unknown; exchange?: unknown } | undefined;
+    try { entry = JSON.parse(readFileSync(file, 'utf8')); } catch { entry = undefined; }
+    if (!entry || entry.appId !== appId || !parseLarkExchange(entry.exchange)) {
+      try { renameSync(file, `${file}.bad`); } catch { /* gone */ }
+      continue;
     }
-    try { unlinkSync(batch); } catch { /* already gone */ }
+    append(entry.exchange);
+    unlinkSync(file);
+    count++;
   }
   return count;
 }
@@ -244,7 +234,7 @@ export function createExchangeRecorder(deps: ExchangeRecorder, now: () => number
         warn(appId, 'exchange_spooled', error);
       }
     }
-    try { spool(deps.dataDir(), appId, exchange); } catch (spoolError) {
+    try { spoolLarkExchange(deps.dataDir(), appId, exchange); } catch (spoolError) {
       warn(appId, 'coverage_gap reason=exchange_spool_failed', spoolError);
     }
   };

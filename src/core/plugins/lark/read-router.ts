@@ -52,10 +52,13 @@ export interface ReadRouterDeps {
   hostHeaders(appId: string): Record<string, string>;
   /** Of a read's remaining time, the time kept back for one direct read (at most half). */
   reserveMs(): number;
-  /** Runs before every claim (spooled exchanges); must be cheap when there is nothing to do. */
+  /** Runs before a read is given to a server (appends spooled exchanges).
+   * Only reached when a server would answer: an ungranted bot never gets here. */
   beforeRoute?(appId: string): void;
-  /** Chats whose host-side record may be incomplete: not served until it is repaired. */
-  suspended?(appId: string, chatId: string): boolean;
+  /** Whether the server's copy of `target` may be incomplete right now: the
+   * host could not record everything yet (spool), or the plugin has not taken
+   * a gap of that scope. Such reads are not given to the server. */
+  suspended?(appId: string, pluginId: string, target: ReadTarget): boolean;
   fetch(url: string, init: { method: 'GET'; headers: Record<string, string>; signal: AbortSignal }): Promise<Response>;
   report(appId: string, line: string): void;
   now?(): number;
@@ -154,7 +157,8 @@ export function createLarkReadRouter(deps: ReadRouterDeps): LarkReadRouter & {
     const server = candidates[0];
     if (!server) return;
     if (!server.receivesGaps(target)) { notEnabled(request.appId, `no_gap_grant plugin=${server.pluginId}`); return; }
-    if (target.kind === 'chats' && deps.suspended && target.ids.some(id => deps.suspended!(request.appId, id))) {
+    try { deps.beforeRoute?.(request.appId); } catch { /* the spool is reported where it is read */ }
+    if (deps.suspended?.(request.appId, server.pluginId, target)) {
       count(request.appId, 'read_server_suspended');
       return;
     }
@@ -309,7 +313,6 @@ export function createLarkReadRouter(deps: ReadRouterDeps): LarkReadRouter & {
 
   return {
     claims(request) {
-      try { deps.beforeRoute?.(request.appId); } catch { /* the spool is reported where it is read */ }
       return !!serverFor(request);
     },
     serve,
