@@ -1938,6 +1938,7 @@ export const messages: Record<string, string> = {
   'worker.input_retired_unconfirmed': '⚠️ The session was deliberately suspended or replaced while this message was in flight, and Botmux could not confirm whether it entered the execution queue. Check the session history first; resend the message only if it did not run.\nturn: {turnId}',
   'worker.input_retired_before_cli_accept': '⚠️ The session was deliberately suspended or replaced while this message was being written to the CLI. The CLI never confirmed receiving it, and it will not be re-sent after resume. Check the session history first; resend the message if it did not start.\nturn: {turnId}',
   'worker.start_failed_log_fallback': 'the daemon log',
+  'worker.cold_resume_backend_unavailable': 'Could not switch this suspended session to hc ({reason}). Resuming on tmux.',
   'worker.start_exited_early': 'The worker exited before becoming ready (exit code: {code}); see the Botmux logs for details.',
   'workerDiag.recentStderr': 'Recent worker output (may include the failure cause):',
   'worker.traex_question.input_held': '⏸ {cliName} is waiting for you to answer its question. So that this message is not typed into the question page\'s notes field (which would also submit the recommended option), BotMux is holding it: pick an option on the question card or enter a custom answer there (no card? answer in the Web terminal). Held messages are sent once the question is answered.',
