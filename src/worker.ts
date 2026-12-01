@@ -42338,6 +42338,12 @@ async function spawnCliBody(
         },
         probe: target => probeHcTerminal(target),
       });
+      if (cfg.coldResumeToHc && resolved.available
+        && (resolved.probe !== 'missing' || recorded?.backendType !== 'hc'
+          || resolved.target?.socket !== recorded.socket
+          || resolved.target?.hcSession !== recorded.hcSession)) {
+        throw new Error('hc cold resume could not verify the reserved terminal is absent');
+      }
       resolvedHcSessionProbe = resolved.probe;
       available = resolved.available;
       reason = resolved.reason;
