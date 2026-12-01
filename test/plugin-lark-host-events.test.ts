@@ -14,7 +14,7 @@ import type { EventObserver } from '../src/core/plugins/events/grants.js';
 import { EventJournal } from '../src/core/plugins/events/journal.js';
 import {
   appendLarkExchange, buildExchangeEvent, createExchangeRecorder, createStreamingCoalescer, drainLarkExchangeSpool,
-  exchangeSpoolPath, exchangeSpoolPending, feishuLane, STREAMING_INTERVAL_MS,
+  exchangeSpoolPath, exchangeSpoolPending, feishuLane, spoolLarkExchange, STREAMING_INTERVAL_MS,
 } from '../src/core/plugins/events/lark-exchange.js';
 import { feishuEvent } from '../src/core/plugins/events/feishu.js';
 import { parseHostEventRequest } from '../src/core/plugins/events/host-events.js';
@@ -211,7 +211,7 @@ describe('CLI recording', () => {
     const appended: string[] = [];
     expect(drainLarkExchangeSpool(dataDir, appId, value => appended.push(value.exchangeId))).toBe(2);
     expect(appended).toEqual(['a', 'b']);
-    expect(existsSync(exchangeSpoolPath(dataDir, appId))).toBe(false);
+    expect(exchangeSpoolPending(dataDir, appId)).toBe(false);
     expect(drainLarkExchangeSpool(dataDir, appId, () => { throw new Error('nothing left'); })).toBe(0);
   });
 
@@ -324,20 +324,18 @@ describe('review: the spool', () => {
     expect(exchangeSpoolPending(dataDir, appId)).toBe(false);
   });
 
-  it('a batch a crash left half drained is picked up first', async () => {
+  it('a record published while a drain runs is neither lost nor put ahead of an older stuck one', async () => {
     const dataDir = tempDir();
-    const record = createExchangeRecorder({
-      owns: () => false, appendLocally: () => {}, forward: async () => { throw new Error('offline'); }, dataDir: () => dataDir,
-    });
-    await record(appId, exchange({ exchangeId: 'old' }));
-    const spool = exchangeSpoolPath(dataDir, appId);
-    renameSync(spool, `${spool}.000000000000001-99999.draining`);
-    expect(exchangeSpoolPending(dataDir, appId)).toBe(true);
+    spoolLarkExchange(dataDir, appId, exchange({ exchangeId: 'stuck' }));
     const appended: string[] = [];
+    // The journal refuses the first record; meanwhile a CLI publishes a newer one.
+    expect(() => drainLarkExchangeSpool(dataDir, appId, value => {
+      spoolLarkExchange(dataDir, appId, exchange({ exchangeId: 'newer' }));
+      throw new Error(`SQLITE_BUSY ${value.exchangeId}`);
+    })).toThrow('SQLITE_BUSY stuck');
     drainLarkExchangeSpool(dataDir, appId, value => { appended.push(value.exchangeId); });
-    await record(appId, exchange({ exchangeId: 'new' }));
-    drainLarkExchangeSpool(dataDir, appId, value => { appended.push(value.exchangeId); });
-    expect(appended).toEqual(['old', 'new']);
+    expect(appended).toEqual(['stuck', 'newer']);
+    expect(exchangeSpoolPending(dataDir, appId)).toBe(false);
   });
 
   it('the daemon spools an exchange it could not append, and drains again later', async () => {
@@ -380,5 +378,48 @@ describe('review: writes this host cannot see', () => {
     const head = ownedEventJournal(app).head(lane);
     expect(head?.kind === 'event' && head.pending.event.data).toMatchObject({ status: 0,
       response: { outcome: 'unknown', reason: 'unobserved_writer', turnId: 'om_turn_sandboxed' } });
+  });
+});
+
+describe('review round 2: reads wait until the plugin has what the host recorded', () => {
+  it('spooled, late and gap-covered scopes are not served until the plugin took them', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'lark-suspend-home-'));
+    const dataDir = mkdtempSync(join(tmpdir(), 'lark-suspend-data-'));
+    cleanup.push(() => { rmSync(home, { recursive: true, force: true }); rmSync(dataDir, { recursive: true, force: true }); });
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    cleanup.push(() => vi.unstubAllEnvs());
+    const { writePluginRegistry } = await import('../src/services/plugin-registry-store.js');
+    const { registerBot } = await import('../src/bot-registry.js');
+    const { claimEventJournal, drainOwnedExchangeSpool, ownedEventJournal, releaseEventJournal } = await import('../src/core/plugins/events/publisher.js');
+    const { isReadSuspended } = await import('../src/core/plugins/lark/install.js');
+    const app = 'cli_fixture_suspend';
+    writePluginRegistry({ schemaVersion: 1, plugins: { mirror: {
+      id: 'mirror', packageName: 'mirror', version: '1.0.0', manifest: {},
+      contributions: { service: {}, events: [{ source: 'host', mode: 'observe', endpoint: '/botmux/events/v1', types: [HOST_EXCHANGE_EVENT] }] },
+    } as never } });
+    registerBot({ larkAppId: app, larkAppSecret: 'fixture', cliId: 'claude-code', plugins: ['mirror'],
+      pluginGrants: { mirror: observeChats([HOST_EXCHANGE_EVENT], [chat, other]) } } as never);
+    claimEventJournal(app, dataDir);
+    cleanup.push(() => releaseEventJournal(app));
+    const unknown = { kind: 'unknown' } as const;
+    const inChat = { kind: 'chats', ids: [other] } as const;
+    expect(isReadSuspended(app, 'mirror', unknown)).toBe(false);
+    // A CLI's exchange waits in the spool: nothing of the bot is served.
+    spoolLarkExchange(dataDir, app, exchange());
+    expect(isReadSuspended(app, 'mirror', inChat)).toBe(true);
+    expect(drainOwnedExchangeSpool(app, dataDir)).toBe(true);
+    // In the journal, but the plugin has not acknowledged it yet.
+    expect(isReadSuspended(app, 'mirror', inChat)).toBe(true);
+    const journal = ownedEventJournal(app);
+    const head = journal.head({ pluginId: 'mirror', partition: feishuLane(app, chat) });
+    if (head?.kind === 'event') journal.advance(head.pending);
+    expect(isReadSuspended(app, 'mirror', inChat)).toBe(false);
+    // A gap the plugin has not taken holds its own chat and unknown reads.
+    journal.append({ ...buildExchangeEvent(app, exchange({ exchangeId: 'old', chatId: chat })), receivedAt: 1 }, ['mirror']);
+    journal.prune(100 * 24 * 60 * 60 * 1000);
+    expect(isReadSuspended(app, 'mirror', { kind: 'chats', ids: [chat] })).toBe(true);
+    expect(isReadSuspended(app, 'mirror', unknown)).toBe(true);
+    expect(isReadSuspended(app, 'mirror', inChat)).toBe(false);
   });
 });
