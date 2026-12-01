@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
@@ -7,6 +7,9 @@ import * as hc from '../src/adapters/backend/hc/cli-ops.js';
 import * as hcCore from '../src/adapters/backend/hc/core.js';
 import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 import * as bots from '../src/bot-registry.js';
+import { probeColdResumeTmuxSources } from '../src/core/cold-resume-backend.js';
+import * as workerIdentity from '../src/core/session-worker-identity.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { config } from '../src/config.js';
 import * as selfSpawn from '../src/core/self-spawn.js';
 import * as workerBudget from '../src/core/worker-budget.js';
@@ -15,6 +18,8 @@ import * as store from '../src/services/session-store.js';
 import * as hcInstall from '../src/setup/ensure-hc.js';
 
 const APP = 'cli_cold_resume_fixture';
+const recordedWorkerInspection = workerIdentity.inspectRecordedSessionWorker;
+const tmuxProbe = TmuxBackend.probeSession;
 const NATIVE_ID = 'ae59bb73-5a22-4587-81fd-33860e8b885a';
 let dataDir: string;
 let originalDir: string;
@@ -58,6 +63,7 @@ afterEach(() => {
   config.session.dataDir = originalDir;
   rmSync(dataDir, { recursive: true, force: true });
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   vi.useRealTimers();
 });
 
@@ -109,7 +115,15 @@ describe('cold resume backend', () => {
     ds.worker = null;
     ds.session = disk();
     bot.config.backendType = 'tmux';
+    delete bot.config.resumeFollowsBotBackend;
     expect(fork({ reattachLiveBackend: true })).toMatchObject({ backendType: 'hc', cliSessionId: NATIVE_ID });
+    ds.worker = null;
+    ds.initConfig = undefined;
+    ds.session = disk();
+    store.updateSessionPid(ds.session.sessionId, null);
+    ds.session.suspendedColdResume = true;
+    store.updateSession(ds.session);
+    expect(fork()).toMatchObject({ backendType: 'hc', resume: true, cliSessionId: NATIVE_ID });
     expect(disk().backendType).toBe('hc');
   });
 
@@ -130,6 +144,84 @@ describe('cold resume backend', () => {
       );
     },
   );
+
+  it('does not migrate when the saved socket is empty but the normal preferred socket still holds the pane', () => {
+    vi.stubEnv('BOTMUX_TMUX_SOCKET', 'fixture-current');
+    const { fork, disk, source } = fixture();
+    vi.mocked(TmuxBackend.probeSession).mockImplementation((_name, label) =>
+      label === 'fixture-current' ? 'exists' : 'missing');
+    expect(fork()).toMatchObject({ backendType: 'tmux' });
+    expect(disk().persistentBackendTarget).toEqual(source);
+    expect(TmuxBackend.probeSession).toHaveBeenCalledWith(source.sessionName, 'fixture-current', expect.any(String));
+  });
+
+  it('checks the saved root and the legacy root of strict-environment workers', () => {
+    const current = join(dataDir, 'current');
+    const saved = join(dataDir, 'saved');
+    mkdirSync(current);
+    mkdirSync(saved);
+    vi.stubEnv('TMUX_TMPDIR', current);
+    vi.stubEnv('BOTMUX_TMUX_SOCKET', 'fixture-current');
+    bot.config.envPolicy = { mode: 'strict' };
+    const { ds, fork, disk, source } = fixture();
+    ds.session.persistentBackendTarget = { ...source, socketRoot: saved };
+    store.updateSession(ds.session);
+    vi.mocked(TmuxBackend.probeSession).mockImplementation((_name, label, root) =>
+      label === 'fixture-current' && root === '/tmp' ? 'exists' : 'missing');
+    expect(fork()).toMatchObject({ backendType: 'tmux' });
+    expect(disk().backendType).toBe('tmux');
+    expect(TmuxBackend.probeSession).toHaveBeenCalledWith(source.sessionName, source.socketName, saved);
+    expect(TmuxBackend.probeSession).toHaveBeenCalledWith(source.sessionName, 'fixture-current', '/tmp');
+  });
+
+  it.runIf(process.platform === 'darwin')('replies with a refusal when macOS cannot prove an ENOENT socket gone', () => {
+    vi.stubEnv('TMUX_TMPDIR', dataDir);
+    vi.stubEnv('BOTMUX_TMUX_SOCKET', 'fixture');
+    const { fork, disk, source } = fixture();
+    vi.mocked(TmuxBackend.probeSession).mockImplementation(tmuxProbe);
+    // Private fixture directory. Nothing created a server here.
+    expect(tmuxProbe(source.sessionName, 'fixture', dataDir)).toBe('unknown');
+    expect(fork()).toMatchObject({ backendType: 'tmux' });
+    expect(disk().backendType).toBe('tmux');
+    expect(sessionReply).toHaveBeenCalledWith(
+      expect.anything(), expect.stringMatching(/无法确认|could not prove/), 'text', APP, 'cold-resume-turn',
+    );
+  });
+
+  it('retains a SIGTERMed launch identity until it exits and reattaches a late hc pane', () => {
+    const { ds, fork, disk } = fixture();
+    expect(fork()).toMatchObject({ backendType: 'hc' });
+    const pid = 42042;
+    const birth = 'fixture:42';
+    store.updateSessionPid(ds.session.sessionId, pid, birth);
+    ds.worker = null;
+    ds.initConfig = undefined;
+    ds.session = disk();
+
+    let alive = true;
+    const runtime = {
+      kill: vi.fn(),
+      readIdentity: () => alive ? birth : undefined,
+      readCommandLine: () => '/opt/botmux __worker',
+      readSystemdUnit: () => undefined,
+      pidExists: () => alive,
+    };
+    vi.spyOn(workerIdentity, 'inspectRecordedSessionWorker').mockImplementation((session, override) =>
+      recordedWorkerInspection(session, override ?? runtime));
+    expect(pool.sweepStaleSessionWorkerPids([ds.session], undefined, runtime)).toEqual({ signalled: 1, cleared: 0 });
+    expect(runtime.kill).toHaveBeenCalledWith(-pid, 'SIGTERM');
+    expect(disk()).toMatchObject({ backendType: 'hc', pid, pidProcStart: birth });
+    const onAdmission = vi.fn();
+    expect(fork({ onAdmission })).toBeUndefined();
+    expect(onAdmission).toHaveBeenCalledWith('rejected');
+
+    // The old worker completes the open during SIGTERM, then actually exits.
+    vi.spyOn(hcCore, 'hcCoreAbsent').mockReturnValue(false);
+    hcProbe.mockReturnValue('exists');
+    alive = false;
+    expect(fork()).toMatchObject({ backendType: 'hc', cliSessionId: NATIVE_ID });
+    expect(disk().backendType).toBe('hc');
+  });
 
   it('uses Claude’s existing resume fallback when the row has no separate native ID', () => {
     const { ds, fork, disk } = fixture();
@@ -170,4 +262,39 @@ describe('cold resume backend', () => {
     expect(disk().backendType).toBe('hc');
     expect(disk().coldResumePreviousTmux).toBeDefined();
   });
+});
+
+
+describe('worker cold resume spawn boundary', () => {
+  it.each(['source returned', 'source unknown', 'hc appeared', 'hc unknown', 'hc core changed', 'all missing'] as const)(
+    'allows the backend open only with both sides verified: %s',
+    scenario => {
+      const source = { backendType: 'tmux' as const, sessionName: 'fixture', socketName: 'recorded' };
+      const preferred = { ...source, socketName: 'preferred' };
+      const target = { backendType: 'hc' as const, sessionName: 'fixture', hcSession: 'test-core', socket: '/test/core.sock' };
+      const ownProbe = vi.fn((candidate: typeof source) => {
+        if (candidate.socketName === 'preferred' && scenario === 'source returned') return 'exists';
+        if (candidate.socketName === 'preferred' && scenario === 'source unknown') return 'unknown';
+        return 'missing';
+      });
+      const spawn = vi.fn();
+      const checkedSpawn = loadWorkerFunction('spawnWithColdResumeCheck', {
+        probeColdResumeTmuxSources: (targets: typeof source[]) => probeColdResumeTmuxSources(targets, ownProbe),
+        probeHcTerminal: () => scenario === 'hc appeared' ? 'exists' : scenario === 'hc unknown' ? 'unknown' : 'missing',
+        t: (key: string) => key,
+      });
+      const actual = scenario === 'hc core changed' ? { ...target, socket: '/test/different.sock' } : target;
+      const open = () => checkedSpawn({ spawn }, 'cli', ['--resume', NATIVE_ID], {}, {
+        sources: [source, preferred], reserved: target, selected: actual,
+      });
+      if (scenario === 'all missing') {
+        open();
+        expect(spawn).toHaveBeenCalledWith('cli', ['--resume', NATIVE_ID], {});
+      } else {
+        expect(open).toThrow(scenario.startsWith('source') ? 'worker.cold_resume_tmux_unverified' : 'worker.cold_resume_hc_unverified');
+        expect(spawn).not.toHaveBeenCalled();
+      }
+      expect(ownProbe).toHaveBeenCalledWith(preferred);
+    },
+  );
 });
