@@ -52341,8 +52341,16 @@ async function spawnCliBody(
         env: process.env,
         onLine: line => log(`[hc] ${line}`),
       });
-      if (prepared.ok) resolveHcGate();
-      else {
+      if (prepared.ok) {
+        const recorded = cfg.persistentBackendTarget;
+        const resolved = resolveHcGate();
+        if (cfg.coldResumeToHc && resolved.available
+          && (resolved.probe !== 'missing' || recorded?.backendType !== 'hc'
+            || resolved.target?.socket !== recorded.socket
+            || resolved.target?.hcSession !== recorded.hcSession)) {
+          throw new Error('hc cold resume could not verify the reserved terminal is absent');
+        }
+      } else {
         available = false;
         reason = prepared.reason;
         hasExistingSession = false;
