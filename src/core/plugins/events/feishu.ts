@@ -14,7 +14,10 @@ const TYPES: Record<string, string> = {
   'im.chat.member.bot.deleted_v1': 'member.bot.deleted',
   'im.chat.member.user.added_v1': 'member.user.added',
   'im.chat.member.user.deleted_v1': 'member.user.deleted',
+  'im.chat.member.user.withdrawn_v1': 'member.user.withdrawn',
   'im.chat.disbanded_v1': 'chat.disbanded',
+  'im.chat.updated_v1': 'chat.updated',
+  'im.chat.access_event.bot_p2p_chat_entered_v1': 'chat.p2p_entered',
   'drive.notice.comment_add_v1': 'document.comment.added',
   'vc.bot.meeting_invited_v1': 'meeting.invited',
   'vc.bot.meeting_activity_v1': 'meeting.activity',
@@ -144,7 +147,7 @@ export function feishuEvent(
     ? options.locateMessage?.(tenantKey ?? '', messageId) : undefined;
   const chatId = (isReaction ? location?.chatId : undefined) ?? options.verifiedChatId ?? id(isCard ? ev.context?.open_chat_id ?? ev.open_chat_id
     : isMessage || isReaction ? message.chat_id ?? ev.chat_id
-      : kind.startsWith('member.') || kind === 'chat.disbanded' ? ev.chat_id : undefined)
+      : kind.startsWith('member.') || kind.startsWith('chat.') ? ev.chat_id : undefined)
     ?? location?.chatId;
   let notice = ev.notice_meta ?? ev.noticeMeta;
   if (kind === 'document.comment.added' && typeof notice === 'string') {
