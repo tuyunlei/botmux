@@ -308,7 +308,7 @@ function probeOwnerOnSocket(socketName: SocketName): OwnerProbe {
     const out = execFileSync('tmux', [...tmuxSocketArgs(socketName), 'display-message', '-p', '#{pid}'], {
       stdio: ['ignore', 'pipe', 'pipe'],
       encoding: 'utf8',
-      env: tmuxEnv(),
+      env: tmuxEnv(undefined, 'client'),
       timeout: 3000,
     });
     const pid = Number(out.trim());
@@ -344,7 +344,7 @@ function bootstrapOwner(socketName: SocketName, sessionName: string): boolean {
     execFileSync(
       'tmux',
       [...tmuxSocketArgs(socketName), 'new-session', '-d', '-s', sessionName, '-x', '80', '-y', '24'],
-      { stdio: ['ignore', 'ignore', 'pipe'], env: tmuxEnv(), timeout: 5000 },
+      { stdio: ['ignore', 'ignore', 'pipe'], env: tmuxEnv(undefined, 'client'), timeout: 5000 },
     );
     return true;
   } catch (err) {
@@ -357,7 +357,7 @@ function removeBootstrap(socketName: SocketName, sessionName: string): void {
   try {
     execFileSync('tmux', [...tmuxSocketArgs(socketName), 'kill-session', '-t', sessionName], {
       stdio: 'ignore',
-      env: tmuxEnv(),
+      env: tmuxEnv(undefined, 'client'),
       timeout: 3000,
     });
   } catch { /* server already gone / concurrent cleanup — benign */ }
