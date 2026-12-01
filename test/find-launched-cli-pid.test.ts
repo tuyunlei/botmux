@@ -45,7 +45,7 @@ const workerWiring = transpileModule(workerSource.slice(wiringStart, wiringEnd),
   compilerOptions: { target: ScriptTarget.ES2022, module: ModuleKind.None },
 }).outputText;
 const directIdentityCaptureStart = workerSource.indexOf('if (credentialOnlyBwrap && !sandboxRequested && !!cfg.wrapperCli?.trim() && !!claudeDataDir) {');
-const directIdentityCaptureEnd = workerSource.indexOf('backend.spawn(spawnBin, spawnArgs, {', directIdentityCaptureStart);
+const directIdentityCaptureEnd = workerSource.indexOf('spawnWithColdResumeCheck(backend, spawnBin, spawnArgs, {', directIdentityCaptureStart);
 if (directIdentityCaptureStart < 0 || directIdentityCaptureEnd < directIdentityCaptureStart) {
   throw new Error('Worker pre-spawn direct identity capture not found');
 }
