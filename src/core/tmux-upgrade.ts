@@ -1298,7 +1298,7 @@ type TmuxExec = { ok: true; stdout: string } | { ok: false; timedOut: boolean; s
 
 function execTmuxWithBinary(bin: string, args: string[], mode: 'client' | 'socket' = 'socket'): Promise<TmuxExec> {
   return new Promise(resolve => {
-    const env = mode === 'client' ? tmuxClientEnv() : tmuxEnv();
+    const env = mode === 'client' ? tmuxClientEnv() : tmuxEnv(undefined, 'client');
     execFile(bin, args, { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, env }, (error, stdout, stderr) => {
       if (!error) return resolve({ ok: true, stdout: String(stdout ?? '') });
       const e = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string };

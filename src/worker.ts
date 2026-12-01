@@ -52775,7 +52775,7 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
             // viewer resize every other attached client.
             spawnSync('tmux', [...attachSocketArgs, 'set-option', '-t', tmuxTarget, 'window-size', 'largest'], {
               stdio: 'ignore',
-              env: tmuxEnv() as { [key: string]: string },
+              env: tmuxEnv(undefined, 'client') as { [key: string]: string },
               timeout: 3000,
             });
             // Defense in depth: view-capability clients attach through tmux's
@@ -52789,7 +52789,7 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
               name: 'xterm-256color',
               cols,
               rows,
-              env: tmuxEnv() as { [key: string]: string },
+              env: tmuxEnv(undefined, 'client') as { [key: string]: string },
             });
           }
           clientPtys.set(ws, cp);
