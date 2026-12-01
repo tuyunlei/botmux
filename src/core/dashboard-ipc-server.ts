@@ -4859,6 +4859,52 @@ ipcRoute('POST', '/api/sessions/:sessionId/suspend', async (_req, res, params) =
   });
 });
 
+/** Mark or unmark one session for the tmux → hc cold-resume switch
+ *  (`botmux session switch-backend`). Only marked sessions switch, and only
+ *  while the bot has `resumeFollowsBotBackend` and `backendType: 'hc'`. The
+ *  mark takes effect at the session's next cold resume; it never touches a
+ *  live worker. Host-only operator action. */
+ipcRoute('POST', '/api/sessions/:sessionId/switch-backend', async (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) {
+    return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  }
+  if (coordinationModeIsPrimary()) {
+    return jsonRes(res, 409, { ok: false, error: 'durable_primary_unsupported' });
+  }
+  const body = await readJsonBodyOrBadJson<{ enabled?: unknown }>(req, res, 1_024);
+  if (body === BAD_JSON) return;
+  if (typeof body.enabled !== 'boolean') return jsonRes(res, 400, { ok: false, error: 'invalid_enabled' });
+  const enabled = body.enabled;
+  const initial = findActiveBySessionId(params.sessionId);
+  if (!initial) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  return withBotTurnMutation(initial.larkAppId, async () => {
+    const ds = findActiveBySessionId(params.sessionId);
+    if (!ds) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+    let botCfg: BotConfig | undefined;
+    try { botCfg = getBot(ds.larkAppId).config; } catch { /* reported as unknown below */ }
+    const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg?.cliId;
+    if (enabled && (cliId !== 'claude-code' || ds.session.backendType !== 'tmux'
+      || ds.adoptedFrom || ds.session.adoptedFrom || ds.session.pendingForkSession)) {
+      return jsonRes(res, 409, {
+        ok: false, error: 'not_eligible', cliId, backendType: ds.session.backendType ?? null,
+      });
+    }
+    if (enabled) ds.session.coldResumeBackendOptIn = true;
+    else delete ds.session.coldResumeBackendOptIn;
+    sessionStore.updateSession(ds.session);
+    jsonRes(res, 200, {
+      ok: true,
+      sessionId: ds.session.sessionId,
+      marked: ds.session.coldResumeBackendOptIn === true,
+      backendType: ds.session.backendType ?? null,
+      suspended: ds.session.suspendedColdResume === true,
+      workerLive: !!ds.worker && !ds.worker.killed,
+      botBackendType: botCfg?.backendType ?? null,
+      botResumeFollowsBotBackend: botCfg?.resumeFollowsBotBackend === true,
+    });
+  });
+});
+
 /**
  * Preview or execute age-based idle suspension for THIS daemon. This operator
  * route is host-only even in tests/dev servers: loopback alone is not identity.
