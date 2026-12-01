@@ -41,7 +41,9 @@ export function isPluginLarkReadRoute(method: string, pathname: string): boolean
 export type RawRead =
   | { kind: 'response'; response: LarkResponse }
   | { kind: 'unreachable' }
-  | { kind: 'throttled'; retryAfterS: number };
+  | { kind: 'throttled'; retryAfterS: number }
+  /** The caller's deadline passed (in the gate's queue or before a page). */
+  | { kind: 'deadline' };
 
 export interface LedgerLine {
   at: number; plugin: string; route: string; reason: ReadReason | 'routed'; queueMs: number; durationMs: number;
@@ -57,7 +59,7 @@ export interface HostApiDeps {
   /** Read Feishu directly, past the router, through the rate gate. */
   readDirect(request: LarkGet, options: { stream: boolean; waiting: boolean; budget: LarkReadBudget }): Promise<RawRead & { queueMs?: number }>;
   /** The chat a message is in, from what the host knows or one direct read. */
-  chatOfMessage(appId: string, messageId: string): Promise<string | undefined>;
+  chatOfMessage(appId: string, messageId: string, budget?: LarkReadBudget): Promise<string | undefined>;
   ledger(appId: string, line: LedgerLine): void;
   /** F4: the plugin that serves this read, if any. */
   servingPlugin?(request: LarkGet): string | undefined;
@@ -111,9 +113,13 @@ export function chatsInAnswer(body: unknown): string[] {
 
 /** The chat a read names in its request, if any. */
 export function chatOfRequest(request: Pick<LarkGet, 'path' | 'query'>): string | undefined {
+  // Only where the route itself is addressed by chat. A message-addressed
+  // route's query cannot name a chat for it: the message's own chat decides.
   const match = /^\/open-apis\/im\/v1\/chats\/([^/]+)/.exec(request.path);
   if (match) return chatId(match[1]);
-  if (request.query.container_id_type === 'chat') return chatId(request.query.container_id);
+  if (request.path === '/open-apis/im/v1/messages' && request.query.container_id_type === 'chat') {
+    return chatId(request.query.container_id);
+  }
 }
 
 const allows = (grant: PluginGrant | undefined, capability: 'lark.read' | 'lark.read.serve', chat: string | undefined) =>
@@ -138,7 +144,8 @@ export function envelopeComplete(template: string, body: unknown): boolean {
     case 'GET /open-apis/im/v1/messages':
     case 'GET /open-apis/im/v1/messages/mget':
     case 'GET /open-apis/im/v1/chats':
-      return items === undefined || Array.isArray(items);
+      // Callers read a missing `items` as "nothing there".
+      return Array.isArray(items);
     default:
       return true;
   }
@@ -243,7 +250,7 @@ export async function handlePluginLarkRead(
   const serving = deps.servingPlugin?.(request);
   const stream = route.template.endsWith('/resources/{file_key}');
   const inScope = (body: unknown) => answerInScope(grant, 'lark.read', request, body,
-    message => deps.chatOfMessage(appId, message));
+    message => deps.chatOfMessage(appId, message, budget));
   const finish = (result: HostApiResult, lineReason: LedgerLine['reason'], queueMs: number) => {
     const code = businessCode(result.body);
     deps.ledger(appId, { at: started, plugin: pluginId, route: route.template, reason: lineReason, queueMs,
@@ -271,6 +278,10 @@ export async function handlePluginLarkRead(
       'retry-after': String(raw.retryAfterS) }, body: { code: -1, msg: 'read_throttled' } }, reason, queueMs);
   }
   if (raw.kind === 'unreachable') return finish(unreachable(), reason, queueMs);
+  if (raw.kind === 'deadline') {
+    return finish({ status: 504, headers: { 'content-type': 'application/json', 'x-botmux-deadline': 'exceeded' },
+      body: { code: -1, msg: 'read_deadline_exceeded' } }, reason, queueMs);
+  }
   if (!stream && !await inScope(raw.response.body)) return finish(denied('scope'), reason, queueMs);
   if (serving && serving !== pluginId && !stream && (noCache || routedFailed)) {
     await deps.reportDirect?.(request, raw.response, noCache ? 'live' : 'fallback');
