@@ -12854,6 +12854,7 @@ function assertSessionTransportOrExit(session: { chatId?: string; larkAppId?: st
  *  the secret ever crossing env/argv (no cross-bot `ps aux` leak). No file /
  *  non-isolated session → no-op, falls through to bots.json unchanged. */
 async function registerSelfFromCredFile(): Promise<void> {
+  (await import('./core/plugins/lark/install.js')).installCliLarkRelay();
   const appId = process.env.BOTMUX_LARK_APP_ID;
   const sd = process.env.SESSION_DATA_DIR;
   if (!appId || !sd) return;
