@@ -110,7 +110,7 @@ describe('credentialsSourceDir daemon → worker cold-spawn wiring', () => {
     const locked = worker.indexOf('withFileLockSync(provisionLock, provisionBotHome)', start);
     expect(worker.slice(start, locked)).toContain(lock);
     expect(call).toBeGreaterThan(locked);
-    const spawn = worker.indexOf('backend.spawn(spawnBin, spawnArgs, {', call);
+    const spawn = worker.indexOf('spawnWithColdResumeCheck(backend, spawnBin, spawnArgs, {', call);
     expect(spawn).toBeGreaterThan(call);
     expect(worker.slice(spawn, worker.indexOf('});', spawn))).toContain(
       '...(credentialSourceFiles ? { expectedReattach: willReattachPersistent } : {})',
