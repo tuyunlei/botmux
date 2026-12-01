@@ -310,3 +310,51 @@ describe('the direct read, wire and gate', () => {
     expect(calls[0].url).toContain('start_time=5');
   });
 });
+
+describe('review round 2: the absolute deadline', () => {
+  it('a read waiting in the gate\'s queue stops at its deadline', async () => {
+    vi.stubEnv('BOTMUX_LARK_QPS', '1');
+    const base = (Lark as unknown as { defaultHttpInstance: { request(config: any): Promise<any> } }).defaultHttpInstance;
+    vi.spyOn(base, 'request').mockImplementation(async (config: any) => {
+      if (String(config.url).includes('/auth/v3/')) return { code: 0, tenant_access_token: 't-fixture', expire: 7200 };
+      config.validateStatus?.(200);
+      return { data: '{"code":0,"data":{}}', headers: {} };
+    });
+    registerBot({ larkAppId: appId, larkAppSecret: 'fixture-secret', cliId: 'claude-code' } as never);
+    __testOnly_resetLarkGate();
+    const read = (ms: number) => readFeishuDirect({ appId, path: `/open-apis/im/v1/chats/${chat}`, query: {}, search: '' },
+      { stream: false, waiting: true, budget: { deadlineAt: Date.now() + ms } });
+    expect((await read(5000)).kind).toBe('response');
+    const started = Date.now();
+    expect(await read(300)).toMatchObject({ kind: 'deadline' });
+    expect(Date.now() - started).toBeLessThan(800);
+  });
+
+  it('a passed deadline is a 504, and the file scope lookup gets the budget', async () => {
+    const lookups: unknown[] = [];
+    const { value } = deps({
+      readDirect: async () => ({ kind: 'deadline' }),
+      chatOfMessage: async (_app, _message, budget) => { lookups.push(budget); return chat; },
+    });
+    const result = await handlePluginLarkRead(request('/open-apis/im/v1/messages/om_f/resources/k?type=file'), value);
+    expect(result.status).toBe(504);
+    expect(lookups[0]).toMatchObject({ deadlineAt: expect.any(Number) });
+  });
+
+  it('a file read Feishu answers with 5xx counts at the gate', async () => {
+    vi.stubEnv('BOTMUX_LARK_GATE_CIRCUIT_FAILURE_THRESHOLD', '2');
+    const base = (Lark as unknown as { defaultHttpInstance: { request(config: any): Promise<any> } }).defaultHttpInstance;
+    vi.spyOn(base, 'request').mockImplementation(async (config: any) => {
+      if (String(config.url).includes('/auth/v3/')) return { code: 0, tenant_access_token: 't-fixture', expire: 7200 };
+      config.validateStatus?.(503);
+      return { data: Readable.from(['busy']), headers: {} };
+    });
+    registerBot({ larkAppId: appId, larkAppSecret: 'fixture-secret', cliId: 'claude-code' } as never);
+    __testOnly_resetLarkGate();
+    const read = () => readFeishuDirect({ appId, path: '/open-apis/im/v1/messages/om_f/resources/k', query: {}, search: 'type=file' },
+      { stream: true, waiting: true });
+    expect(await read()).toMatchObject({ kind: 'response', response: { status: 503 } });
+    expect(await read()).toMatchObject({ kind: 'response', response: { status: 503 } });
+    expect(await read()).toMatchObject({ kind: 'throttled' });
+  });
+});
