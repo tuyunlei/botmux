@@ -995,7 +995,7 @@ function getPaneDimensions(tmuxTarget: string): { cols: number; rows: number } |
   try {
     const out = execSync(
       `tmux display -t ${shellescape(tmuxTarget)} -p '#{pane_width} #{pane_height}'`,
-      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], env: tmuxEnv() },
+      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], env: tmuxEnv(undefined, 'client') },
     ).trim();
     const [colsStr, rowsStr] = out.split(' ');
     const cols = Number(colsStr);
@@ -1456,7 +1456,7 @@ export function discoverAdoptableSessionByTarget(
   try {
     const out = execSync(
       `tmux display -t ${shellescape(tmuxTarget)} -p '#{session_name}:#{window_index}.#{pane_index} #{pane_pid}'`,
-      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], env: tmuxEnv() },
+      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], env: tmuxEnv(undefined, 'client') },
     ).trim();
     // 必须按**最后**一个空格切：会话名本身可能含空格（如「AD 智投星:0.0 651511」）。
     // 与 discoverAdoptableSessions 解析 list-panes 的规则一致。
@@ -1496,7 +1496,7 @@ export function discoverAdoptableSessions(filterCliId?: CliId, filterExecutable?
   try {
     panesRaw = execSync(
       "tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index} #{pane_pid}'",
-      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], env: tmuxEnv() },
+      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], env: tmuxEnv(undefined, 'client') },
     );
   } catch {
     panesRaw = undefined;
@@ -1547,7 +1547,7 @@ export function validateTmuxAdoptTarget(
   try {
     const out = execSync(
       `tmux display -t ${shellescape(tmuxTarget)} -p '#{pane_pid}'`,
-      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], env: tmuxEnv() },
+      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], env: tmuxEnv(undefined, 'client') },
     ).trim();
     panePid = Number(out);
     // 死/歧义目标下 `tmux display` 打印空 stdout 并以 exit 0 返回（不进 catch），

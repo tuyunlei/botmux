@@ -38864,12 +38864,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           const set = new Set<string>();
           try {
             const names = execFileSync('tmux', [...(name ? ['-L', name] : []), 'list-sessions', '-F', '#{session_name}'], {
-              encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, env: tmuxEnv(),
+              encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, env: tmuxEnv(undefined, 'client'),
             }).split('\n').map(x => x.trim()).filter(Boolean).filter(n => n.startsWith('bmx-'));
             for (const sn of names) {
               try {
                 const envOut = execFileSync('tmux', [...(name ? ['-L', name] : []), 'show-environment', '-t', sn], {
-                  encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, env: tmuxEnv(),
+                  encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, env: tmuxEnv(undefined, 'client'),
                 });
                 for (const line of envOut.split('\0').join('\n').split('\n')) {
                   if (line.startsWith('BOTMUX_CODEX_INSTANCE_BINDING=')) set.add(line.slice('BOTMUX_CODEX_INSTANCE_BINDING='.length));

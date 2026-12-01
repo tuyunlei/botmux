@@ -274,7 +274,7 @@ export function readTmuxServerGlobalEnv(socket: string | null): { found: boolean
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 3000,
-      env: tmuxEnv(),
+      env: tmuxEnv(undefined, 'client'),
     });
   } catch {
     return { found: false, vars: {} };
@@ -325,7 +325,7 @@ export function removeTmuxServerGlobalEnv(
     execFileSync('tmux', [...tmuxSocketArgs(socket ?? undefined), 'set-environment', '-g', '-u', key], {
       stdio: 'ignore',
       timeout: 3000,
-      env: tmuxEnv(),
+      env: tmuxEnv(undefined, 'client'),
     });
   } catch {
     return { ok: false, error: 'tmux_failed' };

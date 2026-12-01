@@ -1265,7 +1265,7 @@ type TmuxExec = { ok: true; stdout: string } | { ok: false; timedOut: boolean; s
 
 function execTmux(args: string[]): Promise<TmuxExec> {
   return new Promise(resolve => {
-    execFile('tmux', args, { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, env: tmuxEnv() }, (error, stdout, stderr) => {
+    execFile('tmux', args, { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, env: tmuxEnv(undefined, 'client') }, (error, stdout, stderr) => {
       if (!error) return resolve({ ok: true, stdout: String(stdout ?? '') });
       const e = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
       resolve({ ok: false, timedOut: !!(e.killed || e.signal || e.code === 'ETIMEDOUT'), stderr: String(stderr ?? '') });

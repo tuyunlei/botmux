@@ -23,7 +23,8 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { locateExecutable } from '../utils/executable.js';
 import { detectPlatform, type PackageManager, type PlatformInfo } from './detect-platform.js';
 import { resolveTmuxSocketRoot, tmuxSocketPathIn } from '../adapters/backend/tmux-socket-root.js';
 import { managedTmuxBinDir, managedTmuxBinDirIfInstalled } from './tmux-managed-path.js';
@@ -146,7 +147,7 @@ export function getTmuxVersionCached(): TmuxVersion | null {
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 3000,
-      env: tmuxEnv(),
+      env: tmuxEnv(undefined, 'client'),
     });
     version = parseTmuxVersion(out);
   } catch {
@@ -236,7 +237,7 @@ export function clientTmuxVersionForEnv(env: NodeJS.ProcessEnv): TmuxVersion | n
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: TMUX_VERSION_PROBE_TIMEOUT_MS,
-      env: tmuxEnv(env),
+      env: tmuxEnv(env, 'client'),
     });
     return parseTmuxVersion(out);
   } catch {
@@ -281,7 +282,7 @@ export function serverTmuxVersion(socketArgs: readonly string[], clientVersion: 
       // but busy server, and the fail-closed branch would then silence the
       // 77/127 crash-exit-code channel on exactly those hosts.
       timeout: TMUX_VERSION_PROBE_TIMEOUT_MS,
-      env: tmuxEnv(),
+      env: tmuxEnv(undefined, 'client'),
     });
     const parsed = parseTmuxVersion(String(out ?? ''));
     return parsed ?? clientVersion;
@@ -321,7 +322,7 @@ function probeTmuxVersion(): TmuxVersionProbe {
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: TMUX_VERSION_PROBE_TIMEOUT_MS,
-      env: tmuxEnv(),
+      env: tmuxEnv(undefined, 'client'),
     });
     return { ok: true, version: out.trim() };
   } catch (err: any) {
@@ -355,8 +356,8 @@ function probeTmuxVersion(): TmuxVersionProbe {
  * hammering at it forever.
  *
  * Caller pattern: every execSync / execFileSync / spawnSync / pty.spawn that
- * invokes the `tmux` binary must pass `env: tmuxEnv()` (or `tmuxEnv(opts.env)`
- * when forwarding caller-provided env). TMUX_TMPDIR is intentionally left
+ * invokes the `tmux` binary in client mode unless the command can create a
+ * pane or session. TMUX_TMPDIR is intentionally left
  * alone — it just changes the socket directory and is the user's deliberate
  * override if set.
  *
@@ -390,7 +391,41 @@ function withTmuxSearchPath(pathValue: string | undefined, preferred?: string): 
   return merged.join(':');
 }
 
-export function tmuxEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+const TMUX_CLIENT_ENV_KEYS = new Set([
+  'HOME', 'LANG', 'LANGUAGE', 'TMUX_TMPDIR',
+  'TERM', 'COLORTERM', 'TERMINFO', 'TERMINFO_DIRS',
+  // Terminal metadata and tmux's default update-environment entries on attach.
+  'DISPLAY', 'KRB5CCNAME', 'MSYSTEM', 'SSH_ASKPASS', 'SSH_AUTH_SOCK',
+  'SSH_AGENT_PID', 'SSH_CONNECTION', 'WINDOWID', 'XAUTHORITY',
+  // Keep the test shim's per-process diagnostics and server cleanup ledger.
+  'BOTMUX_TMUX_FENCE_LOG', 'BOTMUX_TMUX_SERVER_LOG',
+]);
+
+export function tmuxEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  mode: 'pane' | 'client' = 'pane',
+  cwd: string = process.cwd(),
+): NodeJS.ProcessEnv {
+  // Re-evaluate the managed copy on every invocation, including after a fence
+  // is entered or a previously healthy managed binary becomes unusable.
+  const managedBin = managedTmuxBinDirIfInstalled(undefined, env);
+  const inheritedPath = (env.PATH?.split(':') ?? [])
+    .filter(part => part && part !== managedTmuxBinDir())
+    .join(':');
+  const path = withTmuxSearchPath(inheritedPath, managedBin);
+  if (mode === 'client') {
+    // tmux sends every variable at connect. A large client environment can
+    // fill the local socket buffer and spin while the server is stalled.
+    // Keep the selected tmux directory (including a test shim or a custom
+    // install) and compact the PATH sent across the socket.
+    const searchPath = path.split(':').map(part => resolve(cwd, part)).join(':');
+    const binary = locateExecutable('tmux', { PATH: searchPath });
+    const client: NodeJS.ProcessEnv = { PATH: withTmuxSearchPath(undefined, binary ? dirname(binary) : undefined) };
+    for (const [key, value] of Object.entries(env)) {
+      if (TMUX_CLIENT_ENV_KEYS.has(key) || key.startsWith('LC_')) client[key] = value;
+    }
+    return client;
+  }
   const cleaned = { ...env };
   // A tmux server snapshots its first client's environment globally. Keep a
   // Trae-started Botmux from seeding the broken attribution hook into every
@@ -412,24 +447,13 @@ export function tmuxEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv
     if (isBotmuxManagedTmuxEnvKey(key)) continue;
     rest[key] = value;
   }
-  // An earlier tmuxEnv() call may already have prepended botmux's managed
-  // tmux dir (workers inherit the daemon's derived PATH). Strip every stale
-  // occurrence first, then re-prepend it only when the copy verifies NOW and
-  // no fence is active: otherwise a copy that broke after the PATH was first
-  // derived (a library removed, a noexec remount), or a fence entered
-  // afterwards, would keep shadowing the user's tmux through the inherited
-  // PATH entry even though the fresh health check already says not to use it.
-  const managedBin = managedTmuxBinDirIfInstalled(undefined, env);
-  const inheritedPath = (rest.PATH?.split(':') ?? [])
-    .filter(part => part && part !== managedTmuxBinDir())
-    .join(':');
   return {
     ...rest,
     // botmux's own prebuilt tmux (installed only by the one-click upgrade on a
     // host whose tmux no package manager owns) wins over whatever else is on
     // PATH, so every botmux tmux call — daemon, workers, the next server —
     // agrees on one binary. The user's own tmux is never touched.
-    PATH: withTmuxSearchPath(inheritedPath, managedBin),
+    PATH: path,
   };
 }
 
@@ -460,7 +484,7 @@ export function scrubTmuxServerGlobalEnv(socketName?: string): TmuxGlobalEnvScru
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 3000,
-      env: tmuxEnv(),
+      env: tmuxEnv(undefined, 'client'),
     });
   } catch {
     return { serverFound: false, removed: [], updated: [], failed: [] };
@@ -507,7 +531,7 @@ export function scrubTmuxServerGlobalEnv(socketName?: string): TmuxGlobalEnvScru
     try {
       execFileSync('tmux', [...socketArgs, 'run-shell',
         `printf %s "$${name}" | base64 | tr -d '\\n' > '${tmp}'`,
-      ], { stdio: 'ignore', timeout: 2000, env: tmuxEnv() });
+      ], { stdio: 'ignore', timeout: 2000, env: tmuxEnv(undefined, 'client') });
       const encoded = readFileSync(tmp, 'utf-8').trim();
       // An empty read cannot be told apart from an absent variable; report "no
       // exact read" so the caller keeps the rendered value instead of blanking
@@ -589,7 +613,7 @@ export function scrubTmuxServerGlobalEnv(socketName?: string): TmuxGlobalEnvScru
       execFileSync('tmux', args, {
         stdio: 'ignore',
         timeout: 2000,
-        env: tmuxEnv(),
+        env: tmuxEnv(undefined, 'client'),
       });
       if (replacement === undefined) removed.push(name);
       else updated.push(name);
@@ -645,7 +669,7 @@ export function probeTmuxFunctional(): TmuxFunctionalProbe {
     env: tmuxEnv(),
   });
   if (run.status !== 0) {
-    spawnSync('tmux', ['-L', sockName, 'kill-server'], { stdio: 'ignore', timeout: TMUX_PROBE_CLEANUP_TIMEOUT_MS, env: tmuxEnv() });
+    spawnSync('tmux', ['-L', sockName, 'kill-server'], { stdio: 'ignore', timeout: TMUX_PROBE_CLEANUP_TIMEOUT_MS, env: tmuxEnv(undefined, 'client') });
     cleanupTmuxProbeSocket(sockName);
     return {
       ok: false,
@@ -658,7 +682,7 @@ export function probeTmuxFunctional(): TmuxFunctionalProbe {
   // Tear down the probe server and remove the socket file. Some platforms leave
   // bmx-probe-* sockets behind after the server exits; thousands of stale
   // entries make later probe storms slower and easier to time out.
-  spawnSync('tmux', ['-L', sockName, 'kill-server'], { stdio: 'ignore', timeout: TMUX_PROBE_CLEANUP_TIMEOUT_MS, env: tmuxEnv() });
+  spawnSync('tmux', ['-L', sockName, 'kill-server'], { stdio: 'ignore', timeout: TMUX_PROBE_CLEANUP_TIMEOUT_MS, env: tmuxEnv(undefined, 'client') });
   cleanupTmuxProbeSocket(sockName);
   return { ok: true, version };
 }
