@@ -23,7 +23,8 @@ import type { PluginGrant } from '../grants.js';
 import { grantAllows } from '../grants.js';
 import { isValidPluginId } from '../ids.js';
 import {
-  matchLarkReadRoute, describeLarkRequest, isMessageId, type LarkGet, type LarkReadOutcome, type LarkResponse,
+  matchLarkReadRoute, describeLarkRequest, isMessageId, type LarkGet, type LarkReadBudget, type LarkReadOutcome,
+  type LarkResponse,
 } from '../../../im/lark/transport/hooks.js';
 
 export const PLUGIN_LARK_READ_PREFIX = '/api/plugins/lark/v1';
@@ -54,16 +55,16 @@ export interface HostApiDeps {
   /** Constant-time check of the plugin's service token. */
   tokenMatches(pluginId: string, token: string): boolean;
   /** Read Feishu directly, past the router, through the rate gate. */
-  readDirect(request: LarkGet, options: { stream: boolean; waiting: boolean }): Promise<RawRead & { queueMs?: number }>;
+  readDirect(request: LarkGet, options: { stream: boolean; waiting: boolean; budget: LarkReadBudget }): Promise<RawRead & { queueMs?: number }>;
   /** The chat a message is in, from what the host knows or one direct read. */
   chatOfMessage(appId: string, messageId: string): Promise<string | undefined>;
   ledger(appId: string, line: LedgerLine): void;
   /** F4: the plugin that serves this read, if any. */
   servingPlugin?(request: LarkGet): string | undefined;
   /** F4: route a read to the serving plugin. */
-  route?(request: LarkGet): Promise<LarkReadOutcome>;
+  route?(request: LarkGet, budget: LarkReadBudget): Promise<LarkReadOutcome>;
   /** F4: report a read that went to Feishu directly although a server would answer it. */
-  reportLive?(request: LarkGet, response: LarkResponse): Promise<void>;
+  reportDirect?(request: LarkGet, response: LarkResponse, direct: 'live' | 'fallback'): Promise<void>;
   now?(): number;
 }
 
@@ -71,7 +72,13 @@ export interface HostApiResult {
   status: number;
   headers: Record<string, string>;
   body: unknown;
+  /** The JSON body's bytes as Feishu (or the read server) sent them. */
+  raw?: Buffer;
 }
+
+/** How long a plugin's read may take when it does not say (BotMux's Feishu request timeout). */
+const DEFAULT_READ_MS = 15_000;
+const MAX_READ_MS = 60_000;
 
 const PASSED_HEADERS = /^(content-type|content-disposition|content-length|content-range|accept-ranges|retry-after|x-ogw-ratelimit-.+)$/i;
 
@@ -112,24 +119,69 @@ export function chatOfRequest(request: Pick<LarkGet, 'path' | 'query'>): string 
 const allows = (grant: PluginGrant | undefined, capability: 'lark.read' | 'lark.read.serve', chat: string | undefined) =>
   grantAllows(grant, capability, { scope: chat ? { kind: 'chat', id: chat } : { kind: 'unresolved' } });
 
+/** A successful Feishu answer: `code === 0`. */
+const succeeded = (body: unknown) => (body as { code?: unknown } | undefined)?.code === 0;
+
 /**
- * Whether `answer` to `request` may be returned under `grant`. Reads that name
- * a chat were checked before; here every chat in the answer must be in scope.
- * A user profile names no chat and needs the rule's `unresolved` scope.
+ * Whether a successful answer has the envelope its route needs. Callers
+ * default a missing `data.items` to "no messages", so `{code: 0}` alone must
+ * never pass for a read server's answer.
+ */
+export function envelopeComplete(template: string, body: unknown): boolean {
+  if (!succeeded(body)) return true;
+  const data = (body as { data?: unknown }).data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  const items = (data as { items?: unknown }).items;
+  switch (template) {
+    case 'GET /open-apis/im/v1/messages/{message_id}':
+      return Array.isArray(items) && items.length > 0;
+    case 'GET /open-apis/im/v1/messages':
+    case 'GET /open-apis/im/v1/messages/mget':
+    case 'GET /open-apis/im/v1/chats':
+      return items === undefined || Array.isArray(items);
+    default:
+      return true;
+  }
+}
+
+const MESSAGE_ROUTES = new Set([
+  'GET /open-apis/im/v1/messages', 'GET /open-apis/im/v1/messages/mget', 'GET /open-apis/im/v1/messages/{message_id}',
+]);
+
+/**
+ * Whether `answer` to `request` may be returned under `grant`. Error answers
+ * reveal nothing of a chat. A successful answer must prove its scope
+ * positively: every message in it names a valid chat inside the grant (and
+ * the requested chat, for a chat list); every chat of a chat list is inside
+ * it; a reaction list or a file needs the message's chat, known to the host;
+ * a user profile belongs to no chat and needs the rule's `unresolved` scope.
  */
 export async function answerInScope(
   grant: PluginGrant | undefined, capability: 'lark.read' | 'lark.read.serve', request: LarkGet, body: unknown,
   chatOfMessage: (messageId: string) => Promise<string | undefined>,
 ): Promise<boolean> {
   const route = matchLarkReadRoute(request.path)?.template;
-  if (route === 'GET /open-apis/contact/v3/users/{user_id}') return allows(grant, capability, undefined);
+  if (!route) return false;
+  if (route === 'GET /open-apis/contact/v3/users/{user_id}') return !succeeded(body) || allows(grant, capability, undefined);
   if (route === 'GET /open-apis/im/v1/messages/{message_id}/resources/{file_key}'
     || route === 'GET /open-apis/im/v1/messages/{message_id}/reactions') {
     const message = /^\/open-apis\/im\/v1\/messages\/([^/]+)/.exec(request.path)?.[1];
     const chat = isMessageId(message) ? await chatOfMessage(message) : undefined;
     return !!chat && allows(grant, capability, chat);
   }
-  return chatsInAnswer(body).every(chat => allows(grant, capability, chat));
+  const requested = chatOfRequest(request);
+  if (!succeeded(body)) return true;
+  const items = (body as { data?: { items?: unknown } }).data?.items;
+  if (MESSAGE_ROUTES.has(route) || route === 'GET /open-apis/im/v1/chats') {
+    for (const item of Array.isArray(items) ? items : []) {
+      const chat = chatId((item as { chat_id?: unknown })?.chat_id);
+      if (!chat || !allows(grant, capability, chat)) return false;
+      if (requested && MESSAGE_ROUTES.has(route) && chat !== requested) return false;
+    }
+    return true;
+  }
+  // Chat-addressed routes (chat info, members, bots): the request named the chat.
+  return !!requested && allows(grant, capability, requested);
 }
 
 function tokenOf(req: Pick<IncomingMessage, 'headers'>): string | undefined {
@@ -145,7 +197,7 @@ export function constantTimeEqual(a: string, b: string): boolean {
 function shape(response: LarkResponse): HostApiResult {
   const headers = Object.fromEntries(Object.entries(response.headers)
     .filter(([key]) => PASSED_HEADERS.test(key)).map(([key, value]) => [key.toLowerCase(), value]));
-  return { status: response.status, headers, body: response.body };
+  return { status: response.status, headers, body: response.body, ...(response.raw ? { raw: response.raw } : {}) };
 }
 
 const businessCode = (body: unknown): number | undefined => {
@@ -155,10 +207,15 @@ const businessCode = (body: unknown): number | undefined => {
 
 /** Decide and perform one plugin read. Pure of HTTP: see `servePluginLarkRead`. */
 export async function handlePluginLarkRead(
-  req: Pick<IncomingMessage, 'headers' | 'url' | 'method'>, deps: HostApiDeps,
+  req: Pick<IncomingMessage, 'headers' | 'url' | 'method'>, deps: HostApiDeps, signal?: AbortSignal,
 ): Promise<HostApiResult> {
   const now = deps.now ?? Date.now;
   const started = now();
+  const askedMs = Number(header(req, 'x-botmux-deadline-ms'));
+  const budget: LarkReadBudget = {
+    deadlineAt: started + (Number.isFinite(askedMs) && askedMs > 0 ? Math.min(askedMs, MAX_READ_MS) : DEFAULT_READ_MS),
+    ...(signal ? { signal } : {}),
+  };
   const pluginId = header(req, 'x-botmux-plugin');
   const token = tokenOf(req);
   if (!pluginId || !isValidPluginId(pluginId) || !token || !deps.tokenMatches(pluginId, token)) return denied('unauthenticated');
@@ -195,17 +252,19 @@ export async function handlePluginLarkRead(
   };
 
   // Another plugin's read goes where the host's own reads go.
+  // A file names no chat: find the message's chat before anything is fetched.
+  if (stream && !await inScope(undefined)) return finish(denied('scope'), reason, 0);
+  let routedFailed = false;
   if (deps.route && serving && serving !== pluginId && !noCache) {
-    const outcome = await deps.route(request);
+    const outcome = await deps.route(request, budget);
     if (outcome.kind === 'answer') {
-      if (!await inScope(outcome.response.body)) return finish(denied('scope'), 'routed', 0);
+      if (!stream && !await inScope(outcome.response.body)) return finish(denied('scope'), 'routed', 0);
       return finish(shape(outcome.response), 'routed', 0);
     }
     if (outcome.kind === 'upstream_failed') return finish(unreachable(), 'routed', 0);
+    routedFailed = outcome.reason === 'fallback';
   }
-  // A file names no chat: find the message's chat before fetching any bytes.
-  if (stream && !await inScope(undefined)) return finish(denied('scope'), reason, 0);
-  const raw = await deps.readDirect(request, { stream, waiting: reason === 'waiting' });
+  const raw = await deps.readDirect(request, { stream, waiting: reason === 'waiting', budget });
   const queueMs = raw.queueMs ?? 0;
   if (raw.kind === 'throttled') {
     return finish({ status: 429, headers: { 'content-type': 'application/json', 'x-botmux-throttled': '1',
@@ -213,7 +272,9 @@ export async function handlePluginLarkRead(
   }
   if (raw.kind === 'unreachable') return finish(unreachable(), reason, queueMs);
   if (!stream && !await inScope(raw.response.body)) return finish(denied('scope'), reason, queueMs);
-  if (noCache && serving && serving !== pluginId && !stream) await deps.reportLive?.(request, raw.response);
+  if (serving && serving !== pluginId && !stream && (noCache || routedFailed)) {
+    await deps.reportDirect?.(request, raw.response, noCache ? 'live' : 'fallback');
+  }
   return finish(shape(raw.response), reason, queueMs);
 }
 
@@ -228,10 +289,13 @@ export function writeHostApiResult(res: ServerResponse, result: HostApiResult): 
   if (body && typeof body.pipe === 'function') {
     res.writeHead(result.status, result.headers);
     body.on('error', () => res.destroy());
+    // The reader went away: stop the source too (a read server or Feishu).
+    res.on('close', () => { if (!res.writableFinished) body.destroy(); });
     body.pipe(res);
     return;
   }
-  const text = JSON.stringify(result.body ?? null);
+  // Feishu's bytes as they came, when known.
+  const text = result.raw ?? JSON.stringify(result.body ?? null);
   const headers: Record<string, string> = { ...result.headers, 'content-type': result.headers['content-type']?.includes('json')
     ? result.headers['content-type'] : 'application/json; charset=utf-8' };
   delete headers['content-length'];

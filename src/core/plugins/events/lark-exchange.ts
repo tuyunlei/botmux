@@ -17,8 +17,8 @@
  * plugin is granted to observe this type.
  */
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { getBot, type BotConfig } from '../../../bot-registry.js';
 import { config } from '../../../config.js';
 import { readGlobalConfig } from '../../../global-config.js';
@@ -108,6 +108,16 @@ export function appendLarkExchange(
   const watching = observers.filter(observer => observer.types.has(HOST_EXCHANGE_EVENT));
   if (!watching.length) return 0;
   const event = buildExchangeEvent(appId, exchange, (tenant, message) => journal.locate(tenant, message));
+  // Remember where the host's own messages are, so later edits, recalls and
+  // reactions on them land in their chat's lane after a restart too.
+  if (event.scope.kind === 'chat' && exchange.messageId && exchange.operation !== 'read') {
+    journal.rememberLocation('', exchange.messageId, { chatId: event.scope.id }, event.receivedAt);
+  }
+  if (event.scope.kind !== 'chat' && exchange.messageId) {
+    // The change goes to the unresolved lane: only a plugin granted
+    // `unresolved` sees it. Say so where the operator looks.
+    warn(appId, `coverage_gap reason=exchange_chat_unknown operation=${exchange.operation ?? 'unknown'}`);
+  }
   const recipients = watching.filter(observer => eventGranted(observer.grant, event)).slice(0, 64);
   if (!recipients.length) return 0;
   return journal.append(event, recipients.map(observer => observer.pluginId));
@@ -147,30 +157,62 @@ function spool(dataDir: string, appId: string, exchange: LarkExchangeV1): void {
   appendFileSync(file, JSON.stringify({ appId, exchange }) + '\n', { mode: 0o600 });
 }
 
+/** Whether exchanges wait in the spool (or a batch a crash left half done). */
+export function exchangeSpoolPending(dataDir: string, appId: string): boolean {
+  const file = exchangeSpoolPath(dataDir, appId);
+  try {
+    if (existsSync(file) && statSync(file).size > 0) return true;
+    const dir = dirname(file);
+    const prefix = `${basename(file)}.`;
+    return readdirSync(dir).some(name => name.startsWith(prefix) && name.endsWith('.draining'));
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Append what CLI processes spooled while the daemon was unreachable. The
- * daemon runs this before it routes reads, so a read server has every
- * spooled exchange before it answers. Lines that do not parse are dropped.
+ * Append what was spooled while the daemon could not take it. Batches a crash
+ * left behind (`*.draining`) go first, then the spool. A line that cannot be
+ * appended stops the drain: it and every line after it go back to the spool,
+ * in order, and the error is thrown. Lines that do not parse are dropped.
+ * Cheap when there is nothing to do (one stat).
  */
 export function drainLarkExchangeSpool(
   dataDir: string, appId: string, append: (exchange: LarkExchangeV1) => void,
 ): number {
+  if (!exchangeSpoolPending(dataDir, appId)) return 0;
   const file = exchangeSpoolPath(dataDir, appId);
-  try { if (!existsSync(file) || statSync(file).size === 0) return 0; } catch { return 0; }
-  const taken = `${file}.${process.pid}.draining`;
-  try { renameSync(file, taken); } catch { return 0; }
-  let count = 0;
+  const prefix = `${basename(file)}.`;
+  const batches = readdirSync(dirname(file))
+    .filter(name => name.startsWith(prefix) && name.endsWith('.draining')).sort()
+    .map(name => join(dirname(file), name));
   try {
-    for (const line of readFileSync(taken, 'utf8').split('\n')) {
-      if (!line.trim()) continue;
+    if (existsSync(file) && statSync(file).size > 0) {
+      const taken = `${file}.${Date.now().toString().padStart(15, '0')}-${process.pid}.draining`;
+      renameSync(file, taken);
+      batches.push(taken);
+    }
+  } catch { /* drained by the batches alone */ }
+  let count = 0;
+  for (const batch of batches) {
+    const lines = readFileSync(batch, 'utf8').split('\n').filter(line => line.trim());
+    for (let index = 0; index < lines.length; index++) {
       let entry: { appId?: unknown; exchange?: unknown };
-      try { entry = JSON.parse(line); } catch { continue; }
+      try { entry = JSON.parse(lines[index]!); } catch { continue; }
       if (entry.appId !== appId || !parseLarkExchange(entry.exchange)) continue;
-      append(entry.exchange);
+      try {
+        append(entry.exchange);
+      } catch (error) {
+        // Keep the unappended tail, including later batches, for the next drain.
+        const rest = [...lines.slice(index), ...batches.slice(batches.indexOf(batch) + 1)
+          .flatMap(next => readFileSync(next, 'utf8').split('\n').filter(line => line.trim()))];
+        appendFileSync(file, rest.map(line => line + '\n').join(''), { mode: 0o600 });
+        for (const done of batches.slice(batches.indexOf(batch))) { try { unlinkSync(done); } catch { /* gone */ } }
+        throw error;
+      }
       count++;
     }
-  } finally {
-    try { unlinkSync(taken); } catch { /* already gone */ }
+    try { unlinkSync(batch); } catch { /* already gone */ }
   }
   return count;
 }
@@ -189,16 +231,21 @@ export function createExchangeRecorder(deps: ExchangeRecorder, now: () => number
   return async (appId: string, exchange: LarkExchangeV1): Promise<void> => {
     if (!coalesce(exchange)) return;
     if (deps.owns(appId)) {
-      try { deps.appendLocally(appId, exchange); } catch (error) { warn(appId, 'coverage_gap reason=exchange_append_failed', error); }
-      return;
-    }
-    try {
-      await deps.forward(appId, exchange);
-    } catch (error) {
-      warn(appId, 'exchange_spooled', error);
-      try { spool(deps.dataDir(), appId, exchange); } catch (spoolError) {
-        warn(appId, 'coverage_gap reason=exchange_spool_failed', spoolError);
+      try { deps.appendLocally(appId, exchange); return; } catch (error) {
+        // Keep it durable: the spool is appended before any read is routed,
+        // and while it waits no read is routed for this bot.
+        warn(appId, 'exchange_spooled reason=append_failed', error);
       }
+    } else {
+      try {
+        await deps.forward(appId, exchange);
+        return;
+      } catch (error) {
+        warn(appId, 'exchange_spooled', error);
+      }
+    }
+    try { spool(deps.dataDir(), appId, exchange); } catch (spoolError) {
+      warn(appId, 'coverage_gap reason=exchange_spool_failed', spoolError);
     }
   };
 }
