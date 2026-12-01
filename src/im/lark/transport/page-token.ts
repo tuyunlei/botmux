@@ -67,9 +67,13 @@ export function pageTokenBinding(request: Pick<LarkGet, 'path' | 'query'>): Page
   if (!value?.startsWith(PAGE_TOKEN_PREFIX)) return;
   const token = decodePageToken(value);
   if (!token || request.path !== LIST_PATH) return 'mismatch';
-  const { container_id_type: type, container_id: id, sort_type: sort } = request.query;
+  const { container_id_type: type, container_id: id, sort_type: sort, start_time: start, end_time: end, page_size: size } = request.query;
+  const seconds = (value: number | null) => value === null ? undefined : String(value);
   if ((type !== undefined && type !== token.ct) || (id !== undefined && id !== token.cid)
-    || (sort !== undefined && sort !== token.sort)) return 'mismatch';
+    || (sort !== undefined && sort !== token.sort)
+    // The window and page size of the request the token continues.
+    || start !== seconds(token.st) || end !== seconds(token.et)
+    || (size !== undefined && Number(size) !== token.ps)) return 'mismatch';
   return token;
 }
 
@@ -128,14 +132,34 @@ export async function translatePageToken(
     // Before the position every row of the relist is skipped: ask for full pages.
     query.set('page_size', String(Math.min(FEISHU_MAX_PAGE, positioned ? token.ps - items.length : FEISHU_MAX_PAGE)));
     if (pageToken) query.set('page_token', pageToken);
-    const response = await read(query.toString());
+    let response = await read(query.toString());
     if (response === 'unreachable') return response;
-    const body = response.body as { code?: unknown; data?: { items?: unknown[]; has_more?: unknown; page_token?: unknown } };
+    let body = response.body as { code?: unknown; data?: { items?: unknown[]; has_more?: unknown; page_token?: unknown } };
     if (response.status !== 200 || body?.code !== 0) return response;
+    const wanted = token.ps - items.length;
+    let rows = body.data?.items ?? [];
+    const eligible = (row: unknown) => after(row as never) && inWindow(row as never);
+    if (rows.filter(eligible).length > wanted) {
+      // This page crosses the position with more rows than are missing. Its
+      // cursor points past all of them, so ask for the same page again, cut
+      // right after the last row needed: Feishu's next cursor then starts
+      // with the first row not given.
+      let seen = 0;
+      const cut = rows.findIndex(row => eligible(row) && ++seen === wanted) + 1;
+      const again = new URLSearchParams(query);
+      again.set('page_size', String(cut));
+      const trimmed = await read(again.toString());
+      if (trimmed === 'unreachable') return trimmed;
+      const trimmedBody = trimmed.body as typeof body;
+      if (trimmed.status !== 200 || trimmedBody?.code !== 0) return trimmed;
+      response = trimmed;
+      body = trimmedBody;
+      rows = body.data?.items ?? [];
+    }
     last = response;
-    for (const item of body.data?.items ?? []) {
+    for (const item of rows) {
       if (reached(item as never)) positioned = true;
-      if (after(item as never) && inWindow(item as never)) items.push(item);
+      if (eligible(item) && items.length < token.ps) items.push(item);
     }
     hasMore = body.data?.has_more === true;
     pageToken = typeof body.data?.page_token === 'string' ? body.data.page_token : undefined;
