@@ -112,6 +112,9 @@ export class EventJournal {
           created INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0, error TEXT
         );
         CREATE INDEX IF NOT EXISTS gap_lane ON gaps(plugin, partition, to_seq);
+        CREATE TABLE IF NOT EXISTS cards (
+          card TEXT PRIMARY KEY, message TEXT NOT NULL, received INTEGER NOT NULL
+        );
       `);
       // Older journals have one pool; their rows are all ordinary events.
       const columns = this.db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>;
@@ -172,6 +175,21 @@ export class EventJournal {
       this.db.prepare('DELETE FROM senders WHERE rowid IN (SELECT rowid FROM senders ORDER BY received DESC, rowid DESC LIMIT -1 OFFSET ?)')
         .run(MAX_SENDERS);
     });
+  }
+
+  /** Which message a CardKit card is, for exchanges that name only the card. */
+  rememberCard(card: string, message: string, received: number): void {
+    this.transaction(() => {
+      this.db.prepare(`
+        INSERT INTO cards VALUES (?, ?, ?) ON CONFLICT(card) DO UPDATE SET message=excluded.message, received=excluded.received
+      `).run(card, message, received);
+      this.db.prepare('DELETE FROM cards WHERE rowid IN (SELECT rowid FROM cards ORDER BY received DESC, rowid DESC LIMIT -1 OFFSET ?)')
+        .run(MAX_SENDERS);
+    });
+  }
+
+  cardMessage(card: string): string | undefined {
+    return (this.db.prepare('SELECT message FROM cards WHERE card=?').get(card) as { message: string } | undefined)?.message;
   }
 
   confirmedSender(chat: string, message: string): NonNullable<EventV1['correlation']> | undefined {
@@ -405,6 +423,7 @@ export class EventJournal {
       this.db.prepare('DELETE FROM webhook_ingress WHERE received <= ?').run(now - MAX_AGE);
       this.db.prepare('DELETE FROM locations WHERE received <= ?').run(now - MAX_AGE);
       this.db.prepare('DELETE FROM senders WHERE received <= ?').run(now - SENDER_MAX_AGE);
+      this.db.prepare('DELETE FROM cards WHERE received <= ?').run(now - SENDER_MAX_AGE);
       this.db.exec(`
         DELETE FROM cursors AS c WHERE NOT EXISTS (
           SELECT 1 FROM recipients r WHERE r.plugin=c.plugin AND r.partition=c.partition

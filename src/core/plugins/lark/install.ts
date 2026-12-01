@@ -5,9 +5,9 @@
  * `installCliLarkRelay` before it reads or writes Feishu.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { randomUUID } from 'node:crypto';
 import {
-  emitLarkExchange, onLarkExchange, setLarkReadRouter, type LarkExchange, type LarkGet, type LarkResponse,
+  emitLarkExchange, onLarkExchange, readExchange, setLarkCardStore, setLarkReadRouter, type LarkExchange, type LarkGet,
+  type LarkResponse,
 } from '../../../im/lark/transport/hooks.js';
 import { getBotClient } from '../../../bot-registry.js';
 import { readGlobalConfig } from '../../../global-config.js';
@@ -21,17 +21,17 @@ import { HOST_GAP_EVENT } from '../events/contract.js';
 import { resolveEventObservers } from '../events/grants.js';
 import { pluginEventPolicy } from '../events/policy.js';
 import { pluginHostHeaders } from './host-headers.js';
-import { createLarkReadRouter, type ReadServer } from './read-router.js';
+import { createLarkReadRouter, gapReceiver, type ReadServer } from './read-router.js';
 import {
   createCliRelayRouter, LARK_READ_RELAY_ROUTE, parseRelayRequest, readRelayBody, serveRelayedRead, type ClientRequest,
 } from './relay.js';
 import { logger } from '../../../utils/logger.js';
 import type { LarkExchangeV1 } from '../events/contract.js';
 import {
-  appendLarkExchange, createExchangeRecorder, defaultDataDir, drainLarkExchangeSpool, exchangeObserved,
+  appendLarkExchange, createExchangeRecorder, defaultDataDir, exchangeObserved, exchangeSpoolPending,
   exchangeObservers, forwardLarkExchange,
 } from '../events/lark-exchange.js';
-import { HOST_EVENT_ROUTE, ownedEventJournal, ownsEventJournal } from '../events/publisher.js';
+import { drainOwnedExchangeSpool, HOST_EVENT_ROUTE, ownedEventJournal, ownsEventJournal } from '../events/publisher.js';
 import { getBot } from '../../../bot-registry.js';
 import { readPluginCardActionToken } from '../card-actions/auth.js';
 import { appendLarkCallLedger, chatOfMessageDirect, readFeishuDirect } from './direct-read.js';
@@ -50,21 +50,15 @@ function appendOwned(appId: string, exchange: LarkExchangeV1): void {
   if (lost) logger.warn(`[plugin-events] app=${appId} coverage_gap reason=retention total=${lost}`);
 }
 
-const drained = new Set<string>();
-/**
- * Append exchanges CLI processes spooled while this daemon was unreachable.
- * Runs once per bot, before the first exchange this daemon appends and before
- * it routes a read.
- */
+/** Append spooled exchanges before this daemon appends or routes anything newer. */
 export function drainSpooledExchanges(appId: string): void {
-  if (drained.has(appId) || !ownsEventJournal(appId)) return;
-  drained.add(appId);
-  try {
-    const count = drainLarkExchangeSpool(defaultDataDir(), appId, exchange => appendOwned(appId, exchange));
-    if (count) logger.info(`[plugin-events] app=${appId} appended ${count} spooled exchange(s)`);
-  } catch (error) {
-    logger.warn(`[plugin-events] app=${appId} coverage_gap reason=exchange_spool_unreadable ${error instanceof Error ? error.name : ''}`);
-  }
+  drainOwnedExchangeSpool(appId);
+}
+
+/** While spooled exchanges could not be appended, the host's record of this
+ * bot's chats may be incomplete: none of its reads go to a read server. */
+function isChatSuspended(appId: string, _chatId: string): boolean {
+  return exchangeSpoolPending(defaultDataDir(), appId);
 }
 
 let installedListener = false;
@@ -104,7 +98,9 @@ export function readServers(appId: string): ReadServer[] {
     const grant = grants[pluginId];
     const reads = registry.plugins[pluginId]?.contributions?.larkReads;
     if (!grant || !reads || !grant.some(rule => rule.capabilities.includes('lark.read.serve'))) return [];
-    const receivesGaps = observers.find(observer => observer.pluginId === pluginId)?.types.has(HOST_GAP_EVENT) === true;
+    const declaresGaps = observers.find(observer => observer.pluginId === pluginId)?.types.has(HOST_GAP_EVENT) === true;
+    // Gaps must reach the plugin for the same chats it serves.
+    const receivesGaps = gapReceiver(grant, declaresGaps, HOST_GAP_EVENT);
     return [{ pluginId, basePath: reads.basePath, routes: reads.routes, grant, receivesGaps }];
   });
 }
@@ -124,7 +120,7 @@ function readRouter() {
       try { return ownsEventJournal(appId) ? ownedEventJournal(appId).locate('', messageId)?.chatId : undefined; }
       catch { return undefined; }
     },
-    readDirect: request => readFeishuDirect(request, { stream: false, waiting: true }),
+    suspended: isChatSuspended,
     hostHeaders: pluginHostHeaders,
     reserveMs,
     beforeRoute: drainSpooledExchanges,
@@ -133,21 +129,18 @@ function readRouter() {
   });
 }
 
-/** A read another plugin made with no-cache went to Feishu: tell the read server. */
-async function reportLive(request: LarkGet, response: LarkResponse): Promise<void> {
-  const messageId = /^\/open-apis\/im\/v1\/messages\/(om_[^/]+)$/.exec(request.path)?.[1];
-  await emitLarkExchange({
-    appId: request.appId, exchangeId: randomUUID(), at: Date.now(), method: 'GET', path: request.path,
-    query: request.query, status: response.status, response: response.body, operation: 'read', direct: 'live',
-    ...(messageId ? { messageId } : {}),
-  });
+/** A read another plugin made went to Feishu although a read server serves
+ * it (no-cache, or the server could not answer): tell the read server. */
+async function reportDirect(request: LarkGet, response: LarkResponse, direct: 'live' | 'fallback'): Promise<void> {
+  const record = readExchange(request.appId, request, response.status, response.body, direct);
+  if (record) await emitLarkExchange(record);
 }
 
 export function hostApiDeps(): HostApiDeps {
   return {
     servingPlugin: request => readRouter().serverFor(request)?.pluginId,
-    route: request => readRouter().serve(request, { totalMs: 15_000 }),
-    reportLive,
+    route: (request, budget) => readRouter().serve(request, budget),
+    reportDirect,
     servesApp: appId => ownsEventJournal(appId),
     grant: (appId, pluginId) => {
       try { return getBot(appId)?.config.pluginGrants?.[pluginId]; } catch { return undefined; }
@@ -165,10 +158,19 @@ export function hostApiDeps(): HostApiDeps {
  * Feishu through it. */
 export function installPluginLarkReads(options: { ipcRoute: IpcRoute }): void {
   installExchangeListener();
+  // CardKit cards and their messages, kept in the journal across restarts.
+  setLarkCardStore({
+    remember: (appId, cardId, messageId) => {
+      if (ownsEventJournal(appId)) ownedEventJournal(appId).rememberCard(cardId, messageId, Date.now());
+    },
+    messageOf: (appId, cardId) => ownsEventJournal(appId) ? ownedEventJournal(appId).cardMessage(cardId) : undefined,
+  });
   setLarkReadRouter(readRouter());
   const deps = hostApiDeps();
   options.ipcRoute('GET', `${PLUGIN_LARK_READ_PREFIX}/open-apis/.+`, async (req, res) => {
-    writeHostApiResult(res, await handlePluginLarkRead(req, deps));
+    const gone = new AbortController();
+    res.on('close', () => { if (!res.writableFinished) gone.abort(new Error('plugin_reader_gone')); });
+    writeHostApiResult(res, await handlePluginLarkRead(req, deps, gone.signal));
   });
   // CLI reads; the server-wide trusted-host check already ran.
   options.ipcRoute('POST', LARK_READ_RELAY_ROUTE, async (req, res) => {
