@@ -15,6 +15,7 @@ import { feishuProposalAction } from './core/plugins/events/feishu-actions.js';
 import { proposalTurnId, startDeliveryPlan } from './core/plugins/events/proposal-contract.js';
 import { publishTurnLifecycle } from './core/plugins/events/lifecycle.js';
 import { acceptHostEventRequest, claimEventJournal, HOST_EVENT_ROUTE } from './core/plugins/events/publisher.js';
+import { installPluginLarkReads } from './core/plugins/lark/install.js';
 import { admitDelegatedSlashTurn, queuedOpeningHasTail, sessionDelegatedSlashCommands } from './core/remote-runner-slash.js';
 import { resolveSandboxMode, sandboxWithholdsBotSecret } from './adapters/cli/sandbox-mode.js';
 import { renderCrossChatReplyHint, renderInboundMessageLocation, type InboundMessageLocation } from './core/reply-message.js';
@@ -1631,6 +1632,7 @@ function mirrorDurableSessionShadow(session: Session): void {
 
 // Observation is independent of routing: registering this never starts a CLI.
 setGroupContextSettingsResolver(getGroupContextSettings);
+installPluginLarkReads({ ipcRoute });
 const preparedGroupContextRequests = new WeakSet<object>();
 /** False until restoreActiveSessions() finishes. During the startup window the
  *  IPC server is already listening but activeSessions is empty, so a reconnecting
