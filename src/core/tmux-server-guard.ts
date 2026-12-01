@@ -236,7 +236,7 @@ export function probeTmuxOwner(
       [...tmuxSocketArgs(socketName), 'display-message', '-p', '#{pid}'],
       // The probe must resolve a relative $TMUX_TMPDIR exactly like the
       // new-session it gates: same env AND same cwd.
-      { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', env: tmuxEnv(env), timeout: GUARD_OWNER_PROBE_TIMEOUT_MS, cwd },
+      { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', env: tmuxEnv(env, 'client', cwd), timeout: GUARD_OWNER_PROBE_TIMEOUT_MS, cwd },
     );
     const pid = Number(out.trim());
     return Number.isInteger(pid) && pid > 0 ? { kind: 'reachable', pid } : { kind: 'unknown' };
