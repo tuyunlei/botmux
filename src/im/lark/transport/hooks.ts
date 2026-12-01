@@ -415,12 +415,23 @@ async function bytesOf(body: Readable): Promise<Buffer> {
 
 type AxiosErrorConstructor = new (message: string, code: string, config: unknown, request: unknown, response?: unknown) => Error;
 let AxiosErrorClass: AxiosErrorConstructor | undefined;
-/** axios's own AxiosError class, learned once from axios itself: a request
- * cancelled before it starts rejects with CanceledError, its subclass. */
+
+/** A bare axios instance with the SDK instance's defaults (its adapter,
+ * timeout) and no interceptors: the transport underneath the interceptors. */
+function transportOf(base: AxiosLike): AxiosLike | undefined {
+  const create = (base as { create?: (config?: object) => AxiosLike }).create;
+  return typeof create === 'function' ? create.call(base, {}) : undefined;
+}
+
+/** axios's own AxiosError class. A bare instance (no interceptors) rejects a
+ * request cancelled before it starts with CanceledError, its subclass; nothing
+ * is sent and no interceptor runs. */
 async function axiosErrorClass(base: AxiosLike): Promise<AxiosErrorConstructor | undefined> {
   if (AxiosErrorClass) return AxiosErrorClass;
+  const bare = transportOf(base);
+  if (!bare) return;
   try {
-    await base.request({ url: 'http://probe.invalid/', method: 'get', signal: AbortSignal.abort(),
+    await bare.request({ url: 'http://probe.invalid/', method: 'get', signal: AbortSignal.abort(),
       adapter: async () => { throw new Error('unreachable'); } });
   } catch (error) {
     const canceled = (error as { constructor?: { prototype?: object } })?.constructor;
@@ -435,43 +446,9 @@ function plainAxiosError(message: string, code: string, config: unknown, respons
     ...(response ? { response, status: response.status } : {}) });
 }
 
-/**
- * An answer that did not come from axios's own adapter, as that adapter would
- * have produced it: the wire bytes (axios's transforms parse them), the
- * request's own AxiosHeaders class, the stream itself for streams, and
- * axios's `settle` (a real AxiosError for a status `validateStatus` refuses).
- * axios then runs its transforms and every response interceptor exactly as
- * for a direct read.
- */
-async function axiosResponse(base: AxiosLike, config: any, response: LarkResponse): Promise<any> {
-  const Headers = config.headers?.constructor as unknown as { from?: (value: object) => unknown } | undefined;
-  const headers = typeof Headers?.from === 'function' ? Headers.from({ ...response.headers }) : { ...response.headers };
-  let data: unknown;
-  if (isStream(response.body)) {
-    data = config.responseType === 'stream' ? response.body : await bytesOf(response.body);
-    if (!(config.responseType === 'stream' || config.responseType === 'arraybuffer')) data = (data as Buffer).toString('utf8');
-  } else {
-    const raw = response.raw ?? Buffer.from(JSON.stringify(response.body ?? null));
-    data = config.responseType === 'stream' ? Readable.from([raw])
-      : config.responseType === 'arraybuffer' ? raw : raw.toString('utf8');
-  }
-  const answer = { data, status: response.status, statusText: '', headers, config, request: {} };
-  const validate = config.validateStatus;
-  if (!validate || validate(response.status)) return answer;
-  const code = response.status >= 500 ? 'ERR_BAD_RESPONSE' : 'ERR_BAD_REQUEST';
-  const message = `Request failed with status code ${response.status}`;
+async function networkError(base: AxiosLike, config: any, message = 'Network Error', code = 'ERR_NETWORK'): Promise<Error> {
   const AxiosError = await axiosErrorClass(base);
-  throw AxiosError ? new AxiosError(message, code, config, answer.request, answer) : plainAxiosError(message, code, config, answer);
-}
-
-/** Hand `response` to the caller through the SDK's axios instance. */
-function throughAxios(base: AxiosLike, config: any, response: LarkResponse): Promise<any> {
-  return base.request({ ...config, adapter: (adapterConfig: any) => axiosResponse(base, adapterConfig, response) });
-}
-
-async function networkError(base: AxiosLike, config: any): Promise<Error> {
-  const AxiosError = await axiosErrorClass(base);
-  return AxiosError ? new AxiosError('Network Error', 'ERR_NETWORK', config, {}) : plainAxiosError('Network Error', 'ERR_NETWORK', config);
+  return AxiosError ? new AxiosError(message, code, config, {}) : plainAxiosError(message, code, config);
 }
 
 /** One exchange record for a read that went to Feishu directly. */
@@ -487,7 +464,14 @@ export function readExchange(
   };
 }
 
-/** Send to Feishu; when listeners want it, hand them the exchange first. */
+/** The JSON a body carries, whatever `responseType` the caller asked for. */
+function jsonOf(body: unknown): unknown {
+  if (typeof body === 'string') return parseBody(body);
+  if (Buffer.isBuffer(body)) return parseBody(body.toString('utf8'));
+  return body;
+}
+
+/** Send a write to Feishu; when listeners want it, hand them the exchange first. */
 async function sendDirect(
   appId: string, base: AxiosLike, config: any, method: LarkExchange['method'],
   report: { request: DescribedRequest; operation: LarkExchange['operation']; params: string[]; direct?: LarkExchange['direct']; onlySuccess: boolean } | undefined,
@@ -502,8 +486,9 @@ async function sendDirect(
     validateStatus: (value: number) => { status = value; return validate === null ? true : (validate ?? success)(value); },
   };
   const requestBody = report.operation === 'read' ? undefined : parseBody(config.data);
-  const deliver = async (body: unknown) => {
+  const deliver = async (raw: unknown) => {
     const stream = config.responseType === 'stream' || config.responseType === 'arraybuffer';
+    const body = stream ? undefined : jsonOf(raw);
     const response = stream ? { omitted: true, bytes: Number(responseHeaders['content-length']) || 0 } : body;
     if (report.onlySuccess && !(status >= 200 && status < 300 && isRecord(body) && body.code === 0)) return;
     await emitLarkExchange({
@@ -540,7 +525,44 @@ async function sendDirect(
   return config.$return_headers ? result : body;
 }
 
-const remainingOf = (budget: LarkReadBudget) => Math.max(1, Math.floor(budget.deadlineAt - Date.now()));
+/** Time left before the deadline; throws axios's own timeout error when none is. */
+async function remainingOrTimeout(base: AxiosLike, config: any, budget: LarkReadBudget): Promise<number> {
+  const left = Math.floor(budget.deadlineAt - Date.now());
+  if (budget.signal?.aborted) throw await networkError(base, config, 'canceled', 'ERR_CANCELED');
+  if (left <= 0) throw await networkError(base, config, `timeout of ${timeoutOf(config, base)}ms exceeded`, 'ECONNABORTED');
+  return left;
+}
+
+/**
+ * Feishu itself, under the request interceptors that already ran: the SDK
+ * instance's transport (its adapter and defaults, no interceptors), with the
+ * time left. The raw response comes back unsettled and untransformed; the
+ * enclosing axios request settles, transforms and intercepts it once.
+ */
+async function transportRead(base: AxiosLike, config: any, budget: LarkReadBudget, overrides: object = {}): Promise<any> {
+  const bare = transportOf(base)!;
+  const timeout = await remainingOrTimeout(base, config, budget);
+  return bare.request({
+    ...config, adapter: undefined, transformRequest: [], transformResponse: [],
+    timeout, ...(budget.signal ? { signal: budget.signal } : {}),
+    validateStatus: () => true, ...overrides,
+  });
+}
+
+/** One raw Feishu list read inside the budget, for page-token translation. */
+async function rawListRead(base: AxiosLike, config: any, search: string, budget: LarkReadBudget): Promise<LarkResponse | 'unreachable'> {
+  let response: any;
+  try {
+    response = await transportRead(base, config, budget, {
+      url: withSearch(config.url, search), params: undefined, paramsSerializer: undefined, responseType: 'text',
+    });
+  } catch (error) {
+    if (budget.signal?.aborted || (error as { code?: unknown })?.code === 'ECONNABORTED') throw error;
+    return 'unreachable';
+  }
+  const raw = Buffer.from(typeof response?.data === 'string' ? response.data : JSON.stringify(response?.data ?? null));
+  return { status: response.status, headers: plainHeaders(response.headers), body: parseBody(raw.toString('utf8')), raw };
+}
 
 /** The URL of `config` with `search` as its whole query. */
 function withSearch(url: string, search: string): string {
@@ -548,51 +570,84 @@ function withSearch(url: string, search: string): string {
   return search ? `${path}?${search}` : path!;
 }
 
-/** One raw Feishu list read inside the budget, for page-token translation. */
-async function rawListRead(base: AxiosLike, config: any, search: string, budget: LarkReadBudget): Promise<LarkResponse | 'unreachable'> {
-  let status = 0;
-  try {
-    const result = await base.request({
-      ...config, url: withSearch(config.url, search), params: undefined, paramsSerializer: undefined,
-      responseType: 'text', $return_headers: true, timeout: remainingOf(budget),
-      ...(budget.signal ? { signal: budget.signal } : {}),
-      validateStatus: (value: number) => { status = value; return true; },
-    });
-    const raw = Buffer.from(typeof result?.data === 'string' ? result.data : JSON.stringify(result?.data ?? null));
-    let body: unknown;
-    try { body = JSON.parse(raw.toString('utf8')); } catch { body = undefined; }
-    return { status, headers: plainHeaders(result?.headers), body, raw };
-  } catch (error) {
-    if (budget.signal?.aborted) throw error;
-    return 'unreachable';
-  }
+/** Settle an answer the way axios's own adapters do. */
+async function settle(base: AxiosLike, config: any, answer: any): Promise<any> {
+  const validate = config.validateStatus;
+  if (!validate || validate(answer.status)) return answer;
+  const code = answer.status >= 500 ? 'ERR_BAD_RESPONSE' : 'ERR_BAD_REQUEST';
+  const AxiosError = await axiosErrorClass(base);
+  const message = `Request failed with status code ${answer.status}`;
+  throw AxiosError ? new AxiosError(message, code, config, answer.request, answer) : plainAxiosError(message, code, config, answer);
 }
 
 /**
- * A read that goes to Feishu itself. A read server's page token cannot go
- * there: it is translated into Feishu reads within the same budget.
+ * The adapter for a read the router may answer. It runs once, after axios's
+ * request interceptors, on the config they produced: the read it describes is
+ * what the read server receives. Everything else happens inside it, so the
+ * response interceptors run exactly once, on the answer the caller gets:
+ * the read server's answer, a translated page, or Feishu's own response.
  */
-async function readDirectly(
-  appId: string, base: AxiosLike, config: any, described: DescribedRequest, params: string[],
-  direct: LarkExchange['direct'] | undefined, budget: LarkReadBudget,
-): Promise<any> {
-  const translated = pageTokenBinding(described)
-    ? await translatePageToken({ appId, ...described }, search => rawListRead(base, config, search, budget))
-    : undefined;
-  if (translated === 'unreachable') throw await networkError(base, config);
-  if (translated) {
-    if (direct && wanted(appId).length) {
-      const record = readExchange(appId, described, translated.status, translated.body, direct);
-      if (record) await emitLarkExchange(record);
+function routedAdapter(
+  appId: string, base: AxiosLike, budget: LarkReadBudget,
+  options: { live: boolean; unroutable: boolean; seen?: readonly string[]; consumer?: string },
+) {
+  return async (config: any): Promise<any> => {
+    const described = describeLarkRequest(config);
+    const route = described && matchLarkReadRoute(described.path);
+    if (!described || !route) return settle(base, config, await transportRead(base, config, budget));
+    const current = router;
+    const read: LarkGet = {
+      appId, path: described.path, query: described.query, search: described.search,
+      ...(header(config.headers, 'range') ? { range: header(config.headers, 'range') } : {}),
+      ...(options.seen?.length ? { seen: [...options.seen] } : {}),
+      ...(options.consumer ? { consumer: options.consumer } : {}),
+    };
+    let direct: LarkExchange['direct'] | undefined = options.live ? 'live' : undefined;
+    let claimed = false;
+    if (current && !options.unroutable && !readsAsUser(config)) {
+      try { claimed = current.claims(read); } catch { claimed = false; }
     }
-    return throughAxios(base, config, translated);
-  }
-  const report = direct ? { request: described, operation: 'read' as const, params, direct, onlySuccess: false } : undefined;
-  return sendDirect(appId, base, config, 'GET', report);
+    if (claimed && !options.live) {
+      let outcome: LarkReadOutcome;
+      try { outcome = await current!.serve(read, budget); } catch { outcome = { kind: 'direct', reason: 'fallback' }; }
+      if (outcome.kind === 'answer') return settle(base, config, await axiosAnswer(config, outcome.response));
+      if (outcome.kind === 'upstream_failed') throw await networkError(base, config);
+      direct = outcome.reason === 'fallback' ? 'fallback' : undefined;
+    }
+    if (!claimed) direct = undefined;
+    const report = async (status: number, body: unknown) => {
+      if (!direct || !wanted(appId).length) return;
+      const record = readExchange(appId, described, status, body, direct);
+      if (record) await emitLarkExchange(record);
+    };
+    if (pageTokenBinding(described)) {
+      const translated = await translatePageToken({ appId, ...described }, search => rawListRead(base, config, search, budget));
+      if (translated === 'unreachable') throw await networkError(base, config);
+      if (translated) {
+        await report(translated.status, translated.body);
+        return settle(base, config, await axiosAnswer(config, translated));
+      }
+    }
+    const response = await transportRead(base, config, budget);
+    if (config.responseType !== 'stream') await report(response.status, jsonOf(response.data));
+    return settle(base, config, { ...response, config });
+  };
 }
 
-class RouteFallback extends Error {
-  constructor(readonly reason: 'fallback' | 'unrouted') { super('lark_read_fallback'); }
+/** A routed or translated answer in the shape axios's own adapter returns. */
+async function axiosAnswer(config: any, response: LarkResponse): Promise<any> {
+  const Headers = config.headers?.constructor as unknown as { from?: (value: object) => unknown } | undefined;
+  const headers = typeof Headers?.from === 'function' ? Headers.from({ ...response.headers }) : { ...response.headers };
+  let data: unknown;
+  if (isStream(response.body)) {
+    data = config.responseType === 'stream' ? response.body : await bytesOf(response.body);
+    if (!(config.responseType === 'stream' || config.responseType === 'arraybuffer')) data = (data as Buffer).toString('utf8');
+  } else {
+    const raw = response.raw ?? Buffer.from(JSON.stringify(response.body ?? null));
+    data = config.responseType === 'stream' ? Readable.from([raw])
+      : config.responseType === 'arraybuffer' ? raw : raw.toString('utf8');
+  }
+  return { data, status: response.status, statusText: '', headers, config, request: {} };
 }
 
 async function request(appId: string, base: AxiosLike, config: any): Promise<any> {
@@ -601,9 +656,12 @@ async function request(appId: string, base: AxiosLike, config: any): Promise<any
   if (!described) return base.request(config);
   if (method === 'POST' && described.path === '/open-apis/cardkit/v1/cards/id_convert') {
     const result = await base.request(config);
-    const body = config.$return_headers && isRecord(result) ? result.data : result;
-    const sent = parseBody(config.data);
-    if (isRecord(body) && body.code === 0 && isRecord(sent)) rememberCard(appId, body.data?.card_id, sent.message_id);
+    // Card bookkeeping only for a bot whose exchanges someone observes.
+    if (wanted(appId).length) {
+      const body = config.$return_headers && isRecord(result) ? result.data : result;
+      const sent = parseBody(config.data);
+      if (isRecord(body) && body.code === 0 && isRecord(sent)) rememberCard(appId, body.data?.card_id, sent.message_id);
+    }
     return result;
   }
   if (method !== 'GET') {
@@ -612,50 +670,33 @@ async function request(appId: string, base: AxiosLike, config: any): Promise<any
     return sendDirect(appId, base, config, method, { request: described, operation: write.operation, params: write.params, onlySuccess: true });
   }
   const route = matchLarkReadRoute(described.path);
-  if (!route) return base.request(config);
+  if (!route || typeof (base as { create?: unknown }).create !== 'function') return base.request(config);
   const context = readContext.getStore();
   const current = router;
   const pageToken = pageTokenBinding(described) !== undefined;
   // A user's own read, or a read that must not come back to the router.
   const unroutable = !current || context?.unrouted || readsAsUser(config);
   if (unroutable && !pageToken) return base.request(config);
+  const pre: LarkGet = { appId, path: described.path, query: described.query, search: described.search };
+  let claimed = false;
+  if (!unroutable) {
+    try { claimed = current!.claims(pre); } catch { claimed = false; }
+  }
+  // Nothing to route and no read-server token: the request is untouched.
+  if (!claimed && !pageToken) return base.request(config);
   const signals = [config.signal, context?.deadline?.signal].filter((item): item is AbortSignal => !!item);
   const budget: LarkReadBudget = {
     deadlineAt: Math.min(Date.now() + timeoutOf(config, base), context?.deadline?.at ?? Infinity),
     ...(signals.length ? { signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0] } : {}),
   };
-  const read: LarkGet = {
-    appId, path: described.path, query: described.query, search: described.search,
-    ...(header(config.headers, 'range') ? { range: header(config.headers, 'range') } : {}),
-    ...(context?.seen?.length ? { seen: [...context.seen] } : {}),
-    ...(context?.consumer ? { consumer: context.consumer } : {}),
-  };
-  let claimed = false;
-  if (!unroutable) {
-    try { claimed = current!.claims(read); } catch { claimed = false; }
-  }
-  const directConfig = () => ({
-    ...config, timeout: remainingOf(budget),
-    ...(budget.signal && budget.signal !== config.signal ? { signal: budget.signal } : {}),
+  return base.request({
+    ...config,
+    adapter: routedAdapter(appId, base, budget, {
+      live: !!context?.live, unroutable: !!unroutable,
+      ...(context?.seen?.length ? { seen: context.seen } : {}),
+      ...(context?.consumer ? { consumer: context.consumer } : {}),
+    }),
   });
-  if (!claimed) return pageToken ? readDirectly(appId, base, directConfig(), described, route.params, undefined, budget) : base.request(config);
-  if (context?.live) return readDirectly(appId, base, config, described, route.params, 'live', budget);
-  try {
-    return await base.request({
-      ...config,
-      adapter: async (adapterConfig: any) => {
-        let outcome: LarkReadOutcome;
-        try { outcome = await current!.serve(read, budget); } catch { outcome = { kind: 'direct', reason: 'fallback' }; }
-        if (outcome.kind === 'answer') return axiosResponse(base, adapterConfig, outcome.response);
-        if (outcome.kind === 'upstream_failed') throw await networkError(base, adapterConfig);
-        throw new RouteFallback(outcome.reason);
-      },
-    });
-  } catch (error) {
-    if (!(error instanceof RouteFallback)) throw error;
-    return readDirectly(appId, base, directConfig(), described, route.params,
-      error.reason === 'fallback' ? 'fallback' : undefined, budget);
-  }
 }
 
 const wrappers = new Map<string, unknown>();

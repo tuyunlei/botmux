@@ -280,3 +280,120 @@ describe('while the host\'s own record may be incomplete', () => {
     expect(reads.urls).toHaveLength(1);
   });
 });
+
+describe('interceptors see one request and one answer', () => {
+  it('a fallback to Feishu never shows the response interceptors a synthetic failure', async () => {
+    route(undefined);
+    const { client, instance, configs } = feishu();
+    let rejected = 0;
+    let requests = 0;
+    instance.interceptors.request.use((config: unknown) => { requests++; return config; });
+    instance.interceptors.response.use((response: unknown) => response, (error: unknown) => { rejected++; throw error; });
+    const body = await client.request({ method: 'get', url: '/open-apis/im/v1/messages/om_direct' });
+    expect(body.data.items[0].message_id).toBe('om_direct');
+    expect(rejected).toBe(0);
+    expect(requests).toBe(1);
+    expect(configs).toHaveLength(1);
+  });
+
+  it('the read server gets the request as the request interceptors left it', async () => {
+    const reads = await plugin((_url, res) => json(res, answer()));
+    route(reads.port);
+    const { client, instance } = feishu();
+    instance.interceptors.request.use((config: any) => { config.params = { ...config.params, user_id_type: 'union_id' }; return config; });
+    await client.request({ method: 'get', url: '/open-apis/im/v1/messages/om_a' });
+    expect(reads.urls[0]).toContain('user_id_type=union_id');
+  });
+
+  it('an error answer runs the request interceptors once, with no extra request', async () => {
+    const reads = await plugin((_url, res) => json(res, { code: 230002, msg: 'no' }, 400));
+    route(reads.port);
+    const { client, instance } = feishu();
+    let requests = 0;
+    instance.interceptors.request.use((config: unknown) => { requests++; return config; });
+    await expect(client.request({ method: 'get', url: `/open-apis/im/v1/chats/${chat}` })).rejects.toMatchObject({ response: { status: 400 } });
+    expect(requests).toBe(1);
+  });
+});
+
+describe('no grant, no change', () => {
+  it('without a read server nothing is drained, scanned or suspended', async () => {
+    let touched = 0;
+    route(undefined, { servers: () => [], beforeRoute: () => { touched++; }, suspended: () => { touched++; return false; } });
+    const { client } = feishu();
+    await client.request({ method: 'get', url: '/open-apis/im/v1/messages/om_a' });
+    expect(touched).toBe(0);
+  });
+
+  it('CardKit card bookkeeping happens only when an exchange observer wants the bot', async () => {
+    const { onLarkExchange, setLarkCardStore } = await import('../src/im/lark/transport/hooks.js');
+    const remembered: string[] = [];
+    setLarkCardStore({ remember: (_app, card) => { remembered.push(card); }, messageOf: () => undefined });
+    const { client } = feishu(() => ({ status: 200, data: { code: 0, data: { card_id: 'card_x' } } }));
+    await client.request({ method: 'post', url: '/open-apis/cardkit/v1/cards/id_convert', data: { message_id: 'om_card' } });
+    expect(remembered).toEqual([]);
+    cleanup.push(onLarkExchange(() => {}, id => id === appId));
+    await client.request({ method: 'post', url: '/open-apis/cardkit/v1/cards/id_convert', data: { message_id: 'om_card' } });
+    expect(remembered).toEqual(['card_x']);
+  });
+});
+
+describe('review round 2', () => {
+  it('a message route takes its chat from the message, not from a container in its query', async () => {
+    const reads = await plugin((_url, res) => json(res, answer()));
+    route(reads.port, { locateChat: () => other });
+    const { client } = feishu();
+    await client.request({ method: 'get', url: `/open-apis/im/v1/messages/om_a?container_id_type=chat&container_id=${chat}` });
+    expect(reads.urls).toEqual([]);
+  });
+
+  it('a list answer without items is not an answer', async () => {
+    const reads = await plugin((_url, res) => json(res, { code: 0, msg: 'success', data: { has_more: false } }));
+    const router = route(reads.port);
+    const { client, configs } = feishu();
+    await client.request({ method: 'get', url: `/open-apis/im/v1/messages?container_id_type=chat&container_id=${chat}` });
+    expect(configs).toHaveLength(1);
+    expect(router.counts(appId)).toMatchObject({ read_server_rejected: 1 });
+  });
+
+  it('a text read still gives its exchange the JSON, with its chat', async () => {
+    const { onLarkExchange, withLiveLarkRead } = await import('../src/im/lark/transport/hooks.js');
+    const reads = await plugin((_url, res) => json(res, answer()));
+    route(reads.port);
+    const records: Array<{ chatId?: string; response: unknown }> = [];
+    cleanup.push(onLarkExchange(record => { records.push(record); }));
+    const { client } = feishu(() => ({ status: 200, data: answer([{ message_id: 'om_t', chat_id: chat }]) }));
+    const text = await withLiveLarkRead(() => client.request({ method: 'get', url: '/open-apis/im/v1/messages/om_t', responseType: 'text' }));
+    expect(typeof text).toBe('string');
+    expect(records[0]).toMatchObject({ chatId: chat, response: { code: 0 } });
+  });
+
+  it('a thread page that crosses the position is asked again, cut after the last row needed', async () => {
+    const { encodePageToken } = await import('../src/im/lark/transport/page-token.js');
+    route(undefined);
+    const rows = Array.from({ length: 6 }, (_, n) => ({ message_id: `om_${n}`, create_time: String(1000 + n), chat_id: chat }));
+    const { client, configs } = feishu(config => {
+      const params = new URL(config.url, 'http://x').searchParams;
+      const size = Number(params.get('page_size'));
+      return { status: 200, data: { code: 0, data: { items: rows.slice(0, size), has_more: true, page_token: `after_${size}` } } };
+    });
+    const token = encodePageToken({ v: 1, ct: 'thread', cid: 'omt_x', sort: 'ByCreateTimeAsc', t: 1001, g: ['om_1'], st: null, et: null, ps: 2 });
+    const body = await client.request({ method: 'get',
+      url: `/open-apis/im/v1/messages?container_id_type=thread&container_id=omt_x&sort_type=ByCreateTimeAsc&page_size=2&page_token=${token}` });
+    expect(body.data.items.map((item: { message_id: string }) => item.message_id)).toEqual(['om_2', 'om_3']);
+    // Feishu's cursor of the cut page: right after om_3.
+    expect(body.data.page_token).toBe('after_4');
+    expect(new URL(configs.at(-1).url, 'http://x').searchParams.get('page_size')).toBe('4');
+  });
+
+  it('a token is refused for a request with another window', async () => {
+    const { encodePageToken } = await import('../src/im/lark/transport/page-token.js');
+    route(undefined);
+    const { client, configs } = feishu();
+    const token = encodePageToken({ v: 1, ct: 'chat', cid: chat, sort: 'ByCreateTimeDesc', t: 5_000, g: [], st: 1, et: null, ps: 2 });
+    await expect(client.request({ method: 'get',
+      url: `/open-apis/im/v1/messages?container_id_type=chat&container_id=${chat}&sort_type=ByCreateTimeDesc&page_size=2&start_time=2&page_token=${token}` }))
+      .rejects.toMatchObject({ response: { status: 400 } });
+    expect(configs).toEqual([]);
+  });
+});
