@@ -9,6 +9,13 @@ import { probePersistentBackendTarget } from './persistent-backend.js';
 type TmuxTarget = Extract<PersistentBackendTarget, { backendType: 'tmux' }>;
 type HcTarget = Extract<PersistentBackendTarget, { backendType: 'hc' }>;
 
+/** How long a pending hc launch waits for the previous worker to exit
+ * before it gives up the switch (see `forkWorkerPrepared`). */
+export const COLD_RESUME_WORKER_EXIT_TIMEOUT_MS = 120_000;
+
+/** Both the bot switch and the per-session mark are required. The mark is
+ * set by `botmux session switch-backend` and consumed by the next cold resume
+ * that reaches the decision, whether it switches or keeps tmux. */
 export function acceptsColdResumeBackendChange(input: {
   enabled: boolean;
   resume: boolean;
@@ -22,7 +29,7 @@ export function acceptsColdResumeBackendChange(input: {
   return input.enabled && input.resume && !input.reattach && !input.workerMayBeLive
     && input.botBackend === 'hc' && input.cliId === 'claude-code'
     && session.status === 'active' && session.backendType === 'tmux'
-    && session.suspendedColdResume === true
+    && session.suspendedColdResume === true && session.coldResumeBackendOptIn === true
     && !session.adoptedFrom && !session.pendingForkSession;
 }
 
@@ -68,6 +75,7 @@ export function probeColdResumeTmuxSources(
 /** Persist both identities before dispatching init, when the new pane can
  * first become live. Existing runtime readers continue to use backendType. */
 export function stampColdResumeBackend(session: Session, source: TmuxTarget, target: HcTarget): void {
+  delete session.coldResumeBackendOptIn;
   session.coldResumePreviousTmux = source;
   session.backendType = target.backendType;
   session.persistentBackendTarget = target;
