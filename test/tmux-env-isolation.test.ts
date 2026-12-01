@@ -31,6 +31,32 @@ import {
 } from '../src/utils/child-env.js';
 
 describe('tmuxEnv()', () => {
+  it('keeps control clients below 1 KiB with a large ambient environment', () => {
+    const input = {
+      ...process.env,
+      PATH: [process.env.PATH, ...Array.from({ length: 100 }, (_, i) => `/nonexistent/tool/${i}`)].join(':'),
+      HOME: '/home/example',
+      LANG: 'en_US.UTF-8',
+      LC_CTYPE: 'en_US.UTF-8',
+      TMUX: '/dead/socket,1,1',
+      TMUX_PANE: '%1',
+      TMUX_TMPDIR: 'private-sockets',
+      __MISE_ORIG_PATH: 'x'.repeat(10_000),
+    };
+    const client = tmuxEnv(input, 'client');
+    expect(client).toMatchObject({
+      HOME: input.HOME, LANG: input.LANG, LC_CTYPE: input.LC_CTYPE, TMUX_TMPDIR: input.TMUX_TMPDIR,
+    });
+    expect(client.TMUX).toBeUndefined();
+    expect(client.TMUX_PANE).toBeUndefined();
+    expect(client.__MISE_ORIG_PATH).toBeUndefined();
+    expect(Buffer.byteLength(Object.entries(client).map(([key, value]) => `${key}=${value}\0`).join(''))).toBeLessThan(1024);
+
+    // Pane creation still seeds the tmux server with the user's launch env.
+    const pane = tmuxEnv(input);
+    expect(pane.PATH).toContain('/nonexistent/tool/99');
+    expect(pane.__MISE_ORIG_PATH).toBe(input.__MISE_ORIG_PATH);
+  });
   it('strips TMUX and TMUX_PANE from the env', () => {
     const stripped = tmuxEnv({
       TMUX: '/tmp/tmux-99999/missing,12345,0',
