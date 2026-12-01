@@ -28,6 +28,10 @@ function plainHeaders(value: unknown): Record<string, string> {
 
 /** Thrown inside the gate so it counts an upstream 429/5xx/transient code
  * like any BotMux call does; carries the response for the plugin. */
+class DeadlineExceeded extends Error {
+  constructor() { super('lark_read_deadline'); }
+}
+
 class UpstreamTransient extends Error {
   readonly isAxiosError = true;
   readonly config = {};
@@ -43,13 +47,20 @@ async function readOnce(
   let queueMs = 0;
   let status = 0;
   const budget = options.budget;
-  const timeout = budget ? Math.max(1, Math.floor(budget.deadlineAt - Date.now())) : undefined;
+  const left = () => budget ? Math.floor(budget.deadlineAt - Date.now()) : Infinity;
+  if (left() <= 0) return { kind: 'deadline', queueMs };
+  // The absolute deadline holds in the gate's queue too, not only on the wire.
+  const deadline = budget ? AbortSignal.timeout(Math.min(left(), 2 ** 31 - 1)) : undefined;
   try {
     const client = getBotClient(request.appId) as unknown as { request(config: object): Promise<{ data: unknown; headers: unknown }> };
-    const signals = [budget?.signal, options.waiting ? undefined : AbortSignal.timeout(BACKGROUND_GATE_WAIT_MS)]
+    const signals = [budget?.signal, deadline, options.waiting ? undefined : AbortSignal.timeout(BACKGROUND_GATE_WAIT_MS)]
       .filter((item): item is AbortSignal => !!item);
     const result = await executeWithLarkGate(request.appId, 'pluginLarkRead', async () => {
       queueMs = Date.now() - queued;
+      // The timeout is what is left now, after the queue.
+      const remaining = left();
+      if (remaining <= 0) throw new DeadlineExceeded();
+      const timeout = Number.isFinite(remaining) ? remaining : undefined;
       const answer = await withUnroutedLarkRead(() => client.request({
         method: 'GET',
         url: request.path + (request.search ? `?${request.search}` : ''),
@@ -63,7 +74,12 @@ async function readOnce(
         $return_headers: true,
       }));
       const headers = plainHeaders(answer.headers);
-      if (options.stream) return { status, headers, body: answer.data } satisfies LarkResponse;
+      if (options.stream) {
+        const read: LarkResponse = { status, headers, body: answer.data };
+        // Classified like JSON reads; the stream itself still goes to the plugin.
+        if (status === 429 || status >= 500) throw new UpstreamTransient({ status, headers, data: undefined }, read);
+        return read;
+      }
       const raw = Buffer.from(typeof answer.data === 'string' ? answer.data : JSON.stringify(answer.data ?? null));
       let body: unknown;
       try { body = JSON.parse(raw.toString('utf8')); } catch { body = undefined; }
@@ -80,6 +96,7 @@ async function readOnce(
   } catch (error) {
     if (error instanceof UpstreamTransient) return { kind: 'response', queueMs, response: error.read };
     if (budget?.signal?.aborted) throw error;
+    if (error instanceof DeadlineExceeded || deadline?.aborted) return { kind: 'deadline', queueMs };
     if (error instanceof LarkCircuitOpenError) return { kind: 'throttled', queueMs, retryAfterS: 30 };
     if ((error as Error)?.name === 'AbortError' && !status) return { kind: 'throttled', queueMs, retryAfterS: 1 };
     return { kind: 'unreachable', queueMs };
@@ -94,22 +111,23 @@ export async function readFeishuDirect(
   request: LarkGet, options: { stream: boolean; waiting: boolean; budget?: LarkReadBudget },
 ): Promise<RawRead & { queueMs?: number }> {
   if (!pageTokenBinding(request)) return readOnce(request, options);
-  let throttled: RawRead | undefined;
+  let stopped: RawRead | undefined;
   const translated = await translatePageToken(request, async search => {
+    // No page is started once the deadline has passed.
     const read = await readOnce({ ...request, search }, { ...options, stream: false });
     if (read.kind === 'response') return read.response;
-    if (read.kind === 'throttled') throttled = read;
+    if (read.kind === 'throttled' || read.kind === 'deadline') stopped = read;
     return 'unreachable';
   });
-  if (throttled) return throttled;
+  if (stopped) return stopped;
   if (translated === 'unreachable' || !translated) return { kind: 'unreachable' };
   return { kind: 'response', response: translated };
 }
 
-export async function chatOfMessageDirect(appId: string, messageId: string): Promise<string | undefined> {
+export async function chatOfMessageDirect(appId: string, messageId: string, budget?: LarkReadBudget): Promise<string | undefined> {
   const read = await readFeishuDirect({
     appId, path: `/open-apis/im/v1/messages/${messageId}`, query: {}, search: '',
-  }, { stream: false, waiting: true });
+  }, { stream: false, waiting: true, ...(budget ? { budget } : {}) });
   if (read.kind !== 'response' || read.response.status !== 200) return;
   const item = (read.response.body as { data?: { items?: Array<{ chat_id?: unknown }> } })?.data?.items?.[0];
   return typeof item?.chat_id === 'string' ? item.chat_id : undefined;
