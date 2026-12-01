@@ -841,6 +841,7 @@ import {
 } from '../services/traex-auto-model.js';
 import { detectModelCapabilitiesViaExec } from '../adapters/cli/model-catalog-json.js';
 import { normalizeSessionTitleSource, updateSessionTitle } from './session-title.js';
+import { isPluginLarkReadRoute } from './plugins/lark/host-api.js';
 import { requestAgentSessionRename } from './session-rename.js';
 import {
   isPreviewLoopbackHost,
@@ -1659,6 +1660,8 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // verification and then enters the durable action ledger. Keeping this one
   // aperture is what preserves managed meeting actions from inside bwrap.
   if (method === 'POST' && pathname === '/api/vc-meetings/action-request') return true;
+  // A plugin reading Feishu through the host: the handler checks its service token and grant.
+  if (isPluginLarkReadRoute(method, pathname)) return true;
   // Human summary sharing uses the same rotating capability, plus an exact IM
   // turn and frozen sharing policy. The handler, not host HMAC, proves authority.
   if (method === 'POST' && pathname === '/api/vc-meetings/share-summary') return true;
