@@ -19,6 +19,7 @@ import {
   handlePluginLarkRead, isPluginLarkReadRoute, writeHostApiResult, type HostApiDeps, type LedgerLine, type RawRead,
 } from '../src/core/plugins/lark/host-api.js';
 import type { LarkGet } from '../src/im/lark/transport/hooks.js';
+import { encodePageToken } from '../src/im/lark/transport/page-token.js';
 
 const appId = 'cli_fixture_host_api';
 const chat = 'oc_fixture_in';
@@ -244,5 +245,68 @@ describe('the direct read', () => {
       { stream: false, waiting });
     expect((await read(false)).kind).toBe('response');
     expect(await read(false)).toMatchObject({ kind: 'throttled' });
+  });
+});
+
+describe('scope needs positive proof', () => {
+  it('a successful message answer without a chat is withheld', async () => {
+    const { value } = deps({ readDirect: async () => ok({ code: 0, data: { items: [{ message_id: 'om_a' }] } }) });
+    expect((await handlePluginLarkRead(request('/open-apis/im/v1/messages/om_a'), value)).headers['x-botmux-denied']).toBe('scope');
+  });
+
+  it('a chat list answer naming another chat is withheld', async () => {
+    const { value } = deps({ readDirect: async () => ok({ code: 0, data: { items: [{ message_id: 'om_a', chat_id: outside }] } }) });
+    const result = await handlePluginLarkRead(request(`/open-apis/im/v1/messages?container_id_type=chat&container_id=${chat}`), value);
+    expect(result.status).toBe(403);
+  });
+
+  it('an error answer proves nothing and needs nothing', async () => {
+    const { value } = deps({ readDirect: async () => ok({ code: 230011, msg: 'recalled' }) });
+    expect((await handlePluginLarkRead(request('/open-apis/im/v1/messages/om_a'), value)).status).toBe(200);
+  });
+});
+
+describe('the direct read, wire and gate', () => {
+  function fakeFeishu(answer: (config: any) => { status: number; data: string }) {
+    const base = (Lark as unknown as { defaultHttpInstance: { request(config: any): Promise<any> } }).defaultHttpInstance;
+    const calls: any[] = [];
+    vi.spyOn(base, 'request').mockImplementation(async (config: any) => {
+      if (String(config.url).includes('/auth/v3/')) return { code: 0, tenant_access_token: 't-fixture', expire: 7200 };
+      calls.push(config);
+      const { status, data } = answer(config);
+      config.validateStatus?.(status);
+      return { data, headers: { 'content-type': 'application/json' } };
+    });
+    registerBot({ larkAppId: appId, larkAppSecret: 'fixture-secret', cliId: 'claude-code' } as never);
+    __testOnly_resetLarkGate();
+    return calls;
+  }
+
+  it('hands back Feishu\'s bytes as they came', async () => {
+    const wire = '{"code":0,   "data":{"chat_id":"oc_fixture_in"}}';
+    fakeFeishu(() => ({ status: 200, data: wire }));
+    const read = await readFeishuDirect({ appId, path: `/open-apis/im/v1/chats/${chat}`, query: {}, search: '' }, { stream: false, waiting: true });
+    expect(read.kind === 'response' && read.response.raw?.toString()).toBe(wire);
+  });
+
+  it('counts Feishu 5xx at the gate like any BotMux call, and still answers with it', async () => {
+    vi.stubEnv('BOTMUX_LARK_GATE_CIRCUIT_FAILURE_THRESHOLD', '2');
+    fakeFeishu(() => ({ status: 503, data: '{"code":-1,"msg":"busy"}' }));
+    const read = () => readFeishuDirect({ appId, path: `/open-apis/im/v1/chats/${chat}`, query: {}, search: '' }, { stream: false, waiting: true });
+    expect(await read()).toMatchObject({ kind: 'response', response: { status: 503 } });
+    expect(await read()).toMatchObject({ kind: 'response', response: { status: 503 } });
+    // The gate's circuit opened on those failures.
+    expect(await read()).toMatchObject({ kind: 'throttled' });
+  });
+
+  it('a read server\'s page token is translated, never sent to Feishu', async () => {
+    const calls = fakeFeishu(() => ({ status: 200, data: '{"code":0,"data":{"items":[],"has_more":false}}' }));
+    const token = encodePageToken({ v: 1, ct: 'chat', cid: chat, sort: 'ByCreateTimeAsc', t: 5_000, g: [], st: null, et: null, ps: 5 });
+    const search = `container_id_type=chat&container_id=${chat}&page_token=${token}`;
+    await readFeishuDirect({ appId, path: '/open-apis/im/v1/messages', query: Object.fromEntries(new URLSearchParams(search)), search },
+      { stream: false, waiting: true });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).not.toContain('bmx1.');
+    expect(calls[0].url).toContain('start_time=5');
   });
 });
