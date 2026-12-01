@@ -425,7 +425,7 @@ import {
 } from '../adapters/backend/hc/cli-ops.js';
 import { hcCoreAddress, hcCorePaths, hcRuntimeError, queryHcCoreStatus, type HcCoreAddress } from '../adapters/backend/hc/core.js';
 import { discoverHcBinary } from '../setup/ensure-hc.js';
-import { acceptsColdResumeBackendChange, coldResumeTmuxTargets, probeColdResumeTmuxSources, rollbackColdResumeBackend, stampColdResumeBackend } from './cold-resume-backend.js';
+import { acceptsColdResumeBackendChange, COLD_RESUME_WORKER_EXIT_TIMEOUT_MS, coldResumeTmuxTargets, probeColdResumeTmuxSources, rollbackColdResumeBackend, stampColdResumeBackend } from './cold-resume-backend.js';
 import { zmxEnv } from '../setup/ensure-zmx.js';
 import { wrapperIdentityTokens } from '../setup/cli-selection.js';
 import type { BackendType, PersistentBackendTarget, SessionProbe } from '../adapters/backend/types.js';
@@ -27327,23 +27327,45 @@ function forkWorkerPrepared(
   promptPayload = prepareFollowUpReforkInput(ds, promptPayload);
   prompt = promptPayload.content;
 
-  const recordedWorker = (ds.session.suspendedColdResume || ds.session.coldResumePreviousTmux)
-    ? inspectRecordedSessionWorker(ds.session).status : 'gone';
-  const workerMayBeLive = !!ds.worker || retiringWorkersForSession(ds.session.sessionId).length > 0
+  const recordedInspection = (ds.session.suspendedColdResume || ds.session.coldResumePreviousTmux)
+    ? inspectRecordedSessionWorker(ds.session) : undefined;
+  const recordedWorker = recordedInspection?.status ?? 'gone';
+  let workerMayBeLive = !!ds.worker || retiringWorkersForSession(ds.session.sessionId).length > 0
     || (recordedWorker !== 'gone' && recordedWorker !== 'reused');
-  if (ds.session.coldResumePreviousTmux && workerMayBeLive) {
-    const reason = tr('worker.cold_resume_backend_waiting', {}, localeForBot(ds.larkAppId));
-    logger.warn(`[${tag(ds)}] ${reason}`);
-    if (opts.onAdmissionBlocked) opts.onAdmissionBlocked({ content: reason, ...(initTurnId ? { turnId: initTurnId } : {}) });
-    else if (initTurnId && !isSilentScheduledTurn(ds, initTurnId) && opts.memoryNoticeAudience !== 'owner-only') {
-      void requireCallbacks().sessionReply(sessionAnchorId(ds), reason, 'text', ds.larkAppId, initTurnId,
-        { sourceSessionId: ds.session.sessionId }).catch(error =>
-        logger.warn(`[${tag(ds)}] Failed to report pending hc startup: ${String(error)}`));
+  const coldResumeNoticeAllowed = !!initTurnId && !isSilentScheduledTurn(ds, initTurnId)
+    && opts.memoryNoticeAudience !== 'owner-only';
+  // A live worker with durable ownership is handled by the double-fork guard
+  // below, which queues or rejects without replacing the worker.
+  if (ds.session.coldResumePreviousTmux && workerMayBeLive
+    && !(ds.worker && !ds.worker.killed && hasProtectedSessionMutationOwnership(ds))) {
+    const wait = !ds.worker && !opts.reattachLiveBackend
+      && retiringWorkersForSession(ds.session.sessionId).length === 0
+      ? settleColdResumeWorkerWait(ds, recordedInspection) : 'waiting';
+    if (wait === 'tmux') {
+      workerMayBeLive = false;
+      if (coldResumeNoticeAllowed) {
+        void requireCallbacks().sessionReply(sessionAnchorId(ds),
+          tr('worker.cold_resume_worker_timeout', {}, localeForBot(ds.larkAppId)), 'text', ds.larkAppId, initTurnId,
+          { sourceSessionId: ds.session.sessionId }).catch(error =>
+          logger.warn(`[${tag(ds)}] Failed to report abandoned hc switch: ${String(error)}`));
+      }
+    } else {
+      const reason = wait === 'stuck'
+        ? tr('worker.cold_resume_worker_stuck', { pid: String(ds.session.pid ?? '?') }, localeForBot(ds.larkAppId))
+        : tr('worker.cold_resume_backend_waiting', {}, localeForBot(ds.larkAppId));
+      logger.warn(`[${tag(ds)}] ${reason}`);
+      if (opts.onAdmissionBlocked) opts.onAdmissionBlocked({ content: reason, ...(initTurnId ? { turnId: initTurnId } : {}) });
+      else if (coldResumeNoticeAllowed) {
+        void requireCallbacks().sessionReply(sessionAnchorId(ds), reason, 'text', ds.larkAppId, initTurnId,
+          { sourceSessionId: ds.session.sessionId }).catch(error =>
+          logger.warn(`[${tag(ds)}] Failed to report pending hc startup: ${String(error)}`));
+      }
+      reportAdmission('rejected');
+      return true;
     }
-    reportAdmission('rejected');
-    return true;
   }
-  if (!opts.reattachLiveBackend && rollbackColdResumeBackend(ds.session)) {
+  if (!workerMayBeLive) coldResumeWorkerWaitSince.delete(ds.session.sessionId);
+  if (!workerMayBeLive && !opts.reattachLiveBackend && rollbackColdResumeBackend(ds.session)) {
     sessionStore.updateSession(ds.session);
     ds.initConfig = undefined;
   }
@@ -28145,12 +28167,15 @@ function forkWorkerPrepared(
       coldResumeTarget = gate.target;
       coldResumeSources = sources;
     } else {
+      // The mark is used up here, so the session is told once. Details such
+      // as binary paths stay in the log; the topic gets the short reason.
+      delete ds.session.coldResumeBackendOptIn;
       const loc = botLocale(botCfg);
       const reason = sourceProbe === 'missing'
-        ? gate?.reason || tr('worker.cold_resume_hc_unverified', {}, loc)
+        ? tr('worker.cold_resume_hc_unavailable', {}, loc)
         : tr('worker.cold_resume_tmux_unverified', {}, loc);
-      logger.warn(`[${t}] hc cold resume declined; keeping tmux: ${reason}`);
-      if (initTurnId) void cb.sessionReply(sessionAnchorId(ds),
+      logger.warn(`[${t}] hc cold resume declined; keeping tmux: ${sourceProbe === 'missing' ? gate?.reason || reason : reason}`);
+      if (coldResumeNoticeAllowed) void cb.sessionReply(sessionAnchorId(ds),
         tr('worker.cold_resume_backend_unavailable', { reason }, loc),
         'text', ds.larkAppId, initTurnId).catch(error =>
         logger.warn(`[${t}] Failed to report declined hc cold resume: ${String(error)}`));
@@ -45221,6 +45246,48 @@ export function reapOrphanWorkers(opts: {
 
 // ─── Kill stale PIDs ────────────────────────────────────────────────────────
 
+/** When this daemon started waiting for the previous worker of a pending
+ * tmux → hc launch (SIGTERM at startup sweep, or the first refused turn). */
+const coldResumeWorkerWaitSince = new Map<string, number>();
+
+/**
+ * Bound the wait for the worker of an interrupted tmux → hc launch. Within
+ * the grace period the turn is refused as before. After it, an exact worker
+ * gets SIGKILL (it can no longer open the reserved hc pane). If no hc pane
+ * exists, the reservation is rolled back and this turn resumes on tmux;
+ * the caller tells the topic once. An hc pane that exists or cannot be
+ * checked keeps the hc stamp: an exact worker is then waited for again,
+ * any other recorded process needs an operator ('stuck').
+ */
+function settleColdResumeWorkerWait(
+  ds: DaemonSession,
+  inspection: ReturnType<typeof inspectRecordedSessionWorker> | undefined,
+): 'waiting' | 'stuck' | 'tmux' {
+  const sessionId = ds.session.sessionId;
+  const since = coldResumeWorkerWaitSince.get(sessionId);
+  if (since === undefined) {
+    coldResumeWorkerWaitSince.set(sessionId, Date.now());
+    return 'waiting';
+  }
+  if (Date.now() - since < COLD_RESUME_WORKER_EXIT_TIMEOUT_MS) return 'waiting';
+  const t = tag(ds);
+  if (inspection?.status === 'exact') {
+    const sent = signalRecordedSessionWorker(inspection, 'SIGKILL', { processGroup: true });
+    logger.warn(`[${t}] Previous worker ${inspection.pid} did not exit within ${COLD_RESUME_WORKER_EXIT_TIMEOUT_MS}ms; SIGKILL ${sent ? 'sent' : 'skipped (identity changed)'}`);
+  }
+  if (rollbackColdResumeBackend(ds.session)) {
+    ds.session.pid = undefined;
+    ds.session.pidProcStart = undefined;
+    sessionStore.updateSession(ds.session);
+    ds.initConfig = undefined;
+    coldResumeWorkerWaitSince.delete(sessionId);
+    logger.warn(`[${t}] Gave up the hc switch after waiting for the previous worker; resuming on tmux`);
+    return 'tmux';
+  }
+  logger.warn(`[${t}] Previous worker (status ${inspection?.status ?? 'none'}) outlived the wait and the hc pane is present or unverified; keeping hc`);
+  return inspection?.status === 'exact' ? 'waiting' : 'stuck';
+}
+
 /**
  * Signal workers the previous daemon run left behind, by the pids its rows
  * recorded. A recorded pid is addressed only when it is still the exact worker
@@ -45268,6 +45335,7 @@ export function sweepStaleSessionWorkerPids(
           // SIGTERM does not cancel an hc open already in progress. Startup
           // restore must still see this exact worker until it has exited.
           if (!session.coldResumePreviousTmux) clear.push(record);
+          else coldResumeWorkerWaitSince.set(session.sessionId, Date.now());
         }
         break;
       }
