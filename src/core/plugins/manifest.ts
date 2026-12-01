@@ -1,6 +1,7 @@
 import { assertValidPluginId, isValidPluginId } from './ids.js';
 import { readEventSubscriptions } from './events/contract.js';
 import { readTurnInputContribution } from './turn-input/contract.js';
+import { readLarkReadsContribution } from './lark/contract.js';
 import type {
   BotmuxPluginManifest,
   PluginPackageManifest,
@@ -50,6 +51,7 @@ export function parseBotmuxManifest(raw: unknown): BotmuxPluginManifest {
   const service = readService(record.service);
   const events = readEventSubscriptions(record.events);
   const turnInput = readTurnInputContribution(record.turnInput);
+  const larkReads = readLarkReadsContribution(record.larkReads);
   if (record.prerequisites !== undefined && record.prerequisites !== true) throw new Error('invalid_plugin_prerequisites');
   return {
     schemaVersion: 1,
@@ -60,6 +62,7 @@ export function parseBotmuxManifest(raw: unknown): BotmuxPluginManifest {
     ...(service ? { service } : {}),
     ...(events ? { events } : {}),
     ...(turnInput ? { turnInput } : {}),
+    ...(larkReads ? { larkReads } : {}),
     ...(record.prerequisites === true ? { prerequisites: true as const } : {}),
   };
 }
