@@ -2073,6 +2073,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   backendType?: BackendType;
   /** Register this bot's hc sessions as tabs on the private core's Herdr layout. */
   hcHerdrTabs?: boolean;
+  /** Let suspended managed Claude sessions follow a bot backend change to hc. */
+  resumeFollowsBotBackend?: boolean;
   /**
    * Configuration for the riff backend (agent-services platform). Required
    * when `backendType` is `'riff'`. Contains base URL, template ID, agent/model
@@ -5552,6 +5554,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       readDenyExtraPaths: normalizeStringList(entry.readDenyExtraPaths),
       backendType: entry.backendType,
       hcHerdrTabs: entry.hcHerdrTabs === true ? true : undefined,
+      resumeFollowsBotBackend: entry.resumeFollowsBotBackend === true ? true : undefined,
       riff: entry.riff && typeof entry.riff === 'object' ? entry.riff : undefined,
       herdr: normalizeHerdrBackendConfig(entry.herdr),
       herdrIdlePollMaxMs: parseHerdrIdlePollMaxMs(entry.herdrIdlePollMaxMs, i),
