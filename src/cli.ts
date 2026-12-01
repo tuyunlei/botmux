@@ -5686,7 +5686,7 @@ async function abandonSessionOffline(session: SessionData): Promise<OfflineAband
       try {
         execSync(`tmux kill-session -t '${tmuxName}' 2>/dev/null`, {
           stdio: 'ignore',
-          env: tmuxEnv(),
+          env: tmuxEnv(undefined, 'client'),
         });
       } catch { /* no tmux session */ }
     }
@@ -6114,7 +6114,7 @@ function applyTmuxWindowSizeLargest(sessionName: string, socketName?: string): v
     execFileSync('tmux', [...tmuxSocketArgs(socketName), 'set-option', '-t', sessionName, 'window-size', 'largest'], {
       stdio: 'ignore',
       timeout: 3000,
-      env: tmuxEnv(),
+      env: tmuxEnv(undefined, 'client'),
     });
   } catch { /* best-effort: attach can still proceed */ }
 }
@@ -6836,8 +6836,8 @@ function interactiveSessionPicker(active: SessionData[], probeSnapshot: BackingP
           // make the attach client fork a competing server. Older clients have
           // no -N; attach-session to a missing server errors there rather than
           // silently creating a managed session.
-          const cliEnv = tmuxEnv();
-          const attachNoFork = tmuxVersionAtLeast(clientTmuxVersionForEnv(cliEnv), 3, 2) ? ['-N'] : [];
+          const cliEnv = tmuxEnv(undefined, 'client');
+          const attachNoFork = tmuxVersionAtLeast(clientTmuxVersionForEnv(process.env), 3, 2) ? ['-N'] : [];
           spawnSync('tmux', [...tmuxSocketArgs(target.socketName), ...attachNoFork, 'attach-session', '-t', `=${target.sessionName}`], {
             stdio: 'inherit',
             env: cliEnv,
