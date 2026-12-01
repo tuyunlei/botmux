@@ -16,6 +16,7 @@ import { proposalTurnId, startDeliveryPlan } from './core/plugins/events/proposa
 import { publishTurnLifecycle } from './core/plugins/events/lifecycle.js';
 import { acceptHostEventRequest, claimEventJournal, HOST_EVENT_ROUTE } from './core/plugins/events/publisher.js';
 import { installPluginLarkReads } from './core/plugins/lark/install.js';
+import { withSeenMessages } from './im/lark/transport/hooks.js';
 import { admitDelegatedSlashTurn, queuedOpeningHasTail, sessionDelegatedSlashCommands } from './core/remote-runner-slash.js';
 import { resolveSandboxMode, sandboxWithholdsBotSecret } from './adapters/cli/sandbox-mode.js';
 import { buildInboundMessageLocation, renderCrossChatReplyHint, renderInboundMessageLocation, type InboundMessageLocation } from './core/reply-message.js';
@@ -30470,7 +30471,8 @@ async function prepareGroupBackground(data: any, ctx: RoutingContext): Promise<v
     if (ds && sessionPromptInjection(ds) === 'none') return;
     const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? getBot(ctx.larkAppId).config.cliId;
     const nativeInputSeqs = captureNativeGroupContextInput(ctx.larkAppId, data);
-    await prepareGroupContextForTurn({
+    // Reads for this turn carry its trigger message (a read server answers no older than it).
+    await withSeenMessages([ctx.messageId], () => prepareGroupContextForTurn({
       appId: ctx.larkAppId, chatId: ctx.chatId, turnId: ctx.messageId, query,
       nativeInputSeqs,
       createTime: Number(parsed.createTime) || Date.now(),
@@ -30479,7 +30481,7 @@ async function prepareGroupBackground(data: any, ctx: RoutingContext): Promise<v
         sessionId: ds.session.sessionId,
         epoch: groupContextEpoch(ds.session.sessionId, ds.session.cliSessionId, cliId, ctx.messageId),
       } : {}),
-    });
+    }));
   } catch {
     // Input assembly emits an explicit incomplete-history block on a miss.
     // A history outage must not swallow an already-authorized user request.
