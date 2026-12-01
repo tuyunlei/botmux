@@ -465,7 +465,7 @@ export interface GlobalConfig {
   /** Optional local project whiteboard. Disabled unless explicitly enabled. */
   whiteboard?: WhiteboardConfig;
   /** Plugin event delivery and proposal policy; see core/plugins/events/policy.ts. */
-  pluginEvents?: { proposalTtlMs?: number; maxAttempts?: number; retryBaseMs?: number };
+  pluginEvents?: { proposalTtlMs?: number; maxAttempts?: number; retryBaseMs?: number; readDirectReserveMs?: number };
   /** Codex App/CLI 独立任务完成通知。机器级、默认关闭，由 Dashboard 管理。 */
   codexNotifier?: CodexNotifierGlobalConfig;
   /** 机器过载告警。机器级、默认关闭，由 Dashboard 管理;走所选「通知 Bot」发送。 */
@@ -1095,6 +1095,7 @@ function readPluginEvents(raw: unknown): GlobalConfig['pluginEvents'] {
   if (positive(value.proposalTtlMs, 7 * 86_400_000)) out.proposalTtlMs = value.proposalTtlMs;
   if (positive(value.maxAttempts, 100)) out.maxAttempts = value.maxAttempts;
   if (positive(value.retryBaseMs, 3_600_000)) out.retryBaseMs = value.retryBaseMs;
+  if (positive(value.readDirectReserveMs, 600_000)) out.readDirectReserveMs = value.readDirectReserveMs;
   return Object.keys(out).length ? out : undefined;
 }
 
