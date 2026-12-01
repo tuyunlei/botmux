@@ -406,29 +406,6 @@ export class EventJournal {
     return rows.map(row => ({ pluginId: row.plugin, partition: row.partition }));
   }
 
-  /**
-   * The highest journal sequence number up to which every event addressed to
-   * this plugin is settled: acknowledged, skipped, or replaced by a gap the
-   * plugin acknowledged. With nothing outstanding, the journal's newest seq.
-   */
-  ackedThrough(pluginId: string): number {
-    const row = this.db.prepare(`
-      SELECT min(seq) AS seq FROM (
-        SELECT min(r.seq) AS seq FROM recipients r
-        LEFT JOIN cursors c ON c.plugin=r.plugin AND c.partition=r.partition
-        WHERE r.plugin=? AND ${this.pending}
-        UNION ALL SELECT min(from_seq) FROM gaps WHERE plugin=? AND attempts < ${this.maxAttempts}
-      )
-    `).get(pluginId, pluginId) as { seq: number | null };
-    return row.seq === null ? this.lastSeq() : row.seq - 1;
-  }
-
-  /** The newest sequence number the journal has handed out. */
-  lastSeq(): number {
-    const row = this.db.prepare("SELECT seq FROM sqlite_sequence WHERE name='events'").get() as { seq: number } | undefined;
-    return row?.seq ?? 0;
-  }
-
   advance({ pluginId, event }: PendingEvent): void {
     // Retention can delete the row while a service is processing it.
     this.db.prepare(`
