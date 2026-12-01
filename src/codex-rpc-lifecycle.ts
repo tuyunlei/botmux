@@ -393,7 +393,7 @@ export async function killAndVerifyPersistentPane(
 function tmuxPanePid(sessionName: string, socketName?: string): number | undefined {
   try {
     const out = execFileSync('tmux', [...tmuxSocketArgs(socketName), 'display', '-t', sessionName, '-p', '#{pane_pid}'],
-      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, env: tmuxEnv() }).trim();
+      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, env: tmuxEnv(undefined, 'client') }).trim();
     const n = Number(out);
     return Number.isInteger(n) && n > 0 ? n : undefined;
   } catch { return undefined; }
