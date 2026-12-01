@@ -2203,6 +2203,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   backendTypeMigratedFrom?: 'pty';
   /** Register this bot's hc sessions as tabs on the private core's Herdr layout. */
   hcHerdrTabs?: boolean;
+  /** Let suspended managed Claude sessions follow a bot backend change to hc. */
+  resumeFollowsBotBackend?: boolean;
   /**
    * Configuration for the riff backend (agent-services platform). Required
    * when `backendType` is `'riff'`. Contains base URL, template ID, agent/model
@@ -6119,6 +6121,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         ? { backendTypeMigratedFrom: 'pty' as const }
         : {}),
       hcHerdrTabs: entry.hcHerdrTabs === true ? true : undefined,
+      resumeFollowsBotBackend: entry.resumeFollowsBotBackend === true ? true : undefined,
       riff: entry.riff && typeof entry.riff === 'object' ? entry.riff : undefined,
       herdr: normalizeHerdrBackendConfig(entry.herdr),
       herdrIdlePollMaxMs: parseHerdrIdlePollMaxMs(entry.herdrIdlePollMaxMs, i),
