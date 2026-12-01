@@ -659,7 +659,7 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `sendFailureRecovery` | `botmux send` 在投递阶段失败（连接中断、超时、飞书拒收）时怎么办。`retry`（默认）：本轮结束时，结果未知的那条用同一 request ID 重试一次，已经送达的不会重复；仍未送达的，下一轮作为「消息未送达」事件交给会话。`notify`：不重试，只给事件。`off`：什么都不记（加这个选项之前的行为）。只对本机、不进沙箱的会话重试，其余只通知。每次发送和每轮结束时读取，不用重启。也可 `/botconfig set sendFailureRecovery notify` |
 | `chatSendFormat` | 按群覆盖 `sendFormat`，例如 `{"oc_xxx": "auto"}`。由消息发往的群决定，话题内发送同样适用。 |
 | `inlineInputBudgetMs` | 一轮输入键入 CLI 允许花费的毫秒数，超出后轮次输入插件可把长段落移到文件。覆盖适配器的实测值（Claude Code + tmux 为 8000）。见[插件](/plugins) |
-| `pluginGrants` | 本 Bot 上每个已启用插件允许做什么：事件类型、作用域和能力组成的规则。见[插件 → 事件、授权与轮次输入](/plugins) |
+| `pluginGrants` | 本 Bot 上每个已启用插件允许做什么：事件类型、作用域和能力组成的规则。见[插件 → 事件、授权与轮次输入](/plugins)。其中两种能力不绑事件类型、只看群的范围：`lark.read`（插件可经本 Bot 读飞书，见[插件经宿主读飞书](/plugins)）和 `lark.read.serve`（本 Bot 自己的飞书读取交给这个插件回答，见[插件回答宿主的飞书读取](/plugins)） |
 | `turnResults` | 提供每一轮的结构化结果，供外部系统读取。见[单轮结果](/turn-results) |
 
 > Claude Code 在本地后端且已安装 `UserPromptSubmit` hook 时，默认通过 hook 注入每轮上下文（输入框只保留消息本身；零注入、远端后端、非回环沙盒或未安装 hook 时自动回退内联）。旧配置中已有的 `envelopeInjection` 字段会被兼容忽略，不会引起解析报错。
