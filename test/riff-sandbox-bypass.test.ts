@@ -106,7 +106,7 @@ describe('autoWorktreeFallbackSandboxError (fork may only strengthen the gate ve
     expect(resolvedAt).toBeGreaterThan(0);
     expect(gate).not.toBeNull();
     expect(gate!.index!).toBeGreaterThan(resolvedAt);
-    expect(gate!.index!).toBeLessThan(w.search(/backend\.spawn\(spawnBin, spawnArgs\b/));
+    expect(gate!.index!).toBeLessThan(w.search(/spawnWithColdResumeCheck\(backend, spawnBin, spawnArgs\b/));
   });
 });
 
