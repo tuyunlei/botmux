@@ -461,14 +461,6 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
     tick,
     /** Resolves once no delivery is in flight and none can start now. */
     settled: () => scheduler.settled(),
-    /**
-     * How far delivery has come: the journal's newest seq, and for a plugin
-     * the seq up to which everything addressed to it is settled (gaps too).
-     */
-    deliveryPosition: {
-      head: () => open().lastSeq(),
-      ackedThrough: (pluginId: string) => open().ackedThrough(pluginId),
-    },
     // Native handling is the host's own behaviour; delegation is an optional
     // plugin path layered on it. When the proposal store cannot answer, the
     // message stays native: a delegation can only be committed through the
