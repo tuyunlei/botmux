@@ -460,11 +460,13 @@ A plugin with a Host Service can observe events, start turns and shape what a tu
 ```
 
 - Scope: `chats`, `documents` and `meetings` are `"all"` or a list of IDs; `exceptChats` removes chats, including from `"all"`, so chats the bot joins later are covered without editing the grant. `connectors` names the webhook connectors whose ingress the rule covers. `unresolved: true` covers events the host could not attribute.
-- Capabilities: `observe`, `raw` (the sanitized provider payload), `turn.start`, `turn.start.cross_thread` (start in another topic or session), `turn.start.quiet` (hide thinking and the automatic final), `turn.start.untrusted` (also start for people without talk permission), `turn.start.trusted` (render the plugin input as a trusted task for matching starts), `turn.start.mentions_other` (also start for messages that @ someone other than the bot), `turn.append` (deliver a start into the target session's running turn, see below), `message.send`, `message.reply`, `reaction.add`, `reaction.remove`, `card.update`, and the turn capabilities `turn.input` and `turn.input.externalize`, which need no `events`.
+- Capabilities: `observe`, `raw` (the sanitized provider payload), `turn.start`, `turn.start.cross_thread` (start in another topic or session), `turn.start.quiet` (hide thinking and the automatic final), `turn.start.untrusted` (also start for people without talk permission), `turn.start.trusted` (render the plugin input as a trusted task for matching starts), `turn.start.mentions_other` (also start for messages that @ someone other than the bot), `turn.append` (deliver a start into the target session's running turn, see below), `message.send`, `message.reply`, `reaction.add`, `reaction.remove`, `card.update`, and the capabilities that need no `events`: the turn capabilities `turn.input` and `turn.input.externalize`, and the Feishu read capabilities `lark.read` and `lark.read.serve` (see the two sections below).
 - A malformed rule is ignored as a whole and logged once.
 - A message can be delegated to a plugin only when exactly one plugin may start turns in that chat. A reaction starts a turn only in the session that sent the reacted message, only for a person, and only while the plugin also observes reaction removals.
 
-**Events.** The host posts an `EventV1` envelope to `/botmux/events/v1` with the plugin's bearer token. The plugin commits idempotently by `event.id` and returns `{"schemaVersion":1,"acceptedEventId":"<id>"}`; a `propose` subscription may also return proposals. Delivery is at least once and ordered per partition; each request may take up to 10 s (BotMux's bound for plugin command requests). A proposal is executed only within a time limit after its event. Host lifecycle events are `host.turn.admitted_v1`, `host.turn.input_committed_v1`, `host.turn.terminal_v1` and `host.delivery.confirmed_v1`. Event content is untrusted.
+**Events.** The host posts an `EventV1` envelope to `/botmux/events/v1` with the plugin's bearer token. The plugin commits idempotently by `event.id` and returns `{"schemaVersion":1,"acceptedEventId":"<id>"}`; a `propose` subscription may also return proposals. Delivery is at least once and ordered per partition; each request may take up to 10 s (BotMux's bound for plugin command requests). A proposal is executed only within a time limit after its event. Host lifecycle events are `host.turn.admitted_v1`, `host.turn.input_committed_v1`, `host.turn.terminal_v1` and `host.delivery.confirmed_v1`. Event content is untrusted. Every delivery also carries two headers: `X-Botmux-Host` (the address a plugin reads Feishu through) and `X-Botmux-Ingress` (`state=<connecting|connected|reconnecting|failed|disconnected>; since=<ms>; inbound=<ms or 0>`, the host's long connection right now).
+
+**The host's exchanges with Feishu.** `host.lark.exchange_v1` is one request of the host's own and Feishu's answer: a successful IM write (send, reply, edit, card update, recall, forward, merge forward, reactions, pins, CardKit updates), or a read the read server would have answered that went to Feishu directly (`direct`: `live` for reads that by definition ask Feishu itself, `fallback` when the plugin was away, too slow, or its answer was dropped). `data` holds `exchangeId`, `at`, `method`, `path`, `query` (repeated keys joined with commas), a write's `requestBody`, `status`, Feishu's JSON `response`, `operation`, `messageId` and `chatId`; a body over the bound becomes `{omitted: true, bytes}`. It is written to the journal before the caller gets the result (from a `botmux` CLI process through the daemon; when the daemon cannot be reached, into a local spool the daemon appends before it routes reads) and goes into **that chat's Feishu lane**, so when a plugin receives a message it has every message the host sent to that chat before. CardKit streaming updates are coalesced per card: the first at once, then at most one per 2 s, and always the final one (`streaming.final`). Exchanges have their own retention (4,096 rows) and never push out other events. Auth endpoints, upload bytes and request headers are never recorded.
 
 **Delivery.** One plugin's stream of one partition is a lane. An event is delivered as soon as it is committed to the journal, not at a sweep: a lane has one delivery in flight at a time and moves to its next event once the plugin acknowledges; lanes run side by side, up to 8 lanes in flight per plugin, so a slow plugin only slows itself. While the service is down (refused connections or 502-504), the plugin's lanes pause without using attempts; the one-second sweep tries one delivery, and when the service answers every lane resumes. An event the running service keeps rejecting is retried with doubling delays and then quarantined, and the lane goes on. Message events for a `propose` subscription wait until the host has decided the message itself, for at most `proposalTtlMs`. The one-second sweep only handles what is timed: paused services, retention, the proposal exchange, and any lane a missed wake left behind. `config.json` → `pluginEvents` sets: `maxAttempts` (default 5) and `retryBaseMs` (default 1000, so 1+2+4+8 s: enough to tell a crash-and-restart blip from a poison event), and `proposalTtlMs` (default 30 minutes: room for a service restart and a slow judgement, never an answer to a long-finished conversation). The journal keeps seven days and at most 2,048 rows; the sender index and proposal records keep seven days, the retention BotMux uses for turn receipts.
 
@@ -484,6 +486,62 @@ Plugin start inputs default to untrusted event data. A bot owner can grant `turn
 - With `turn.input.externalize`, the request also lists the turn's own `segments` (the speaker's `message`, and `group_history`) with their sizes, and the transport: `estimatedInputMs`, the adapter's estimate of how long typing this turn takes, and `inlineBudgetMs`, its measured budget for that time or the bot's `inlineInputBudgetMs`. The provider may answer `externalize: ["message"]`. The host then writes that segment to a file it owns (directory 0700, file 0600, kept seven days) and the CLI receives a reference that says to read the file to the end first. Segments are offered only when the session can read host files (a local, unsandboxed session without read isolation) and the adapter models its typing cost; otherwise the text stays inline. The host chooses paths, never the plugin.
 
   Claude Code over tmux types each line in chunks of at most 96 bytes with a 30 ms pause and turns each newline into two keystrokes. Measured on 2026-11-26 (Claude Code 2.1.332, tmux), one keystroke send costs about 45 ms: single-line text goes in at about 2 KB/s, text with short lines at under 0.5 KB/s, and a cold first turn at about half that. All test payloads up to 24 KB arrived intact, so the limit is time, not reliability. The adapter's budget is 8 seconds, roughly 16 KB of single-line text or 4 KB of short lines. Past that, typing costs more than the model takes to read a file.
+
+### Reading Feishu through the host
+
+Only the host talks to Feishu and holds the secret. A plugin with `lark.read` reads Feishu through the host; path, query and answer are Feishu's Open API, only the base URL changes:
+
+```
+GET <X-Botmux-Host>/api/plugins/lark/v1/open-apis/im/v1/messages?container_id_type=chat&container_id=oc_…
+Authorization: Bearer <the plugin's service token>
+X-Botmux-Plugin: <plugin ID>
+X-Lark-App-Id: <app>
+X-Botmux-Read-Reason: waiting | arrival | refresh | hourly | repair | shadow   (optional, default waiting)
+X-Botmux-Seen: om_…,om_…   (optional, see the next section)
+Cache-Control: no-cache    (optional)
+```
+
+- Only these GETs: message lists, `messages/mget`, one message, a message's file (`Range` passed on, streamed back), reactions, `chats`, chat info, members, `is_in_chat`, the chat's bots, `contact/v3/users/{user_id}`. App identity only.
+- Grant: the rule's `scope` decides which chats. A chat named in the request is checked first; a read by message ID is checked against every message's chat in the answer, and an out-of-scope answer is not returned; for a file the host finds the message's chat before fetching bytes. A user profile belongs to no chat and needs `unresolved: true` in the rule.
+- Denied: `403` with `X-Botmux-Denied: <reason>` and body `{"code":-1,"msg":"read_denied:<reason>"}`. Requests with an `Origin` header are refused.
+- The answer is Feishu's: HTTP status, `{code,msg,data}` (business errors too), `content-type`, `content-disposition` and `x-ogw-ratelimit-*`. When Feishu cannot be reached: `502` with `X-Botmux-Upstream: unreachable`.
+- Every read passes the host's Feishu rate gate and is one line in the call ledger (`<data dir>/lark-calls/<sha256(app)>.jsonl`: time, plugin, route template, reason, queue and duration, status, business code). A waiting reader (`waiting`) is queued, never retried; any other reason that would wait at the gate gets `429` with `X-Botmux-Throttled: 1` and `Retry-After` and comes back later.
+- When the bot has a read server (next section): the read server's own reads go straight to Feishu; other plugins' reads go to it like the host's own reads, and to Feishu only when it cannot answer; reads with `Cache-Control: no-cache` go straight to Feishu and the answer is copied to the read server as an exchange.
+
+### Answering the host's Feishu reads
+
+A plugin can answer the host's own reads (the history before a turn, `botmux history` / `quoted`, chat info, members…) in Feishu's shape, a local mirror for example. The host passes the read on as it is and does **not** wait for the plugin to catch up on anything; when the plugin cannot answer, the host reads Feishu directly and the caller sees what a direct read gives.
+
+**Declare.** Add `larkReads` to the manifest:
+
+```json
+"larkReads": { "schemaVersion": 1, "basePath": "/botmux/lark/v1",
+  "routes": ["GET /open-apis/im/v1/messages", "GET /open-apis/im/v1/messages/{message_id}"] }
+```
+
+`routes` must come from the read list above. See `examples/lark-read-server/`.
+
+**Grant.** `lark.read.serve`, like `turn.input` without `events`, per chat scope. One chat of one bot has at most one read server; with several, the host enables none and logs why. A read server must observe `host.delivery.gap_v1`, so it learns of events it will never get; otherwise the host does not enable it. It will usually also observe the chats' Feishu message events and `host.lark.exchange_v1`, and hold `lark.read` to read through the host on a miss.
+
+**The read the host sends.** `GET <service><basePath><Feishu path>?<Feishu query>` with `Authorization: Bearer <service token>`, `X-Lark-App-Id`, `X-Botmux-Host`, `X-Botmux-Ingress`, `X-Botmux-Deadline-Ms` (the time the plugin has; the host has already kept back time for one direct read, `config.json` → `pluginEvents.readDirectReserveMs`, 5 s by default, at most half), `X-Mirror-Consumer` (who read, for accounting: `botmux:daemon`, `cli:history`, `plugin:<id>`…), `Range` (files) and an optional `X-Botmux-Seen`. No Feishu token is ever sent.
+
+**Trigger messages.** A list read caused by a message (the history before a turn, and `botmux history` with the current turn's message) carries `X-Botmux-Seen: <message ID>`: the reader has seen it, so the answer must not be older. A plugin that does not have that message treats the read as a miss; a message of another chat counts as absent. The host writes a message event to the journal before it handles it, and a chat's events and the host's exchanges share one lane delivered in order, so a plugin that has the trigger message has every message of that chat the host received or sent before it; a stretch lost in delivery reaches it as a gap.
+
+**The answer.** It must look like Feishu: status, `{code,msg,data}` JSON (or a file stream), and every chat in it within the grant. `X-Mirror-Served: local | live | joined | shadow` may be added; the host only counts it. A Feishu business error is passed to the caller as it is.
+
+| Case | What the host does |
+|---|---|
+| No plugin holds `lark.read.serve` | As before: the same Feishu requests |
+| User-token reads, writes, routes not in `routes`, the plugin runtime's own reads | Direct |
+| Reads whose purpose is to find changes no event carried (read-back after an edit, late-mention re-check, message-listener polling, reconnect recovery) | Direct; the answer is copied to the plugin as an exchange (`direct: live`) |
+| Plugin offline, too slow, answer not Feishu-shaped or naming a chat outside its grant | Drop the answer; read directly with the time kept back (`direct: fallback`) |
+| `502` with `X-Mirror-Upstream: unreachable` (Feishu was out of reach when the plugin read through the host) | The caller gets the network error; no second read |
+| `502` with `X-Mirror-Upstream: host-unreachable` | Direct |
+| 5 failures in a row (no connection, timeout, dropped answer) | Direct for 30 s, then try again |
+
+**Continuation tokens.** A list page the plugin answered itself uses `page_token` = `bmx1.` + base64url (no padding) of `{v:1, ct:'chat'|'thread', cid, sort, t, g, st, et, ps}`. `t` is the `create_time` (ms) of the last item given, `g` the IDs of given items whose `create_time` is exactly `t`, `st`/`et` the request's time window (seconds), `ps` the page size. The continuation is the items after `t` in sort order within the window, plus those at `t` not in `g`. When the plugin is gone mid-pagination, the host turns it into Feishu reads: a chat container with a time window from `t`, a thread container (no time window in Feishu) listed again from its start; either way skipping what was given, paging until it has `ps` items or the list ends, and returning Feishu's own `page_token`. A token without `bmx1.` is Feishu's.
+
+**CLI.** Reads in a CLI process (`botmux history`, `quoted`, …) go through the daemon (trusted local IPC) when the bot has a read server, carrying the current turn's message ID when a message opened the turn. Without a daemon, or in a read-isolated session, the CLI reads Feishu directly as before.
 
 ### Feishu slash commands
 
