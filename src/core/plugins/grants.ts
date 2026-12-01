@@ -8,8 +8,8 @@ import { isValidPluginId } from './ids.js';
  * add permissions: no capability narrows or widens what another rule allows,
  * and observation is a capability like any other.
  *
- * Turn-input capabilities are not tied to an event, so a rule that lists only
- * those may omit `events`.
+ * Turn-input and Feishu-read capabilities are not tied to an event, so a rule
+ * that lists only those may omit `events`.
  */
 export const EVENT_CAPABILITIES = [
   'observe', 'raw',
@@ -18,7 +18,15 @@ export const EVENT_CAPABILITIES = [
   'message.send', 'message.reply', 'reaction.add', 'reaction.remove', 'card.update',
 ] as const;
 export const TURN_CAPABILITIES = ['turn.input', 'turn.input.externalize'] as const;
-export const PLUGIN_CAPABILITIES = [...EVENT_CAPABILITIES, ...TURN_CAPABILITIES] as const;
+/**
+ * Feishu reads, not tied to an event either. `lark.read`: the plugin may read
+ * Feishu through the host in the rule's chats. `lark.read.serve`: the host
+ * routes its own reads in those chats to the plugin, which answers them in
+ * Feishu's shape.
+ */
+export const LARK_READ_CAPABILITIES = ['lark.read', 'lark.read.serve'] as const;
+const UNBOUND_CAPABILITIES: readonly string[] = [...TURN_CAPABILITIES, ...LARK_READ_CAPABILITIES];
+export const PLUGIN_CAPABILITIES = [...EVENT_CAPABILITIES, ...TURN_CAPABILITIES, ...LARK_READ_CAPABILITIES] as const;
 export type PluginCapability = typeof PLUGIN_CAPABILITIES[number];
 
 /** Capabilities a plugin may exercise by answering an event with a proposal. */
@@ -153,7 +161,7 @@ export function scopeContains(scope: GrantScope, target: GrantTarget): boolean {
 function ruleCovers(rule: PluginGrantRule, capability: PluginCapability, target: GrantTarget): boolean {
   return rule.capabilities.includes(capability)
     && (target.type === undefined
-      ? (TURN_CAPABILITIES as readonly string[]).includes(capability)
+      ? UNBOUND_CAPABILITIES.includes(capability)
       : rule.events.includes(target.type))
     && scopeContains(rule.scope, target);
 }
