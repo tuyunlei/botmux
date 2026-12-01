@@ -250,7 +250,7 @@ describe('gaps in place', () => {
     now += 7 * DAY + 1;
     value.tap(receive, message('om_new'));
     await value.settled();
-    expect(journal.ackedThrough('mirror')).toBe(0);
+    expect(journal.pendingLanes('mirror')).toHaveLength(1);
     online = true;
     await sweep(value);
     expect(ids(delivered)).toEqual(['gap:retention', 'om_new']);
@@ -259,7 +259,7 @@ describe('gaps in place', () => {
       scope: { kind: 'chat', id: chats[0] }, seq: 2, partition: delivered[1]!.partition,
       data: { reason: 'retention', lost: 2, fromSeq: 1, toSeq: 2 },
     });
-    expect(journal.ackedThrough('mirror')).toBe(3);
+    expect(journal.pendingLanes('mirror')).toEqual([]);
   });
 
   it('keeps one growing gap while a stopped plugin keeps losing events', async () => {
@@ -313,10 +313,10 @@ describe('gaps in place', () => {
     await sweep(value);
     expect(ids(delivered)).toEqual(['om_new']);
     expect(report).toHaveBeenCalledWith(expect.stringContaining('coverage_gap reason=retention'));
-    expect(journal.ackedThrough('plain')).toBe(2);
+    expect(journal.pendingLanes('plain')).toEqual([]);
   });
 
-  it('counts a plugin as caught up only once its gaps are acknowledged, across a restart', async () => {
+  it('keeps an undelivered gap across a restart and delivers it first', async () => {
     let now = Date.now();
     const dir = mkdtempSync(join(tmpdir(), 'botmux-push-gap-'));
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -333,17 +333,15 @@ describe('gaps in place', () => {
     first.value.tap(receive, message('om_lost'));
     now += 7 * DAY + 1;
     await sweep(first.value);
-    expect(first.value.deliveryPosition.ackedThrough('mirror')).toBe(0);
+    expect(firstJournal.pendingLanes('mirror')).toHaveLength(1);
     await first.value.close();
 
     online = true;
     const secondJournal = new EventJournal(path);
     cleanup.push(() => secondJournal.close());
     const second = runtime([gapObserver('mirror')], deliver, { now: () => now, journal: secondJournal });
-    expect(second.value.deliveryPosition.ackedThrough('mirror')).toBe(0);
     await sweep(second.value);
     expect(ids(delivered)).toEqual(['gap:retention']);
-    expect(second.value.deliveryPosition.ackedThrough('mirror')).toBe(1);
-    expect(second.value.deliveryPosition.head()).toBe(1);
+    expect(secondJournal.pendingLanes('mirror')).toEqual([]);
   });
 });
