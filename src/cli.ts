@@ -8095,6 +8095,98 @@ const SESSION_RENAME_USAGE = '用法: botmux session rename "<标题>"（只改�
 /** `botmux session rename "<标题>"`：agent 在会话内更新 botmux canonical 标题。
  *  会话 id 只来自会话环境（祖先 pid marker / BOTMUX_SESSION_ID），与
  *  botmux chat rename / preview 同一路径——绝不接受参数指定他人会话。 */
+const SESSION_SWITCH_BACKEND_USAGE = `用法: botmux session switch-backend <session-id 前缀> [--off]
+       botmux session switch-backend --chat <oc_xxx> [--bot <appId>] [--off]
+
+给会话打标记：下次冷恢复（挂起后收到消息）时，从 tmux 切到 bot 的 hc 后端，
+沿用原 Claude 对话。只有打了标记的会话会切换，而且 bot 需同时配置
+backendType: "hc" 和 resumeFollowsBotBackend: true。
+  --chat  标记该群里的全部活跃会话（可用 --bot 只选一个 bot）
+  --off   撤销标记（尚未切换的会话保持 tmux；已经切到 hc 的会话不会切回）
+标记只在下次冷恢复时用一次：切换成功或因检查不通过留在 tmux，都会清掉。
+正在运行的会话需要先挂起（botmux suspend <id>），下一条消息才会切换。`;
+
+async function cmdSessionSwitchBackend(argv: string[]): Promise<void> {
+  if (argv.includes('--help') || argv.includes('-h')) {
+    console.log(SESSION_SWITCH_BACKEND_USAGE);
+    return;
+  }
+  const off = argv.includes('--off');
+  const valueOf = (flag: string) => {
+    const i = argv.indexOf(flag);
+    return i >= 0 ? argv[i + 1] : undefined;
+  };
+  const chatId = valueOf('--chat');
+  const botAppId = valueOf('--bot');
+  const unknown = argv.filter((arg, i) => arg.startsWith('-')
+    && !['--off', '--chat', '--bot'].includes(arg) && !(['--chat', '--bot'].includes(argv[i - 1] ?? '')));
+  const positional = argv.filter((arg, i) => !arg.startsWith('-') && !['--chat', '--bot'].includes(argv[i - 1] ?? ''));
+  if (unknown.length > 0 || (argv.includes('--chat') && !chatId) || (argv.includes('--bot') && !botAppId)
+    || (!chatId && positional.length !== 1) || (chatId && positional.length > 0)) {
+    console.error(SESSION_SWITCH_BACKEND_USAGE);
+    process.exitCode = 2;
+    return;
+  }
+  let matched = [...loadSessions().values()].filter(s => s.status === 'active');
+  if (botAppId) matched = matched.filter(s => s.larkAppId === botAppId);
+  if (chatId) {
+    matched = matched.filter(s => s.chatId === chatId);
+  } else {
+    const prefix = positional[0]!;
+    matched = matched.filter(s => s.sessionId.startsWith(prefix));
+    if (matched.length > 1) {
+      console.error(`❌ "${prefix}" 匹配了 ${matched.length} 个会话，请提供更长的 ID 前缀：`);
+      for (const s of matched) console.error(`   ${s.sessionId.substring(0, 12)}  ${s.title}`);
+      process.exitCode = 1;
+      return;
+    }
+  }
+  if (matched.length === 0) {
+    console.error('❌ 没有匹配的活跃会话（botmux list 查看）');
+    process.exitCode = 1;
+    return;
+  }
+  let failed = 0;
+  for (const s of matched) {
+    const label = `${s.sessionId}  ${s.title ?? ''}`.trimEnd();
+    const daemon = findDaemon(s.larkAppId);
+    if (!s.larkAppId || !daemon) {
+      console.log(`✗ daemon 不在线，未修改: ${label}`);
+      failed++;
+      continue;
+    }
+    try {
+      const res = await fetchDaemonIpc(daemon.ipcPort,
+        `/api/sessions/${encodeURIComponent(s.sessionId)}/switch-backend`,
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: !off }) });
+      const body = await res.json().catch(() => ({})) as {
+        ok?: boolean; error?: string; marked?: boolean; backendType?: string | null; suspended?: boolean;
+        workerLive?: boolean; botBackendType?: string | null; botResumeFollowsBotBackend?: boolean;
+        cliId?: string;
+      };
+      if (!res.ok || body.ok !== true) {
+        const detail = body.error === 'not_eligible'
+          ? `不符合条件：cli=${body.cliId ?? '?'}，backend=${body.backendType ?? '?'}；只支持 tmux 上的 Claude Code 会话`
+          : body.error ?? `HTTP ${res.status}`;
+        console.log(`✗ 失败（${detail}）: ${label}`);
+        failed++;
+        continue;
+      }
+      console.log(`${body.marked ? '✓ 已标记' : '✓ 已撤销标记'}（当前 backend=${body.backendType ?? '?'}${body.suspended ? '，已挂起' : ''}${body.workerLive ? '，worker 运行中' : ''}）: ${label}`);
+      if (body.marked) {
+        if (body.botBackendType !== 'hc' || body.botResumeFollowsBotBackend !== true) {
+          console.log(`  ⚠️ bot 目前 backendType=${body.botBackendType ?? '未设置'}、resumeFollowsBotBackend=${body.botResumeFollowsBotBackend === true}；两者都要开，标记才会生效`);
+        }
+        if (body.workerLive) console.log('  · 会话正在运行：挂起（botmux suspend）后，下一条消息才会切换');
+      }
+    } catch (err: any) {
+      console.log(`✗ 连接 daemon 失败（${err?.message ?? err}）: ${label}`);
+      failed++;
+    }
+  }
+  if (failed > 0) process.exitCode = 1;
+}
+
 async function cmdSessionRename(argv: string[]): Promise<void> {
   if (argv.includes('--help') || argv.includes('-h')) {
     console.log(`botmux session rename — 更新当前会话的 botmux 标题
@@ -25265,6 +25357,10 @@ switch (command) {
     // other session subcommand stays in cli/session-command.ts.
     if (process.argv[3] === 'rename') {
       await cmdSessionRename(process.argv.slice(4));
+      break;
+    }
+    if (process.argv[3] === 'switch-backend') {
+      await cmdSessionSwitchBackend(process.argv.slice(4));
       break;
     }
     const { cmdSession } = await import('./cli/session-command.js');
