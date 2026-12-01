@@ -55,6 +55,7 @@ import { proposalTurnId, startDeliveryPlan } from './core/plugins/events/proposa
 import { publishTurnLifecycle } from './core/plugins/events/lifecycle.js';
 import { acceptHostEventRequest, claimEventJournal, HOST_EVENT_ROUTE } from './core/plugins/events/publisher.js';
 import { installPluginLarkReads } from './core/plugins/lark/install.js';
+import { withSeenMessages } from './im/lark/transport/hooks.js';
 import { admitDelegatedSlashTurn, queuedOpeningHasTail, sessionDelegatedSlashCommands } from './core/remote-runner-slash.js';
 import { resolveSandboxMode, sandboxWithholdsBotSecret } from './adapters/cli/sandbox-mode.js';
 import { buildInboundMessageLocation, renderCrossChatReplyHint, renderInboundMessageLocation, type InboundMessageLocation } from './core/reply-message.js';
@@ -32280,7 +32281,8 @@ async function prepareGroupBackground(data: any, ctx: RoutingContext): Promise<v
     const ds = activeSessions.get(sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.larkAppId));
     if (ds && sessionPromptInjection(ds) === 'none') return;
     const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? getBot(ctx.larkAppId).config.cliId;
-    await prepareGroupContextForTurn({
+    // Reads for this turn carry its trigger message (a read server answers no older than it).
+    await withSeenMessages([ctx.messageId], () => prepareGroupContextForTurn({
       appId: ctx.larkAppId, chatId: ctx.chatId, turnId: ctx.messageId, query,
       createTime: Number(data.message.create_time) || 0,
       ...groupContextConversationForTurn(data.message, ctx),
@@ -32288,7 +32290,7 @@ async function prepareGroupBackground(data: any, ctx: RoutingContext): Promise<v
         sessionId: ds.session.sessionId,
         epoch: groupContextEpoch(ds.session.sessionId, ds.session.cliSessionId, cliId, ctx.messageId),
       } : {}),
-    });
+    }));
   } catch {
     // A history outage must not swallow an already-authorized user request.
     logger.warn('[group-context] automatic background preparation failed');
