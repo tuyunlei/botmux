@@ -7,8 +7,9 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { getBotClient } from '../../../bot-registry.js';
-import { executeWithLarkGate, LarkCircuitOpenError } from '../../../im/lark/api-gate.js';
-import { withUnroutedLarkRead, type LarkGet } from '../../../im/lark/transport/hooks.js';
+import { executeWithLarkGate, LarkCircuitOpenError, TRANSIENT_LARK_CODES } from '../../../im/lark/api-gate.js';
+import { withUnroutedLarkRead, type LarkGet, type LarkReadBudget, type LarkResponse } from '../../../im/lark/transport/hooks.js';
+import { pageTokenBinding, translatePageToken } from '../../../im/lark/transport/page-token.js';
 import type { LedgerLine, RawRead } from './host-api.js';
 
 /** How long a background read may wait for the rate gate before it is told to come back later. */
@@ -25,33 +26,84 @@ function plainHeaders(value: unknown): Record<string, string> {
     .map(([key, item]) => [key.toLowerCase(), String(item)]));
 }
 
-export async function readFeishuDirect(
-  request: LarkGet, options: { stream: boolean; waiting: boolean; timeoutMs?: number },
+/** Thrown inside the gate so it counts an upstream 429/5xx/transient code
+ * like any BotMux call does; carries the response for the plugin. */
+class UpstreamTransient extends Error {
+  readonly isAxiosError = true;
+  readonly config = {};
+  constructor(readonly response: { status: number; headers: Record<string, string>; data: unknown }, readonly read: LarkResponse) {
+    super(`lark read status ${response.status}`);
+  }
+}
+
+async function readOnce(
+  request: LarkGet, options: { stream: boolean; waiting: boolean; budget?: LarkReadBudget },
 ): Promise<RawRead & { queueMs?: number }> {
   const queued = Date.now();
   let queueMs = 0;
   let status = 0;
+  const budget = options.budget;
+  const timeout = budget ? Math.max(1, Math.floor(budget.deadlineAt - Date.now())) : undefined;
   try {
     const client = getBotClient(request.appId) as unknown as { request(config: object): Promise<{ data: unknown; headers: unknown }> };
-    const result = await executeWithLarkGate(request.appId, 'pluginLarkRead', () => {
+    const signals = [budget?.signal, options.waiting ? undefined : AbortSignal.timeout(BACKGROUND_GATE_WAIT_MS)]
+      .filter((item): item is AbortSignal => !!item);
+    const result = await executeWithLarkGate(request.appId, 'pluginLarkRead', async () => {
       queueMs = Date.now() - queued;
-      return withUnroutedLarkRead(() => client.request({
+      const answer = await withUnroutedLarkRead(() => client.request({
         method: 'GET',
         url: request.path + (request.search ? `?${request.search}` : ''),
         params: {},
         headers: request.range ? { Range: request.range } : {},
-        ...(options.stream ? { responseType: 'stream' } : {}),
-        ...(options.timeoutMs ? { timeout: options.timeoutMs } : {}),
+        // Bytes as Feishu sent them; parsed separately for the scope check.
+        responseType: options.stream ? 'stream' : 'text',
+        ...(timeout ? { timeout } : {}),
+        ...(budget?.signal ? { signal: budget.signal } : {}),
         validateStatus: (value: number) => { status = value; return true; },
         $return_headers: true,
       }));
-    }, { retryMaxAttempts: 0, ...(options.waiting ? {} : { signal: AbortSignal.timeout(BACKGROUND_GATE_WAIT_MS) }) });
-    return { kind: 'response', queueMs, response: { status, headers: plainHeaders(result.headers), body: result.data } };
+      const headers = plainHeaders(answer.headers);
+      if (options.stream) return { status, headers, body: answer.data } satisfies LarkResponse;
+      const raw = Buffer.from(typeof answer.data === 'string' ? answer.data : JSON.stringify(answer.data ?? null));
+      let body: unknown;
+      try { body = JSON.parse(raw.toString('utf8')); } catch { body = undefined; }
+      const read: LarkResponse = { status, headers, body, raw };
+      // The gate counts upstream trouble the same way for every BotMux call:
+      // HTTP 429/5xx and transient business codes. The plugin still gets the answer.
+      const code = (body as { code?: unknown } | undefined)?.code;
+      if (status === 429 || status >= 500 || (typeof code === 'number' && TRANSIENT_LARK_CODES.has(code))) {
+        throw new UpstreamTransient({ status, headers, data: body }, read);
+      }
+      return read;
+    }, { retryMaxAttempts: 0, ...(signals.length ? { signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0] } : {}) });
+    return { kind: 'response', queueMs, response: result };
   } catch (error) {
+    if (error instanceof UpstreamTransient) return { kind: 'response', queueMs, response: error.read };
+    if (budget?.signal?.aborted) throw error;
     if (error instanceof LarkCircuitOpenError) return { kind: 'throttled', queueMs, retryAfterS: 30 };
     if ((error as Error)?.name === 'AbortError' && !status) return { kind: 'throttled', queueMs, retryAfterS: 1 };
     return { kind: 'unreachable', queueMs };
   }
+}
+
+/**
+ * Read Feishu directly for a plugin. A read server's page token is turned
+ * into Feishu reads within the same budget (it never reaches Feishu).
+ */
+export async function readFeishuDirect(
+  request: LarkGet, options: { stream: boolean; waiting: boolean; budget?: LarkReadBudget },
+): Promise<RawRead & { queueMs?: number }> {
+  if (!pageTokenBinding(request)) return readOnce(request, options);
+  let throttled: RawRead | undefined;
+  const translated = await translatePageToken(request, async search => {
+    const read = await readOnce({ ...request, search }, { ...options, stream: false });
+    if (read.kind === 'response') return read.response;
+    if (read.kind === 'throttled') throttled = read;
+    return 'unreachable';
+  });
+  if (throttled) return throttled;
+  if (translated === 'unreachable' || !translated) return { kind: 'unreachable' };
+  return { kind: 'response', response: translated };
 }
 
 export async function chatOfMessageDirect(appId: string, messageId: string): Promise<string | undefined> {
