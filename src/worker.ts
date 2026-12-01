@@ -936,7 +936,8 @@ import {
   type LiveTmuxServerVersion,
 } from './setup/ensure-tmux.js';
 import { probeZmxRuntime, zmxEnv } from './setup/ensure-zmx.js';
-import type { PersistentBackendTarget } from './adapters/backend/types.js';
+import type { PersistentBackendTarget, SpawnOpts } from './adapters/backend/types.js';
+import { probeColdResumeTmuxSources } from './core/cold-resume-backend.js';
 import { herdrConfigForSession } from './adapters/backend/types.js';
 import { tmuxRestartJitterMs } from './core/tmux-recovery.js';
 import {
@@ -41549,6 +41550,33 @@ function settleAdoptedTraexRuntime(
   log('[traex-runtime] adopted runtime death is unproven; occupancy retained');
 }
 
+/** Last check before the actual backend open, after async launch preparation.
+ * The earlier hc gate still validates the selected core before publishing it. */
+function spawnWithColdResumeCheck(
+  backend: SessionBackend,
+  bin: string,
+  args: string[],
+  opts: SpawnOpts,
+  coldResume?: {
+    sources: NonNullable<Extract<DaemonToWorker, { type: 'init' }>['coldResumeTmuxTargets']>;
+    reserved: PersistentBackendTarget | undefined;
+    selected: PersistentBackendTarget | undefined;
+  },
+): void {
+  if (coldResume) {
+    if (!coldResume.sources.length || probeColdResumeTmuxSources(coldResume.sources) !== 'missing') {
+      throw new Error(t('worker.cold_resume_tmux_unverified'));
+    }
+    const { reserved, selected } = coldResume;
+    if (reserved?.backendType !== 'hc' || selected?.backendType !== 'hc'
+      || selected.socket !== reserved.socket || selected.hcSession !== reserved.hcSession
+      || selected.sessionName !== reserved.sessionName || probeHcTerminal(selected) !== 'missing') {
+      throw new Error(t('worker.cold_resume_hc_unverified'));
+    }
+  }
+  backend.spawn(bin, args, opts);
+}
+
 async function spawnCliBody(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
   opts: Parameters<typeof spawnCli>[1] = {},
@@ -42113,6 +42141,7 @@ async function spawnCliBody(
   // into cfg.persistentBackendTarget; same reattach bias and teardown refresh
   // as tmux.
   let resolvedHcSessionProbe: SessionProbe | undefined;
+  const coldResumeHcReservation = cfg.coldResumeTmuxTargets ? cfg.persistentBackendTarget : undefined;
   {
     let available = true;
     let reason = '';
@@ -42338,11 +42367,12 @@ async function spawnCliBody(
         },
         probe: target => probeHcTerminal(target),
       });
-      if (cfg.coldResumeToHc && resolved.available
+      if (cfg.coldResumeTmuxTargets && resolved.available
         && (resolved.probe !== 'missing' || recorded?.backendType !== 'hc'
           || resolved.target?.socket !== recorded.socket
-          || resolved.target?.hcSession !== recorded.hcSession)) {
-        throw new Error('hc cold resume could not verify the reserved terminal is absent');
+          || resolved.target?.hcSession !== recorded.hcSession
+          || resolved.target?.sessionName !== recorded.sessionName)) {
+        throw new Error(t('worker.cold_resume_hc_unverified'));
       }
       resolvedHcSessionProbe = resolved.probe;
       available = resolved.available;
@@ -48050,7 +48080,7 @@ async function spawnCliBody(
           sandboxDirectCliIdentityAtSpawn = undefined;
           sandboxWrapperExecutableIdentityAtSpawn = undefined;
         }
-        backend.spawn(spawnBin, spawnArgs, {
+        spawnWithColdResumeCheck(backend, spawnBin, spawnArgs, {
           cwd: spawnCwd,
           cols: PTY_COLS,
           rows: PTY_ROWS,
@@ -48080,7 +48110,15 @@ async function spawnCliBody(
           reasoningEffort: launchReasoningEffort,
           retryPaneAgentStart: opts.retryPaneAgentStart,
           resumeCliSessionId: resolveHerdrResumeCliSessionId(effectiveResume, cfg.forkSession, effectiveCliSessionId),
-        });
+        }, cfg.coldResumeTmuxTargets ? {
+          sources: cfg.coldResumeTmuxTargets,
+          reserved: coldResumeHcReservation,
+          selected: selectedBackend.persistentBackendTarget,
+        } : undefined);
+        if (cfg.coldResumeTmuxTargets) {
+          delete cfg.coldResumeTmuxTargets;
+          if (lastInitConfig?.sessionId === cfg.sessionId) delete lastInitConfig.coldResumeTmuxTargets;
+        }
       },
     });
     if (cfg.codexModelPinApply && !codexRpcEngine && nativeModelLaunch?.nativeSessionId
