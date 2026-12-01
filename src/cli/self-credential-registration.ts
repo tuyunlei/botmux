@@ -85,6 +85,7 @@ export function resolveCliHostedTransport(
 export async function registerSelfFromCredFile(
   sharedLiveLookup?: CliLiveBotLookup,
 ): Promise<void> {
+  (await import("../core/plugins/lark/install.js")).installCliLarkRelay();
   const appId = process.env.BOTMUX_LARK_APP_ID;
   const sd = process.env.SESSION_DATA_DIR;
   const hosted = process.env.BOTMUX_LARK_HOSTED === '1';
