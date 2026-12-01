@@ -421,7 +421,7 @@ import {
 } from '../adapters/backend/hc/cli-ops.js';
 import { hcCoreAddress, hcCorePaths, hcRuntimeError, queryHcCoreStatus, type HcCoreAddress } from '../adapters/backend/hc/core.js';
 import { discoverHcBinary } from '../setup/ensure-hc.js';
-import { acceptsColdResumeBackendChange, rollbackColdResumeBackend, stampColdResumeBackend } from './cold-resume-backend.js';
+import { acceptsColdResumeBackendChange, coldResumeTmuxTargets, probeColdResumeTmuxSources, rollbackColdResumeBackend, stampColdResumeBackend } from './cold-resume-backend.js';
 import { zmxEnv } from '../setup/ensure-zmx.js';
 import { wrapperIdentityTokens } from '../setup/cli-selection.js';
 import type { BackendType, PersistentBackendTarget, SessionProbe } from '../adapters/backend/types.js';
@@ -26978,7 +26978,19 @@ function forkWorkerPrepared(
     ? inspectRecordedSessionWorker(ds.session).status : 'gone';
   const workerMayBeLive = !!ds.worker || retiringWorkersForSession(ds.session.sessionId).length > 0
     || (recordedWorker !== 'gone' && recordedWorker !== 'reused');
-  if (!workerMayBeLive && !opts.reattachLiveBackend && rollbackColdResumeBackend(ds.session)) {
+  if (ds.session.coldResumePreviousTmux && workerMayBeLive) {
+    const reason = tr('worker.cold_resume_backend_waiting', {}, localeForBot(ds.larkAppId));
+    logger.warn(`[${tag(ds)}] ${reason}`);
+    if (opts.onAdmissionBlocked) opts.onAdmissionBlocked({ content: reason, ...(initTurnId ? { turnId: initTurnId } : {}) });
+    else if (initTurnId && !isSilentScheduledTurn(ds, initTurnId) && opts.memoryNoticeAudience !== 'owner-only') {
+      void requireCallbacks().sessionReply(sessionAnchorId(ds), reason, 'text', ds.larkAppId, initTurnId,
+        { sourceSessionId: ds.session.sessionId }).catch(error =>
+        logger.warn(`[${tag(ds)}] Failed to report pending hc startup: ${String(error)}`));
+    }
+    reportAdmission('rejected');
+    return true;
+  }
+  if (!opts.reattachLiveBackend && rollbackColdResumeBackend(ds.session)) {
     sessionStore.updateSession(ds.session);
     ds.initConfig = undefined;
   }
@@ -27561,6 +27573,7 @@ function forkWorkerPrepared(
   let initMsg!: Extract<DaemonToWorker, { type: 'init' }>;
   let agentCfg!: ReturnType<typeof sessionAgentConfig>;
   let coldResumeTarget: HcTarget | undefined;
+  let coldResumeSources: ReturnType<typeof coldResumeTmuxTargets> | undefined;
   const t = tag(ds);
   ds.localProcessAttestation = undefined;
   // The accepted-input queue belongs to the CLI generation being retired.
@@ -27764,23 +27777,28 @@ function forkWorkerPrepared(
       botBackend: botCfg.backendType ?? config.daemon.backendType,
       cliId: ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId,
       session: ds.session,
-    })
-    && probePersistentBackendTarget(sourceBackend) === 'missing') {
+    })) {
     const env = { ...sessionEnvWorkerBase(botCfg.envPolicy), SESSION_DATA_DIR: config.session.dataDir };
-    const gate = resolveHcBackendGate({
+    const sources = coldResumeTmuxTargets(sourceBackend, { env, cwd, strict: botCfg.envPolicy?.mode === 'strict' });
+    const sourceProbe = probeColdResumeTmuxSources(sources);
+    const gate = sourceProbe === 'missing' ? resolveHcBackendGate({
       sessionId: ds.session.sessionId,
       availability: () => discoverHcBinary({ env }),
       defaultCore: () => hcCoreAddress(hcCorePaths(env)),
       coreUnreachable: core => hcRuntimeError(hcCorePaths(env, { core })),
       probe: target => probeHcTerminal(target, { env }),
-    });
-    if (gate.available && gate.probe === 'missing') {
+    }) : undefined;
+    if (gate?.available && gate.probe === 'missing') {
       coldResumeTarget = gate.target;
+      coldResumeSources = sources;
     } else {
-      const reason = gate.reason || 'hc terminal is live or could not be checked';
+      const loc = botLocale(botCfg);
+      const reason = sourceProbe === 'missing'
+        ? gate?.reason || tr('worker.cold_resume_hc_unverified', {}, loc)
+        : tr('worker.cold_resume_tmux_unverified', {}, loc);
       logger.warn(`[${t}] hc cold resume declined; keeping tmux: ${reason}`);
       if (initTurnId) void cb.sessionReply(sessionAnchorId(ds),
-        tr('worker.cold_resume_backend_unavailable', { reason }, botLocale(botCfg)),
+        tr('worker.cold_resume_backend_unavailable', { reason }, loc),
         'text', ds.larkAppId, initTurnId).catch(error =>
         logger.warn(`[${t}] Failed to report declined hc cold resume: ${String(error)}`));
     }
@@ -28381,7 +28399,7 @@ function forkWorkerPrepared(
     // Shared Herdr is not derivable from sessionId: preserve the exact host +
     // managed-agent affinity across daemon/worker replacement.
     persistentBackendTarget: coldResumeTarget ?? ds.session.persistentBackendTarget,
-    ...(coldResumeTarget ? { coldResumeToHc: true as const } : {}),
+    ...(coldResumeSources ? { coldResumeTmuxTargets: coldResumeSources } : {}),
     ...(resolvedBackendType === 'tmux' && agentCfg.cliId === 'claude-code'
       && !ds.adoptedFrom && !ds.session.adoptedFrom
       && nativeStatusRelayWitnessMatchesTarget(nativeStatusRelayWitness, {
@@ -28728,10 +28746,11 @@ function forkWorkerPrepared(
       ds.workerCardViewToken = null;
     }
     if (spawnedWorker) {
+      if (ds.session.coldResumePreviousTmux && spawnedWorker.pid) trackLifecycleRetirement(ds, spawnedWorker);
       try { spawnedWorker.kill(); } catch { /* best-effort pre-init child fence */ }
     }
     try {
-      if (coldResumeTarget && rollbackColdResumeBackend(ds.session)) {
+      if (coldResumeTarget && !spawnedWorker?.pid && rollbackColdResumeBackend(ds.session)) {
         ds.initConfig = undefined;
         ds.session.pid = undefined;
         ds.session.pidProcStart = undefined;
@@ -44667,7 +44686,8 @@ export function reapOrphanWorkers(opts: {
  * it was recorded for (see core/session-worker-identity.ts); a reused pid, a
  * legacy row without a recorded birth identity, or a process botmux cannot be
  * shown to have launched is logged and left alone. Records whose worker is
- * provably gone (or was just signalled) are cleared so they cannot outlive it.
+ * provably gone (or was just signalled) are normally cleared. A pending hc
+ * reservation must retain the worker birth identity until it is actually gone.
  */
 export function sweepStaleSessionWorkerPids(
   activeSessions_: Session[],
@@ -44704,7 +44724,9 @@ export function sweepStaleSessionWorkerPids(
           : `Killing stale CLI process (pid: ${pid}, session: ${session.sessionId})`);
         if (signalRecordedSessionWorker(inspection, 'SIGTERM', { processGroup: !shared }, runtime)) {
           signalled++;
-          clear.push(record);
+          // SIGTERM does not cancel an hc open already in progress. Startup
+          // restore must still see this exact worker until it has exited.
+          if (!session.coldResumePreviousTmux) clear.push(record);
         }
         break;
       }
