@@ -389,10 +389,13 @@ export class EventJournal {
       SELECT id, to_seq FROM gaps WHERE plugin=? AND partition=? AND reason='retention' AND attempts < ${this.maxAttempts}
       ORDER BY to_seq DESC LIMIT 1
     `).get(lane.plugin, lane.partition) as { id: number; to_seq: number } | undefined;
+    // Anything the plugin still receives in between, an event or another gap
+    // (a quarantine), keeps the two losses apart.
     const between = previous && this.db.prepare(`
       SELECT 1 FROM recipients r LEFT JOIN cursors c ON c.plugin=r.plugin AND c.partition=r.partition
-      WHERE r.plugin=? AND r.partition=? AND ${this.pending} AND r.seq > ? AND r.seq < ? LIMIT 1
-    `).get(lane.plugin, lane.partition, previous.to_seq, lane.fromSeq);
+      WHERE r.plugin=?1 AND r.partition=?2 AND ${this.pending} AND r.seq > ?3 AND r.seq < ?4
+      UNION SELECT 1 FROM gaps WHERE plugin=?1 AND partition=?2 AND id<>?5 AND to_seq > ?3 AND to_seq < ?4 LIMIT 1
+    `).get(lane.plugin, lane.partition, previous.to_seq, lane.fromSeq, previous.id);
     if (previous && !between && previous.to_seq < lane.fromSeq) {
       this.db.prepare(`
         UPDATE gaps SET to_seq=?, lost=lost+?, first_received=min(first_received, ?),
@@ -533,6 +536,26 @@ export class EventJournal {
   deferGap(gap: PendingGap, retryAt: number, code: string): void {
     this.db.prepare('UPDATE gaps SET retry_at=?, error=? WHERE id=? AND attempts=? AND to_seq=? AND lost=?')
       .run(retryAt, code, gap.id, gap.attempts, gap.toSeq, gap.lost);
+  }
+
+  /** The newest sequence number in the journal (0 when empty). */
+  maxSeq(): number {
+    return (this.db.prepare('SELECT max(seq) AS seq FROM events').get() as { seq: number | null }).seq ?? 0;
+  }
+
+  /** Whether the plugin still has events up to `seq` it has not acknowledged. */
+  pendingThrough(pluginId: string, seq: number): boolean {
+    return !!this.db.prepare(`
+      SELECT 1 FROM recipients r LEFT JOIN cursors c ON c.plugin=r.plugin AND c.partition=r.partition
+      WHERE r.plugin=? AND r.seq <= ? AND ${this.pending} LIMIT 1
+    `).get(pluginId, seq);
+  }
+
+  /** Whether the plugin has a gap it has not taken, in these lanes or any. */
+  gapsPending(pluginId: string, partitions?: readonly string[]): boolean {
+    if (partitions && !partitions.length) return false;
+    const filter = partitions ? `AND partition IN (${partitions.map(() => '?').join(',')})` : '';
+    return !!this.db.prepare(`SELECT 1 FROM gaps WHERE plugin=? ${filter} LIMIT 1`).get(pluginId, ...(partitions ?? []));
   }
 
   status(): Array<{ pluginId: string; lag: number; oldest: number; quarantined: number }> {
