@@ -52,6 +52,7 @@ import {
   type ApprovalDeferredScopeBuckets,
 } from './setup/approval-scope-resolver.js';
 import { createLarkUploadHttpPool } from './utils/lark-http-pool.js';
+import { larkHttpInstanceFor } from './im/lark/transport/hooks.js';
 import { isLocale, setBotLookup, type Locale } from './i18n/index.js';
 import { HIDE_LOCAL_ADDRESSES_ENV, setHideLocalAddressesResolver } from './im/lark/local-address-switch.js';
 import type { VoiceConfig } from './services/voice/types.js';
@@ -3067,7 +3068,7 @@ export function registerBot(cfg: BotConfig): BotState {
       domain: sdkDomain(normalizeBrand(cfg.brand)),
       logger: larkLogger,
     };
-    client = new Lark.Client(clientParams);
+    client = new Lark.Client({ ...clientParams, httpInstance: larkHttpInstanceFor(cfg.larkAppId) });
     configureLarkClientHttpTimeout(client);
     // Media uploads reuse the same credentials/domain but ride a dedicated http
     // instance with the looser upload timeout. When the SDK no longer exposes a
