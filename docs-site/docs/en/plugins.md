@@ -508,6 +508,20 @@ Cache-Control: no-cache    (optional)
 - Every read passes the host's Feishu rate gate and is one line in the call ledger (`<data dir>/lark-calls/<sha256(app)>.jsonl`: time, plugin, route template, reason, queue and duration, status, business code). A waiting reader (`waiting`) is queued, never retried; any other reason that would wait at the gate gets `429` with `X-Botmux-Throttled: 1` and `Retry-After` and comes back later.
 - When the bot has a read server (next section): the read server's own reads go straight to Feishu; other plugins' reads go to it like the host's own reads, and to Feishu only when it cannot answer; reads with `Cache-Control: no-cache` go straight to Feishu and the answer is copied to the read server as an exchange.
 
+### Asking what the host still owes a plugin
+
+A quiet lane receives nothing, so a plugin cannot tell "nothing queued" from "not delivered yet". A plugin with a service token can ask:
+
+```
+GET <X-Botmux-Host>/api/plugins/events/v1/lanes
+Authorization: Bearer <the plugin's service token>
+X-Botmux-Plugin: <plugin id>
+X-Lark-App-Id: <app>
+→ 200 {"at": <ms>, "throughSeq": <n>, "pending": [{"partition": "…", "events": <n>, "gaps": <n>, "headSeq": <n>, "oldestReceivedAt": <ms>}]}
+```
+
+Every event the journal held for this plugin at `at` (sequence numbers up to `throughSeq`) on a lane not listed in `pending` has been delivered and acknowledged, or replaced by a gap the plugin acknowledged; a delivery in flight and a gap not yet taken list their lane. `at` and the list are read in one journal transaction. Only the calling plugin's lanes are shown. Authentication and refusals as in the previous section (`X-Botmux-Denied`, body `lanes_denied:<reason>`); `503` when the journal cannot be read. Older hosts have no such route (404).
+
 ### Answering the host's Feishu reads
 
 A plugin can answer the host's own reads (the history before a turn, `botmux history` / `quoted`, chat info, members…) in Feishu's shape, a local mirror for example. The host passes the read on as it is and does **not** wait for the plugin to catch up on anything; when the plugin cannot answer, the host reads Feishu directly and the caller sees what a direct read gives.
