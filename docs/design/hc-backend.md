@@ -224,19 +224,35 @@ pane 脚本还要做三件事：
 
 ### 挂起的 Claude Code 会话随 bot 切到 hc
 
-在 bot 的 `bots.json` 条目中设置 `"resumeFollowsBotBackend": true`，再将该 bot 的
-`"backendType"` 设置为 `"hc"`。开关默认关闭。用 `botmux suspend <session-id>`
-挂起所选会话，等待 worker 退出。下一次收到消息时，Botmux 会核实旧 tmux pane 和 worker
-已经退出，并用同一个 Claude 会话 ID 在 hc 恢复。已运行或正重挂的会话继续使用已保存的后端。
+切换按会话逐个打开，需要同时满足三件事：
 
-这个开关目前适用于从 tmux 切到 hc 的已挂起受管 Claude Code 会话，原生 ID 仍由普通恢复逻辑解析。
-hc 无法通过启动前检查时，本轮用 tmux 恢复并给出提示。hc 在启动途中失败时，若能确认它没有
-留下 pane，Botmux 恢复原 tmux 记录，下一轮可继续。若 hc pane 仍存活或探测结果不确定，
-保存的 hc 地址会继续用于重挂，避免两边同时运行同一份原生会话。
+1. bot 的 `bots.json` 条目设置 `"backendType": "hc"` 和 `"resumeFollowsBotBackend": true`。
+   开关默认关闭；它是总闸，关掉后标记也不起作用。
+2. 会话打了标记：`botmux session switch-backend <session-id>`，或用
+   `botmux session switch-backend --chat <oc_xxx> [--bot <appId>]` 标记一个群里的全部活跃会话。
+   只接受 tmux 上的受管 Claude Code 会话。没有标记的会话，无论怎样挂起（手动、空闲回收、
+   内存回收），都按保存的后端恢复，与没有这个功能时相同。
+3. 会话处于挂起状态。正在运行的会话先 `botmux suspend <session-id>`，等 worker 退出。
+
+下一次收到消息时，Botmux 核实旧 tmux pane 和 worker 已经退出，用同一个 Claude 会话 ID 在 hc 恢复。
+标记只用一次：切换成功会清掉；因检查不通过而留在 tmux 时也清掉，并在话题里提示一次
+（话题里只写简短原因，hc 路径等细节写 daemon 日志；静默定时轮和仅通知所有者的恢复不发提示）。
+`botmux session switch-backend <session-id> --off` 在切换前撤销标记。已经切到 hc 的会话
+不会因撤销标记或关开关而切回 tmux。已运行或正重挂的会话继续使用已保存的后端。
+
+这个功能目前只处理从 tmux 切到 hc 的已挂起受管 Claude Code 会话，原生 ID 仍由普通恢复逻辑解析。
+hc 在启动途中失败时，若能确认它没有留下 pane，Botmux 恢复原 tmux 记录，下一轮可继续。
+若 hc pane 仍存活或探测结果不确定，保存的 hc 地址会继续用于重挂，避免两边同时运行同一份原生会话。
 
 tmux 恢复可能使用记录中的 socket、当前首选 socket，或 strict worker 以前用的 socket root。
-这些候选都要确认没有目标 pane。macOS 上如果旧 server 已退出且 socket 路径也消失，
-无法从 ENOENT 确认旧进程是否仍活跃，Botmux 会提示无法确认，仍按原 tmux 路径恢复。
+这些候选都要确认没有目标 pane。socket 文件不存在时（例如整机重启后还没有 tmux 会话起来），
+探测无法确认旧进程是否仍活跃，Botmux 会提示无法确认，仍按原 tmux 路径恢复。
+
+切换途中 daemon 退出时，新 daemon 会对记录的旧 worker 发 SIGTERM，并等它退出后再决定重挂 hc
+还是回到 tmux；等待期间这个会话的消息会被拒收并提示。等待最多 2 分钟（从 SIGTERM 或第一次被拒起算）。
+超时后：旧 worker 身份确认时发 SIGKILL；没有 hc pane 时放弃切换，回到 tmux 恢复本轮，并在话题里提示一次；
+hc pane 存在或无法确认时保留 hc，身份确认的 worker 被 SIGKILL 后下一条消息重挂 hc，
+身份无法确认的进程需要管理员按 PID 处理，话题里的提示会写出 PID。
 
 关闭 `resumeFollowsBotBackend` 只阻止后续切换。已经迁移的会话仍用保存的 hc 地址恢复和重挂。
 若需回退发布，先等正在切换的启动完成或回滚，并保留能够识别 hc 会话和精确地址的 Botmux 版本。
