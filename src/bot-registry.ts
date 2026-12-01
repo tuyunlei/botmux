@@ -57,6 +57,7 @@ import {
   type ApprovalDeferredScopeBuckets,
 } from './setup/approval-scope-resolver.js';
 import { createLarkUploadHttpPool } from './utils/lark-http-pool.js';
+import { larkHttpInstanceFor } from './im/lark/transport/hooks.js';
 import { isLocale, setBotLookup, type Locale } from './i18n/index.js';
 import { HIDE_LOCAL_ADDRESSES_ENV, setHideLocalAddressesResolver } from './im/lark/local-address-switch.js';
 import type { VoiceConfig } from './services/voice/types.js';
@@ -3161,7 +3162,7 @@ function createRegisteredLarkClients(cfg: BotConfig, domain: string): { client: 
     domain,
     logger: larkLogger,
   };
-  const client = new Client(clientParams);
+  const client = new Client({ ...clientParams, httpInstance: larkHttpInstanceFor(cfg.larkAppId) });
   configureLarkClientHttpTimeout(client);
   const uploadHttpInstance = larkUploadHttpInstance();
   const uploadClient = uploadHttpInstance
