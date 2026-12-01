@@ -372,8 +372,11 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
         return { kind: 'paused' };
       }
       const failed = store.failGap(gap, now(), reason);
-      options.report(`plugin=${gap.pluginId} gap=${gap.fromSeq}-${gap.toSeq} error=${reason} attempt=${gap.attempts + 1} dropped=${failed === 'dropped'}`);
-      return failed === 'dropped' ? { kind: 'done' } : { kind: 'retry', at: failed.retryAt };
+      if (failed === 'stale') return { kind: 'retry', at: now() };
+      // A gap is never dropped: the lane stays behind it until the plugin takes it.
+      if (failed.undeliverable) coverageGap('gap_undeliverable');
+      options.report(`plugin=${gap.pluginId} gap=${gap.fromSeq}-${gap.toSeq} error=${reason} attempt=${gap.attempts + 1} lane_blocked=${!!failed.undeliverable}`);
+      return { kind: 'retry', at: failed.retryAt };
     }
     if (abort.signal.aborted) return { kind: 'stalled' };
     store.settleGap(gap);
