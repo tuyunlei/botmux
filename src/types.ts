@@ -1445,6 +1445,10 @@ export interface Session {
   /** Previous backing during a tmux → hc cold launch. Kept until ready so a
    * failed start can restore the old stamp, including after a daemon restart. */
   coldResumePreviousTmux?: Extract<PersistentBackendTarget, { backendType: 'tmux' }>;
+  /** Operator opt-in (`botmux session switch-backend`): with the bot's
+   * `resumeFollowsBotBackend`, the next cold resume may move tmux → hc.
+   * Consumed by that resume whether it switches or keeps tmux. */
+  coldResumeBackendOptIn?: true;
   /** CLI used to spawn this session, frozen at creation so bot-level CLI edits only affect new sessions. */
   cliId?: import('./adapters/cli/types.js').CliId;
   /** Set at creation or by an explicit bulk update; historical absence means default. */
