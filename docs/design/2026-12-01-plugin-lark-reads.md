@@ -100,6 +100,21 @@ F1（事件写进日志就投、按道有序、缺口按位置投）是它们的
 - **读的暂停。** 待补未清空、补进日志的晚到往来插件还没确认、或插件有没收下的缺口（按这次读涉及的群；群未知时任何缺口）时，读不交给插件。
 - **其余。** 消息类路由的群只看消息本身，不看查询里的容器参数；列表成功回答必须带 `items`；续页标记还绑定时间窗和页大小；话题翻页跨过位置时按需要的条数重取这一页；转读的文本应答另解析一份 JSON 记往来；文件读的 429/5xx 也计入限流闸；合并到旧缺口时中间的隔离缺口同样隔开。
 
+## 7.3 通道还欠什么（`GET /api/plugins/events/v1/lanes`）
+
+一个替宿主答读的插件，要知道「宿主在这之前写进日志、要给我的事件，我都收到了」。有事件来，它从事件的时延知道；一条安静的道什么都收不到，插件分不清「没有待投」和「还没轮到投」，重启后只能一直当它落后。所以宿主答一个问题：
+
+```
+GET /api/plugins/events/v1/lanes
+Authorization: Bearer <插件的服务令牌>, X-Botmux-Plugin, X-Lark-App-Id
+→ 200 { at, throughSeq, pending: [{ partition, events, gaps, headSeq, oldestReceivedAt }] }
+```
+
+- **含义**：`at` 时刻日志里给这个插件的事件（序号不超过 `throughSeq`），凡是在不列在 `pending` 里的道上的，都已投到并被确认，或者已被一个插件确认过的缺口替代。正在投、还没确认的算待投；没收下的缺口（保留期裁掉、隔离）也列出这条道。
+- **一致**：`at`、`throughSeq` 和待投的道在日志的同一个事务里读（`EventJournal.laneStatus`），写入和这次读互斥，不会夹在中间。
+- **范围**：只看调用插件自己的道（`recipients` 和 `gaps` 里这个插件的行）；认证同 F3（服务令牌定长比较，拒绝 `Origin`，`X-Lark-App-Id` 必须是本 daemon 的机器人），所以和 F3 一样在 `routeHasNarrowUntrustedAuth` 里放行这一个路径（只 GET）。日志读不了回 503，插件照旧当不知道。
+- **插件怎么用**（feishu-mirror）：启动时、读的时候发现一条道落后时问一次（缓存约 1 秒）；长连接仍是 `connected`、`since` 和问的时候一样、这条道不在 `pending` 里，就当它追上了。没有这个路由的宿主回 404，插件照旧。
+
 ## 8. 已知局限
 
 - 读隔离的 CLI 读不到 `bots.json` 和 daemon 密钥：不转读、不带触发消息，它的写只以轮末的 `unobserved_writer` 标记出现（按 worker 报告的 `sandboxEngaged`，没报告时按沙箱处理）。完整的办法是把能力快照放进隔离会话的交接、经受信通道转读和记往来。
@@ -111,6 +126,6 @@ F1（事件写进日志就投、按道有序、缺口按位置投）是它们的
 
 ## 9. 验证
 
-- `test/plugin-lark-host-events.test.ts`、`test/plugin-lark-host-api.test.ts`、`test/plugin-lark-read-router.test.ts`。
+- `test/plugin-lark-host-events.test.ts`、`test/plugin-lark-host-api.test.ts`、`test/plugin-lark-read-router.test.ts`、`test/plugin-event-lanes.test.ts`（§7.3）。
 - 「没授权和原版一样」：真实的装配（`installPluginLarkReads`）下，一串读写经过包过的实例，到达 SDK 实例的是调用方给的同一组配置对象，顺序和结果不变。
 - 变异复验：摘掉 `withLiveLarkRead` 的判断、触发消息头、范围核对、熔断、缺口授权条件、往来保留池、F3 的应答范围核对和后台限流，对应用例各自变红。
