@@ -15,6 +15,7 @@ import { canPropose, delegableFor, deliveryDisposition, drainProposals, reaction
 import { hasProposalStore, ProposalStore, type NativeFacts } from './proposal-store.js';
 import { MAX_LANES_IN_FLIGHT, proposalTtl } from './policy.js';
 import { proposalIdFromTurnId } from './proposal-contract.js';
+import { withUnroutedLarkRead } from '../../../im/lark/transport/hooks.js';
 
 export function eventObserversForBot(larkAppId: string): EventObserver[] {
   let bot;
@@ -201,7 +202,8 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
           if (lookups.size >= 8) { coverageGap('reaction_lookup_limit'); return; }
           const read = options.readMessageLocation;
           const lookup = Promise.resolve()
-            .then(() => read(messageId, abort.signal))
+            // The runtime's own read never goes to a read server (it may be the plugin that is waiting).
+            .then(() => withUnroutedLarkRead(() => read(messageId, abort.signal)))
             .then(location => {
               if (!location?.target || (known && known.chatId !== location.chatId)) {
                 coverageGap('reaction_location_unavailable');

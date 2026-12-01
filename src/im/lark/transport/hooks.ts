@@ -194,7 +194,7 @@ export interface DescribedRequest { path: string; query: Record<string, string>;
 export function describeLarkRequest(config: { url?: string; params?: unknown }): DescribedRequest | undefined {
   if (typeof config.url !== 'string') return;
   let url: URL;
-  try { url = new URL(config.url, 'https://open.feishu.cn'); } catch { return; }
+  try { url = new URL(config.url, 'http://relative.invalid'); } catch { return; }
   if (!url.pathname.startsWith('/open-apis/')) return;
   const search = new URLSearchParams(url.search);
   if (config.params && typeof config.params === 'object') {

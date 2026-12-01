@@ -91,6 +91,7 @@ import { LarkCallTimeoutError } from './lark-get.js';
 import { LARK_CODE_MESSAGE_BEING_SENT, LARK_CODE_MESSAGE_INTERNAL_ERROR, larkCodeFromMessage } from './lark-errors.js';
 import { ListenerCircuitBreaker } from '../../services/listener-circuit-breaker.js';
 import { messageListenerTaskAnchor } from '../../core/message-listener-silence.js';
+import { withLiveLarkRead } from './transport/hooks.js';
 import { logger } from '../../utils/logger.js';
 import type { FetchedBotProfile } from '../../services/bot-profile-refresh.js';
 import { upsertBotInfoEntries } from '../../services/bots-info-store.js';
@@ -6798,7 +6799,7 @@ async function recoverDurablePrimaryIngressOnce(input: {
         (requestSignal, beforePage) => {
           stoppedAtCutoff = false;
           stoppedAtLimit = false;
-          return listChatMessagesUntil(input.larkAppId, chat.chatId, {
+          return withLiveLarkRead(() => listChatMessagesUntil(input.larkAppId, chat.chatId, {
             pageSize: PRIMARY_INGRESS_RECOVERY_PAGE_SIZE,
             timeoutMs: PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS,
             signal: requestSignal,
@@ -6817,7 +6818,7 @@ async function recoverDurablePrimaryIngressOnce(input: {
               }
               return false;
             },
-          });
+          }));
         },
       );
     } catch (error) {
@@ -8677,7 +8678,7 @@ async function pollMessageListenersOnce(
     if (progress) progress.currentChatId = chatId;
     let messages: any[];
     const pollChatOnce = () => runWithAbortDeadline(
-      requestSignal => listChatMessagesUntil(larkAppId, chatId, {
+      requestSignal => withLiveLarkRead(() => listChatMessagesUntil(larkAppId, chatId, {
         pageSize: MESSAGE_LISTENER_BACKFILL_PAGE_SIZE,
         timeoutMs: MESSAGE_LISTENER_CHAT_REQUEST_TIMEOUT_MS,
         signal: requestSignal,
@@ -8686,7 +8687,7 @@ async function pollMessageListenersOnce(
           return seenCount >= MESSAGE_LISTENER_BACKFILL_SCAN_LIMIT ||
             (Number.isFinite(createdAt) && (createdAt as number) < cutoff);
         },
-      }),
+      })),
       MESSAGE_LISTENER_CHAT_REQUEST_TIMEOUT_MS,
       `poll chat ${chatId.substring(0, 12)}`,
       signal,
@@ -14889,7 +14890,7 @@ export function createLarkEventDispatcherRuntime(
         current = { ...eventMessage, deleted: true };
       } else {
         try {
-          current = await readExactMessageForMention(larkAppId, messageId);
+          current = await withLiveLarkRead(() => readExactMessageForMention(larkAppId, messageId));
         } catch (err) {
           if (primary && eventChatId && isRecentlyRecalledLocally(larkAppId, messageId, eventChatId, updatedTenantKey, updatedDomainScope)) {
             logger.warn(`[message-updated:${larkAppId}] 已确认撤回消息重试回读失败，稍后重试 msg=${messageId.substring(0, 12)}: ${err instanceof Error ? err.message : err}`);
@@ -15259,7 +15260,7 @@ export function createLarkEventDispatcherRuntime(
     const reverifyDomainScope = recallDomainScope(larkAppId);
     let current: any;
     try {
-      current = await readExactMessageForMention(larkAppId, messageId);
+      current = await withLiveLarkRead(() => readExactMessageForMention(larkAppId, messageId));
     } catch (err) {
       logger.debug(
         `[mention-reverify:${larkAppId}] 回读失败（稍后重试） msg=${messageId.substring(0, 12)}: `
