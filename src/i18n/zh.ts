@@ -2190,6 +2190,7 @@ export const messages: Record<string, string> = {
   'worker.input_retired_unconfirmed': '⚠️ 会话在处理这条消息期间被主动休眠或更换，Botmux 未能确认它是否已进入执行队列。请先查看会话记录确认结果；若未执行，再重新发送这条消息。\nturn: {turnId}',
   'worker.input_retired_before_cli_accept': '⚠️ 这条消息正在写入 CLI 时，会话被主动休眠或更换，CLI 没有确认收到它，恢复后也不会自动补发。请先查看会话记录；若没有开始处理，请重新发送这条消息。\nturn: {turnId}',
   'worker.start_failed_log_fallback': 'daemon 日志',
+  'worker.cold_resume_backend_unavailable': '该挂起会话无法切换到 hc（{reason}），将继续用 tmux 恢复。',
   'worker.start_exited_early': 'worker 在就绪前退出（exit code: {code}）；详细错误可查看 Botmux 日志。',
   'workerDiag.recentStderr': '最近的 worker 输出（可能含死因）：',
   'worker.traex_question.input_held': '⏸ {cliName} 正在等你回答它的追问。为避免消息被填进追问页的备注栏、误提交推荐选项，BotMux 已暂存这条消息：请在问题卡片上选择，或在卡片里填写自定义回答（没看到卡片时请在 Web 终端作答）。追问回答完后，暂存的消息会自动发送。',
