@@ -234,6 +234,14 @@ hc 无法通过启动前检查时，本轮用 tmux 恢复并给出提示。hc �
 留下 pane，Botmux 恢复原 tmux 记录，下一轮可继续。若 hc pane 仍存活或探测结果不确定，
 保存的 hc 地址会继续用于重挂，避免两边同时运行同一份原生会话。
 
+tmux 恢复可能使用记录中的 socket、当前首选 socket，或 strict worker 以前用的 socket root。
+这些候选都要确认没有目标 pane。macOS 上如果旧 server 已退出且 socket 路径也消失，
+无法从 ENOENT 确认旧进程是否仍活跃，Botmux 会提示无法确认，仍按原 tmux 路径恢复。
+
+关闭 `resumeFollowsBotBackend` 只阻止后续切换。已经迁移的会话仍用保存的 hc 地址恢复和重挂。
+若需回退发布，先等正在切换的启动完成或回滚，并保留能够识别 hc 会话和精确地址的 Botmux 版本。
+3.59.38 已包含 hc 支持。不要降到 3.59.22 等不支持 hc 的版本。
+
 ## 10. 上游（herdrdev/herdr-core）
 
 - bug 走 PR（先复现、带测试）：

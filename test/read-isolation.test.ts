@@ -1184,7 +1184,7 @@ describe('worker read-isolation fences', () => {
     // The unsandboxed wrapperCli call site (the sandboxed one runs before the
     // full sandbox, where credential-only confinement is never applied).
     const wrapperAt = strippedSource.search(/if \(wrapperCliConfigured && !wrapperInsideSandbox\)/);
-    const spawnAt = strippedSource.search(/backend\.spawn\(spawnBin, spawnArgs\b/);
+    const spawnAt = strippedSource.search(/spawnWithColdResumeCheck\(backend, spawnBin, spawnArgs\b/);
     expect(wrapperAt).toBeGreaterThan(0);
     for (const flavour of ['credentialOnlySeatbelt', 'credentialOnlyBwrap']) {
       const at = strippedSource.search(new RegExp(`if \\(!willReattachPersistent && ${flavour}\\)`));
