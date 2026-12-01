@@ -13,6 +13,10 @@ import {
   exchangeObservers, forwardLarkExchange,
 } from '../events/lark-exchange.js';
 import { HOST_EVENT_ROUTE, ownedEventJournal, ownsEventJournal } from '../events/publisher.js';
+import { getBot } from '../../../bot-registry.js';
+import { readPluginCardActionToken } from '../card-actions/auth.js';
+import { appendLarkCallLedger, chatOfMessageDirect, readFeishuDirect } from './direct-read.js';
+import { constantTimeEqual, handlePluginLarkRead, PLUGIN_LARK_READ_PREFIX, writeHostApiResult, type HostApiDeps } from './host-api.js';
 
 export type IpcRoute = (
   method: string, path: string,
@@ -56,9 +60,38 @@ function installExchangeListener(): void {
   onLarkExchange(exchange => record(exchange.appId, toV1(exchange)), exchangeObserved);
 }
 
-/** Daemon: record exchanges in the journal this daemon owns. */
-export function installPluginLarkReads(_options: { ipcRoute: IpcRoute }): void {
+/** The chat of a message: the journal's location index first, then Feishu. */
+async function chatOfMessage(appId: string, messageId: string): Promise<string | undefined> {
+  try {
+    const known = ownsEventJournal(appId) ? ownedEventJournal(appId).locate('', messageId)?.chatId : undefined;
+    if (known) return known;
+  } catch { /* ask Feishu */ }
+  return chatOfMessageDirect(appId, messageId);
+}
+
+export function hostApiDeps(): HostApiDeps {
+  return {
+    servesApp: appId => ownsEventJournal(appId),
+    grant: (appId, pluginId) => {
+      try { return getBot(appId)?.config.pluginGrants?.[pluginId]; } catch { return undefined; }
+    },
+    tokenMatches: (pluginId, token) => {
+      try { return constantTimeEqual(readPluginCardActionToken(pluginId), token); } catch { return false; }
+    },
+    readDirect: (request, options) => readFeishuDirect(request, options),
+    chatOfMessage,
+    ledger: (appId, line) => appendLarkCallLedger(defaultDataDir(), appId, line),
+  };
+}
+
+/** Daemon: record exchanges in the journal this daemon owns; let plugins read
+ * Feishu through it. */
+export function installPluginLarkReads(options: { ipcRoute: IpcRoute }): void {
   installExchangeListener();
+  const deps = hostApiDeps();
+  options.ipcRoute('GET', `${PLUGIN_LARK_READ_PREFIX}/open-apis/.+`, async (req, res) => {
+    writeHostApiResult(res, await handlePluginLarkRead(req, deps));
+  });
 }
 
 /** CLI: hand exchanges to the daemon (or the spool) before the caller goes on. */
