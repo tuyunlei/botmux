@@ -354,11 +354,14 @@ import {
   collectBotmuxHcTerminals,
   hcDiagnosticTarget,
   killHcTerminal,
+  probeHcTerminal,
   type HcBotmuxTerminal,
   type HcKillOutcome,
   type HcTarget,
 } from '../adapters/backend/hc/cli-ops.js';
-import { hcCoreAddress, hcCorePaths, queryHcCoreStatus, type HcCoreAddress } from '../adapters/backend/hc/core.js';
+import { hcCoreAddress, hcCorePaths, hcRuntimeError, queryHcCoreStatus, type HcCoreAddress } from '../adapters/backend/hc/core.js';
+import { discoverHcBinary } from '../setup/ensure-hc.js';
+import { acceptsColdResumeBackendChange, rollbackColdResumeBackend, stampColdResumeBackend } from './cold-resume-backend.js';
 import { zmxEnv } from '../setup/ensure-zmx.js';
 import { wrapperIdentityTokens } from '../setup/cli-selection.js';
 import type { BackendType, PersistentBackendTarget, SessionProbe } from '../adapters/backend/types.js';
@@ -400,6 +403,7 @@ import { teardownSessionSandboxTree } from '../adapters/backend/sandbox-tree-tea
 import {
   isStrongManagedHerdrAgentName,
   managedHerdrAgentName,
+  resolveHcBackendGate,
 } from '../adapters/backend/session-backend-selector.js';
 import { isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnBackendType, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
@@ -23888,6 +23892,15 @@ function forkWorkerPrepared(
   promptPayload = prepareFollowUpReforkInput(ds, promptPayload);
   prompt = promptPayload.content;
 
+  const recordedWorker = (ds.session.suspendedColdResume || ds.session.coldResumePreviousTmux)
+    ? inspectRecordedSessionWorker(ds.session).status : 'gone';
+  const workerMayBeLive = !!ds.worker || retiringWorkersForSession(ds.session.sessionId).length > 0
+    || (recordedWorker !== 'gone' && recordedWorker !== 'reused');
+  if (!workerMayBeLive && !opts.reattachLiveBackend && rollbackColdResumeBackend(ds.session)) {
+    sessionStore.updateSession(ds.session);
+    ds.initConfig = undefined;
+  }
+
   // Central double-fork guard. A live worker with durable ownership must never
   // be killed and replaced: empty reforks are rejected, while a real follow-up
   // is appended through the existing worker's ordinary durable FIFO. Keep this
@@ -24383,6 +24396,7 @@ function forkWorkerPrepared(
   let startupState!: WorkerStartupState;
   let initMsg!: Extract<DaemonToWorker, { type: 'init' }>;
   let agentCfg!: ReturnType<typeof sessionAgentConfig>;
+  let coldResumeTarget: HcTarget | undefined;
   const t = tag(ds);
   ds.localProcessAttestation = undefined;
   // The accepted-input queue belongs to the CLI generation being retired.
@@ -24574,10 +24588,43 @@ function forkWorkerPrepared(
     ds.managedTurnOrigin = undefined;
   }
 
+  const sourceBackend = botCfg.resumeFollowsBotBackend === true && ds.session.suspendedColdResume
+    ? persistentBackendTargetForSession(ds) : undefined;
+  if (sourceBackend?.backendType === 'tmux'
+    && acceptsColdResumeBackendChange({
+      enabled: botCfg.resumeFollowsBotBackend === true,
+      resume,
+      workerMayBeLive,
+      reattach: opts.reattachLiveBackend === true || isSharedAdoptSession(ds),
+      botBackend: botCfg.backendType ?? config.daemon.backendType,
+      cliId: ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId,
+      session: ds.session,
+    })
+    && probePersistentBackendTarget(sourceBackend) === 'missing') {
+    const env = { ...sessionEnvWorkerBase(botCfg.envPolicy), SESSION_DATA_DIR: config.session.dataDir };
+    const gate = resolveHcBackendGate({
+      sessionId: ds.session.sessionId,
+      availability: () => discoverHcBinary({ env }),
+      defaultCore: () => hcCoreAddress(hcCorePaths(env)),
+      coreUnreachable: core => hcRuntimeError(hcCorePaths(env, { core })),
+      probe: target => probeHcTerminal(target, { env }),
+    });
+    if (gate.available && gate.probe === 'missing') {
+      coldResumeTarget = gate.target;
+    } else {
+      const reason = gate.reason || 'hc terminal is live or could not be checked';
+      logger.warn(`[${t}] hc cold resume declined; keeping tmux: ${reason}`);
+      if (initTurnId) void cb.sessionReply(sessionAnchorId(ds),
+        tr('worker.cold_resume_backend_unavailable', { reason }, botLocale(botCfg)),
+        'text', ds.larkAppId, initTurnId).catch(error =>
+        logger.warn(`[${t}] Failed to report declined hc cold resume: ${String(error)}`));
+    }
+  }
+
   // Re-establishing a worker ends the cold-resume-suspended state: clear the
   // persisted marker so a future restart no longer treats this session's
   // backing as a deliberate-missing (a genuine later zombie must still close).
-  if (ds.session.suspendedColdResume) {
+  if (ds.session.suspendedColdResume && !coldResumeTarget) {
     ds.session.suspendedColdResume = undefined;
     sessionStore.updateSession(ds.session);
   }
@@ -24639,15 +24686,15 @@ function forkWorkerPrepared(
   // (`~/.claude.json` for claude, `.claude-runtime/.claude.json` for seed).
   const familyAdapter = createCliAdapterSync(agentCfg.cliId, agentCfg.cliPathOverride, { configDir: agentCfg.cliConfigDir });
   if (familyAdapter.claudeStateJsonPath) ensureClaudeFolderTrust(cwd, familyAdapter.claudeStateJsonPath);
-  const resolvedBackendType = resolvePairedSpawnBackendType(
+  const resolvedBackendType = coldResumeTarget?.backendType ?? resolvePairedSpawnBackendType(
     agentCfg.cliId,
     ds.session.backendType,
     botCfg.backendType,
     config.daemon.backendType,
   );
-  if (ds.session.cliId !== agentCfg.cliId || ds.session.backendType !== resolvedBackendType) {
+  if (ds.session.cliId !== agentCfg.cliId || (!coldResumeTarget && ds.session.backendType !== resolvedBackendType)) {
     ds.session.cliId = agentCfg.cliId;
-    ds.session.backendType = resolvedBackendType;
+    if (!coldResumeTarget) ds.session.backendType = resolvedBackendType;
     sessionStore.updateSession(ds.session);
   }
   const initSessionEnv = resolveSessionEnvForSession(ds, botCfg, resolvedBackendType);
@@ -24907,6 +24954,11 @@ function forkWorkerPrepared(
       // was durably verified.
       try { worker.kill(); } catch { /* best-effort failed-child fence */ }
     }
+    if (!worker.pid && rollbackColdResumeBackend(ds.session)) {
+      ds.initConfig = undefined;
+      try { sessionStore.updateSession(ds.session); }
+      catch (error) { logger.error(`[${t}] Could not restore tmux after fork failure: ${String(error)}`); }
+    }
     if (startupState.failureNotified) return;
     startupState.failureNotified = true;
     emitSessionLifecycleHook(ds, 'session.requires_attention', {
@@ -25146,7 +25198,8 @@ function forkWorkerPrepared(
     hcHerdrTabTitle: resolvedBackendType === 'hc' && botCfg.hcHerdrTabs === true ? ds.session.title : undefined,
     // Shared Herdr is not derivable from sessionId: preserve the exact host +
     // managed-agent affinity across daemon/worker replacement.
-    persistentBackendTarget: ds.session.persistentBackendTarget,
+    persistentBackendTarget: coldResumeTarget ?? ds.session.persistentBackendTarget,
+    ...(coldResumeTarget ? { coldResumeToHc: true as const } : {}),
     // One backendConfig channel shared by the remote backends; the selector
     // picks the shape matching backendType. A mojo bot with no `mojo` block is
     // valid (all fields optional), so an undefined here is not an error.
@@ -25364,7 +25417,15 @@ function forkWorkerPrepared(
   // getSessionPersistentBackendType) so an upgraded daemon doesn't re-derive a
   // session's backend from the now-always-tmux default and misclassify a legacy
   // PTY session as a tmux zombie.
-  if (ds.session.backendType !== initMsg.backendType) {
+  if (coldResumeTarget && sourceBackend?.backendType === 'tmux') {
+    stampColdResumeBackend(ds.session, sourceBackend, coldResumeTarget);
+    // Record the child in the same write as the reservation: after a daemon
+    // crash, a still-live worker may be about to open the pane.
+    ds.session.pid = worker.pid;
+    ds.session.pidProcStart = readWorkerProcessStart(worker.pid);
+    ds.session.suspendedColdResume = undefined;
+    sessionStore.updateSession(ds.session);
+  } else if (ds.session.backendType !== initMsg.backendType) {
     ds.session.backendType = initMsg.backendType;
     sessionStore.updateSession(ds.session);
   }
@@ -25458,6 +25519,12 @@ function forkWorkerPrepared(
       try { spawnedWorker.kill(); } catch { /* best-effort pre-init child fence */ }
     }
     try {
+      if (coldResumeTarget && rollbackColdResumeBackend(ds.session)) {
+        ds.initConfig = undefined;
+        ds.session.pid = undefined;
+        ds.session.pidProcStart = undefined;
+        sessionStore.updateSession(ds.session);
+      }
       rollbackWorkerForkPreInit(ds, queuedForkSnapshot, acceptedForkDispatch);
       if (!queuedForkSnapshot) {
         ds.pendingRawInput = priorPendingRawInput;
@@ -28818,6 +28885,11 @@ function setupWorkerHandlers(
           break;
         }
         notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
+        if (ds.session.coldResumePreviousTmux && ds.initConfig?.backendType === 'hc') {
+          delete ds.session.coldResumePreviousTmux;
+          try { sessionStore.updateSession(ds.session); }
+          catch (error) { logger.error(`[${t}] Could not finalize hc cold resume: ${String(error)}`); }
+        }
         startupState.ready = true;
         startupState.onPreReadyExit = undefined;
         const onWorkerReady = startupState.onWorkerReady;
@@ -36378,6 +36450,10 @@ function setupWorkerHandlers(
       // P1-13：worker 退出（崩溃、被杀、正常结束）同样是权威换代——它带走整棵 CLI
       // 进程树，包括那一代注册的 dev server。与代次围栏并进同一次落盘。
       const exitedPreviewTarget = takeSessionPreviewTarget(ds.session);
+      if (rollbackColdResumeBackend(ds.session)) {
+        ds.initConfig = undefined;
+        logger.warn(`[${t}] hc startup left no live pane; restored tmux for the next resume`);
+      }
       // Isolate ONLY this persistence write: a failure here (lock timeout,
       // disk full, serialization) must not skip the durable exit
       // reconciliation (cb.onWorkerExit) and lifecycle notifications below,
