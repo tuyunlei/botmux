@@ -1,4 +1,7 @@
+import { existsSync } from 'node:fs';
 import { hcCoreAbsent } from '../adapters/backend/hc/core.js';
+import { managedTmuxCandidateSockets, normaliseTmuxSocketName, preferredManagedTmuxSocket } from '../adapters/backend/tmux-socket.js';
+import { resolveTmuxSocketRoot, TMUX_DEFAULT_SOCKET_ROOT } from '../adapters/backend/tmux-socket-root.js';
 import type { PersistentBackendTarget, SessionProbe } from '../adapters/backend/types.js';
 import type { Session } from '../types.js';
 import { probePersistentBackendTarget } from './persistent-backend.js';
@@ -21,6 +24,45 @@ export function acceptsColdResumeBackendChange(input: {
     && session.status === 'active' && session.backendType === 'tmux'
     && session.suspendedColdResume === true
     && !session.adoptedFrom && !session.pendingForkSession;
+}
+
+/** Normal resume checks the recorded and preferred socket labels, including
+ * the legacy root for strict workers. Also retain any explicitly saved root
+ * so a change in the worker environment cannot hide the old pane. */
+export function coldResumeTmuxTargets(
+  source: TmuxTarget,
+  options: { env: NodeJS.ProcessEnv; cwd: string; strict: boolean },
+): TmuxTarget[] {
+  const { env, cwd, strict } = options;
+  const recorded = normaliseTmuxSocketName(source.socketName);
+  const labels = managedTmuxCandidateSockets(recorded, preferredManagedTmuxSocket(env));
+  const root = resolveTmuxSocketRoot(env, cwd);
+  const roots = strict && env.TMUX_TMPDIR ? [root, TMUX_DEFAULT_SOCKET_ROOT] : [root];
+  const targets: TmuxTarget[] = [];
+  for (const socketName of labels) {
+    const candidateRoots = socketName === recorded && source.socketRoot !== undefined
+      ? [source.socketRoot, ...roots] : roots;
+    for (const socketRoot of new Set(candidateRoots)) {
+      targets.push({ backendType: 'tmux', sessionName: source.sessionName, socketName, socketRoot });
+    }
+  }
+  return targets;
+}
+
+/** Treat both a confirmed pane and a failed probe as a blocker. */
+export function probeColdResumeTmuxSources(
+  targets: TmuxTarget[],
+  probe: (target: TmuxTarget) => SessionProbe = target =>
+    target.socketRoot !== undefined && !existsSync(target.socketRoot)
+      ? 'unknown' : probePersistentBackendTarget(target),
+): SessionProbe {
+  let result: SessionProbe = 'missing';
+  for (const target of targets) {
+    const state = probe(target);
+    if (state === 'exists') return state;
+    if (state === 'unknown') result = state;
+  }
+  return result;
 }
 
 /** Persist both identities before dispatching init, when the new pane can

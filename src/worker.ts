@@ -1113,7 +1113,8 @@ import {
   type LiveTmuxServerVersion,
 } from './setup/ensure-tmux.js';
 import { probeZmxRuntime, zmxEnv } from './setup/ensure-zmx.js';
-import type { PersistentBackendTarget } from './adapters/backend/types.js';
+import type { PersistentBackendTarget, SpawnOpts } from './adapters/backend/types.js';
+import { probeColdResumeTmuxSources } from './core/cold-resume-backend.js';
 import { herdrConfigForSession } from './adapters/backend/types.js';
 import { tmuxRestartJitterMs } from './core/tmux-recovery.js';
 import {
@@ -51751,6 +51752,33 @@ function validatedLaunchEnv(cfg: Extract<DaemonToWorker, { type: 'init' }>): Rec
   return allowed;
 }
 
+/** Last check before the actual backend open, after async launch preparation.
+ * The earlier hc gate still validates the selected core before publishing it. */
+function spawnWithColdResumeCheck(
+  backend: SessionBackend,
+  bin: string,
+  args: string[],
+  opts: SpawnOpts,
+  coldResume?: {
+    sources: NonNullable<Extract<DaemonToWorker, { type: 'init' }>['coldResumeTmuxTargets']>;
+    reserved: PersistentBackendTarget | undefined;
+    selected: PersistentBackendTarget | undefined;
+  },
+): void {
+  if (coldResume) {
+    if (!coldResume.sources.length || probeColdResumeTmuxSources(coldResume.sources) !== 'missing') {
+      throw new Error(t('worker.cold_resume_tmux_unverified'));
+    }
+    const { reserved, selected } = coldResume;
+    if (reserved?.backendType !== 'hc' || selected?.backendType !== 'hc'
+      || selected.socket !== reserved.socket || selected.hcSession !== reserved.hcSession
+      || selected.sessionName !== reserved.sessionName || probeHcTerminal(selected) !== 'missing') {
+      throw new Error(t('worker.cold_resume_hc_unverified'));
+    }
+  }
+  backend.spawn(bin, args, opts);
+}
+
 async function spawnCliBody(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
   opts: Parameters<typeof spawnCli>[1] = {},
@@ -52404,6 +52432,7 @@ async function spawnCliBody(
   // into cfg.persistentBackendTarget; same reattach bias and teardown refresh
   // as tmux.
   let resolvedHcSessionProbe: SessionProbe | undefined;
+  const coldResumeHcReservation = cfg.coldResumeTmuxTargets ? cfg.persistentBackendTarget : undefined;
   const resolveHcGate = (): ReturnType<typeof resolveHcBackendGate> => {
     const recorded = cfg.persistentBackendTarget;
     const resolved = resolveHcBackendGate({
@@ -52675,11 +52704,12 @@ async function spawnCliBody(
       if (prepared.ok) {
         const recorded = cfg.persistentBackendTarget;
         const resolved = resolveHcGate();
-        if (cfg.coldResumeToHc && resolved.available
+        if (cfg.coldResumeTmuxTargets && resolved.available
           && (resolved.probe !== 'missing' || recorded?.backendType !== 'hc'
             || resolved.target?.socket !== recorded.socket
-            || resolved.target?.hcSession !== recorded.hcSession)) {
-          throw new Error('hc cold resume could not verify the reserved terminal is absent');
+            || resolved.target?.hcSession !== recorded.hcSession
+            || resolved.target?.sessionName !== recorded.sessionName)) {
+          throw new Error(t('worker.cold_resume_hc_unverified'));
         }
       } else {
         available = false;
@@ -59266,7 +59296,7 @@ async function spawnCliBody(
           : null;
         verifyExecutionCapacityObservationAttachment(cfg, selectedBackend, claudeDataDir);
         if (cfg.cliId === 'pi') piSpawnStartedAtMs = Date.now();
-        backend.spawn(spawnBin, spawnArgs, {
+        spawnWithColdResumeCheck(backend, spawnBin, spawnArgs, {
           cwd: spawnCwd,
           cols: inheritedPtyGrid?.cols ?? PTY_COLS,
           rows: inheritedPtyGrid?.rows ?? PTY_ROWS,
@@ -59322,12 +59352,20 @@ async function spawnCliBody(
               });
             },
           } : {}),
-        });
+        }, cfg.coldResumeTmuxTargets ? {
+          sources: cfg.coldResumeTmuxTargets,
+          reserved: coldResumeHcReservation,
+          selected: selectedBackend.persistentBackendTarget,
+        } : undefined);
         // Re-bind the inherited grid to the replacement instance so identity
         // checks (read-only pin fallback, follower broadcast) resolve against
         // the live backend instead of the disposed predecessor.
         if (inheritedPtyGrid && backend) {
           webResizedBackendGrid = { backend, cols: inheritedPtyGrid.cols, rows: inheritedPtyGrid.rows };
+        }
+        if (cfg.coldResumeTmuxTargets) {
+          delete cfg.coldResumeTmuxTargets;
+          if (lastInitConfig?.sessionId === cfg.sessionId) delete lastInitConfig.coldResumeTmuxTargets;
         }
       },
     });
