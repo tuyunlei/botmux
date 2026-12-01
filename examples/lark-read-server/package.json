@@ -1,0 +1,21 @@
+{
+  "name": "botmux-plugin-lark-read-server-example",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": { "build": "mkdir -p dist && cp -R service dist/ && printf '{\"type\":\"module\"}\\n' > dist/package.json" },
+  "keywords": ["botmux-plugin"],
+  "botmux": {
+    "id": "lark-read-server-example",
+    "service": { "mode": "manual" },
+    "events": [
+      { "source": "feishu", "mode": "observe", "endpoint": "/botmux/events/v1", "types": ["im.message.receive_v1"] },
+      { "source": "host", "mode": "observe", "endpoint": "/botmux/events/v1",
+        "types": ["host.lark.exchange_v1", "host.delivery.gap_v1"] }
+    ],
+    "larkReads": {
+      "schemaVersion": 1,
+      "basePath": "/botmux/lark/v1",
+      "routes": ["GET /open-apis/im/v1/messages", "GET /open-apis/im/v1/messages/{message_id}"]
+    }
+  }
+}
