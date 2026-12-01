@@ -360,7 +360,7 @@ export class TmuxBackend {
       let actual = '';
       try {
         actual = execFileSync('tmux', [...tmuxSocketArgs(socketName), 'show-environment', '-t', name, 'BOTMUX_CODEX_INSTANCE_BINDING'],
-          { encoding: 'utf8', timeout: 5000, env: tmuxEnv() }).trim();
+          { encoding: 'utf8', timeout: 5000, env: tmuxEnv(undefined, 'client') }).trim();
       } catch (error) {
         if (attempt === 0 && probe === 'unknown') {
           const evidence = coldLinuxTmuxEvidence(error);
@@ -418,7 +418,7 @@ export class TmuxBackend {
     reattachSelected?: boolean;
     onUnknown: (failure: TmuxProbeFailure & { attempt: number }) => void;
   }): { probe: SessionProbe; serverAbsentOnColdMachine: () => boolean } {
-    const env = tmuxEnv();
+    const env = tmuxEnv(undefined, 'client');
     const { socketName, socketRoot, onUnknown } = options;
     const started = performance.now();
     let root: string;
@@ -518,7 +518,7 @@ export class TmuxBackend {
         : tmuxSocketArgs(socketName, socketRoot);
       execFileSync('tmux', [...socketArgs, 'has-session', '-t', name], {
         stdio: ['ignore', 'ignore', 'pipe'],
-        env: readIsolation?.env ?? tmuxEnv(),
+        env: readIsolation?.env ?? tmuxEnv(undefined, 'client'),
         timeout: 3000,
       });
       return 'exists';
@@ -573,7 +573,7 @@ export class TmuxBackend {
       const out = String(
         execFileSync(
           'tmux', [...tmuxSocketArgs(socketName), 'display-message', '-p', '-t', name, '#{pane_dead}'],
-          { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], env: tmuxEnv(), timeout: 2000 },
+          { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], env: tmuxEnv(undefined, 'client'), timeout: 2000 },
         ) ?? '',
       ).trim();
       return out === '1';
@@ -639,7 +639,7 @@ export class TmuxBackend {
       const socketArgs = socket ? ['-S', socket.path] : tmuxSocketArgs(socketName);
       execFileSync('tmux', [...socketArgs, 'list-sessions'], {
         stdio: ['ignore', 'ignore', 'pipe'],
-        env: socket?.env ?? tmuxEnv(),
+        env: socket?.env ?? tmuxEnv(undefined, 'client'),
         timeout: 3000,
       });
       return false;
@@ -663,7 +663,7 @@ export class TmuxBackend {
       execFileSync('tmux', [...tmuxSocketArgs(socketName, socketRoot), 'kill-session', '-t', name], {
         stdio: 'ignore',
         timeout: 3000,
-        env: tmuxEnv(),
+        env: tmuxEnv(undefined, 'client'),
       });
     } catch { /* session doesn't exist */ }
   }
@@ -675,7 +675,7 @@ export class TmuxBackend {
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 5000,
-        env: tmuxEnv(),
+        env: tmuxEnv(undefined, 'client'),
       });
       return out.split('\n').filter(s => s.startsWith('bmx-'));
     } catch {
@@ -1132,7 +1132,7 @@ function configureTmuxSessionOptions(sessionName: string, socketName?: string): 
   try {
     const t = shellescape(sessionName);
     const tmux = tmuxCommand(socketName);
-    const env = tmuxEnv();
+    const env = tmuxEnv(undefined, 'client');
     // status bar ON — see TmuxPipeBackend.applySessionOptions for the rationale:
     // shows the window list to a user who manually `tmux attach`es, and is a
     // client-level overlay that never enters the pane stream the card / web
