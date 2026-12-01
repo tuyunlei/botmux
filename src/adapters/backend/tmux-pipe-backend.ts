@@ -321,7 +321,7 @@ function runTmuxAsync(args: readonly string[], timeoutMs: number): Promise<TmuxR
   return new Promise((resolve) => {
     try {
       execFile('tmux', [...args], {
-        encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', env: tmuxEnv(),
+        encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', env: tmuxEnv(undefined, 'client'),
       }, (error, stdout, stderr) => {
         if (error) resolve({ ok: false, error: execFileErrorAsSyncShape(error, stderr) });
         else resolve({ ok: true, stdout: String(stdout ?? '') });
@@ -603,7 +603,7 @@ function collectPipePaneDeathEvidence(
       execFileSync(
         'tmux',
         [...socketArgs, 'display-message', '-p', '-t', paneTarget, PANE_DEATH_FORMAT],
-        { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: PANE_DEATH_PROBE_TIMEOUT_MS, env: tmuxEnv() },
+        { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: PANE_DEATH_PROBE_TIMEOUT_MS, env: tmuxEnv(undefined, 'client') },
       ) ?? '',
     ).trim();
     const [dead, status, panePid, serverPid] = out.split(':');
@@ -625,7 +625,7 @@ function collectPipePaneDeathEvidence(
       execFileSync(
         'tmux',
         [...socketArgs, 'capture-pane', '-p', ...historyArgs, '-t', paneTarget],
-        { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: PANE_DEATH_PROBE_TIMEOUT_MS, env: tmuxEnv() },
+        { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: PANE_DEATH_PROBE_TIMEOUT_MS, env: tmuxEnv(undefined, 'client') },
       ) ?? '',
     );
     const cleaned = stripAnsiForLog(out);
@@ -1243,7 +1243,7 @@ export class TmuxPipeBackend implements SessionBackend {
         `pipe-pane -t ${target} ; set-option -p -u -t ${target} @botmux-pinned-pipe-owner`]], 3000);
     } else {
       execSync(`${this.tmuxCmd} pipe-pane -t ${shellescape(this.paneTarget)}`,
-        { stdio: 'ignore', timeout: 3000, env: tmuxEnv() });
+        { stdio: 'ignore', timeout: 3000, env: tmuxEnv(undefined, 'client') });
     }
   }
 
@@ -1483,7 +1483,7 @@ export class TmuxPipeBackend implements SessionBackend {
           const guardedPipePane = `pipe-pane -O -t ${tmuxQuote(this.paneTarget)} ${tmuxQuote(pipeShellCommand)}`;
           const output = execSync(
             `${this.tmuxCmd} if-shell -F -t ${shellescape(this.paneTarget)} '#{pane_dead}' ${shellescape(`display-message -p ${DEAD_PANE_MARKER}`)} ${shellescape(guardedPipePane)}`,
-            { stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000, env: tmuxEnv() },
+            { stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000, env: tmuxEnv(undefined, 'client') },
           );
           if (String(output).trim() === DEAD_PANE_MARKER) {
             // Reuse the deterministic startup-failure teardown and diagnostic
@@ -1493,7 +1493,7 @@ export class TmuxPipeBackend implements SessionBackend {
         } else {
           execSync(
             `${this.tmuxCmd} pipe-pane -O -t ${shellescape(this.paneTarget)} ${shellescape(pipeShellCommand)}`,
-            { stdio: ['ignore', 'ignore', 'pipe'], timeout: 5000, env: tmuxEnv() },
+            { stdio: ['ignore', 'ignore', 'pipe'], timeout: 5000, env: tmuxEnv(undefined, 'client') },
           );
         }
         this.pipeAttached = true;
@@ -1555,7 +1555,7 @@ export class TmuxPipeBackend implements SessionBackend {
       execFileSync('tmux', [...this.tmuxArgs, ...literalSendKeysArgs(this.paneTarget, text)], {
         stdio: 'ignore',
         timeout: 5000,
-        env: tmuxEnv(),
+        env: tmuxEnv(undefined, 'client'),
       });
     });
   }
@@ -1570,7 +1570,7 @@ export class TmuxPipeBackend implements SessionBackend {
       execFileSync('tmux', [...this.tmuxArgs, 'send-keys', '-t', this.paneTarget, ...keys], {
         stdio: 'ignore',
         timeout: 5000,
-        env: tmuxEnv(),
+        env: tmuxEnv(undefined, 'client'),
       });
     });
   }
@@ -1600,7 +1600,7 @@ export class TmuxPipeBackend implements SessionBackend {
       execFileSync('tmux', [...this.tmuxArgs, ...args], {
         stdio: 'ignore',
         timeout: 5000,
-        env: tmuxEnv(),
+        env: tmuxEnv(undefined, 'client'),
       });
     });
   }
@@ -1661,7 +1661,7 @@ export class TmuxPipeBackend implements SessionBackend {
       execFileSync('tmux', [...this.tmuxArgs, 'send-keys', '-t', this.paneTarget, '-l', '--', '\r'], {
         stdio: 'ignore',
         timeout: 5000,
-        env: tmuxEnv(),
+        env: tmuxEnv(undefined, 'client'),
       });
     });
   }
@@ -1681,7 +1681,7 @@ export class TmuxPipeBackend implements SessionBackend {
           'send-keys', '-t', this.paneTarget, '-l', '--', '\x1b[200~\x1b[201~'], {
           stdio: 'ignore',
           timeout: 5000,
-          env: tmuxEnv(),
+          env: tmuxEnv(undefined, 'client'),
         });
         return;
       }
@@ -1691,7 +1691,7 @@ export class TmuxPipeBackend implements SessionBackend {
           input: text,
           stdio: ['pipe', 'ignore', 'ignore'],
           timeout: 5000,
-          env: tmuxEnv(),
+          env: tmuxEnv(undefined, 'client'),
         });
         loaded = true;
         if (this.nativeStatusRelayWitness) {
@@ -1725,7 +1725,7 @@ export class TmuxPipeBackend implements SessionBackend {
           encoding: 'utf-8',
           stdio: ['ignore', 'pipe', 'ignore'],
           timeout: 5000,
-          env: tmuxEnv(),
+          env: tmuxEnv(undefined, 'client'),
         });
         if (String(printed ?? '').split('\n').some(line => line.trim() === PASTE_REFUSED_DEAD_PANE)) {
           // Not pasted (the buffer is still loaded: finally deletes it). Fail the
@@ -1739,7 +1739,7 @@ export class TmuxPipeBackend implements SessionBackend {
             execFileSync('tmux', [...this.tmuxArgs, 'delete-buffer', '-b', bufferName], {
               stdio: 'ignore',
               timeout: 1000,
-              env: tmuxEnv(),
+              env: tmuxEnv(undefined, 'client'),
             });
           } catch { /* best-effort cleanup after a failed paste */ }
         }
@@ -1837,7 +1837,7 @@ export class TmuxPipeBackend implements SessionBackend {
           execFileSync(
             'tmux',
             [...this.tmuxArgs, 'display-message', '-p', '-t', this.paneTarget, PANE_DEATH_FORMAT],
-            { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: PANE_DEATH_PROBE_TIMEOUT_MS, env: tmuxEnv() },
+            { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: PANE_DEATH_PROBE_TIMEOUT_MS, env: tmuxEnv(undefined, 'client') },
           ) ?? '',
         ).trim();
       } catch {
@@ -1915,7 +1915,7 @@ export class TmuxPipeBackend implements SessionBackend {
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 1000,
-        env: tmuxEnv(),
+        env: tmuxEnv(undefined, 'client'),
       }) ?? '');
     } catch {
       // Pane may be gone or tmux may be restarting; keep the original write path best-effort.
@@ -1937,7 +1937,7 @@ export class TmuxPipeBackend implements SessionBackend {
         execFileSync('tmux', [...this.tmuxArgs, 'send-keys', '-t', this.paneTarget, '-X', 'cancel'], {
           stdio: 'ignore',
           timeout: 1000,
-          env: tmuxEnv(),
+          env: tmuxEnv(undefined, 'client'),
         });
       } catch { /* best-effort, as before */ }
     }
@@ -1953,7 +1953,7 @@ export class TmuxPipeBackend implements SessionBackend {
     execFileSync('tmux', [...this.tmuxArgs, 'copy-mode', '-e', '-t', this.paneTarget], {
       stdio: 'ignore',
       timeout: 5000,
-      env: tmuxEnv(),
+      env: tmuxEnv(undefined, 'client'),
     });
   }
 
@@ -1966,7 +1966,7 @@ export class TmuxPipeBackend implements SessionBackend {
     execFileSync('tmux', [...this.tmuxArgs, 'send-keys', '-t', this.paneTarget, '-X', xCommand], {
       stdio: 'ignore',
       timeout: 5000,
-      env: tmuxEnv(),
+      env: tmuxEnv(undefined, 'client'),
     });
   }
 
@@ -1991,7 +1991,7 @@ export class TmuxPipeBackend implements SessionBackend {
       execFileSync('tmux', [...this.tmuxArgs, ...command], {
         stdio: 'ignore',
         timeout: 5000,
-        env: tmuxEnv(),
+        env: tmuxEnv(undefined, 'client'),
       });
     }
   }
@@ -2075,7 +2075,7 @@ export class TmuxPipeBackend implements SessionBackend {
         // "error connecting to /tmp/tmux-UID/default" into daemon-error.log
         // every poll. Capture stderr in the result instead.
         // tmuxEnv() also strips $TMUX so we don't target a dead parent server.
-        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 3000, env: tmuxEnv() },
+        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 3000, env: tmuxEnv(undefined, 'client') },
       ).trim();
       const pid = parseInt(out, 10);
       return pid > 0 ? pid : null;
@@ -2262,7 +2262,7 @@ export class TmuxPipeBackend implements SessionBackend {
     try {
       const answer = execFileSync(
         'tmux', [...this.tmuxArgs, 'display-message', '-p', '-t', this.paneTarget, '#{pane_id} #{pid}'],
-        { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: timeoutMs, env: tmuxEnv() },
+        { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: timeoutMs, env: tmuxEnv(undefined, 'client') },
       );
       const [paneId = '', pid] = String(answer).replace(/\r?\n$/, '').split(' ');
       return paneId.trim() ? parsePositivePid(pid) : undefined;
@@ -2317,7 +2317,7 @@ export class TmuxPipeBackend implements SessionBackend {
     try {
       raw = String(execFileSync(
         'tmux', [...this.tmuxArgs, 'display-message', '-p', '-t', this.paneTarget, this.lifecyclePaneFormat],
-        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: timeoutMs, env: tmuxEnv() },
+        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: timeoutMs, env: tmuxEnv(undefined, 'client') },
       ) ?? '');
     } catch (err: any) {
       return classifyPaneProbeFailure(err, `${this.tmuxCmd} display-message`);
@@ -2468,7 +2468,7 @@ export class TmuxPipeBackend implements SessionBackend {
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: timeoutMs,
-        env: tmuxEnv(),
+        env: tmuxEnv(undefined, 'client'),
       });
       const pid = parsePositivePid(String(out).split('\n')[0]);
       return pid === undefined ? { state: 'unknown' } : { state: 'pid', pid };
@@ -2708,7 +2708,7 @@ export class TmuxPipeBackend implements SessionBackend {
           execFileSync(
             'tmux',
             [...this.tmuxArgs, 'display-message', '-p', '-t', this.paneTarget, PANE_DEATH_FORMAT],
-            { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: PANE_DEATH_PROBE_TIMEOUT_MS, env: tmuxEnv() },
+            { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: PANE_DEATH_PROBE_TIMEOUT_MS, env: tmuxEnv(undefined, 'client') },
           ) ?? '',
         ).trim();
         // Dead-but-status-less line. The format carries pane/server pids
@@ -2723,7 +2723,7 @@ export class TmuxPipeBackend implements SessionBackend {
           // bounded reads below still decide the real status or signal fallback.
           try {
             execFileSync('tmux', [...this.tmuxArgs, 'run-shell', '-b', 'true'], {
-              stdio: 'ignore', timeout: PANE_DEATH_PROBE_TIMEOUT_MS, env: tmuxEnv(),
+              stdio: 'ignore', timeout: PANE_DEATH_PROBE_TIMEOUT_MS, env: tmuxEnv(undefined, 'client'),
             });
           } catch { /* best effort: keep the confirmed death and bounded retry */ }
         }
@@ -2754,7 +2754,7 @@ export class TmuxPipeBackend implements SessionBackend {
     }
     try {
       execFileSync('tmux', [...this.tmuxArgs, 'kill-session', '-t', this.paneTarget], {
-        stdio: 'ignore', timeout: 3000, env: tmuxEnv(),
+        stdio: 'ignore', timeout: 3000, env: tmuxEnv(undefined, 'client'),
       });
     } catch { /* already gone or another teardown won the race */ }
   }
@@ -2787,7 +2787,7 @@ export class TmuxPipeBackend implements SessionBackend {
         [...this.tmuxArgs, 'list-panes', '-s', '-t', `=${this.paneTarget}:`, '-F', '#{session_name}|#{pane_dead}:#{pane_dead_status}'],
         // Same env AND cwd the gated new-session uses: a relative
         // $TMUX_TMPDIR must resolve to the server that answered.
-        { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: PANE_DEATH_PROBE_TIMEOUT_MS, env: tmuxEnv(spawnEnv), cwd },
+        { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: PANE_DEATH_PROBE_TIMEOUT_MS, env: tmuxEnv(spawnEnv, 'client', cwd), cwd },
       ) ?? '').split('\n').map(line => line.trim()).filter(Boolean);
     } catch {
       return false;
@@ -2799,7 +2799,7 @@ export class TmuxPipeBackend implements SessionBackend {
     );
     try {
       execFileSync('tmux', [...this.tmuxArgs, 'kill-session', '-t', `=${this.paneTarget}`], {
-        stdio: 'ignore', timeout: 3000, env: tmuxEnv(spawnEnv), cwd,
+        stdio: 'ignore', timeout: 3000, env: tmuxEnv(spawnEnv, 'client', cwd), cwd,
       });
     } catch { /* already gone; a creation that still collides reports the real error */ }
     return true;
@@ -2999,7 +2999,7 @@ export class TmuxPipeBackend implements SessionBackend {
     if (this.createdSession && instanceIdentity && !newSessionAcceptsE) {
       execFileSync('tmux',
         [...this.tmuxArgs, 'set-environment', '-t', this.paneTarget, 'BOTMUX_CODEX_INSTANCE_BINDING', instanceIdentity],
-        { stdio: ['ignore', 'ignore', 'pipe'], timeout: 5000, env: tmuxEnv() });
+        { stdio: ['ignore', 'ignore', 'pipe'], timeout: 5000, env: tmuxEnv(undefined, 'client') });
     }
     // Fence both shapes before changing options or subscribing output: a
     // duplicate must carry the expected binding; on the fresh path this also
@@ -3038,7 +3038,7 @@ export class TmuxPipeBackend implements SessionBackend {
         'if-shell', '-F', '-t', sessionId!, ours,
         `display-message -p ${RETIRE_KILLED} ; kill-session -t '${sessionId}'`,
         `display-message -p ${RETIRE_KEPT}`,
-      ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000, env: tmuxEnv() });
+      ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000, env: tmuxEnv(undefined, 'client') });
     } catch {
       return false;
     }
@@ -3061,7 +3061,7 @@ export class TmuxPipeBackend implements SessionBackend {
       execFileSync('tmux', [
         ...this.tmuxArgs,
         'if-shell', '-F', '-t', this.paneTarget, '#{pane_dead}', 'select-pane -d',
-      ], { stdio: 'ignore', env: tmuxEnv(), timeout: 5000 });
+      ], { stdio: 'ignore', env: tmuxEnv(undefined, 'client'), timeout: 5000 });
     } catch { /* later lifecycle/death probes remain the fallback */ }
   }
 
@@ -3091,7 +3091,7 @@ export class TmuxPipeBackend implements SessionBackend {
       return;
     }
     const t = shellescape(this.paneTarget);
-    const env = tmuxEnv();
+    const env = tmuxEnv(undefined, 'client');
     try {
       // Also secure the corpse here, before the reattach version probe below;
       // spawn() repeats this before its even earlier identity/scrub probes.
@@ -3153,7 +3153,7 @@ export class TmuxPipeBackend implements SessionBackend {
           encoding: 'utf-8',
           stdio: ['ignore', 'pipe', 'ignore'],
           timeout: 2000,
-          env: tmuxEnv(),
+          env: tmuxEnv(undefined, 'client'),
         },
       )).trim();
       if (attached === '0') this.resize(this.cols, this.rows);
@@ -3194,7 +3194,7 @@ export class TmuxPipeBackend implements SessionBackend {
         : execSync(
         `${this.tmuxCmd} display-message -p -t ${shellescape(this.paneTarget)} ${shellescape(PANE_MODE_FLAGS_FORMAT)}`,
         // Explicit stdio — see getChildPid for why default leaks tmux stderr.
-        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 2000, env: tmuxEnv() },
+        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 2000, env: tmuxEnv(undefined, 'client') },
       );
       const modes = parsePaneModeFlags(out);
       return modes ? paneInputModeSeed(modes) : '';
@@ -3228,7 +3228,7 @@ export class TmuxPipeBackend implements SessionBackend {
     return new Promise((resolve, reject) => {
       execFile('tmux', [...this.tmuxArgs, 'capture-pane', '-p', '-t', this.paneTarget], {
         encoding: 'utf8', timeout: 1_000, killSignal: 'SIGKILL',
-        maxBuffer: 1024 * 1024, env: tmuxEnv(),
+        maxBuffer: 1024 * 1024, env: tmuxEnv(undefined, 'client'),
       }, (error, stdout) => {
         if (error) {
           this.noteCaptureError(error);
@@ -3307,7 +3307,7 @@ export class TmuxPipeBackend implements SessionBackend {
           stdio: ['ignore', 'pipe', 'ignore'],
           timeout: 2000,
           maxBuffer: 16 * 1024 * 1024,
-          env: tmuxEnv(),
+          env: tmuxEnv(undefined, 'client'),
         },
       );
       return { viewport, cursor };
@@ -3333,7 +3333,7 @@ export class TmuxPipeBackend implements SessionBackend {
           stdio: ['ignore', 'pipe', 'pipe'],
           timeout: 2000,
           maxBuffer: 16 * 1024 * 1024,
-          env: tmuxEnv(),
+          env: tmuxEnv(undefined, 'client'),
         },
       );
       const rows = parseCapturedScreenRows(raw);
@@ -3363,7 +3363,7 @@ export class TmuxPipeBackend implements SessionBackend {
         : execSync(
         `${this.tmuxCmd} capture-pane -e -p -t ${shellescape(this.paneTarget)}${bounds ? ' ' + bounds : ''}`,
         // Explicit stdio — see getChildPid for why default leaks tmux stderr.
-        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 5000, maxBuffer: 16 * 1024 * 1024, env: tmuxEnv() },
+        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 5000, maxBuffer: 16 * 1024 * 1024, env: tmuxEnv(undefined, 'client') },
       );
       const normalised = normaliseCaptureLineEndings(raw);
       const body = opts?.restoreCursor
@@ -3396,7 +3396,7 @@ export class TmuxPipeBackend implements SessionBackend {
         ? this.readPinned(['display-message', '-p', '-t', this.paneTarget, '#{cursor_x} #{cursor_y}'], 2000)
         : execSync(
         `${this.tmuxCmd} display-message -p -t ${shellescape(this.paneTarget)} '#{cursor_x} #{cursor_y}'`,
-        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 2000, env: tmuxEnv() },
+        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 2000, env: tmuxEnv(undefined, 'client') },
       )).trim();
       const [x, y] = out.split(/\s+/).map(s => parseInt(s, 10));
       if (Number.isFinite(x) && Number.isFinite(y) && x >= 0 && y >= 0) return { x, y };
@@ -3416,7 +3416,7 @@ export class TmuxPipeBackend implements SessionBackend {
         ? this.readPinned(['display-message', '-p', '-t', this.paneTarget, '#{pane_width} #{pane_height}'], 2000)
         : execSync(
         `${this.tmuxCmd} display-message -p -t ${shellescape(this.paneTarget)} '#{pane_width} #{pane_height}'`,
-        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 2000, env: tmuxEnv() },
+        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 2000, env: tmuxEnv(undefined, 'client') },
       )).trim();
       const [cols, rows] = out.split(/\s+/).map(s => parseInt(s, 10));
       if (Number.isFinite(cols) && Number.isFinite(rows) && cols > 0 && rows > 0) {
@@ -3450,7 +3450,7 @@ export class TmuxPipeBackend implements SessionBackend {
         timeout: 1_000,
         killSignal: 'SIGKILL',
         maxBuffer: 16 * 1024,
-        env: tmuxEnv(),
+        env: tmuxEnv(undefined, 'client'),
       }, (error, stdout) => {
         if (error) {
           this.noteCaptureError(error);
@@ -3481,7 +3481,7 @@ export class TmuxPipeBackend implements SessionBackend {
         : execSync(
         `${this.tmuxCmd} display-message -p -t ${shellescape(this.paneTarget)} '#{alternate_on}'`,
         // Explicit stdio — see getChildPid for why default leaks tmux stderr.
-        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 2000, env: tmuxEnv() },
+        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 2000, env: tmuxEnv(undefined, 'client') },
       )).trim();
       return out === '1';
     } catch {
