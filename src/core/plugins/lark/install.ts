@@ -7,6 +7,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   emitLarkExchange, onLarkExchange, readExchange, setLarkCardStore, setLarkReadRouter, type LarkExchange, type LarkGet,
+  type LarkReadBudget,
   type LarkResponse,
 } from '../../../im/lark/transport/hooks.js';
 import { getBotClient } from '../../../bot-registry.js';
@@ -21,17 +22,17 @@ import { HOST_GAP_EVENT } from '../events/contract.js';
 import { resolveEventObservers } from '../events/grants.js';
 import { pluginEventPolicy } from '../events/policy.js';
 import { pluginHostHeaders } from './host-headers.js';
-import { createLarkReadRouter, gapReceiver, type ReadServer } from './read-router.js';
+import { createLarkReadRouter, gapReceiver, type ReadServer, type ReadTarget } from './read-router.js';
 import {
   createCliRelayRouter, LARK_READ_RELAY_ROUTE, parseRelayRequest, readRelayBody, serveRelayedRead, type ClientRequest,
 } from './relay.js';
 import { logger } from '../../../utils/logger.js';
 import type { LarkExchangeV1 } from '../events/contract.js';
 import {
-  appendLarkExchange, createExchangeRecorder, defaultDataDir, exchangeObserved, exchangeSpoolPending,
+  appendLarkExchange, createExchangeRecorder, defaultDataDir, exchangeObserved, exchangeSpoolPending, feishuLane,
   exchangeObservers, forwardLarkExchange,
 } from '../events/lark-exchange.js';
-import { drainOwnedExchangeSpool, HOST_EVENT_ROUTE, ownedEventJournal, ownsEventJournal } from '../events/publisher.js';
+import { drainOwnedExchangeSpool, HOST_EVENT_ROUTE, lateExchangesThrough, ownedEventJournal, ownsEventJournal } from '../events/publisher.js';
 import { getBot } from '../../../bot-registry.js';
 import { readPluginCardActionToken } from '../card-actions/auth.js';
 import { appendLarkCallLedger, chatOfMessageDirect, readFeishuDirect } from './direct-read.js';
@@ -55,10 +56,28 @@ export function drainSpooledExchanges(appId: string): void {
   drainOwnedExchangeSpool(appId);
 }
 
-/** While spooled exchanges could not be appended, the host's record of this
- * bot's chats may be incomplete: none of its reads go to a read server. */
-function isChatSuspended(appId: string, _chatId: string): boolean {
-  return exchangeSpoolPending(defaultDataDir(), appId);
+/**
+ * Whether the read server's copy of `target` may be incomplete:
+ * - spooled exchanges are not in the journal yet (or the spool cannot be
+ *   read): every read of the bot, whatever its chat;
+ * - late exchanges are in the journal but the plugin has not acknowledged
+ *   them all: every read of the bot;
+ * - the plugin has a gap of that scope it has not taken (for a read whose
+ *   chat is unknown: any gap).
+ */
+export function isReadSuspended(appId: string, pluginId: string, target: ReadTarget): boolean {
+  if (exchangeSpoolPending(defaultDataDir(), appId) !== false) return true;
+  if (!ownsEventJournal(appId)) return false;
+  try {
+    const journal = ownedEventJournal(appId);
+    const late = lateExchangesThrough(appId);
+    if (late && journal.pendingThrough(pluginId, late)) return true;
+    const lanes = target.kind === 'chats' ? target.ids.map(id => feishuLane(appId, id))
+      : target.kind === 'unresolved' ? [feishuLane(appId, undefined)] : undefined;
+    return journal.gapsPending(pluginId, lanes);
+  } catch {
+    return true;
+  }
 }
 
 let installedListener = false;
@@ -67,7 +86,11 @@ function installExchangeListener(): void {
   installedListener = true;
   const record = createExchangeRecorder({
     owns: ownsEventJournal,
-    appendLocally: (appId, exchange) => { drainSpooledExchanges(appId); appendOwned(appId, exchange); },
+    appendLocally: (appId, exchange) => {
+      // Behind an older tail the journal could not take: spool this one too.
+      if (!drainOwnedExchangeSpool(appId)) throw new Error('event_spool_tail_pending');
+      appendOwned(appId, exchange);
+    },
     forward: (appId, exchange) => forwardLarkExchange(appId, exchange, HOST_EVENT_ROUTE),
     dataDir: defaultDataDir,
   });
@@ -75,12 +98,12 @@ function installExchangeListener(): void {
 }
 
 /** The chat of a message: the journal's location index first, then Feishu. */
-async function chatOfMessage(appId: string, messageId: string): Promise<string | undefined> {
+async function chatOfMessage(appId: string, messageId: string, budget?: LarkReadBudget): Promise<string | undefined> {
   try {
     const known = ownsEventJournal(appId) ? ownedEventJournal(appId).locate('', messageId)?.chatId : undefined;
     if (known) return known;
   } catch { /* ask Feishu */ }
-  return chatOfMessageDirect(appId, messageId);
+  return chatOfMessageDirect(appId, messageId, budget);
 }
 
 /** Plugins of this bot that may serve its reads: they declare `larkReads`
@@ -120,7 +143,7 @@ function readRouter() {
       try { return ownsEventJournal(appId) ? ownedEventJournal(appId).locate('', messageId)?.chatId : undefined; }
       catch { return undefined; }
     },
-    suspended: isChatSuspended,
+    suspended: isReadSuspended,
     hostHeaders: pluginHostHeaders,
     reserveMs,
     beforeRoute: drainSpooledExchanges,
