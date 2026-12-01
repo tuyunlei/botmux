@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { HOST_DELIVERY_EVENT, HOST_TURN_EVENTS, WEBHOOK_EVENT, type EventScope, type EventV1 } from './contract.js';
+import { HOST_DELIVERY_EVENT, HOST_TURN_EVENTS, WEBHOOK_EVENT, type EventScope, type EventV1, type LarkExchangeV1 } from './contract.js';
 import type { FeishuMessageLocation } from './feishu.js';
 import { proposalIdFromTurnId } from './proposal-contract.js';
 
@@ -22,9 +22,10 @@ export type HostEventRequest =
     chatId?: string; threadId?: string; parentId?: string; operationId?: string;
     revision?: string | number; messageType?: string; needsAttentionFrom?: string; correlation?: Correlation;
   }
-  | { op: 'webhook'; appId: string; event: Draft; fingerprint: string };
+  | { op: 'webhook'; appId: string; event: Draft; fingerprint: string }
+  | { op: 'exchange'; appId: string; exchange: LarkExchangeV1 };
 /** Turn and delivery acknowledgements, built by the daemon from the request. */
-export type HostReceipt = Exclude<HostEventRequest, { op: 'webhook' }>;
+export type HostReceipt = Exclude<HostEventRequest, { op: 'webhook' } | { op: 'exchange' }>;
 
 export function isAttentionRecipient(value: unknown): value is string {
   return typeof value === 'string' && /^ou_[a-zA-Z0-9_-]{1,128}$/.test(value);
@@ -121,6 +122,9 @@ export function parseHostEventRequest(raw: unknown): HostEventRequest | undefine
       || !optional(raw.correlation, parseCorrelation)) return;
     return raw as HostEventRequest;
   }
+  if (raw.op === 'exchange') {
+    return parseLarkExchange(raw.exchange) ? raw as HostEventRequest : undefined;
+  }
   if (raw.op === 'webhook') {
     const event = raw.event;
     if (!text(raw.fingerprint, 128) || !record(event) || !record(event.source) || event.source.kind !== 'webhook'
@@ -128,4 +132,21 @@ export function parseHostEventRequest(raw: unknown): HostEventRequest | undefine
       || !text(event.partition, 4096) || !parseScope(event.scope) || !count(event.receivedAt)) return;
     return raw as HostEventRequest;
   }
+}
+
+const METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
+const OPERATIONS = new Set(['send', 'reply', 'edit', 'update_card', 'recall', 'forward', 'merge_forward',
+  'reaction_add', 'reaction_remove', 'pin', 'unpin', 'cardkit_update', 'read']);
+
+/** Validate an exchange record received over IPC or read from a spool file. */
+export function parseLarkExchange(value: unknown): value is LarkExchangeV1 {
+  if (!record(value) || !text(value.exchangeId, 128) || !count(value.at) || !METHODS.has(value.method as string)
+    || !text(value.path, 2048) || !(value.path as string).startsWith('/open-apis/') || !record(value.query)
+    || !Object.values(value.query).every(item => typeof item === 'string')
+    || !Number.isSafeInteger(value.status) || !('response' in value)
+    || !optional(value.operation, item => OPERATIONS.has(item as string))
+    || !optional(value.messageId, text) || !optional(value.chatId, text) || !optional(value.cardId, text)
+    || !optional(value.streaming, item => record(item) && typeof item.final === 'boolean')
+    || !optional(value.direct, item => ['live', 'fallback', 'unrouted'].includes(item as string))) return false;
+  return true;
 }
