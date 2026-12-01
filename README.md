@@ -30,6 +30,8 @@
 
 开始前，先确认要用的 AI CLI 已安装、登录，并能在终端里正常对话；其余准备见[前置要求](https://deepcoldy.github.io/botmux/prerequisites)。
 
+Botmux 的 tmux 查询和控制命令只传递连接所需的环境变量，以减少服务端繁忙时客户端的 CPU 开销。创建会话或 pane 时仍沿用完整的启动环境过滤规则。
+
 ### 1. 安装
 
 ```bash
