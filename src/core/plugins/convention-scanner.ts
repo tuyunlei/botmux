@@ -428,6 +428,7 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   const cli = scanCli(runtimeDir);
   if (manifest.events && !service) throw new Error('plugin_events_service_required');
   if (manifest.turnInput && !service) throw new Error('plugin_turn_input_service_required');
+  if (manifest.larkReads && !service) throw new Error('plugin_lark_reads_service_required');
   const cardActions = scanCardActions(runtimeDir, service);
   const commands = scanCommands(runtimeDir, service);
   const substituteIntentPath = join(runtimeDir, 'substitute-intent', 'index.json');
@@ -475,6 +476,7 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   if (cognitionTelemetry) contributions.cognitionTelemetry = cognitionTelemetry;
   if (manifest.events) contributions.events = manifest.events;
   if (manifest.turnInput) contributions.turnInput = manifest.turnInput;
+  if (manifest.larkReads) contributions.larkReads = manifest.larkReads;
   return Object.keys(contributions).length > 0 ? contributions : undefined;
 }
 
