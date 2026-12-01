@@ -54,6 +54,26 @@ type GapRow = {
   created: number; attempts: number; retry_at: number;
 };
 
+/** A lane with something the plugin has not acknowledged (see `laneStatus`). */
+export interface LanePending {
+  partition: string;
+  /** Undelivered or unacknowledged events (a delivery in flight included). */
+  events: number;
+  /** Gaps the plugin has not taken. */
+  gaps: number;
+  /** The lowest sequence number still owed in the lane. */
+  headSeq: number | null;
+  oldestReceivedAt: number | null;
+}
+
+export interface LaneStatus {
+  /** When the answer was read (ms). */
+  at: number;
+  /** The journal's newest sequence number at `at`. */
+  throughSeq: number;
+  pending: LanePending[];
+}
+
 export class EventJournal {
   private readonly db: DatabaseSyncLike;
   private readonly maxAttempts: number;
@@ -536,6 +556,49 @@ export class EventJournal {
   deferGap(gap: PendingGap, retryAt: number, code: string): void {
     this.db.prepare('UPDATE gaps SET retry_at=?, error=? WHERE id=? AND attempts=? AND to_seq=? AND lost=?')
       .run(retryAt, code, gap.id, gap.attempts, gap.toSeq, gap.lost);
+  }
+
+  /**
+   * What this plugin still has to take, lane by lane, and the moment that
+   * answer holds for. Read in one journal transaction (which also excludes
+   * appends), so: every event the journal held for this plugin at `at` (that
+   * is, with `seq <= throughSeq`) on a lane not listed in `pending` has been
+   * delivered and acknowledged, or replaced by a gap the plugin acknowledged.
+   * A delivery in flight is not acknowledged yet: its lane is listed. A gap
+   * the plugin has not taken lists its lane too.
+   */
+  laneStatus(pluginId: string, now: () => number = Date.now): LaneStatus {
+    return this.transaction(() => {
+      const at = now();
+      const throughSeq = this.maxSeq();
+      const lanes = new Map<string, LanePending>();
+      const lane = (partition: string) => {
+        let value = lanes.get(partition);
+        if (!value) lanes.set(partition, value = { partition, events: 0, gaps: 0, headSeq: null, oldestReceivedAt: null });
+        return value;
+      };
+      const events = this.db.prepare(`
+        SELECT r.partition AS partition, count(*) AS events, min(r.seq) AS headSeq, min(e.received) AS oldest
+        FROM recipients r JOIN events e ON e.seq=r.seq
+        LEFT JOIN cursors c ON c.plugin=r.plugin AND c.partition=r.partition
+        WHERE r.plugin=? AND ${this.pending}
+        GROUP BY r.partition
+      `).all(pluginId) as Array<{ partition: string; events: number; headSeq: number; oldest: number }>;
+      for (const row of events) {
+        Object.assign(lane(row.partition), { events: row.events, headSeq: row.headSeq, oldestReceivedAt: row.oldest });
+      }
+      const gaps = this.db.prepare(`
+        SELECT partition, count(*) AS gaps, min(from_seq) AS fromSeq, min(first_received) AS oldest
+        FROM gaps WHERE plugin=? AND attempts < ${this.maxAttempts} GROUP BY partition
+      `).all(pluginId) as Array<{ partition: string; gaps: number; fromSeq: number; oldest: number }>;
+      for (const row of gaps) {
+        const value = lane(row.partition);
+        value.gaps = row.gaps;
+        value.headSeq = value.headSeq === null ? row.fromSeq : Math.min(value.headSeq, row.fromSeq);
+        value.oldestReceivedAt = value.oldestReceivedAt === null ? row.oldest : Math.min(value.oldestReceivedAt, row.oldest);
+      }
+      return { at, throughSeq, pending: [...lanes.values()].sort((a, b) => (a.headSeq ?? 0) - (b.headSeq ?? 0)) };
+    });
   }
 
   /** The newest sequence number in the journal (0 when empty). */
