@@ -14,6 +14,7 @@ import { EventJournal } from './journal.js';
 import { pluginEventPolicy } from './policy.js';
 import { buildHostEvent, hostEventType, parseHostEventRequest, type HostEventRequest, type HostReceipt } from './host-events.js';
 import { canPropose } from './proposals.js';
+import { appendLarkExchange, exchangeObservers } from './lark-exchange.js';
 
 /** Daemon IPC route through which other processes hand host events to the
  * daemon that owns the bot's journal. */
@@ -189,6 +190,12 @@ export function acceptHostEventRequest(raw: unknown): HostEventIpcResult {
   if (!request) return { status: 400, body: { ok: false, error: 'invalid_host_event' } };
   if (!ownsEventJournal(request.appId)) return { status: 409, body: { ok: false, error: 'event_journal_not_owned' } };
   try {
+    if (request.op === 'exchange') {
+      const lost = appendLarkExchange(ownedEventJournal(request.appId), request.appId,
+        exchangeObservers(request.appId), request.exchange);
+      if (lost) gap(request.appId, 'retention', lost);
+      return { status: 200, body: { ok: true } };
+    }
     if (request.op === 'webhook') {
       return { status: 200, body: { ok: true, accepted: appendWebhookEventLocally(request.event, request.fingerprint) } };
     }
