@@ -1,11 +1,18 @@
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../../../services/sqlite-compat.js';
 import type { FeishuMessageLocation } from "./feishu.js";
-import type { DeliveryGapV1, EventScope, EventV1 } from './contract.js';
+import { HOST_EXCHANGE_EVENT, type DeliveryGapV1, type EventScope, type EventV1 } from './contract.js';
 
 export const MAX_EVENT_BYTES = 128 * 1024;
 /** Seven days, the retention upstream BotMux uses for turn receipts. */
 const MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 const MAX_ROWS = 2048;
+/** Host↔Feishu exchanges are retained in their own pool, so a busy bot's
+ * exchanges never push out other plugins' undelivered events. */
+const MAX_EXCHANGE_ROWS = 4096;
+const POOL_EVENTS = 0;
+const POOL_EXCHANGES = 1;
+const poolOf = (event: Pick<EventV1, 'providerType'>) =>
+  event.providerType === HOST_EXCHANGE_EVENT ? POOL_EXCHANGES : POOL_EVENTS;
 const MAX_WEBHOOK_KEYS = 4096;
 /** Reaction wake resolves the session that sent a message from this index.
  * It keeps its own retention, independent of the event ring buffer above. */
@@ -106,6 +113,12 @@ export class EventJournal {
         );
         CREATE INDEX IF NOT EXISTS gap_lane ON gaps(plugin, partition, to_seq);
       `);
+      // Older journals have one pool; their rows are all ordinary events.
+      const columns = this.db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>;
+      if (!columns.some(column => column.name === 'pool')) {
+        this.db.exec(`ALTER TABLE events ADD COLUMN pool INTEGER NOT NULL DEFAULT ${POOL_EVENTS}`);
+      }
+      this.db.exec('CREATE INDEX IF NOT EXISTS event_pool ON events(pool, seq)');
       // Journals written before the index existed kept senders as delivery
       // receipts in the event ring buffer; carry the retained ones over once.
       if (!sendersExisted) this.db.exec(`
@@ -275,8 +288,8 @@ export class EventJournal {
     const body = JSON.stringify(event);
     if (Buffer.byteLength(body) > MAX_EVENT_BYTES) throw new Error('event_body_too_large');
     const insert = this.db.prepare(
-      'INSERT INTO events(id, partition, received, body) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO NOTHING',
-    ).run(event.id, event.partition, event.receivedAt, body);
+      'INSERT INTO events(id, partition, received, body, pool) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING',
+    ).run(event.id, event.partition, event.receivedAt, body, poolOf(event));
     if (!insert.changes) return false;
     const recipient = this.db.prepare('INSERT INTO recipients(seq, plugin, partition) VALUES (?, ?, ?)');
     for (const plugin of plugins) {
@@ -299,11 +312,14 @@ export class EventJournal {
    * undelivered (plugin, event) pairs were lost.
    */
   private trimEvents(expireBefore: number): number {
-    const cutoff = this.db.prepare('SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?')
-      .get(MAX_ROWS) as { seq: number } | undefined;
-    if (!cutoff && expireBefore < 0) return 0;
-    const expired = 'e.received <= ? OR e.seq <= ?';
-    const args = [expireBefore, cutoff?.seq ?? 0];
+    const cutoffOf = (pool: number, rows: number) => (this.db.prepare(
+      'SELECT seq FROM events WHERE pool=? ORDER BY seq DESC LIMIT 1 OFFSET ?',
+    ).get(pool, rows) as { seq: number } | undefined)?.seq;
+    const cutoff = cutoffOf(POOL_EVENTS, MAX_ROWS);
+    const exchangeCutoff = cutoffOf(POOL_EXCHANGES, MAX_EXCHANGE_ROWS);
+    if (cutoff === undefined && exchangeCutoff === undefined && expireBefore < 0) return 0;
+    const expired = `e.received <= ? OR (e.pool=${POOL_EVENTS} AND e.seq <= ?) OR (e.pool=${POOL_EXCHANGES} AND e.seq <= ?)`;
+    const args = [expireBefore, cutoff ?? 0, exchangeCutoff ?? 0];
     // SQLite takes bare columns from the row that holds max(e.seq).
     const lost = this.db.prepare(`
       SELECT r.plugin, r.partition, count(*) AS lost, min(e.seq) AS fromSeq, max(e.seq) AS toSeq,

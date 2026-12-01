@@ -4,6 +4,7 @@ import { readPluginCardActionToken } from '../card-actions/auth.js';
 import { readPluginServiceState } from '../service-manager.js';
 import { EVENT_ENDPOINT, PROPOSAL_ENDPOINT, type EventV1 } from './contract.js';
 import type { SubmissionResult } from './proposal-contract.js';
+import { pluginHostHeaders } from '../lark/host-headers.js';
 
 /** Statuses that mean "not serving right now", not "this event is bad". */
 const UNAVAILABLE_STATUSES = new Set([502, 503, 504]);
@@ -14,14 +15,15 @@ const UNAVAILABLE_STATUSES = new Set([502, 503, 504]);
  * The runtime pauses the lane and retries without counting an attempt. Every
  * other error is about this delivery and counts toward quarantine.
  */
-async function postJson(port: number, token: string, endpoint: string, body: unknown, signal: AbortSignal, limit: number) {
+async function postJson(port: number, token: string, endpoint: string, body: unknown, signal: AbortSignal, limit: number,
+  extraHeaders: Record<string, string> = {}) {
   let response: Response;
   try {
     response = await loopbackFetch(`http://127.0.0.1:${port}${endpoint}`, {
       method: 'POST',
       // Upstream's bound for a host request a plugin service answers.
       signal: AbortSignal.any([signal, AbortSignal.timeout(PLUGIN_COMMAND_TIMEOUT_MS)]),
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      headers: { ...extraHeaders, authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify(body),
     });
   } catch (error) {
@@ -57,7 +59,10 @@ async function postJson(port: number, token: string, endpoint: string, body: unk
 }
 
 export async function postPluginEvent(port: number, token: string, event: EventV1, signal: AbortSignal, propose = false): Promise<unknown[] | void> {
-  const ack = await postJson(port, token, EVENT_ENDPOINT, event, signal, propose ? 128 * 1024 : 4096);
+  // The plugin learns where to read Feishu through this host and how the
+  // host's long connection is doing (X-Botmux-Host, X-Botmux-Ingress).
+  const ack = await postJson(port, token, EVENT_ENDPOINT, event, signal, propose ? 128 * 1024 : 4096,
+    event.source?.appId ? pluginHostHeaders(event.source.appId) : {});
   const hasProposals = propose && Array.isArray(ack?.proposals);
   if (ack?.schemaVersion !== 1 || ack.acceptedEventId !== event.id
     || Object.keys(ack).length !== (hasProposals ? 3 : 2)) throw new Error('event_ack_mismatch');
