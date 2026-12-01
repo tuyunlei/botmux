@@ -48,6 +48,7 @@ export function resolveCliHostedTransport(
  *  Non-isolated callers ignore the outliving file and register the live bots.json
  *  entry instead, so a transport/sandbox switch cannot reuse stale authority. */
 export async function registerSelfFromCredFile(): Promise<void> {
+  (await import('../core/plugins/lark/install.js')).installCliLarkRelay();
   const appId = process.env.BOTMUX_LARK_APP_ID;
   const sd = process.env.SESSION_DATA_DIR;
   const hosted = process.env.BOTMUX_LARK_HOSTED === '1';
