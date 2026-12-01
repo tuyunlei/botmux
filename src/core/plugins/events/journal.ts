@@ -320,19 +320,47 @@ export class EventJournal {
     if (cutoff === undefined && exchangeCutoff === undefined && expireBefore < 0) return 0;
     const expired = `e.received <= ? OR (e.pool=${POOL_EVENTS} AND e.seq <= ?) OR (e.pool=${POOL_EXCHANGES} AND e.seq <= ?)`;
     const args = [expireBefore, cutoff ?? 0, exchangeCutoff ?? 0];
-    // SQLite takes bare columns from the row that holds max(e.seq).
-    const lost = this.db.prepare(`
-      SELECT r.plugin, r.partition, count(*) AS lost, min(e.seq) AS fromSeq, max(e.seq) AS toSeq,
-        min(e.received) AS firstReceived, max(e.received) AS lastReceived, json_extract(e.body, '$.scope') AS scope
+    const rows = this.db.prepare(`
+      SELECT r.plugin, r.partition, e.seq, e.received, json_extract(e.body, '$.scope') AS scope
       FROM events e JOIN recipients r ON r.seq=e.seq
       LEFT JOIN cursors c ON c.plugin=r.plugin AND c.partition=r.partition
       WHERE (${expired}) AND ${this.pending}
-      GROUP BY r.plugin, r.partition
-    `).all(...args) as Array<{ plugin: string; partition: string; lost: number; fromSeq: number; toSeq: number;
-      firstReceived: number; lastReceived: number; scope: string }>;
+      ORDER BY r.plugin, r.partition, e.seq
+    `).all(...args) as Array<{ plugin: string; partition: string; seq: number; received: number; scope: string }>;
     this.db.prepare(`DELETE FROM events AS e WHERE ${expired}`).run(...args);
-    for (const lane of lost) this.recordRetentionGap(lane);
-    return lost.reduce((sum, lane) => sum + lane.lost, 0);
+    // One gap per run of lost events with nothing the plugin still receives in
+    // between: a surviving event (the pools are trimmed separately) or gap
+    // keeps its place, before the loss that came after it.
+    const lanes = new Map<string, typeof rows>();
+    for (const row of rows) {
+      const key = JSON.stringify([row.plugin, row.partition]);
+      lanes.set(key, [...(lanes.get(key) ?? []), row]);
+    }
+    for (const lane of lanes.values()) {
+      const { plugin, partition } = lane[0]!;
+      const surviving = new Set((this.db.prepare(`
+        SELECT r.seq AS seq FROM recipients r LEFT JOIN cursors c ON c.plugin=r.plugin AND c.partition=r.partition
+        WHERE r.plugin=?1 AND r.partition=?2 AND ${this.pending} AND r.seq BETWEEN ?3 AND ?4
+        UNION SELECT to_seq AS seq FROM gaps WHERE plugin=?1 AND partition=?2 AND to_seq BETWEEN ?3 AND ?4
+      `).all(plugin, partition, lane[0]!.seq, lane.at(-1)!.seq) as Array<{ seq: number }>).map(row => row.seq));
+      const sorted = [...surviving].sort((a, b) => a - b);
+      let run: typeof rows = [];
+      const flush = () => {
+        if (!run.length) return;
+        this.recordRetentionGap({
+          plugin, partition, lost: run.length, fromSeq: run[0]!.seq, toSeq: run.at(-1)!.seq,
+          firstReceived: Math.min(...run.map(row => row.received)), lastReceived: Math.max(...run.map(row => row.received)),
+          scope: run.at(-1)!.scope,
+        });
+        run = [];
+      };
+      for (const row of lane) {
+        if (run.length && sorted.some(seq => seq > run.at(-1)!.seq && seq < row.seq)) flush();
+        run.push(row);
+      }
+      flush();
+    }
+    return rows.length;
   }
 
   private recordRetentionGap(lane: { plugin: string; partition: string; lost: number; fromSeq: number; toSeq: number;
@@ -466,22 +494,26 @@ export class EventJournal {
     this.db.prepare('DELETE FROM gaps WHERE id=? AND to_seq=? AND lost=?').run(gap.id, gap.toSeq, gap.lost);
   }
 
-  /** Count a rejected gap delivery; after the last attempt the gap is dropped. */
-  failGap(gap: PendingGap, now: number, code: string): { retryAt: number } | 'dropped' {
-    const next = gap.attempts + 1;
-    if (next >= this.maxAttempts) {
-      this.db.prepare('DELETE FROM gaps WHERE id=?').run(gap.id);
-      return 'dropped';
-    }
-    const retryAt = now + this.retryBaseMs * 2 ** gap.attempts;
-    this.db.prepare('UPDATE gaps SET attempts=?, retry_at=?, error=? WHERE id=? AND attempts=?')
-      .run(next, retryAt, code, gap.id, gap.attempts);
-    return { retryAt };
+  /**
+   * Count a rejected gap delivery. A gap is never dropped: after the last
+   * counted attempt it stays at the head of its lane and is retried at the
+   * longest interval (`undeliverable`), so nothing after it is delivered
+   * until the plugin takes it. `stale`: the gap grew meanwhile; deliver again.
+   */
+  failGap(gap: PendingGap, now: number, code: string): { retryAt: number; undeliverable?: true } | 'stale' {
+    const next = Math.min(gap.attempts + 1, this.maxAttempts - 1);
+    const undeliverable = gap.attempts + 1 >= this.maxAttempts;
+    const retryAt = now + this.retryBaseMs * 2 ** Math.min(gap.attempts, this.maxAttempts - 1);
+    const changed = this.db.prepare('UPDATE gaps SET attempts=?, retry_at=?, error=? WHERE id=? AND attempts=? AND to_seq=? AND lost=?')
+      .run(next, retryAt, code, gap.id, gap.attempts, gap.toSeq, gap.lost);
+    if (!changed.changes) return 'stale';
+    return undeliverable ? { retryAt, undeliverable: true } : { retryAt };
   }
 
   /** Hold a gap at the lane head until `retryAt` without counting an attempt. */
   deferGap(gap: PendingGap, retryAt: number, code: string): void {
-    this.db.prepare('UPDATE gaps SET retry_at=?, error=? WHERE id=? AND attempts=?').run(retryAt, code, gap.id, gap.attempts);
+    this.db.prepare('UPDATE gaps SET retry_at=?, error=? WHERE id=? AND attempts=? AND to_seq=? AND lost=?')
+      .run(retryAt, code, gap.id, gap.attempts, gap.toSeq, gap.lost);
   }
 
   status(): Array<{ pluginId: string; lag: number; oldest: number; quarantined: number }> {
