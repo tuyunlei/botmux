@@ -1,0 +1,155 @@
+/**
+ * TEMPORARY (fork-only) regression for retireExpiredTypeAheadAttributions.
+ *
+ * Live incident shape: Claude folded several type-ahead
+ * inputs into its running turn, the bridge did not match them, their marks
+ * expired and the worker's queuedTypeAheadTurns records stayed. Prompt-ready
+ * promoted one to the active turn; a plugin start proposal (queueAfterActiveTurn)
+ * then waited for it on an idle CLI and every later Feishu message queued behind.
+ */
+import { describe, expect, it, vi } from 'vitest';
+import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import { pendingInputAllowsTypeAhead, pendingInputMayFlush, promoteInteractiveInputPastSchedules } from '../src/utils/pending-input-queue.js';
+import { programStatusBlockHoldsTypeAhead } from '../src/core/program-status-gate.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+
+const caller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
+
+function harness(opts: { transcriptTurn?: 'open' | 'closed'; promoted?: boolean } = {}) {
+  const authority = new ActiveTurnAuthority();
+  authority.reserve({ turnId: 'stale-A', caller });
+  authority.markStarted({ turnId: 'stale-A', caller });
+  const scope: Record<string, any> = {
+    isPromptReady: true, isFlushing: false, durableTurnInFlight: false,
+    lastInitConfig: { cliId: 'claude-code' }, effectiveBackendType: 'tmux',
+    activeTurnAuthority: authority,
+    currentBotmuxTurnId: 'stale-A', currentBotmuxDispatchAttempt: undefined,
+    currentTurnSteerPromoted: opts.promoted ?? true,
+    bridgeJsonlPath: '/transcripts/session.jsonl',
+    claudeTranscriptLatestTurnState: vi.fn(() => opts.transcriptTurn ?? 'closed'),
+    queuedTypeAheadTurns: [{ turnId: 'stale-B' }, { turnId: 'consumed-C', inputConsumed: true }],
+    sessionId: 'session',
+    emittedTurnTerminals: { statusOf: () => undefined },
+    send: vi.fn(), markTurnRetired: vi.fn(), writeCliPidMarker: vi.fn(),
+    pendingMessages: [
+      { turnId: 'trg_proposal_reaction', content: 'reaction event', queueAfterActiveTurn: true, trustedCaller: caller },
+      { turnId: 'om_human', content: 'are you there?', trustedCaller: caller },
+    ],
+    pendingRawInputs: [], pendingAdoptMessages: [], pendingSessionRename: null,
+    pendingInjections: [], commandLineWritesPending: 0,
+    isCodexAppCliId: (id: string) => id === 'codex-app',
+    isRemoteBackendType: () => false,
+    hasStructuredLifecycleBlock: () => false,
+    directRpcTurnBlocksTypeAhead: () => false,
+    bridgeHeadTurnAwaitingTerminal: () => false,
+    crossPrincipalIsolationOn: () => false,
+    codexModelMigrationCheckNeeded: () => false,
+    idleDetector: { isStartupPending: () => false },
+    shouldHoldCodexRunnerInput: () => false,
+    backend: {}, cliAdapter: {},
+    currentInputDeliveryQuarantine: () => false,
+    nativeSessionForkPending: () => false,
+    holdForNativeSessionFork: () => false,
+    bridgeQueue: { cliQueueDrained: () => {} },
+    currentCodexObservedPid: () => {},
+    hasPendingInputForFlush: () => scope.pendingMessages.length > 0,
+    resetTraexAutoModelBeforePendingTurn: () => false,
+    sessionRenameInFlight: () => false,
+    shouldDeferUserFlush: () => false,
+    refreshHookReviewInputHold: () => {},
+    hookReviewHoldsQueuedWrite: () => false,
+    pendingInputMayFlush, pendingInputAllowsTypeAhead, promoteInteractiveInputPastSchedules, programStatusBlockHoldsTypeAhead,
+    rpcLifecycleFailClosedOwners: new Set(),
+    probeStartupBlocker: () => false,
+    readyGate: { shouldHold: () => false },
+    codexBridgeFallbackActive: () => false,
+    runtimePtyInputPolicy: () => ({ supportsTypeAhead: true, allowBackToBackWrites: true }),
+    CodexAppFlushPromptReplay: class { consumeAfterFlush() { return false; } },
+    bareShellChecked: true,
+    firstWriteMayProceed: () => true,
+    hasRunStartupCommands: true,
+    traexAutoModelRuntimeEligible: () => false,
+    beginCliWriteCycle: vi.fn(() => { scope.isPromptReady = false; }),
+    log: vi.fn(),
+  };
+  // The real release path is exercised for its authority effect; its
+  // sandbox/background bookkeeping is out of scope here.
+  scope.releaseActiveTurnAuthority = vi.fn((reason: string, exact?: { turnId: string; dispatchAttempt?: number }) => {
+    const released = exact ? authority.releaseExact(exact) : authority.clear();
+    if (released) scope.log(`Released active turn authority ${released.turnId} (${reason})`);
+    return !!released;
+  });
+  scope.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', scope);
+  scope.activeTurnBlocks = loadWorkerFunction('activeTurnBlocks', scope);
+  scope.programStatusBlockedHoldsTypeAhead = loadWorkerFunction('programStatusBlockedHoldsTypeAhead', scope);
+  scope.promotePendingHumanInterruption = loadWorkerFunction('promotePendingHumanInterruption', scope);
+  scope.turnTerminalEmitted = loadWorkerFunction('turnTerminalEmitted', scope);
+  scope.dropQueuedTurnRecord = loadWorkerFunction('dropQueuedTurnRecord', scope);
+  scope.flushPending = loadWorkerFunction('flushPending', scope);
+  scope.retireExpiredTypeAheadAttributions = loadWorkerFunction('retireExpiredTypeAheadAttributions', scope);
+  scope.freshnessInputQueue = { takeNormal: vi.fn(() => { scope.pendingMessages.shift(); return undefined; }) };
+  return scope;
+}
+
+describe('expired Claude bridge marks retire stale type-ahead attributions (fork, temporary)', () => {
+  it('reproduces the stall: a serial head behind a promoted stale turn never dequeues', async () => {
+    const h = harness();
+    await h.flushPending();
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages.map((m: any) => m.turnId)).toEqual(['trg_proposal_reaction', 'om_human']);
+  });
+
+  it('releases the promoted turn when its mark expires on an idle transcript, and the serial head goes first', async () => {
+    const h = harness();
+    h.retireExpiredTypeAheadAttributions([{ turnId: 'stale-A' }]);
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('stale_type_ahead_expired', { turnId: 'stale-A' });
+    expect(h.activeTurnAuthority.snapshot()).toBeUndefined();
+    await h.flushPending();
+    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledTimes(1);
+    expect(h.pendingMessages.map((m: any) => m.turnId)).toEqual(['om_human']);
+  });
+
+  it('retires a queued record whose mark expired, so prompt-ready cannot promote it later', () => {
+    const h = harness();
+    h.retireExpiredTypeAheadAttributions([{ turnId: 'stale-B' }]);
+    expect(h.queuedTypeAheadTurns.map((q: any) => q.turnId)).toEqual(['consumed-C']);
+    expect(h.send).toHaveBeenCalledWith({ type: 'type_ahead_turn_dropped', turnId: 'stale-B' });
+    expect(h.markTurnRetired).toHaveBeenCalledWith('stale-B');
+    expect(h.writeCliPidMarker).toHaveBeenCalledOnce();
+    // Not the active turn: authority untouched.
+    expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('stale-A');
+  });
+
+  it('keeps a record whose native consumption is already proven', () => {
+    const h = harness();
+    h.retireExpiredTypeAheadAttributions([{ turnId: 'consumed-C' }]);
+    expect(h.queuedTypeAheadTurns.map((q: any) => q.turnId)).toEqual(['stale-B', 'consumed-C']);
+    expect(h.writeCliPidMarker).not.toHaveBeenCalled();
+  });
+
+  it('keeps the authority while the transcript shows an open turn (Claude may be running it)', () => {
+    const h = harness({ transcriptTurn: 'open' });
+    h.retireExpiredTypeAheadAttributions([{ turnId: 'stale-A' }]);
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+    expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('stale-A');
+  });
+
+  it('does not release a turn that owns the CLI by its own write rather than by promotion', () => {
+    const h = harness({ promoted: false });
+    h.retireExpiredTypeAheadAttributions([{ turnId: 'stale-A' }]);
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+  });
+
+  it('leaves durable attempts and non-Claude CLIs to their own paths', () => {
+    const durable = harness();
+    durable.queuedTypeAheadTurns = [{ turnId: 'stale-B', dispatchAttempt: 2 }];
+    durable.retireExpiredTypeAheadAttributions([{ turnId: 'stale-B', dispatchAttempt: 2 }]);
+    expect(durable.queuedTypeAheadTurns).toHaveLength(1);
+
+    const codex = harness();
+    codex.lastInitConfig = { cliId: 'codex' };
+    codex.retireExpiredTypeAheadAttributions([{ turnId: 'stale-A' }, { turnId: 'stale-B' }]);
+    expect(codex.queuedTypeAheadTurns).toHaveLength(2);
+    expect(codex.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+  });
+});
