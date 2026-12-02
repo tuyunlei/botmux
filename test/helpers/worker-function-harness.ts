@@ -503,6 +503,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // Input-focus guard is inert unless a fixture explicitly models a dialog or
     // draft. This keeps unrelated worker-function tests on their original path.
     if (key === 'sessionInputBlocksDeliveryNow') return () => false;
+    // TEMPORARY (fork-only): retiring stale type-ahead attributions on an
+    // expired bridge mark is inert unless a fixture models it; its own suite
+    // (worker-stale-typeahead-retire) loads the real function into scope.
+    if (key === 'retireExpiredTypeAheadAttributions') return () => {};
     if (key === 'recordStructuredInput') return () => {};
     if (key === 'updateSessionTurnNativeAnchor') return () => {};
     if (key === 'claudeEffortObserver') {
