@@ -18771,6 +18771,9 @@ function bridgeIngest(): void {
     }
     log(`Bridge mark expired (${Math.round(BRIDGE_PENDING_TURN_TTL_MS / 1000)}s without a matching jsonl user line, or held past the queue cap) (turnId=${t.turnId}) — dropped to prevent rotation-fallback scan loop.`);
   }
+  // TEMPORARY (fork-only): retire the type-ahead attribution an expired mark
+  // leaves behind, so an idle worker cannot keep waiting on it.
+  if (expired.length > 0) retireExpiredTypeAheadAttributions(expired);
   // Drain secondary paths first so any trailing assistant text on an old
   // jsonl reaches the queue before the rotation check considers retiring
   // the path. Strictly read-only on the polling rotation; never triggers
@@ -19129,10 +19132,12 @@ function startBridgeWatcher(jsonlPath: string, opts?: { cliPid?: number; cliCwd?
   }
   bridgeFallbackTimer = setInterval(() => {
     try { performBridgeIngestAndScheduleQuietEmit(); } catch (err: any) { log(`Bridge ingest error: ${err.message}`); }
+    void retryClaudeReadinessAfterExpiredTypeAhead();
   }, 1000);
 }
 
 function stopBridgeWatcher(): void {
+  staleClaudeReadinessWait = undefined;
   if (typeof backgroundAuthorityHold !== 'undefined') backgroundAuthorityHold.reset();
   if (typeof legacyAgentAckPairer !== 'undefined') legacyAgentAckPairer.reset();
   if (typeof clearBackgroundHoldTimer === 'function') clearBackgroundHoldTimer();
@@ -37134,6 +37139,10 @@ function sendToPty(
     ...(opts.turnCallerOpenId ? { turnCallerOpenId: opts.turnCallerOpenId } : {}),
   };
   if (next.turnId && cancelledQueuedTurnIds.has(next.turnId)) return true;
+  if (queueAfterActiveTurn && next.dispatchAttempt === undefined && !next.durablePrimaryInbox
+    && lastInitConfig?.cliId === 'claude-code' && !lastInitConfig.adoptMode) {
+    staleClaudeSerialEnqueuedAt?.set(next, Date.now());
+  }
   if (!initPromptMaterialized) {
     // codexRpcEngine is still undecided here. Always retain the exact item;
     // only the materialization drain below may filter durable submissions.
@@ -51987,6 +51996,137 @@ function scheduleConsumedQueuedTurnAdvance(): void {
         && queued.absorbedIntoDispatchAttempt === currentBotmuxDispatchAttempt));
     if (next?.inputConsumed) advanceQueuedTypeAheadTurn('queued_input_consumed');
   });
+}
+
+/** TEMPORARY (fork-only) — drop when upstream stops promoting unconsumed
+ *  Claude type-ahead attributions (see the series_todo entry
+ *  drop-temporary-stale-typeahead).
+ *
+ *  A Claude bridge mark expires when no transcript record matched its input
+ *  within the TTL (the CLI-queue hold keeps marks of inputs Claude still has
+ *  queued). Claude can fold several type-ahead inputs into the running turn in
+ *  a way the bridge does not match; the mark then expires while the worker's
+ *  `queuedTypeAheadTurns` record stays. The next prompt-ready promotes that
+ *  record to the active turn although Claude will never run it, and a queue
+ *  head that must wait for the active turn (scheduled task, plugin start
+ *  proposal) then waits forever on an idle CLI, holding every later input.
+ *
+ *  An expired mark is the end of the evidence window for an ordinary input:
+ *  - its record, unless native consumption was already proven, is retired
+ *    instead of waiting to be promoted;
+ *  - if that input already owns the turn only by promotion, and the
+ *    transcript shows no open turn, the authority is released (which re-drives
+ *    the queue). An open transcript turn keeps it; the next ready edge then
+ *    releases it the ordinary way.
+ *  - a prior flush can consume the last ready edge without writing anything.
+ *    Restore readiness only after proving the current composer is idle and
+ *    the native transcript still shows a closed turn. A failed check leaves
+ *    this exact serial head armed for the existing 1s bridge poll.
+ *  Durable attempts keep their own exact-attempt terminal path. */
+const staleClaudeSerialEnqueuedAt = new WeakMap<PendingCliInput, number>();
+let staleClaudeReadinessWait: {
+  head: PendingCliInput;
+  generation: number;
+  enqueuedAt: number;
+  logged: boolean;
+  flushRequested: boolean;
+} | undefined;
+
+function restoreClaudeReadinessAfterExpiredTypeAhead(): string | undefined {
+  if (!backend || !idleDetector || !bridgeJsonlPath) return 'missing-cli-evidence';
+  if (cliRestartInProgress) return 'cli-restarting';
+  if (durableTurnInFlight || activeTurnAuthority.identity().dispatchAttempt !== undefined) return 'durable-turn';
+  if (isFlushing || cliSubmissionInFlight || commandLineWritesPending > 0 || injectionFlushing) return 'write-in-progress';
+  if (reattachOpenTurnGate) return 'reattach-open-turn';
+  if (idleDetector.isStartupPending()) return 'startup-pending';
+  if (idleDetector.programStatusHeldBusy()) return 'program-busy';
+  if (!backendScreenEvidenceIsAuthoritativeForMutation()) return 'untrusted-screen';
+  let screen: string;
+  try {
+    screen = captureBackendScreen(backend);
+  } catch {
+    return 'screen-unavailable';
+  }
+  const composer = busyProbeRegion(screen.trimEnd());
+  if (detectCliStartupBlocker(screen)) return 'startup-dialog';
+  if (cliAdapter?.busyPattern?.test(composer)) return 'screen-busy';
+  const transcript = claudeTranscriptLatestTurnState(bridgeJsonlPath);
+  if (transcript === 'open') return 'transcript-open';
+  if (transcript !== 'closed') return 'transcript-unconfirmed';
+  if (activeTurnAuthority.identity().turnId) return 'active-turn';
+  if (!/^[ \t]*❯[ \t]*$/m.test(composer)) return 'composer-not-empty';
+  // Restore directly so prompt-ready cannot promote another attribution.
+  if (!isPromptReady) {
+    idleDetector.adoptPromptReady();
+    isPromptReady = true;
+  }
+}
+
+function retryClaudeReadinessAfterExpiredTypeAhead(releaseAlreadySchedulesFlush = false): Promise<void> | undefined {
+  const wait = staleClaudeReadinessWait;
+  if (!wait) return;
+  if (pendingMessages[0] !== wait.head || cliSpawnGeneration !== wait.generation) {
+    staleClaudeReadinessWait = undefined;
+    return;
+  }
+  const guard = restoreClaudeReadinessAfterExpiredTypeAhead();
+  const ageMs = Date.now() - wait.enqueuedAt;
+  const blockingGuard = guard ?? (wait.flushRequested ? 'normal-flush-held' : undefined);
+  if (blockingGuard && !wait.logged && ageMs >= 15_000) {
+    wait.logged = true;
+    log(`Claude serial head waiting after stale type-ahead release: turnId=${wait.head.turnId ?? '-'} ageMs=${ageMs} guard=${blockingGuard}`);
+  }
+  if (!guard) {
+    // Only the normal flush may consume the head. If it writes nothing,
+    // keep checking this same item without relying on a fresh prompt edge.
+    wait.flushRequested = true;
+    return releaseAlreadySchedulesFlush ? undefined : flushPending();
+  }
+  if (guard === 'program-busy' || guard === 'screen-busy' || guard === 'transcript-open' || guard === 'durable-turn') {
+    // A real owner is now responsible for the next readiness edge.
+    staleClaudeReadinessWait = undefined;
+  }
+}
+
+function retireExpiredTypeAheadAttributions(
+  expired: ReadonlyArray<{ turnId: string; dispatchAttempt?: number }>,
+): void {
+  if (lastInitConfig?.cliId !== 'claude-code' || lastInitConfig.adoptMode) return;
+  let droppedAny = false;
+  for (const turn of expired) {
+    if (turn.dispatchAttempt !== undefined) continue;
+    const queued = queuedTypeAheadTurns.find(q => q.turnId === turn.turnId && q.dispatchAttempt === undefined);
+    if (queued && queued.inputConsumed !== true && dropQueuedTurnRecord(turn.turnId, undefined)) {
+      droppedAny = true;
+      log(`Retired type-ahead attribution ${turn.turnId.slice(0, 12)} whose bridge mark expired without native consumption`);
+    }
+    const owner = activeTurnAuthority.identity();
+    if (currentTurnSteerPromoted
+      && currentBotmuxTurnId === turn.turnId && currentBotmuxDispatchAttempt === undefined
+      && owner.turnId === turn.turnId && owner.dispatchAttempt === undefined
+      && !(bridgeJsonlPath && claudeTranscriptLatestTurnState(bridgeJsonlPath) === 'open')) {
+      if (releaseActiveTurnAuthority('stale_type_ahead_expired', { turnId: turn.turnId })) {
+        const head = pendingMessages[0];
+        if (head && inputForcesSerialTurn(head) && head.dispatchAttempt === undefined
+          && !head.durablePrimaryInbox && !head.queuedActivationToken) {
+          if (staleClaudeReadinessWait?.head !== head || staleClaudeReadinessWait.generation !== cliSpawnGeneration) {
+            staleClaudeReadinessWait = {
+              head, generation: cliSpawnGeneration,
+              enqueuedAt: staleClaudeSerialEnqueuedAt.get(head) ?? Date.now(), logged: false,
+              flushRequested: false,
+            };
+          }
+          // releaseActiveTurnAuthority already schedules the immediate flush.
+          // The poll evaluates again after transcript ingestion if it cannot write.
+          void retryClaudeReadinessAfterExpiredTypeAhead(true);
+        } else if (!isPromptReady && !head?.durablePrimaryInbox && !head?.queuedActivationToken
+          && head?.dispatchAttempt === undefined) {
+          restoreClaudeReadinessAfterExpiredTypeAhead();
+        }
+      }
+    }
+  }
+  if (droppedAny) writeCliPidMarker();
 }
 
 /** Establish the boot identity synchronously, before the first input receipt.
