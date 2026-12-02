@@ -3116,6 +3116,8 @@ export const messages: Record<string, string> = {
   'worker.startup_blocker_label.api_key': 'API key 使用确认',
   'worker.startup_blocker_label.permission_mode': '默认权限模式确认',
   'worker.startup_blocked.folder_trust': '⚠️ {cliName} 卡在目录信任确认：{folder}{upgrade}。它在等人确认是否信任这个目录，这条消息还没开始处理。请打开 Web 终端选择信任，确认后会自动接着处理。',
+  'worker.claude_account_owner_failed': '⚠️ {cliName} 提示这个会话属于启动时登录的账号，BotMux 没能自动把它迁到当前账号（{reason}）。请打开 Web 终端选「Copy to … and continue」，再选「Continue」，之后会接着处理积压的消息。',
+  'worker.claude_account_owner_after_copy_failed': '⚠️ BotMux 已把这个 {cliName} 会话复制到当前账号，但没能确认结果（{reason}）。如果刚才那条消息没有回复，请再发一次。',
   'worker.startup_blocked.login': '⚠️ {cliName} 卡在登录{upgrade}：它在等人完成登录，这条消息还没开始处理。请打开 Web 终端（或在本机）按提示登录，登录后会接着处理。',
   'worker.startup_blocked.update': '⚠️ {cliName} 卡在升级确认{upgrade}：它在等人选择是否升级，这条消息还没开始处理。请打开 Web 终端做出选择，之后会接着处理。',
   'worker.startup_blocked.terms': '⚠️ {cliName} 卡在条款确认{upgrade}：它在等人接受新的使用条款，这条消息还没开始处理。请打开 Web 终端确认后继续。',
