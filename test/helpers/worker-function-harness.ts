@@ -507,6 +507,12 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // expired bridge mark is inert unless a fixture models it; its own suite
     // (worker-stale-typeahead-retire) loads the real function into scope.
     if (key === 'retireExpiredTypeAheadAttributions') return () => {};
+    // TEMPORARY (fork-only): the Claude account-owner chooser hold is inert
+    // unless a fixture models it; its own suites drive the real worker.
+    if (key === 'claudeOwnerChooserHoldsInput') return () => false;
+    if (key === 'noteOwnerChooserInputWrite') return () => {};
+    if (key === 'ownerChooserRunActive') return () => false;
+    if (key === 'ownerChooserEligible') return () => false;
     if (key === 'recordStructuredInput') return () => {};
     if (key === 'updateSessionTurnNativeAnchor') return () => {};
     if (key === 'claudeEffortObserver') {
