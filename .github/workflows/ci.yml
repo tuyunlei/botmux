@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - master
+      - 'candidate/readiness-*'
 
 permissions:
   contents: read
