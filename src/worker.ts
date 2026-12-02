@@ -18242,6 +18242,9 @@ function bridgeIngest(): void {
     journalBridgeTurnClear(t.turnId, t.dispatchAttempt);
     log(`Bridge mark expired (${Math.round(BRIDGE_PENDING_TURN_TTL_MS / 1000)}s without a matching jsonl user line, or held past the queue cap) (turnId=${t.turnId}) — dropped to prevent rotation-fallback scan loop.`);
   }
+  // TEMPORARY (fork-only): retire the type-ahead attribution an expired mark
+  // leaves behind, so an idle worker cannot keep waiting on it.
+  if (expired.length > 0) retireExpiredTypeAheadAttributions(expired);
   // Drain secondary paths first so any trailing assistant text on an old
   // jsonl reaches the queue before the rotation check considers retiring
   // the path. Strictly read-only on the polling rotation; never triggers
@@ -50471,6 +50474,75 @@ function scheduleConsumedQueuedTurnAdvance(): void {
         && queued.absorbedIntoDispatchAttempt === currentBotmuxDispatchAttempt));
     if (next?.inputConsumed) advanceQueuedTypeAheadTurn('queued_input_consumed');
   });
+}
+
+/** TEMPORARY (fork-only) — drop when upstream stops promoting unconsumed
+ *  Claude type-ahead attributions (see the series_todo entry
+ *  drop-temporary-stale-typeahead).
+ *
+ *  A Claude bridge mark expires when no transcript record matched its input
+ *  within the TTL (the CLI-queue hold keeps marks of inputs Claude still has
+ *  queued). Claude can fold several type-ahead inputs into the running turn in
+ *  a way the bridge does not match; the mark then expires while the worker's
+ *  `queuedTypeAheadTurns` record stays. The next prompt-ready promotes that
+ *  record to the active turn although Claude will never run it, and a queue
+ *  head that must wait for the active turn (scheduled task, plugin start
+ *  proposal) then waits forever on an idle CLI, holding every later input.
+ *
+ *  An expired mark is the end of the evidence window for an ordinary input:
+ *  - its record, unless native consumption was already proven, is retired
+ *    instead of waiting to be promoted;
+ *  - if that input already owns the turn only by promotion, and the
+ *    transcript shows no open turn, the authority is released (which re-drives
+ *    the queue). An open transcript turn keeps it; the next ready edge then
+ *    releases it the ordinary way.
+ *  - a prior flush can consume the last ready edge without writing anything.
+ *    Restore readiness for the retry only after proving the current composer
+ *    is idle and the native transcript still shows a closed turn.
+ *  Durable attempts keep their own exact-attempt terminal path. */
+function restoreClaudeReadinessAfterExpiredTypeAhead(): void {
+  if (isPromptReady || !backend || !idleDetector || !bridgeJsonlPath
+    || cliRestartInProgress || isFlushing || cliSubmissionInFlight || reattachOpenTurnGate
+    || commandLineWritesPending > 0 || idleDetector.isStartupPending()
+    || idleDetector.programStatusHeldBusy() || !backendScreenEvidenceIsAuthoritativeForMutation()) return;
+  let screen: string;
+  try {
+    screen = captureBackendScreen(backend);
+  } catch {
+    return;
+  }
+  const composer = busyProbeRegion(screen.trimEnd());
+  if (!/^[ \t]*❯[ \t]*$/m.test(composer) || cliAdapter?.busyPattern?.test(composer)
+    || detectCliStartupBlocker(screen) || claudeTranscriptLatestTurnState(bridgeJsonlPath) !== 'closed') return;
+  // The authority release has already scheduled a flush. Restore the proven
+  // ready state directly so prompt-ready cannot promote another attribution.
+  idleDetector.adoptPromptReady();
+  isPromptReady = true;
+}
+
+function retireExpiredTypeAheadAttributions(
+  expired: ReadonlyArray<{ turnId: string; dispatchAttempt?: number }>,
+): void {
+  if (lastInitConfig?.cliId !== 'claude-code' || lastInitConfig.adoptMode) return;
+  let droppedAny = false;
+  for (const turn of expired) {
+    if (turn.dispatchAttempt !== undefined) continue;
+    const queued = queuedTypeAheadTurns.find(q => q.turnId === turn.turnId && q.dispatchAttempt === undefined);
+    if (queued && queued.inputConsumed !== true && dropQueuedTurnRecord(turn.turnId, undefined)) {
+      droppedAny = true;
+      log(`Retired type-ahead attribution ${turn.turnId.slice(0, 12)} whose bridge mark expired without native consumption`);
+    }
+    const owner = activeTurnAuthority.identity();
+    if (currentTurnSteerPromoted
+      && currentBotmuxTurnId === turn.turnId && currentBotmuxDispatchAttempt === undefined
+      && owner.turnId === turn.turnId && owner.dispatchAttempt === undefined
+      && !(bridgeJsonlPath && claudeTranscriptLatestTurnState(bridgeJsonlPath) === 'open')) {
+      if (releaseActiveTurnAuthority('stale_type_ahead_expired', { turnId: turn.turnId })) {
+        restoreClaudeReadinessAfterExpiredTypeAhead();
+      }
+    }
+  }
+  if (droppedAny) writeCliPidMarker();
 }
 
 /** Establish the boot identity synchronously, before the first input receipt.
