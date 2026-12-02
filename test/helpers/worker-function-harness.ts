@@ -512,6 +512,12 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // Input-focus guard is inert unless a fixture explicitly models a dialog or
     // draft. This keeps unrelated worker-function tests on their original path.
     if (key === 'sessionInputBlocksDeliveryNow') return () => false;
+    // TEMPORARY (fork-only): the Claude account-owner chooser hold is inert
+    // unless a fixture models it; its own suites drive the real worker.
+    if (key === 'claudeOwnerChooserHoldsInput') return () => false;
+    if (key === 'noteOwnerChooserInputWrite') return () => {};
+    if (key === 'ownerChooserRunActive') return () => false;
+    if (key === 'ownerChooserEligible') return () => false;
     if (key === 'recordStructuredInput') return () => {};
     if (key === 'updateSessionTurnNativeAnchor') return () => {};
     if (key === 'claudeEffortObserver') {
