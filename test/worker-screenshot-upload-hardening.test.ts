@@ -610,6 +610,8 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       // No adapter rewrites the typed text here (flush-local in production).
       const preparedText = undefined;
       const noteCliInputWritten = () => {};
+      // TEMPORARY (fork-only): Claude account-owner chooser bookkeeping.
+      const noteOwnerChooserInputWrite = () => {};
       const ordinaryImTurnDedupe = { commit: () => {} };
       let normalWritePrepared = false, item, durableWrite = false, durableTurnInFlight = false;
       let typeAheadWriteId;
