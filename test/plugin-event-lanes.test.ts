@@ -63,6 +63,7 @@ function deps(journal: EventJournal): LanesApiDeps {
     servesApp: id => id === appId,
     tokenMatches: (_plugin, candidate) => candidate === token,
     laneStatus: (_app, plugin) => journal.laneStatus(plugin),
+    ingress: () => "state=connected; since=123; inbound=456",
   };
 }
 
@@ -91,7 +92,7 @@ describe('who may ask', () => {
 
   it('says the journal is unavailable instead of answering empty', () => {
     const result = handlePluginEventLanes(request(), {
-      servesApp: () => true, tokenMatches: () => true, laneStatus: () => { throw new Error('locked'); },
+      servesApp: () => true, tokenMatches: () => true, laneStatus: () => { throw new Error('locked'); }, ingress: () => '',
     });
     expect(result.status).toBe(503);
   });
