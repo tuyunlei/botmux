@@ -4,6 +4,7 @@
  *   GET /api/plugins/events/v1/lanes
  *   Authorization: Bearer <the plugin's service token>, X-Botmux-Plugin, X-Lark-App-Id
  *
+ * The response includes the same app’s X-Botmux-Ingress connection stamp.
  * → 200 `{ at, throughSeq, pending: [{ partition, events, gaps, headSeq, oldestReceivedAt }] }`
  *
  * Every event the journal held for the calling plugin at `at` (sequence
@@ -33,6 +34,7 @@ export interface LanesApiDeps {
   tokenMatches(pluginId: string, token: string): boolean;
   /** The plugin's lane status from the bot's journal (`EventJournal.laneStatus`). */
   laneStatus(appId: string, pluginId: string): LaneStatus;
+  ingress(appId: string): string;
 }
 
 function header(req: Pick<IncomingMessage, 'headers'>, name: string): string | undefined {
@@ -56,8 +58,9 @@ export function handlePluginEventLanes(req: Pick<IncomingMessage, 'headers' | 'm
   const appId = header(req, 'x-lark-app-id');
   if (!appId || !deps.servesApp(appId)) return denied('app');
   try {
-    return { status: 200, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
-      body: deps.laneStatus(appId, pluginId) };
+    const body = deps.laneStatus(appId, pluginId);
+    return { status: 200, headers: { 'content-type': 'application/json', 'cache-control': 'no-store',
+      'x-botmux-ingress': deps.ingress(appId) }, body };
   } catch {
     // The journal could not be read: the caller must keep treating its lanes as unknown.
     return { status: 503, headers: { 'content-type': 'application/json' }, body: { code: -1, msg: 'journal_unavailable' } };
