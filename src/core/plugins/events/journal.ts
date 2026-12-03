@@ -570,7 +570,9 @@ export class EventJournal {
   laneStatus(pluginId: string, now: () => number = Date.now): LaneStatus {
     return this.transaction(() => {
       const at = now();
-      const throughSeq = this.maxSeq();
+      // The tail can have been trimmed. The allocation frontier is monotonic.
+      const throughSeq = (this.db.prepare("SELECT seq FROM sqlite_sequence WHERE name='events'")
+        .get() as { seq: number } | undefined)?.seq ?? 0;
       const lanes = new Map<string, LanePending>();
       const lane = (partition: string) => {
         let value = lanes.get(partition);
@@ -589,7 +591,7 @@ export class EventJournal {
       }
       const gaps = this.db.prepare(`
         SELECT partition, count(*) AS gaps, min(from_seq) AS fromSeq, min(first_received) AS oldest
-        FROM gaps WHERE plugin=? AND attempts < ${this.maxAttempts} GROUP BY partition
+        FROM gaps WHERE plugin=? GROUP BY partition
       `).all(pluginId) as Array<{ partition: string; gaps: number; fromSeq: number; oldest: number }>;
       for (const row of gaps) {
         const value = lane(row.partition);
