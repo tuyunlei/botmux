@@ -21,7 +21,7 @@ import { readPluginServiceState } from '../service-manager.js';
 import { HOST_GAP_EVENT } from '../events/contract.js';
 import { resolveEventObservers } from '../events/grants.js';
 import { pluginEventPolicy } from '../events/policy.js';
-import { pluginHostHeaders } from './host-headers.js';
+import { larkIngressHeader, pluginHostHeaders } from './host-headers.js';
 import { createLarkReadRouter, gapReceiver, type ReadServer, type ReadTarget } from './read-router.js';
 import {
   createCliRelayRouter, LARK_READ_RELAY_ROUTE, parseRelayRequest, readRelayBody, serveRelayedRead, type ClientRequest,
@@ -201,6 +201,7 @@ export function installPluginLarkReads(options: { ipcRoute: IpcRoute }): void {
     writeHostApiResult(res, handlePluginEventLanes(req, {
       servesApp: deps.servesApp, tokenMatches: deps.tokenMatches,
       laneStatus: (appId, pluginId) => ownedEventJournal(appId).laneStatus(pluginId),
+      ingress: larkIngressHeader,
     }));
   });
   // CLI reads; the server-wide trusted-host check already ran.
