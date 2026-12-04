@@ -174,14 +174,26 @@ it('requires an empty location target, cancels removal and admits one wake per t
   const legacy = { ...later, id: '2'.repeat(64), reactionTargetMode: undefined };
   const legacyTarget = { sessionId: 'sending_session' };
   expect(submit(legacy, legacyTarget).state).toBe('queued');
-  const eligible = {...later,id:'e'.repeat(64),occurredAt:now()+3};
-  submit(eligible);
   const run = () => drainProposals(store,adapter,() => [observer],now,item => journal.reactionActive(item));
+  journal.rememberLocation('', message, { chatId }, now());
+  const stale = { ...later, id: '3'.repeat(64), occurredAt: now() + 3 };
+  expect(submit(stale).state).toBe('queued');
+  // The message became a topic opener while the Router judged the main-line permit.
+  const topic = { chatId, threadId: 'omt_new', target: { rootId: message } };
+  journal.rememberLocation('', message, topic, now() + 4);
   await run();
+  expect(submit(stale).state).toBe('denied');
   expect(submit(legacy, legacyTarget).state).toBe('denied');
+  expect(adapter.start).not.toHaveBeenCalled();
+  const eligible: EventV1 = {
+    ...later, id: 'e'.repeat(64), occurredAt: now() + 5, scope: { ...event.scope, threadId: topic.threadId },
+    data: { messageId: message, emoji: 'OK', target: { rootId: message } },
+  };
+  submit(eligible);
+  await run();
   expect(adapter.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({target:{}}),
     eligible, expect.any(String), pluginId, { quiet: false, trusted: false }, expect.any(Function));
-  submit({...eligible,id:'f'.repeat(64),occurredAt:now()+4});
+  submit({...eligible,id:'f'.repeat(64),occurredAt:now()+6});
   await run();
   expect(adapter.start).toHaveBeenCalledOnce();
   expect(store.native(message)?.state).toBe('eligible');
