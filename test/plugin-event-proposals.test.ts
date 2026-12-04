@@ -35,7 +35,7 @@ const proposer: EventObserver = {
 const start = { eventId: event.id, proposal: { kind: 'start', key: 'start', target: {}, input: 'test message' } };
 function host() {
   return {
-    ready: () => true, canStart: () => true, hasReactionTarget: vi.fn(() => true),
+    ready: () => true, canStart: () => true, hasReactionTarget: vi.fn<NonNullable<ProposalHost['hasReactionTarget']>>(() => true),
     start: vi.fn<ProposalHost['start']>(async () => ({ turnId: 'trg_fixture', sessionId: 'session_fixture' })),
     action: vi.fn<ProposalHost['action']>(async () => ({ reactionId: 'reaction_fixture' })),
   } satisfies ProposalHost;
@@ -53,7 +53,7 @@ function fixture() {
   store.beginNative(message, chatId, now());
   store.settleNative(message, 'eligible', now(), 0, now());
   store.permit(pluginId, event, now());
-  return { store, restart() {
+  return { store, dir, restart() {
     store.close();
     store = reopen();
     store.recover();
@@ -171,10 +171,14 @@ it('requires an empty location target, cancels removal and admits one wake per t
   const later = {...add,id:'d'.repeat(64), occurredAt:now()+2};
   submit(later, { sessionId: 'sending_session' });
   submit({ ...later, id: '1'.repeat(64) }, { rootMessageId: 'om_redirect' });
+  const legacy = { ...later, id: '2'.repeat(64), reactionTargetMode: undefined };
+  const legacyTarget = { sessionId: 'sending_session' };
+  expect(submit(legacy, legacyTarget).state).toBe('queued');
   const eligible = {...later,id:'e'.repeat(64),occurredAt:now()+3};
   submit(eligible);
   const run = () => drainProposals(store,adapter,() => [observer],now,item => journal.reactionActive(item));
   await run();
+  expect(submit(legacy, legacyTarget).state).toBe('denied');
   expect(adapter.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({target:{}}),
     eligible, expect.any(String), pluginId, { quiet: false, trusted: false }, expect.any(Function));
   submit({...eligible,id:'f'.repeat(64),occurredAt:now()+4});
@@ -230,6 +234,7 @@ it('permits human reactions at a verified location and observes bot reactions wi
   const delivered: { event: EventV1; propose?: boolean }[] = [];
   const runtime = createEventObserverRuntime({
     appId: app, observers: () => [observer], openJournal: () => journal, report: vi.fn(), now,
+    readMessageLocation: async id => journal.locate('', id),
     proposals: { dataDir: dir, host: adapter },
     exchange: vi.fn(async () => []),
     deliver: vi.fn(async (_plugin, projected, _signal, propose) => {
@@ -256,23 +261,79 @@ it('permits human reactions at a verified location and observes bot reactions wi
     const humanPost = 'om_human';
     journal.rememberLocation('', humanPost, { chatId, target: { author: { kind: 'user', openId: 'ou_author' } } }, now());
     runtime.tap(REACTION_CREATED, { ...human, message_id: humanPost }, { stableId: 'human-main' });
-    adapter.hasReactionTarget.mockReturnValueOnce(false);
+    adapter.hasReactionTarget.mockImplementation(event => (event.data as { messageId: string }).messageId !== 'om_no_session');
     const lonely = 'om_no_session';
     journal.rememberLocation('', lonely, { chatId, target: { author: { kind: 'user', openId: 'ou_author' } } }, now());
     runtime.tap(REACTION_CREATED, { ...human, message_id: lonely }, { stableId: 'no-session' });
     for (let i = 0; i < 9; i++) await sweep(runtime);
 
-    expect(delivered.map(({ event, propose }) => [event.actor?.kind, event.reactionStartEligible, !!propose]))
-      .toEqual([['app', false, false], ['app', false, false], ['user', true, true], ['user', true, false],
-        ['user', true, true], ['user', true, true], ['user', false, false]]);
+    expect(delivered).toHaveLength(7);
     for (const delivery of delivered) expect(delivery.event.reactionTargetMode).toBe('location');
-    for (const delivery of delivered.slice(0, 4)) expect(delivery.event.correlation).toEqual({ ...sender, proposalId });
-    expect(delivered[4]?.event).toMatchObject({
+    const appVotes = delivered.filter(({ event }) => event.actor?.kind === 'app');
+    expect(appVotes.map(({ event, propose }) => [event.reactionStartEligible, !!propose]))
+      .toEqual([[false, false], [false, false]]);
+    const fixtureVotes = delivered.filter(({ event }) => event.subject?.id === message);
+    for (const delivery of fixtureVotes) expect(delivery.event.correlation).toEqual({ ...sender, proposalId });
+    expect(fixtureVotes.find(({ event }) => event.kind === 'reaction.deleted')?.propose).toBeFalsy();
+    const intoVote = delivered.find(({ event }) => event.subject?.id === into)?.event;
+    expect(intoVote).toMatchObject({
       scope: { id: chatId, threadId: 'omt_destination' }, data: { messageId: into, target: { rootId: root } },
+      reactionStartEligible: true,
     });
-    expect(delivered[4]?.event.correlation).toBeUndefined();
+    expect(intoVote?.correlation).toBeUndefined();
+    expect(delivered.find(({ event }) => event.subject?.id === lonely)?.event.reactionStartEligible).toBe(false);
     expect(adapter.start.mock.calls.map(([intent, event]) => [intent.target, event.subject?.id]))
-      .toEqual([[{}, message], [{}, into], [{}, humanPost]]);
+      .toEqual(expect.arrayContaining([[{}, message], [{}, into], [{}, humanPost]]));
+    expect(adapter.start).toHaveBeenCalledTimes(3);
+  } finally {
+    await runtime.close();
+  }
+});
+
+it('refreshes a pre-topic position, holds unverified targets, and cancels an already delivered start on recall', async () => {
+  const { store, dir } = fixture();
+  const journal = new EventJournal(':memory:');
+  const adapter = host();
+  const observer: EventObserver = {
+    ...proposer, types: new Set([REACTION_CREATED, REACTION_DELETED]), proposeTypes: new Set([REACTION_CREATED]),
+    grant: [
+      { events: [REACTION_CREATED, REACTION_DELETED], scope: { chats: [chatId] }, capabilities: ['observe'] },
+      { events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['turn.start'] },
+    ],
+  };
+  const author = { kind: 'user' as const, openId: 'ou_author' };
+  const readMessageLocation = vi.fn(async (id: string) => {
+    if (id === message) return { chatId, threadId: 'omt_new', target: { author, rootId: message } };
+    throw new Error('fixture location unavailable');
+  });
+  const delivered: EventV1[] = [];
+  let pending: unknown[] = [];
+  const runtime = createEventObserverRuntime({
+    appId: app, observers: () => [observer], openJournal: () => journal, report: vi.fn(), now,
+    readMessageLocation, proposals: { dataDir: dir, host: adapter },
+    deliver: vi.fn(async (_plugin, projected) => { delivered.push(projected); }),
+    exchange: vi.fn(async (_plugin, _bot, _signal, receipts) => receipts ? [] : pending),
+  });
+  try {
+    journal.rememberLocation('', message, { chatId, target: { author } }, now());
+    journal.rememberLocation('', 'om_stale', { chatId, target: { author } }, now());
+    for (const id of [message, 'om_stale', 'om_missing']) {
+      runtime.tap(REACTION_CREATED, { message_id: id, action_time: now(), reaction_type: { emoji_type: 'OK' },
+        operator_type: 'user', user_id: { open_id: 'ou_fixture' } }, { stableId: id });
+    }
+    for (let i = 0; i < 6; i++) await sweep(runtime);
+    expect(readMessageLocation).toHaveBeenCalledTimes(3);
+    expect(delivered).toHaveLength(2);
+    const projected = delivered.find(item => item.subject?.id === message)!;
+    expect(projected).toMatchObject({ scope: { threadId: 'omt_new' }, reactionStartEligible: true });
+    expect(delivered.find(item => item.subject?.id === 'om_stale')?.reactionStartEligible).toBe(false);
+
+    runtime.tap('im.message.recalled_v1', { message_id: message, chat_id: chatId }, { stableId: 'recall' });
+    pending = [{ ...start, eventId: projected.id }];
+    await sweep(runtime);
+    expect(journal.reactionActive(projected)).toBe(false);
+    expect(adapter.start).not.toHaveBeenCalled();
+    expect(submitProposals(store, pluginId, pending, now())[0]?.state).toBe('denied');
   } finally {
     await runtime.close();
   }
