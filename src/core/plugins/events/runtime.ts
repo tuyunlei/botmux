@@ -199,7 +199,7 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
           ? eventGranted(grant, { ...event, scope: { kind: 'chat', id: known.chatId } })
           : grantReachesChats(grant, 'observe', type));
         if (!grants.length) return;
-        if (!known?.target?.author && options.readMessageLocation) {
+        if (!known?.target && options.readMessageLocation) {
           if (lookups.size >= 8) { coverageGap('reaction_lookup_limit'); return; }
           const read = options.readMessageLocation;
           const lookup = Promise.resolve()
@@ -220,21 +220,23 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
         if (!known) return;
         if (resolved) store.rememberLocation(tenant, messageId, resolved, receivedAt);
         const author = known.target?.author;
-        let startEligible = false;
         if (author?.kind === 'app' && (author.appId === options.appId
           || (!!author.openId && author.openId === projection.botOpenId))) {
           const sender = store.confirmedSender(known.chatId, messageId);
           if (sender?.sessionId) {
             const proposalId = sender.proposalId ?? proposalIdFromTurnId(sender.turnId);
             event.correlation = proposalId ? { ...sender, proposalId } : sender;
-            const [proposer, competing] = reactionStartProposers(observers, known.chatId);
-            // Removals use the same classification to cancel a pending batch.
-            if (options.proposals && proposer && !competing) {
-              startEligible = canPropose(proposer, { ...event, providerType: REACTION_CREATED });
-            }
           }
         }
-        event.reactionStartEligible = startEligible;
+        event.reactionTargetMode = 'location';
+        const [proposer, competing] = reactionStartProposers(observers, known.chatId);
+        const host = options.proposals?.host;
+        // Removals carry the same classification so the plugin can cancel its batch.
+        const candidate = { ...event, providerType: REACTION_CREATED, reactionStartEligible: true };
+        event.reactionStartEligible = !!host && !!proposer && !competing
+          && canPropose(proposer, candidate)
+          && host.hasReactionTarget?.(event) === true
+          && host.canStart(event, { untrusted: false });
       }
       if (options.proposals && isMessageEvent(type)) {
         const addressing = messageAddressing(event, options.appId, projection.botOpenId,
