@@ -12,6 +12,7 @@ import { advancePendingStreamingCardTurn } from './core/streaming-card-post-slot
 import { resolveNativeScheduledControlActor } from './core/scheduled-control-actor.js';
 import { startBotEventObservers } from './core/plugins/events/runtime.js';
 import { feishuProposalAction } from './core/plugins/events/feishu-actions.js';
+import { reactionProposalTarget } from './core/plugins/events/proposals.js';
 import { proposalTurnId, startDeliveryPlan } from './core/plugins/events/proposal-contract.js';
 import { publishTurnLifecycle } from './core/plugins/events/lifecycle.js';
 import { acceptHostEventRequest, claimEventJournal, HOST_EVENT_ROUTE } from './core/plugins/events/publisher.js';
@@ -41515,6 +41516,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     const botEventHandlers: EventHandlers = {
       pluginProposals: {
         ready: () => sessionsRestored,
+        hasReactionTarget: event => !!reactionProposalTarget(event, cfg.larkAppId, activeSessions),
         canStart: (event, options) => {
           if (event.scope.kind !== 'chat' || event.actor?.kind !== 'user' || !event.actor.openId) return false;
           const actor = event.actor;
@@ -41530,13 +41532,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           if (event.scope.kind !== 'chat' || !event.subject || !authorized()) return;
           const chatId = event.scope.id;
           const reaction = event.kind === 'reaction.created';
-          const data = event.data as { rootId?: string; target?: { rootId?: string }; messageId?: string };
-          const rootId = reaction ? data.target?.rootId : data.rootId;
-          const messageId = reaction ? data.messageId : event.subject.id;
-          if (!messageId) return;
-          const sourceRoot = event.scope.threadId ? rootId ?? messageId : undefined;
-          const { sessionId, rootMessageId } = intent.target;
-          const target = sessionId ? findActiveBySessionId(sessionId) : undefined;
+          const route = reaction ? reactionProposalTarget(event, cfg.larkAppId, activeSessions) : undefined;
+          if (reaction && !route) return;
+          const { rootId } = event.data as { rootId?: string };
+          const messageId = event.subject.id;
+          const sourceRoot = !reaction && event.scope.threadId ? rootId ?? messageId : undefined;
+          const { rootMessageId } = intent.target;
+          const sessionId = route?.session.session.sessionId ?? intent.target.sessionId;
+          const target = route?.session ?? (sessionId ? findActiveBySessionId(sessionId) : undefined);
           if (sessionId && (!target || target.chatId !== chatId || target.larkAppId !== cfg.larkAppId)) return;
           // An append joins the running turn of the session it names; with no
           // turn running any more it starts one, like an ordinary start.
@@ -41546,12 +41549,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           // in the topic does (maybeFoldMentionedRegularGroupThreadToChat). The
           // reply still goes into the topic. An explicit root from the plugin,
           // or a topic that already has its own session, is kept.
-          const foldsIntoChat = !rootMessageId && !!sourceRoot && !reaction
+          const foldsIntoChat = !rootMessageId && !!sourceRoot
             && !activeSessions.has(sessionKey(sourceRoot, cfg.larkAppId))
             && ['chat', 'shared'].includes(resolveRegularGroupMode(cfg.larkAppId, chatId))
             && await getChatMode(cfg.larkAppId, chatId, { forceRefresh: true }) === 'group';
           const root = rootMessageId ?? (foldsIntoChat ? undefined : sourceRoot);
-          const replyRootId = sourceRoot ?? messageId;
           const result = await triggerSessionTurn({
             // Trust comes from the host grant, never from the proposal.
             source: { type: 'plugin', connectorId: plugin, requestId: event.id },
@@ -41563,7 +41565,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           }, { larkAppId: cfg.larkAppId, activeSessions }, {
             stableTurnId: proposalTurnId(id), atMostOnce: true,
             ...(plan.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
-            delegatedMessage: { messageId, replyRootId, quoteOnly: !sourceRoot },
+            delegatedMessage: route?.delegatedMessage
+              ?? { messageId, replyRootId: sourceRoot ?? messageId, quoteOnly: !sourceRoot },
             validateBeforeDispatch: () => { if (!authorized()) throw new Error('event_proposal_grant_revoked'); },
           });
           if (result.ok && result.action !== 'ignored' && result.triggerId && result.target?.sessionId) {

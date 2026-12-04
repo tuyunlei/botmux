@@ -94,6 +94,8 @@ import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import * as idempotencyStore from '../src/services/idempotency-store.js';
 import { sessionKey } from '../src/core/types.js';
 import { commitTriggerStreamingCard } from '../src/core/trigger-streaming-card.js';
+import { reactionProposalTarget } from '../src/core/plugins/events/proposals.js';
+import type { EventV1 } from '../src/core/plugins/events/contract.js';
 import { resolveSessionReplyTarget } from '../src/core/reply-target.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { config } from '../src/config.js';
@@ -193,6 +195,48 @@ describe('trigger environment overrides', () => {
     expect(result.ok).toBe(true);
     expect(mockForkWorker.mock.calls[0]?.[0]).toMatchObject({ triggerEnv: env });
   });
+});
+
+it('starts a reaction turn at the topic or main fallback with the same frozen topic reply', async () => {
+  mockGetBot.mockReturnValue({ config: { cliId: 'claude-code', apiOnly: false } });
+  const chat = 'oc_reaction';
+  const root = 'om_topic_b';
+  const makeSession = (id: string, anchor: string, scope: 'chat' | 'thread') => {
+    const ds = existingDs({ scope, chatId: chat, worker: { killed: false, send: vi.fn() } as any });
+    Object.assign(ds.session, { sessionId: id, chatId: chat, scope, rootMessageId: anchor, larkAppId: APP });
+    existingRows.push(ds.session);
+    return ds;
+  };
+  const sender = makeSession('sender_a', 'om_topic_a', 'thread');
+  const topic = makeSession('topic_b', root, 'thread');
+  const main = makeSession('main', '', 'chat');
+  const activeSessions = new Map([
+    [sessionKey('om_topic_a', APP), sender], [sessionKey(root, APP), topic], [sessionKey(chat, APP), main],
+  ]);
+  const event: EventV1 = {
+    schemaVersion: 1, id: 'b'.repeat(64), seq: 1, partition: chat, provenance: 'live', receivedAt: 1,
+    kind: 'reaction.created', providerType: 'im.message.reaction.created_v1', source: { kind: 'feishu', appId: APP },
+    scope: { kind: 'chat', id: chat, threadId: 'omt_topic_b' }, reactionTargetMode: 'location',
+    reactionStartEligible: true, correlation: { sessionId: sender.session.sessionId },
+    data: { messageId: 'om_into', target: { rootId: root } },
+  };
+
+  for (const expected of [topic, main]) {
+    const route = reactionProposalTarget(event, APP, activeSessions);
+    expect(route?.session).toBe(expected);
+    const result = await triggerSessionTurn({
+      source: { type: 'plugin', connectorId: 'router', requestId: event.id },
+      target: { kind: 'turn', chatId: chat, sessionId: route!.session.session.sessionId },
+      envelope: { format: 'text', sourceName: 'router', trusted: false, payload: 'Confirmation received' },
+      presentation: { topicMessage: null },
+    }, { larkAppId: APP, activeSessions }, {
+      stableTurnId: `trg_reaction_${expected.scope}`, atMostOnce: true, delegatedMessage: route!.delegatedMessage,
+    });
+    expect(result).toMatchObject({ ok: true, target: { sessionId: expected.session.sessionId } });
+    expect(resolveSessionReplyTarget(expected, result.triggerId)).toEqual({ mode: 'thread', rootMessageId: root });
+    activeSessions.delete(sessionKey(root, APP));
+  }
+  expect(mockSendWorkerInput.mock.calls.map(([ds]) => ds.session.sessionId)).toEqual(['topic_b', 'main']);
 });
 
 describe('turn-level idempotency — worker LIVE (sendWorkerInput) branch', () => {
