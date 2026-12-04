@@ -170,6 +170,7 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
     metadata?: { stableId?: string; provenance?: EventV1['provenance']; receivedAt?: number;
       verifiedChatId?: string; messageSnapshot?: unknown },
     resolved?: FeishuMessageLocation,
+    lookupFailed = false,
   ) => {
     if (abort.signal.aborted || eventSourceForType(type) !== 'feishu') return;
     try {
@@ -178,7 +179,8 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
       const index = type === MESSAGE_RECEIVED
         ? observers.filter(observer => [...observer.types].some(t => SPARSE_MESSAGE_EVENTS.has(t)))
         : [];
-      if (!eligible.length && !index.length) return;
+      const recall = type === 'im.message.recalled_v1' && !!options.proposals;
+      if (!eligible.length && !index.length && !recall) return;
       const store = open();
       const projection = {
         ...metadata,
@@ -199,8 +201,15 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
           ? eventGranted(grant, { ...event, scope: { kind: 'chat', id: known.chatId } })
           : grantReachesChats(grant, 'observe', type));
         if (!grants.length) return;
-        if (!known?.target && options.readMessageLocation) {
-          if (lookups.size >= 8) { coverageGap('reaction_lookup_limit'); return; }
+        // An indexed main-line message may since have become a topic opener.
+        const refreshMain = !!known && !known.threadId && !!options.proposals && event.actor?.kind === 'user'
+          && reactionStartProposers(observers, known.chatId).length !== 0;
+        if (!resolved && !lookupFailed && (!known?.target?.author || refreshMain) && options.readMessageLocation) {
+          if (lookups.size >= 8) {
+            coverageGap('reaction_lookup_limit');
+            tap(type, data, { ...metadata, receivedAt }, undefined, true);
+            return;
+          }
           const read = options.readMessageLocation;
           const lookup = Promise.resolve()
             // The runtime's own read never goes to a read server (it may be the plugin that is waiting).
@@ -208,11 +217,16 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
             .then(location => {
               if (!location?.target || (known && known.chatId !== location.chatId)) {
                 coverageGap('reaction_location_unavailable');
+                tap(type, data, { ...metadata, receivedAt }, undefined, true);
                 return;
               }
               tap(type, data, { ...metadata, receivedAt }, location);
             })
-            .catch(() => { if (!abort.signal.aborted) coverageGap('reaction_lookup_failed'); })
+            .catch(() => {
+              if (abort.signal.aborted) return;
+              coverageGap('reaction_lookup_failed');
+              tap(type, data, { ...metadata, receivedAt }, undefined, true);
+            })
             .finally(() => lookups.delete(lookup));
           lookups.add(lookup);
           return;
@@ -233,8 +247,8 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
         const host = options.proposals?.host;
         // Removals carry the same classification so the plugin can cancel its batch.
         const candidate = { ...event, providerType: REACTION_CREATED, reactionStartEligible: true };
-        event.reactionStartEligible = !!host && !!proposer && !competing
-          && canPropose(proposer, candidate)
+        event.reactionStartEligible = !lookupFailed && !!known.target?.author && (!refreshMain || !!resolved)
+          && !!host && !!proposer && !competing && canPropose(proposer, candidate)
           && host.hasReactionTarget?.(event) === true
           && host.canStart(event, { untrusted: false });
       }
@@ -246,7 +260,9 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
       if (index.some(observer => [...observer.types].some(t => SPARSE_MESSAGE_EVENTS.has(t)
         && eventGranted(observer.grant, { ...event, providerType: t })))) store.index(event);
       const recipients = eligible.filter(observer => eventGranted(observer.grant, event));
-      if (!recipients.length) return;
+      // Retain the recall for reaction dispatch even without a recall observer.
+      if (!recipients.length && !(recall && event.scope.kind === 'chat'
+        && reactionStartProposers(observers, event.scope.id).length)) return;
       const boundedRecipients = recipients.slice(0, 64);
       if (boundedRecipients.length < recipients.length) {
         coverageGap('recipient_limit', recipients.length - boundedRecipients.length);
