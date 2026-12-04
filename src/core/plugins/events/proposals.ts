@@ -1,3 +1,4 @@
+import { sessionKey, type DaemonSession } from '../../types.js';
 import { PROPOSAL_CAPABILITIES } from '../grants.js';
 import type { EventV1 } from './contract.js';
 import { eventAllows, type EventObserver } from './grants.js';
@@ -9,11 +10,12 @@ import { MESSAGE_RECEIVED, REACTION_CREATED, REACTION_DELETED } from './feishu-e
 
 export interface ProposalHost {
   ready(): boolean;
+  hasReactionTarget?(event: Omit<EventV1, 'seq'>): boolean;
   start(input: Extract<Proposal, { kind: 'start' }>, event: EventV1, id: string,
     plugin: string, options: { quiet: boolean; trusted: boolean }, authorized: () => boolean): Promise<Record<string, string> | undefined>;
   /** Whether the person who acted may start a turn. With `untrusted`,
    * the operator also granted starts for people without talk permission. */
-  canStart(event: EventV1, options?: { untrusted?: boolean }): boolean;
+  canStart(event: Omit<EventV1, 'seq'>, options?: { untrusted?: boolean }): boolean;
   action(input: Extract<Proposal, { kind: 'action' }>, event: EventV1, id: string, authorized: () => boolean):
     Promise<Record<string, string> | undefined>;
 }
@@ -33,11 +35,11 @@ export function canPropose(observer: EventObserver, event: Omit<EventV1, 'seq'>)
     || observer.proposeTypes?.has(event.providerType) !== true || !eventAllows(observer.grant, 'observe', event)
     || !PROPOSAL_CAPABILITIES.some(capability => (capability !== 'turn.start' || human)
       && eventAllows(observer.grant, capability, event))) return false;
-  // A reaction may only start a turn, in the session that sent the reacted
-  // message, for a real user, and only while the plugin also sees removals.
+  // Reaction starts require a live human, a host-selected location and
+  // continued permission to observe removals.
   if (!reaction) return true;
-  return human && !!event.occurredAt && !!event.correlation?.sessionId
-    && event.reactionStartEligible !== false
+  return human && !!event.occurredAt && event.reactionTargetMode === 'location'
+    && event.reactionStartEligible === true && observer.types.has(REACTION_DELETED)
     && eventAllows(observer.grant, 'turn.start', event)
     && eventAllows(observer.grant, 'observe', { ...event, providerType: REACTION_DELETED });
 }
@@ -70,8 +72,28 @@ export function startProposers(observers: EventObserver[], chat: string): EventO
 
 export function reactionStartProposers(observers: EventObserver[], chat: string): EventObserver[] {
   return observers.filter(observer => observer.proposeTypes?.has(REACTION_CREATED)
+    && observer.types.has(REACTION_CREATED) && observer.types.has(REACTION_DELETED)
+    && eventAllows(observer.grant, 'observe', chatEvent(REACTION_CREATED, chat))
     && eventAllows(observer.grant, 'turn.start', chatEvent(REACTION_CREATED, chat))
     && eventAllows(observer.grant, 'observe', chatEvent(REACTION_DELETED, chat)));
+}
+
+/** Select an existing same-bot session and keep the reacted topic as the reply location. */
+export function reactionProposalTarget(
+  event: Omit<EventV1, 'seq'>, appId: string, sessions: ReadonlyMap<string, DaemonSession>,
+) {
+  if (event.reactionTargetMode !== 'location' || event.scope.kind !== 'chat' || event.source.appId !== appId) return;
+  const { messageId, target } = event.data as { messageId?: string; target?: { rootId?: string } };
+  if (!messageId) return;
+  const chat = event.scope.id;
+  const root = event.scope.threadId ? target?.rootId ?? messageId : undefined;
+  const find = (anchor: string, scope: 'chat' | 'thread') => {
+    const ds = sessions.get(sessionKey(anchor, appId));
+    return ds?.scope === scope && ds.chatId === chat && ds.larkAppId === appId && ds.session.status === 'active'
+      && !ds.session.vcMeetingReceiver ? ds : undefined;
+  };
+  const session = (root ? find(root, 'thread') : undefined) ?? find(chat, 'chat');
+  if (session) return { session, delegatedMessage: { messageId, replyRootId: root ?? messageId, quoteOnly: !root } };
 }
 
 export function submitProposals(store: ProposalStore, plugin: string, values: unknown[], now: number): SubmissionResult[] {
@@ -121,7 +143,7 @@ export async function drainProposals(
           return eligible.length === 1 && eligible[0]?.pluginId === plugin;
         };
         const source = reaction
-          ? messageId && proposal.target.sessionId === event.correlation?.sessionId && isExclusive(event.scope.id)
+          ? messageId && Object.keys(proposal.target).length === 0 && isExclusive(event.scope.id)
             ? { reactionMessage: messageId, chat: event.scope.id } : undefined
           : startSource({ id, plugin, proposal, event }, observers(), grant, store);
         const untrusted = !reaction && eventAllows(grant.grant, 'turn.start.untrusted', event);
