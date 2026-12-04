@@ -220,8 +220,16 @@ export class EventJournal {
 
   reactionActive(event: EventV1): boolean {
     if (event.scope.kind !== 'chat' || event.actor?.kind !== 'user' || !event.actor.openId) return false;
-    const { messageId, emoji } = event.data as { messageId?: string; emoji?: string };
+    const { messageId, emoji, target } = event.data as {
+      messageId?: string; emoji?: string; target?: { rootId?: string };
+    };
     if (!messageId || !emoji || !event.occurredAt) return false;
+    const current = this.locate(event.source.tenantKey ?? '', messageId);
+    const thread = event.scope.threadId;
+    // A proposal was judged for the event's original location. A newer known
+    // location invalidates it rather than moving that judgment to a new session.
+    if (current && (current.chatId !== event.scope.id || current.threadId !== thread
+      || (thread && (current.target?.rootId ?? messageId) !== (target?.rootId ?? messageId)))) return false;
     const cancelled = this.db.prepare(`
       SELECT 1 FROM events WHERE json_extract(body,'$.scope.id')=?
         AND json_extract(body,'$.data.messageId')=?
