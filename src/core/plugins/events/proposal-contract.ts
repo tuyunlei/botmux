@@ -41,6 +41,7 @@ export function parseSubmission(value: unknown): Submission {
   let proposal: Proposal;
   switch (command.kind) {
     case 'start':
+      if (Object.keys(target).some(key => key !== 'sessionId' && key !== 'rootMessageId')) throw invalid();
       proposal = { kind: 'start', key, target: {
         ...(target.sessionId === undefined ? {} : { sessionId: id(target.sessionId) }),
         ...(target.rootMessageId === undefined ? {} : { rootMessageId: message(target.rootMessageId) }),
