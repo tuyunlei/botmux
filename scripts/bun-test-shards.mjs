@@ -167,6 +167,11 @@ export const BUN_ISOLATED_FILES = new Set([
   // (expected > 1 at test/dashboard-managed-spawn-process-tree.test.ts:35;
   // CI run 47078598379 shard 1 batch-only, isolated retry passed).
   'test/dashboard-managed-spawn-process-tree.test.ts',
+  // Leaves schedule-store's scope and the scheduler owner filter on its own
+  // app id after the file; a later schedule-precondition-config in the same
+  // batch then reads "not_found" for its own tasks (fork CI run 47409848186
+  // shard 2 batch-only; local repro with just these two files).
+  'test/workflow-gate-actor-authority.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([
