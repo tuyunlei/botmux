@@ -180,6 +180,11 @@ export const BUN_ISOLATED_FILES = new Set([
   // case hit the 180s timeout only alongside token-store siblings; every file
   // passed its isolated retry. Keep the process-spawn suite out of shared batches.
   'test/cli-root-help.test.ts',
+  // Leaves schedule-store's scope and the scheduler owner filter on its own
+  // app id after the file; a later schedule-precondition-config in the same
+  // batch then reads "not_found" for its own tasks (fork CI run 47409848186
+  // shard 2 batch-only; local repro with just these two files).
+  'test/workflow-gate-actor-authority.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([
