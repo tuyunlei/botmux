@@ -31,10 +31,20 @@ export const PLUGIN_LARK_READ_PREFIX = '/api/plugins/lark/v1';
 export const READ_REASONS = ['waiting', 'arrival', 'refresh', 'hourly', 'repair', 'shadow'] as const;
 export type ReadReason = typeof READ_REASONS[number];
 
+/** The reason a plugin gave for a read (`X-Botmux-Read-Reason`), `waiting` when none or unknown. */
+export function readReason(req: Pick<IncomingMessage, 'headers'>): ReadReason {
+  const raw = header(req, 'x-botmux-read-reason') ?? 'waiting';
+  return (READ_REASONS as readonly string[]).includes(raw) ? raw as ReadReason : 'waiting';
+}
+
+/** Titles of the documents linked in one message: `…/message-doc-titles/{message_id}`. */
+export const PLUGIN_DOC_TITLES_PREFIX = `${PLUGIN_LARK_READ_PREFIX}/message-doc-titles/`;
+
 /** Whether a request is a plugin's Feishu read; such requests authenticate
  * with the plugin's own token, not the host secret. */
 export function isPluginLarkReadRoute(method: string, pathname: string): boolean {
-  return method === 'GET' && pathname.startsWith(`${PLUGIN_LARK_READ_PREFIX}/open-apis/`);
+  return method === 'GET' && (pathname.startsWith(`${PLUGIN_LARK_READ_PREFIX}/open-apis/`)
+    || pathname.startsWith(PLUGIN_DOC_TITLES_PREFIX));
 }
 
 /** A direct read's raw outcome: Feishu answered, or it could not be reached. */
@@ -84,7 +94,7 @@ const MAX_READ_MS = 60_000;
 
 const PASSED_HEADERS = /^(content-type|content-disposition|content-length|content-range|accept-ranges|retry-after|x-ogw-ratelimit-.+)$/i;
 
-function denied(reason: string): HostApiResult {
+export function denied(reason: string): HostApiResult {
   return {
     status: 403, headers: { 'content-type': 'application/json', 'x-botmux-denied': reason },
     body: { code: -1, msg: `read_denied:${reason}` },
@@ -212,17 +222,19 @@ const businessCode = (body: unknown): number | undefined => {
   return typeof code === 'number' ? code : undefined;
 };
 
-/** Decide and perform one plugin read. Pure of HTTP: see `servePluginLarkRead`. */
-export async function handlePluginLarkRead(
-  req: Pick<IncomingMessage, 'headers' | 'url' | 'method'>, deps: HostApiDeps, signal?: AbortSignal,
-): Promise<HostApiResult> {
-  const now = deps.now ?? Date.now;
-  const started = now();
+/** The read's deadline: what the plugin asked for (bounded), or BotMux's default. */
+export function readBudget(req: Pick<IncomingMessage, 'headers'>, started: number, signal?: AbortSignal): LarkReadBudget {
   const askedMs = Number(header(req, 'x-botmux-deadline-ms'));
-  const budget: LarkReadBudget = {
+  return {
     deadlineAt: started + (Number.isFinite(askedMs) && askedMs > 0 ? Math.min(askedMs, MAX_READ_MS) : DEFAULT_READ_MS),
     ...(signal ? { signal } : {}),
   };
+}
+
+/** The plugin and bot of a read, or why it is refused (token, origin, app, method). */
+export function authenticate(
+  req: Pick<IncomingMessage, 'headers' | 'method'>, deps: Pick<HostApiDeps, 'tokenMatches' | 'servesApp'>,
+): { pluginId: string; appId: string } | HostApiResult {
   const pluginId = header(req, 'x-botmux-plugin');
   const token = tokenOf(req);
   if (!pluginId || !isValidPluginId(pluginId) || !token || !deps.tokenMatches(pluginId, token)) return denied('unauthenticated');
@@ -230,6 +242,19 @@ export async function handlePluginLarkRead(
   const appId = header(req, 'x-lark-app-id');
   if (!appId || !deps.servesApp(appId)) return denied('app');
   if ((req.method ?? 'GET') !== 'GET') return denied('method');
+  return { pluginId, appId };
+}
+
+/** Decide and perform one plugin read. Pure of HTTP: see `servePluginLarkRead`. */
+export async function handlePluginLarkRead(
+  req: Pick<IncomingMessage, 'headers' | 'url' | 'method'>, deps: HostApiDeps, signal?: AbortSignal,
+): Promise<HostApiResult> {
+  const now = deps.now ?? Date.now;
+  const started = now();
+  const budget = readBudget(req, started, signal);
+  const caller = authenticate(req, deps);
+  if ('status' in caller) return caller;
+  const { pluginId, appId } = caller;
   const url = new URL(req.url ?? '/', 'http://127.0.0.1');
   const described = describeLarkRequest({ url: url.pathname.slice(PLUGIN_LARK_READ_PREFIX.length) + url.search });
   const route = described && matchLarkReadRoute(described.path);
@@ -244,8 +269,7 @@ export async function handlePluginLarkRead(
   };
   const requestChat = chatOfRequest(request);
   if (requestChat && !allows(grant, 'lark.read', requestChat)) return denied('scope');
-  const rawReason = header(req, 'x-botmux-read-reason') ?? 'waiting';
-  const reason: ReadReason = (READ_REASONS as readonly string[]).includes(rawReason) ? rawReason as ReadReason : 'waiting';
+  const reason = readReason(req);
   const noCache = /\bno-cache\b/i.test(header(req, 'cache-control') ?? '');
   const serving = deps.servingPlugin?.(request);
   const stream = route.template.endsWith('/resources/{file_key}');
