@@ -460,7 +460,7 @@ A plugin with a Host Service can observe events, start turns and shape what a tu
 ```
 
 - Scope: `chats`, `documents` and `meetings` are `"all"` or a list of IDs; `exceptChats` removes chats, including from `"all"`, so chats the bot joins later are covered without editing the grant. `connectors` names the webhook connectors whose ingress the rule covers. `unresolved: true` covers events the host could not attribute.
-- Capabilities: `observe`, `raw` (the sanitized provider payload), `turn.start`, `turn.start.cross_thread` (start in another topic or session), `turn.start.quiet` (hide thinking and the automatic final), `turn.start.untrusted` (also start for people without talk permission), `turn.start.trusted` (render the plugin input as a trusted task for matching starts), `turn.start.mentions_other` (also start for messages that @ someone other than the bot), `turn.append` (deliver a start into the target session's running turn, see below), `message.send`, `message.reply`, `reaction.add`, `reaction.remove`, `card.update`, and the capabilities that need no `events`: the turn capabilities `turn.input` and `turn.input.externalize`, and the Feishu read capabilities `lark.read` and `lark.read.serve` (see the two sections below).
+- Capabilities: `observe`, `raw` (the sanitized provider payload), `turn.start`, `turn.start.cross_thread` (start in another topic or session), `turn.start.quiet` (hide thinking and the automatic final), `turn.start.untrusted` (also start for people without talk permission), `turn.start.trusted` (render the plugin input as a trusted task for matching starts), `turn.start.mentions_other` (also start for messages that @ someone other than the bot), `turn.append` (deliver a start into the target session's running turn, see below), `message.send`, `message.reply`, `reaction.add`, `reaction.remove`, `card.update`, and the capabilities that need no `events`: the turn capabilities `turn.input` and `turn.input.externalize`, and the Feishu read capabilities `lark.read`, `lark.read.doc_titles` and `lark.read.serve` (see the sections below).
 - A malformed rule is ignored as a whole and logged once.
 - A message can be delegated to a plugin only when exactly one plugin may start turns in that chat. A reaction starts a turn only in the session that sent the reacted message, only for a person, and only while the plugin also observes reaction removals.
 
@@ -507,6 +507,22 @@ Cache-Control: no-cache    (optional)
 - The answer is Feishu's: HTTP status, `{code,msg,data}` (business errors too), `content-type`, `content-disposition` and `x-ogw-ratelimit-*`. When Feishu cannot be reached: `502` with `X-Botmux-Upstream: unreachable`.
 - Every read passes the host's Feishu rate gate and is one line in the call ledger (`<data dir>/lark-calls/<sha256(app)>.jsonl`: time, plugin, route template, reason, queue and duration, status, business code). A waiting reader (`waiting`) is queued, never retried; any other reason that would wait at the gate gets `429` with `X-Botmux-Throttled: 1` and `Retry-After` and comes back later.
 - When the bot has a read server (next section): the read server's own reads go straight to Feishu; other plugins' reads go to it like the host's own reads, and to Feishu only when it cannot answer; reads with `Cache-Control: no-cache` go straight to Feishu and the answer is copied to the read server as an exchange.
+
+### Titles of documents linked in a message
+
+A plugin that also holds `lark.read.doc_titles` (no `events`, per chat scope) can ask for the titles of the Feishu documents linked in one message. It names only the message:
+
+```
+GET <X-Botmux-Host>/api/plugins/lark/v1/message-doc-titles/om_…
+(same headers as above)
+→ 200 {"code":0,"data":{"message_id":"om_…","chat_id":"oc_…","deleted":false,"truncated":false,
+       "links":[{"url":"…","kind":"docx","token":"…","title":"…"},
+                {"url":"…","kind":"wiki","token":"…","missing":"forbidden"}]}}
+```
+
+- The host reads the message as the plugin's own `lark.read` of `im/v1/messages/{message_id}` would (card content included), so that read's grant, chat check, read server and ledger apply; the message's chat must also be in the `lark.read.doc_titles` scope. If the message cannot be read, that read's refusal or Feishu's error comes back as is.
+- Links come from the message itself: `docx`, `wiki`, `sheets` and `base` on Feishu hosts, at most 20 (`truncated` when there are more). Titles are looked up with the bot's app identity through the rate gate, one ledger line per Feishu call. `missing` is `forbidden`, `not_found`, `unsupported` or `unavailable` (could not be obtained now).
+- Only titles: no document content, and the message itself is not returned.
 
 ### Asking what the host still owes a plugin
 
