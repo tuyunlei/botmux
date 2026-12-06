@@ -291,13 +291,12 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
           // Creation-only observers already have a trusted chat and target.
           // Keep the original wake read at ingress; enqueue wake consumers
           // only when it settles, so unrelated events can still pass it.
-          if (!staged && type === REACTION_CREATED && refreshMain && known?.target?.author
+          if (!staged && type === REACTION_CREATED && refreshMain && known
             && lookups.size + reactionRefreshes.size < 8) {
             const bounded = grants.slice(0, 64);
             const early = bounded.filter(observer => !observer.types.has(REACTION_DELETED)
               && !observer.proposeTypes?.has(type));
             if (early.length && early.length < bounded.length) {
-              if (grants.length > bounded.length) coverageGap('recipient_limit', grants.length - bounded.length);
               const waiting = bounded.filter(observer => !early.includes(observer)).map(o => o.pluginId);
               classifyReaction(store, event, known, observers, false);
               const { raw, ...normalized } = event;
@@ -305,6 +304,7 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
                 reactionRefreshRecipients: waiting };
               const lost = store.appendReactionObservation(staged, early.map(o => o.pluginId));
               if (lost !== undefined) {
+                if (grants.length > bounded.length) coverageGap('recipient_limit', grants.length - bounded.length);
                 if (lost) coverageGap('retention', lost);
                 startReactionRefresh(store, staged);
                 return;
