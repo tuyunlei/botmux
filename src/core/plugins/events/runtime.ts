@@ -165,7 +165,7 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
   };
 
   const lookups = new Set<Promise<void>>();
-  const reactionRefreshes = new Map<string, Promise<void>>();
+  const reactionRefreshes = new Map<Promise<void>, string>();
 
   function classifyReaction(store: EventJournal, event: Omit<EventV1, 'seq'>, location: FeishuMessageLocation,
     observers: EventObserver[], verified: boolean) {
@@ -189,11 +189,34 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
       && host.canStart(event, { untrusted: false });
   }
 
+  function finishReactionRefresh(store: EventJournal, event: Omit<EventV1, 'seq'>, location?: FeishuMessageLocation) {
+    const { reactionRefreshRecipients: waiting, ...verified } = event;
+    if (!waiting || abort.signal.aborted) return;
+    const observers = options.observers();
+    if (location) {
+      const { messageId } = event.data as { messageId: string };
+      store.rememberLocation(event.source.tenantKey ?? '', messageId, location, event.receivedAt);
+      verified.scope = { kind: 'chat', id: location.chatId, threadId: location.threadId };
+      verified.data = { ...event.data as object, target: location.target };
+      delete verified.correlation;
+      classifyReaction(store, verified, location, observers, true);
+    }
+    const recipients = observers.filter(observer => waiting.includes(observer.pluginId)
+      && observer.types.has(event.providerType) && eventGranted(observer.grant, verified));
+    const proposalRecipients = recipients.filter(observer => canPropose(observer, verified)).map(o => o.pluginId);
+    if (proposalRecipients.length) verified.proposalRecipients = proposalRecipients;
+    const lost = store.finishReactionRefresh(verified, recipients.map(o => o.pluginId));
+    if (lost) coverageGap('retention', lost);
+  }
+
   function startReactionRefresh(store: EventJournal, event: Omit<EventV1, 'seq'>) {
     const read = options.readMessageLocation;
-    const waiting = event.reactionRefreshRecipients;
-    if (!read || !waiting || event.scope.kind !== 'chat' || reactionRefreshes.has(event.id)
-      || lookups.size + reactionRefreshes.size >= 8) return;
+    if (!read || event.scope.kind !== 'chat') return;
+    if (lookups.size + reactionRefreshes.size >= 8) {
+      coverageGap('reaction_lookup_limit');
+      finishReactionRefresh(store, event);
+      return;
+    }
     const chatId = event.scope.id;
     const { messageId } = event.data as { messageId: string };
     const refresh = Promise.resolve()
@@ -208,26 +231,11 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
         } catch {
           if (!abort.signal.aborted) coverageGap('reaction_lookup_failed');
         }
-        if (abort.signal.aborted) return;
-        const { reactionRefreshRecipients: _refresh, ...verified } = event;
-        const observers = options.observers();
-        if (location) {
-          store.rememberLocation(event.source.tenantKey ?? '', messageId, location, event.receivedAt);
-          verified.scope = { kind: 'chat', id: chatId, threadId: location.threadId };
-          verified.data = { ...event.data as object, target: location.target };
-          delete verified.correlation;
-          classifyReaction(store, verified, location, observers, true);
-        }
-        const recipients = observers.filter(observer => waiting.includes(observer.pluginId)
-          && observer.types.has(event.providerType) && eventGranted(observer.grant, verified));
-        const proposalRecipients = recipients.filter(observer => canPropose(observer, verified)).map(o => o.pluginId);
-        if (proposalRecipients.length) verified.proposalRecipients = proposalRecipients;
-        const lost = store.finishReactionRefresh(verified, recipients.map(o => o.pluginId));
-        if (lost) coverageGap('retention', lost);
+        finishReactionRefresh(store, event, location);
       })
       .catch(error => coverageGap('append_failed', 1, error))
-      .finally(() => reactionRefreshes.delete(event.id));
-    reactionRefreshes.set(event.id, refresh);
+      .finally(() => reactionRefreshes.delete(refresh));
+    reactionRefreshes.set(refresh, event.id);
   }
 
   const tap = (
@@ -269,7 +277,18 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
         // An indexed main-line message may since have become a topic opener.
         const refreshMain = !!known && !known.threadId && !!options.proposals && event.actor?.kind === 'user'
           && reactionStartProposers(observers, known.chatId).length !== 0;
-        if (type === REACTION_CREATED && store.hasReactionObservation(event.id)) return;
+        const staged = type === REACTION_CREATED ? store.reactionObservation(event.id) : undefined;
+        if (staged) {
+          if (staged.reactionRefreshRecipients) {
+            // The observation is already durable. Duplicate provider deliveries can
+            // still compete to fill the wake row, as on the unsplit path.
+            const retry = { ...staged, receivedAt };
+            if (!resolved && !lookupFailed) startReactionRefresh(store, retry);
+            else finishReactionRefresh(store, retry, staged.scope.kind === 'chat' && resolved?.chatId === staged.scope.id
+              ? resolved : undefined);
+          }
+          return;
+        }
         if (!resolved && !lookupFailed && (!known?.target?.author || refreshMain) && options.readMessageLocation) {
           // Creation-only observers already have a trusted chat and target.
           // Keep the original wake read at ingress; enqueue wake consumers
@@ -531,8 +550,12 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
       const store = open();
       const lost = store.prune(now());
       if (lost) coverageGap('retention', lost);
-      if (options.readMessageLocation && options.proposals && lookups.size + reactionRefreshes.size < 8) {
-        for (const pending of store.pendingReactionRefreshes()) startReactionRefresh(store, pending);
+      if (options.readMessageLocation && options.proposals) {
+        const active = new Set(reactionRefreshes.values());
+        for (const pending of store.pendingReactionRefreshes()) {
+          if (lookups.size + reactionRefreshes.size >= 8) break;
+          if (!active.has(pending.id)) startReactionRefresh(store, pending);
+        }
       }
       scheduler.sweep(store.pendingLanes());
       await runProposals(true);
@@ -618,7 +641,7 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
     async close() {
       abort.abort();
       if (timer) clearInterval(timer);
-      await Promise.all([running, scheduler.close(), proposalWork, ...lookups, ...reactionRefreshes.values()]);
+      await Promise.all([running, scheduler.close(), proposalWork, ...lookups, ...reactionRefreshes.keys()]);
       unsubscribe?.();
       unsubscribe = undefined;
       if (journal) (options.closeJournal ?? (value => value.close()))(journal);

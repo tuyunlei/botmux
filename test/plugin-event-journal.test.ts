@@ -193,3 +193,30 @@ describe('observer journal and ACK', () => {
     expect(deliver).not.toHaveBeenCalled();
   });
 });
+
+it('retains the full canonical event window when reactions have early observation rows', () => {
+  const journal = new EventJournal(':memory:');
+  const timestamps = 1795555000000;
+  const event = (index: number) => {
+    const data = { ...reaction, action_time: timestamps + index };
+    return feishuEvent(appId, reactionType, data, timestamps + index, {
+      stableId: `reaction-${index}`, locateMessage: () => ({ chatId }),
+    })!;
+  };
+  try {
+    for (let index = 0; index < 2048; index++) {
+      const item = event(index);
+      expect(journal.appendReactionObservation({ ...item, reactionRefreshRecipients: ['wake'] }, ['early'])).toBe(0);
+      expect(journal.finishReactionRefresh(item, ['wake'])).toBe(0);
+    }
+    const oldest = event(0);
+    expect(journal.reactionObservation(oldest.id)?.id).toBe(oldest.id);
+    const next = event(2048);
+    expect(journal.appendReactionObservation({ ...next, reactionRefreshRecipients: ['wake'] }, ['early'])).toBe(0);
+    expect(journal.finishReactionRefresh(next, ['wake'])).toBe(2);
+    expect(journal.reactionObservation(oldest.id)).toBeUndefined();
+    expect(journal.reactionObservation(event(1).id)).toBeDefined();
+  } finally {
+    journal.close();
+  }
+});
