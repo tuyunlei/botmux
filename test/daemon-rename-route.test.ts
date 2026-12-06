@@ -134,6 +134,7 @@ vi.mock('../src/im/lark/client.js', async () => {
     sendEphemeralCard: mocks.sendEphemeralCard,
     addReaction: mocks.addReaction,
     getChatMode: mocks.getChatMode,
+    getMessageChatId: vi.fn(async () => CHAT),
     getChatModeStrict: mocks.getChatMode,
     getChatName: mocks.getChatName,
     getChatNameAndMode: mocks.getChatNameAndMode,
@@ -142,6 +143,11 @@ vi.mock('../src/im/lark/client.js', async () => {
 
 vi.mock('../src/daemon-internal-client-wrapper.js', () => ({
   createDaemonClientFor: vi.fn(() => ({ request: mocks.daemonRequest })),
+}));
+
+vi.mock('../src/services/groups-store.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/services/groups-store.js')>(),
+  isInChat: vi.fn(async () => true),
 }));
 
 vi.mock('../src/services/session-store.js', async () => {
@@ -243,6 +249,7 @@ import {
   __testOnly_releaseQueuedActivationReservation as releaseQueuedActivationReservation,
   __testOnly_resetDocCommentClaims as resetDocCommentClaims,
   __testOnly_retryPendingDocCommentDeliveries as retryPendingDocCommentDeliveries,
+  pluginProposalTriggerOptions,
 } from '../src/daemon.js';
 import {
   admitQueuedActivationTail,
@@ -254,6 +261,12 @@ import { readSessionTurns, recordSessionTurnInput, stageSessionTurnInbound } fro
 import type { DaemonSession } from '../src/core/types.js';
 import { getDocSubscription, putDocSubscription, removeDocSubscription } from '../src/services/doc-subs-store.js';
 import { config } from '../src/config.js';
+import { triggerSessionTurn } from '../src/core/trigger-session.js';
+import { proposalTurnId } from '../src/core/plugins/events/proposal-contract.js';
+import { ProposalStore } from '../src/core/plugins/events/proposal-store.js';
+import { drainProposals, submitProposals } from '../src/core/plugins/events/proposals.js';
+import type { EventV1 } from '../src/core/plugins/events/contract.js';
+import type { EventObserver } from '../src/core/plugins/events/grants.js';
 
 import { recallProvenIdentityContent } from '../src/core/cli-identity.js';
 import { startIpcServer, setIpcAuthSecret } from '../src/core/dashboard-ipc-server.js';
@@ -775,6 +788,173 @@ function resetRouteTestState(): void {
   });
   bot.resolvedAllowedUsers = [OWNER];
 }
+
+describe('Router/native cold topic ordering', () => {
+  beforeEach(() => {
+    resetRouteTestState();
+    mocks.getChatMode.mockResolvedValue('topic');
+  });
+  const ROOT = 'om_race_root';
+  const NATIVE = 'om_race_native';
+  const SOURCE = 'om_race_delegated';
+  const THREAD = 'omt_race';
+
+  function nativeMention() {
+    const data = makeMentionOnlyEventData(NATIVE, ROOT);
+    data.message.content = JSON.stringify({ text: '@_user_1 native follower' });
+    data.message.thread_id = THREAD;
+    return handleThreadReply(data, makeCtx(ROOT, NATIVE));
+  }
+
+  // The daemon's own proposal start options (stable turn id, queue behind opening).
+  function delegatedStart(proposalId: string, authorized: () => boolean = () => true) {
+    return triggerSessionTurn({
+      source: { type: 'plugin', connectorId: 'router', requestId: 'fixture-event' },
+      target: { kind: 'turn', chatId: CHAT, rootMessageId: ROOT },
+      envelope: { format: 'text', sourceName: 'router', trusted: false, payload: 'delegated opening' },
+      presentation: { topicMessage: null, thinking: 'hidden' },
+      options: { suppressFinalOutput: true },
+    }, { larkAppId: APP, activeSessions }, pluginProposalTriggerOptions(proposalId, {
+      queueAfterActiveTurn: true,
+      delegatedMessage: { messageId: SOURCE, replyRootId: ROOT, quoteOnly: false },
+      authorized,
+    }));
+  }
+
+  function holdRoster() {
+    const entered = deferred();
+    const release = deferred();
+    mocks.getAvailableBots.mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+      return [];
+    });
+    return { entered: entered.promise, release: release.resolve };
+  }
+
+  it('1a admits the delegated input behind a reserved native opening', async () => {
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const dir = mkdtempSync(join(mocks.dataDir, 'opening-race-'));
+    const store = new ProposalStore(dir, APP);
+    const providerType = 'im.message.receive_v1';
+    const now = () => Date.now();
+    const event: EventV1 = {
+      schemaVersion: 1, id: 'a'.repeat(64), seq: 1, source: { kind: 'feishu', appId: APP },
+      scope: { kind: 'chat', id: CHAT, threadId: THREAD }, providerType, kind: 'message.received',
+      partition: CHAT, receivedAt: now(), provenance: 'live',
+      actor: { kind: 'user', openId: OWNER }, subject: { kind: 'message', id: SOURCE },
+      nativeDisposition: 'eligible', nativeRevision: 0, data: { messageId: SOURCE, rootId: ROOT },
+    };
+    const observer: EventObserver = {
+      pluginId: 'router', types: new Set([providerType]), proposeTypes: new Set([providerType]),
+      grant: [{ events: [providerType], scope: { chats: [CHAT] }, capabilities: ['observe', 'turn.start'] }],
+    };
+    const submission = {
+      eventId: event.id,
+      proposal: { kind: 'start', key: 'start', target: {}, input: 'delegated opening' },
+    };
+    const fence = holdRoster();
+    const native = nativeMention();
+    try {
+      await fence.entered;
+      const ds = activeSessions.get(sessionKey(ROOT, APP))!;
+      expect(ds).toMatchObject({ initialStartPending: true, worker: null, pendingTurnId: NATIVE });
+      store.beginNative(SOURCE, CHAT, now());
+      store.settleNative(SOURCE, 'eligible', now(), 0, now());
+      store.permit('router', event, now());
+      const [{ id }] = submitProposals(store, 'router', [submission], now());
+      const start = vi.fn(async (_intent, _event, id: string, _plugin, _options, authorized: () => boolean) => {
+        const result = await delegatedStart(id, authorized);
+        console.log('1a trigger result', JSON.stringify(result));
+        // Match daemon.ts's proposal result-to-receipt mapping.
+        if (result.ok && result.action !== 'ignored' && result.triggerId && result.target?.sessionId) {
+          return { turnId: result.triggerId, sessionId: result.target.sessionId, chatId: CHAT };
+        }
+        if (result.errorCode === 'trigger_failed' || result.errorCode === 'no_output') throw new Error('event_proposal_dispatch_unconfirmed');
+      });
+      const drain = () => drainProposals(store, {
+        ready: () => true, canStart: () => true, start, action: async () => undefined,
+      }, () => [observer], now);
+      await drain();
+      expect(store.native(SOURCE)?.state).toBe('delegated');
+      fence.release();
+      await native;
+      const receipt = submitProposals(store, 'router', [submission], now())[0];
+      await drain();
+      expect(start).toHaveBeenCalledOnce();
+      expect(mocks.forkWorker).toHaveBeenCalledOnce();
+      expect(mocks.forkWorker.mock.calls[0]![0]).toBe(ds);
+      expect(mocks.forkWorker.mock.calls[0]![1].content).toContain('native follower');
+      expect(activeSessions.size).toBe(1);
+      expect(receipt).toMatchObject({ id, state: 'accepted' });
+      // The opening's release hands the queued delegation to the new worker once.
+      await runSessionTurn(ds.session.sessionId, () => undefined);
+      const delegatedSends = vi.mocked(ds.worker!.send).mock.calls
+        .filter(([msg]) => (msg as { turnId?: string }).turnId === proposalTurnId(id));
+      expect(delegatedSends).toEqual([[expect.objectContaining({ type: 'message' })]]);
+      expect(ds.session.queuedActivationTail ?? []).toEqual([]);
+    } finally {
+      fence.release();
+      await native;
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('1b submits the already-admitted native follower when the delegated opening forks', async () => {
+    const fence = holdRoster();
+    const triggerId = proposalTurnId('fixture');
+    const delegation = delegatedStart('fixture');
+    try {
+      await fence.entered;
+      const ds = activeSessions.get(sessionKey(ROOT, APP))!;
+      expect(ds).toMatchObject({ initialStartPending: true, worker: null });
+      await nativeMention();
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      expect(ds.initialStartPending).toBe(true);
+      expect(ds.session.queuedActivationTail).toEqual([expect.objectContaining({ turnId: NATIVE })]);
+      expect(mocks.updateSession).toHaveBeenCalledWith(expect.objectContaining({
+        queuedActivationTail: [expect.objectContaining({ turnId: NATIVE })],
+      }));
+      fence.release();
+      await expect(delegation).resolves.toMatchObject({ ok: true, triggerId, target: { sessionId: ds.session.sessionId } });
+      await runSessionTurn(ds.session.sessionId, () => undefined);
+      expect(mocks.forkWorker).toHaveBeenCalledOnce();
+      expect(mocks.forkWorker.mock.calls[0]![2]).toBe(triggerId);
+      expect(activeSessions.size).toBe(1);
+      console.log('1b after fork', JSON.stringify({
+        initialStartPending: ds.initialStartPending,
+        tail: ds.session.queuedActivationTail?.map(entry => entry.turnId),
+        queuedActivationToken: ds.session.queuedActivationToken ?? null,
+      }));
+      expect(ds.worker!.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'message', turnId: NATIVE }));
+    } finally {
+      fence.release();
+      await delegation;
+    }
+  });
+
+  // Only the opening itself (and turns already behind it) may take a queued
+  // delegation; a session whose activation journal head or quarantined tail
+  // waits for recovery keeps refusing, or the delegation would be stranded.
+  it.each([
+    ['an unacknowledged activation journal head', (ds: DaemonSession) => Object.assign(ds.session, {
+      queuedActivationPending: true, queuedActivationToken: 'tok', queuedActivationTurnId: 'om_head',
+      queuedActivationInput: { content: 'head' },
+    })],
+    ['a quarantined activation tail', (ds: DaemonSession) => {
+      ds.quarantinedActivationTailPromotion = true;
+      ds.session.queuedActivationTail = [{ id: 'q', order: 1, turnId: 'om_q', userPrompt: 'q', cliInput: { content: 'q' } }];
+    }],
+  ])('refuses a delegation behind %s', async (_label, arrange) => {
+    const ds = seedThreadSession(ROOT, 'recovering opening');
+    ds.initialStartPending = true;
+    arrange(ds);
+    await expect(delegatedStart('recovering')).resolves.toMatchObject({ ok: false, errorCode: 'session_not_runnable' });
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(ds.session.queuedActivationTail?.map(entry => entry.turnId) ?? []).not.toContain(proposalTurnId('recovering'));
+  });
+});
 
 describe('shared topic opening recovery routing', () => {
   beforeEach(resetRouteTestState);
