@@ -318,14 +318,14 @@ function splitReactionObservers() {
   return { observer, wake };
 }
 
-it('delivers an indexed main-line reaction to observers before verifying the wake location', async () => {
+it.each([true, false])('delivers an indexed main-line reaction before verifying wake location (indexed author: %s)', async indexedAuthor => {
   const { dir } = fixture();
   const journal = new EventJournal(':memory:');
   const adapter = host();
   const { observer, wake } = splitReactionObservers();
   const author = { kind: 'user' as const, openId: 'ou_author' };
   const location = { chatId, target: { author } };
-  journal.rememberLocation('', message, location, now());
+  journal.rememberLocation('', message, indexedAuthor ? location : { chatId }, now());
   const newer = { ...location, threadId: 'omt_new', target: { author, rootId: message } };
   let resolveRead!: (value: typeof newer) => void;
   const held = new Promise<typeof newer>(resolve => { resolveRead = resolve; });
