@@ -52,6 +52,12 @@ F1（事件写进日志就投、按道有序、缺口按位置投）是它们的
 
 这条路由用插件自己的令牌认证，不能要求宿主签名，所以 `routeHasNarrowUntrustedAuth` 放行这一个前缀（只 GET），由处理函数认证。
 
+### 5.1 消息里文档链接的标题（`lark.read.doc_titles`，2026-12-06）
+
+`GET /api/plugins/lark/v1/message-doc-titles/{message_id}`。插件只给消息 ID，不能给文档 token 或 URL。宿主先按插件自己读这条消息的同一条路径读它（带 `card_msg_content_type=user_card_content`，同样走读服务、`lark.read` 授权、应答里的群核对和账本），再要求同一个群在 `lark.read.doc_titles` 范围内；然后只从消息正文里取链接（docx、wiki、sheets、base，最多 20 个，多出的标 `truncated`），用机器人的租户身份经限流闸查标题，每次飞书调用记一行账本。每个链接答 `title`，或答 `missing`：`forbidden`、`not_found`、`unsupported`、`unavailable`。消息读不到时原样返回那次读的拒绝或飞书错误。只返回标题，不返回文档内容，也不返回消息本身。
+
+链接解析和标题查询复用消息监听的 `services/message-listener-document-titles.ts`：监听仍只认 docx、wiki，仍只取成功的标题，行为不变。文档 token 不带群归属，所以没有把文档元数据接口加进 `LARK_READ_ROUTES`（那样插件就能查机器人看得到的任何文档）。
+
 ## 6. 回答读取（F4）
 
 - 启用条件：插件声明了这个接口；对这个群（或按消息 ID 读、群未知时对这个机器人）恰好一个插件有 `lark.read.serve`；它观察 `host.delivery.gap_v1`。不满足就记日志（同一原因 10 分钟一行），不启用。
@@ -126,6 +132,6 @@ Authorization: Bearer <插件的服务令牌>, X-Botmux-Plugin, X-Lark-App-Id
 
 ## 9. 验证
 
-- `test/plugin-lark-host-events.test.ts`、`test/plugin-lark-host-api.test.ts`、`test/plugin-lark-read-router.test.ts`、`test/plugin-event-lanes.test.ts`（§7.3）。
+- `test/plugin-lark-host-events.test.ts`、`test/plugin-lark-host-api.test.ts`、`test/plugin-lark-read-router.test.ts`、`test/plugin-event-lanes.test.ts`（§7.3）、`test/plugin-lark-doc-titles.test.ts`（§5.1）。
 - 「没授权和原版一样」：真实的装配（`installPluginLarkReads`）下，一串读写经过包过的实例，到达 SDK 实例的是调用方给的同一组配置对象，顺序和结果不变。
 - 变异复验：摘掉 `withLiveLarkRead` 的判断、触发消息头、范围核对、熔断、缺口授权条件、往来保留池、F3 的应答范围核对和后台限流，对应用例各自变红。

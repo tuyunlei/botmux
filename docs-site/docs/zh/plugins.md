@@ -460,7 +460,7 @@ export default {
 ```
 
 - 作用域：`chats`、`documents`、`meetings` 取 `"all"` 或 ID 列表；`exceptChats` 从中剔除群（`"all"` 也一样），所以 Bot 之后加入的群无需改授权即被覆盖。`connectors` 指定规则覆盖哪些 Webhook 连接器的入站事件。`unresolved: true` 覆盖宿主无法归属的事件。
-- 能力：`observe`、`raw`（脱敏后的原始事件）、`turn.start`、`turn.start.cross_thread`（在别的话题或会话发起）、`turn.start.quiet`（隐藏思考过程和自动最终答复）、`turn.start.untrusted`（没有对话权限的真人也可发起）、`turn.start.trusted`（将匹配的插件开轮输入渲染为可信任务）、`turn.start.mentions_other`（@ 了本 bot 以外其他人的消息也可发起）、`turn.append`（把 start 投进目标会话正在运行的轮次，见下文）、`message.send`、`message.reply`、`reaction.add`、`reaction.remove`、`card.update`，以及不需要 `events` 的轮次能力 `turn.input`、`turn.input.externalize` 和飞书读取能力 `lark.read`、`lark.read.serve`（见下文两节）。
+- 能力：`observe`、`raw`（脱敏后的原始事件）、`turn.start`、`turn.start.cross_thread`（在别的话题或会话发起）、`turn.start.quiet`（隐藏思考过程和自动最终答复）、`turn.start.untrusted`（没有对话权限的真人也可发起）、`turn.start.trusted`（将匹配的插件开轮输入渲染为可信任务）、`turn.start.mentions_other`（@ 了本 bot 以外其他人的消息也可发起）、`turn.append`（把 start 投进目标会话正在运行的轮次，见下文）、`message.send`、`message.reply`、`reaction.add`、`reaction.remove`、`card.update`，以及不需要 `events` 的轮次能力 `turn.input`、`turn.input.externalize` 和飞书读取能力 `lark.read`、`lark.read.doc_titles`、`lark.read.serve`（见下文几节）。
 - 格式错误的规则整条忽略，并记录一次日志。
 - 只有当一个群里恰好一个插件能发起轮次时，消息才能委托给它。表情只能在发出被点表情消息的那个会话发起轮次，只对真人生效，并且插件必须同时观察表情移除。
 
@@ -507,6 +507,22 @@ Cache-Control: no-cache    （可选）
 - 应答原样：飞书的 HTTP 状态码、`{code,msg,data}`（业务错误也原样）、`content-type`、`content-disposition` 和 `x-ogw-ratelimit-*`。飞书连不上时回 `502` 和 `X-Botmux-Upstream: unreachable`。
 - 每次读都过宿主的飞书限流闸，记一行调用账本（`<数据目录>/lark-calls/<sha256(应用)>.jsonl`：时间、插件、接口模板、原因、排队和耗时、状态码、业务码）。读者在等的（`waiting`）排队、不重试；其余的在闸前等不及就回 `429`、`X-Botmux-Throttled: 1` 和 `Retry-After`，稍后再来。
 - 这个机器人有回答读取的插件（下节）时：那个插件自己的读直接到飞书；别的插件的读交给它，和宿主自己的读一样，它答不了才直连；带 `Cache-Control: no-cache` 的直接到飞书，应答作为往来记录抄给回答读取的插件。
+
+### 消息里文档链接的标题
+
+另有 `lark.read.doc_titles`（不写 `events`，按群的范围给）的插件，可以问一条消息里飞书文档链接的标题。插件只给消息 ID：
+
+```
+GET <X-Botmux-Host>/api/plugins/lark/v1/message-doc-titles/om_…
+（请求头同上节）
+→ 200 {"code":0,"data":{"message_id":"om_…","chat_id":"oc_…","deleted":false,"truncated":false,
+       "links":[{"url":"…","kind":"docx","token":"…","title":"…"},
+                {"url":"…","kind":"wiki","token":"…","missing":"forbidden"}]}}
+```
+
+- 宿主按插件自己用 `lark.read` 读 `im/v1/messages/{message_id}` 的同一条路径读这条消息（含卡片内容），那次读的授权、群核对、回答读取的插件和账本都照旧；消息所在的群还要在 `lark.read.doc_titles` 的范围内。消息读不到时，原样返回那次读的拒绝或飞书错误。
+- 链接只从消息本身取：飞书域名下的 `docx`、`wiki`、`sheets`、`base`，最多 20 个，多了标 `truncated`。标题用机器人的应用身份经限流闸查，每次飞书调用记一行账本。`missing` 是 `forbidden`（无权限）、`not_found`、`unsupported`（不支持的类型）或 `unavailable`（暂时没取到）。
+- 只给标题，不给文档内容，也不返回消息本身。
 
 ### 插件问自己的事件道还欠什么
 
