@@ -1356,7 +1356,7 @@ import { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUn
 import { resolveRunAs, resolveWebhookUserIdentity } from './core/run-as.js';
 import { capabilityOn, delegatesOnMention, dispatchOnlyToolsForTurn, TRIGGER_USER_AUTH_TOOLS } from './services/trigger-user-auth.js';
 import { capabilityOfTool, bytecloudBrokerEnabled } from './core/identity-policy.js';
-import { triggerSessionTurn, reconcileIdempotencyLeasesOnBoot, convergeIdempotentAsyncTurnOnWorkerExit, externalEventOpensOwnTopic } from './core/trigger-session.js';
+import { triggerSessionTurn, reconcileIdempotencyLeasesOnBoot, convergeIdempotentAsyncTurnOnWorkerExit, externalEventOpensOwnTopic, type TriggerSessionInternalOptions } from './core/trigger-session.js';
 import {
   runIdempotencyFailClose,
   runWithdrawAutoClose,
@@ -32452,6 +32452,22 @@ function forkReservedInitialSession(
   return true;
 }
 
+/** Dispatch controls of a plugin proposal start. A plugin does not retry a
+ * refused start, so a start reaching a topic whose opening is still starting
+ * queues behind that opening instead of being refused. */
+export function pluginProposalTriggerOptions(id: string, start: {
+  queueAfterActiveTurn?: boolean;
+  delegatedMessage: NonNullable<TriggerSessionInternalOptions['delegatedMessage']>;
+  authorized: () => boolean;
+}): TriggerSessionInternalOptions {
+  return {
+    stableTurnId: proposalTurnId(id), atMostOnce: true, queueBehindOpening: true,
+    ...(start.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
+    delegatedMessage: start.delegatedMessage,
+    validateBeforeDispatch: () => { if (!start.authorized()) throw new Error('event_proposal_grant_revoked'); },
+  };
+}
+
 const CROSS_PRINCIPAL_CONFIRM_TIMEOUT_MS = 10 * 60 * 1000;
 const CROSS_PRINCIPAL_OWNER_WAIT_MS = 10 * 60 * 1000;
 const CROSS_PRINCIPAL_PUBLIC_CONTEXT_LIMIT = 20;
@@ -49252,13 +49268,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             ...(trusted ? { payloadTrusted: true } : {}),
             presentation: { topicMessage: null, ...(quiet ? { thinking: 'hidden' } : {}) },
             ...(quiet ? { options: { suppressFinalOutput: true } } : {}),
-          }, { larkAppId: cfg.larkAppId, activeSessions }, {
-            stableTurnId: proposalTurnId(id), atMostOnce: true,
-            ...(plan.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
+          }, { larkAppId: cfg.larkAppId, activeSessions }, pluginProposalTriggerOptions(id, {
+            queueAfterActiveTurn: plan.queueAfterActiveTurn,
             delegatedMessage: route?.delegatedMessage
               ?? { messageId, replyRootId: sourceRoot ?? messageId, quoteOnly: !sourceRoot },
-            validateBeforeDispatch: () => { if (!authorized()) throw new Error('event_proposal_grant_revoked'); },
-          });
+            authorized,
+          }));
           if (result.ok && result.action !== 'ignored' && result.triggerId && result.target?.sessionId) {
             return { turnId: result.triggerId, sessionId: result.target.sessionId, chatId,
               ...(plan.receipt ? { delivery: plan.receipt } : {}) };
