@@ -11,6 +11,8 @@ const MAX_ROWS = 2048;
 const MAX_EXCHANGE_ROWS = 4096;
 const POOL_EVENTS = 0;
 const POOL_EXCHANGES = 1;
+/** Early delivery occupies a row, but its canonical wake row owns retention. */
+const POOL_REACTION_OBSERVATIONS = 2;
 const poolOf = (event: Pick<EventV1, 'providerType'>) =>
   event.providerType === HOST_EXCHANGE_EVENT ? POOL_EXCHANGES : POOL_EVENTS;
 const MAX_WEBHOOK_KEYS = 4096;
@@ -241,7 +243,7 @@ export class EventJournal {
     if (cancelled) return false;
     const latest = this.db.prepare(`
       SELECT id FROM events WHERE json_extract(body,'$.kind') IN ('reaction.created','reaction.deleted')
-        AND id NOT GLOB 'observation:*'
+        AND pool != ${POOL_REACTION_OBSERVATIONS}
         AND json_extract(body,'$.scope.id')=? AND json_extract(body,'$.data.messageId')=?
         AND json_extract(body,'$.actor.openId')=? AND json_extract(body,'$.data.emoji')=?
       ORDER BY coalesce(json_extract(body,'$.occurredAt'),received) DESC,
@@ -315,8 +317,10 @@ export class EventJournal {
     return `observation:${id}`;
   }
 
-  hasReactionObservation(id: string): boolean {
-    return !!this.db.prepare('SELECT 1 FROM events WHERE id IN (?, ?)').get(id, this.reactionObservationKey(id));
+  reactionObservation(id: string): Omit<EventV1, 'seq'> | undefined {
+    const row = this.db.prepare('SELECT body FROM events WHERE id=?').get(this.reactionObservationKey(id)) as
+      { body: string } | undefined;
+    return row ? JSON.parse(row.body) : undefined;
   }
 
   appendReactionObservation(event: Omit<EventV1, 'seq'>, plugins: string[]): number {
@@ -328,7 +332,7 @@ export class EventJournal {
 
   pendingReactionRefreshes(): Array<Omit<EventV1, 'seq'>> {
     const rows = this.db.prepare(`
-      SELECT body FROM events WHERE id GLOB 'observation:*'
+      SELECT body FROM events WHERE pool=${POOL_REACTION_OBSERVATIONS}
         AND json_type(body,'$.reactionRefreshRecipients')='array' ORDER BY seq
     `).all() as Array<{ body: string }>;
     return rows.map(row => JSON.parse(row.body));
@@ -372,7 +376,8 @@ export class EventJournal {
     if (Buffer.byteLength(body) > MAX_EVENT_BYTES) throw new Error('event_body_too_large');
     const insert = this.db.prepare(
       'INSERT INTO events(id, partition, received, body, pool) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING',
-    ).run(storageId, event.partition, event.receivedAt, body, poolOf(event));
+    ).run(storageId, event.partition, event.receivedAt, body,
+      storageId === event.id ? poolOf(event) : POOL_REACTION_OBSERVATIONS);
     if (!insert.changes) return false;
     const recipient = this.db.prepare('INSERT INTO recipients(seq, plugin, partition) VALUES (?, ?, ?)');
     for (const plugin of plugins) {
@@ -401,10 +406,15 @@ export class EventJournal {
     const cutoff = cutoffOf(POOL_EVENTS, MAX_ROWS);
     const exchangeCutoff = cutoffOf(POOL_EXCHANGES, MAX_EXCHANGE_ROWS);
     if (cutoff === undefined && exchangeCutoff === undefined && expireBefore < 0) return 0;
-    // A location read is bounded by the runtime lookup limit. Its durable
-    // continuation survives short event-ring bursts, up to normal age retention.
-    const expired = `e.received <= ? OR (json_type(e.body,'$.reactionRefreshRecipients') IS NULL
-      AND ((e.pool=${POOL_EVENTS} AND e.seq <= ?) OR (e.pool=${POOL_EXCHANGES} AND e.seq <= ?)))`;
+    // Do not count a split reaction twice. Pending observations survive
+    // short bursts; completed ones expire with their canonical event.
+    const expired = `e.received <= ?1 OR (e.pool=${POOL_EVENTS} AND e.seq <= ?2)
+      OR (e.pool=${POOL_EXCHANGES} AND e.seq <= ?3)
+      OR (e.pool=${POOL_REACTION_OBSERVATIONS}
+        AND json_type(e.body,'$.reactionRefreshRecipients') IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM events canonical WHERE canonical.id=json_extract(e.body,'$.id') AND canonical.seq > ?2
+        ))`;
     const args = [expireBefore, cutoff ?? 0, exchangeCutoff ?? 0];
     const rows = this.db.prepare(`
       SELECT r.plugin, r.partition, e.seq, e.received, json_extract(e.body, '$.scope') AS scope
