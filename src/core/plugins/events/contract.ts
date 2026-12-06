@@ -94,6 +94,8 @@ export interface EventV1 {
   addressing?: MessageAddressingV1;
   /** Journal metadata stripped before delivery. */
   proposalRecipients?: string[];
+  /** Main-line reaction consumers waiting for authoritative wake location. */
+  reactionRefreshRecipients?: string[];
 }
 
 /**
