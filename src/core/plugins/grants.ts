@@ -22,9 +22,11 @@ export const TURN_CAPABILITIES = ['turn.input', 'turn.input.externalize'] as con
  * Feishu reads, not tied to an event either. `lark.read`: the plugin may read
  * Feishu through the host in the rule's chats. `lark.read.serve`: the host
  * routes its own reads in those chats to the plugin, which answers them in
- * Feishu's shape.
+ * Feishu's shape. `lark.read.doc_titles`: the plugin may ask for the titles of
+ * the documents linked in a message of those chats (the host finds the links;
+ * the plugin never names a document).
  */
-export const LARK_READ_CAPABILITIES = ['lark.read', 'lark.read.serve'] as const;
+export const LARK_READ_CAPABILITIES = ['lark.read', 'lark.read.serve', 'lark.read.doc_titles'] as const;
 const UNBOUND_CAPABILITIES: readonly string[] = [...TURN_CAPABILITIES, ...LARK_READ_CAPABILITIES];
 export const PLUGIN_CAPABILITIES = [...EVENT_CAPABILITIES, ...TURN_CAPABILITIES, ...LARK_READ_CAPABILITIES] as const;
 export type PluginCapability = typeof PLUGIN_CAPABILITIES[number];
