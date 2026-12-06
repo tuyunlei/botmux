@@ -4,7 +4,7 @@ import { readPluginRegistryReadOnly } from '../../../services/plugin-registry-st
 import { logger } from '../../../utils/logger.js';
 import { eventSourceForType, HOST_GAP_EVENT, isDelegableReason, type DeliveryGapV1, type EventV1, type MessageAddressingV1 } from './contract.js';
 import { claimEventJournal, drainOwnedExchangeSpool, errorSummary, ownedEventJournal } from './publisher.js';
-import { feishuEvent, MESSAGE_RECEIVED, REACTION_CREATED, REACTION_EVENTS, SPARSE_MESSAGE_EVENTS, type FeishuMessageLocation } from './feishu.js';
+import { feishuEvent, MESSAGE_RECEIVED, REACTION_CREATED, REACTION_DELETED, REACTION_EVENTS, SPARSE_MESSAGE_EVENTS, type FeishuMessageLocation } from './feishu.js';
 import { grantHasCapability, grantReachesChats, PROPOSAL_CAPABILITIES } from '../grants.js';
 import { eventAllows, eventGranted, resolveEventObservers, type EventObserver } from './grants.js';
 import { EventJournal, type DeliveryLane, type PendingEvent, type PendingGap } from './journal.js';
@@ -165,6 +165,77 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
   };
 
   const lookups = new Set<Promise<void>>();
+  const reactionRefreshes = new Map<string, Promise<EventV1 | undefined>>();
+
+  function classifyReaction(store: EventJournal, event: Omit<EventV1, 'seq'>, location: FeishuMessageLocation,
+    observers: EventObserver[], verified: boolean) {
+    const { messageId } = event.data as { messageId: string };
+    const author = location.target?.author;
+    if (author?.kind === 'app' && (author.appId === options.appId
+      || (!!author.openId && event.source.kind === 'feishu' && author.openId === event.source.botOpenId))) {
+      const sender = store.confirmedSender(location.chatId, messageId);
+      if (sender?.sessionId) {
+        const proposalId = sender.proposalId ?? proposalIdFromTurnId(sender.turnId);
+        event.correlation = proposalId ? { ...sender, proposalId } : sender;
+      }
+    }
+    event.reactionTargetMode = 'location';
+    const [proposer, competing] = reactionStartProposers(observers, location.chatId);
+    const host = options.proposals?.host;
+    // Removals carry the same classification so the plugin can cancel its batch.
+    const candidate = { ...event, providerType: REACTION_CREATED, reactionStartEligible: true };
+    event.reactionStartEligible = verified && !!author && !!host && !!proposer && !competing
+      && canPropose(proposer, candidate) && host.hasReactionTarget?.(event) === true
+      && host.canStart(event, { untrusted: false });
+  }
+
+  async function refreshReaction(store: EventJournal, event: EventV1, recipients: string[]) {
+    if (event.scope.kind !== 'chat') return;
+    const chatId = event.scope.id;
+    const { messageId } = event.data as { messageId: string };
+    const read = options.readMessageLocation;
+    let location: FeishuMessageLocation | undefined;
+    if (lookups.size + reactionRefreshes.size >= 8) {
+      coverageGap('reaction_lookup_limit');
+    } else if (read) {
+      try {
+        location = await withUnroutedLarkRead(() => read(messageId, abort.signal));
+        if (!location?.target || location.chatId !== chatId) {
+          location = undefined;
+          coverageGap('reaction_location_unavailable');
+        }
+      } catch (error) {
+        if (!abort.signal.aborted) coverageGap('reaction_lookup_failed');
+      }
+    }
+    if (abort.signal.aborted) return;
+    const finalized = { ...event };
+    delete finalized.reactionRefreshRecipients;
+    if (location) {
+      store.rememberLocation(event.source.tenantKey ?? '', messageId, location, event.receivedAt);
+      finalized.scope = { kind: 'chat', id: chatId, threadId: location.threadId };
+      finalized.data = { ...event.data as object, target: location.target };
+      delete finalized.correlation;
+      const observers = options.observers();
+      classifyReaction(store, finalized, location, observers, true);
+      if (finalized.reactionStartEligible) {
+        finalized.proposalRecipients = observers.filter(o => recipients.includes(o.pluginId) && canPropose(o, finalized))
+          .map(o => o.pluginId);
+      }
+    }
+    if (store.finishReactionRefresh(finalized)) return finalized;
+  }
+
+  function verifiedReaction(store: EventJournal, event: EventV1, recipients: string[]) {
+    const existing = reactionRefreshes.get(event.id);
+    if (existing) return existing;
+    const latest = store.eventAt(event.seq);
+    if (!latest?.reactionRefreshRecipients) return Promise.resolve(latest);
+    const refresh = refreshReaction(store, latest, recipients).finally(() => reactionRefreshes.delete(event.id));
+    reactionRefreshes.set(event.id, refresh);
+    return refresh;
+  }
+
   const tap = (
     type: string, data: unknown,
     metadata?: { stableId?: string; provenance?: EventV1['provenance']; receivedAt?: number;
@@ -204,8 +275,17 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
         // An indexed main-line message may since have become a topic opener.
         const refreshMain = !!known && !known.threadId && !!options.proposals && event.actor?.kind === 'user'
           && reactionStartProposers(observers, known.chatId).length !== 0;
-        if (!resolved && !lookupFailed && (!known?.target?.author || refreshMain) && options.readMessageLocation) {
-          if (lookups.size >= 8) {
+        // Creation-only observers can act on an indexed message ID and chat.
+        // Consumers that track removals (including wake proposers) keep the
+        // authoritative thread. Both paths retain the same journal identity.
+        const canSplit = !resolved && !lookupFailed && !!options.readMessageLocation && refreshMain
+          && type === REACTION_CREATED && !!known?.target?.author;
+        const waiting = canSplit ? grants.filter(observer => observer.types.has(REACTION_DELETED)
+          || observer.proposeTypes?.has(type)) : [];
+        const split = waiting.length > 0 && waiting.length < grants.length;
+        if (split) event.reactionRefreshRecipients = waiting.map(observer => observer.pluginId);
+        if (!split && !resolved && !lookupFailed && (!known?.target?.author || refreshMain) && options.readMessageLocation) {
+          if (lookups.size + reactionRefreshes.size >= 8) {
             coverageGap('reaction_lookup_limit');
             tap(type, data, { ...metadata, receivedAt }, undefined, true);
             return;
@@ -233,24 +313,7 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
         }
         if (!known) return;
         if (resolved) store.rememberLocation(tenant, messageId, resolved, receivedAt);
-        const author = known.target?.author;
-        if (author?.kind === 'app' && (author.appId === options.appId
-          || (!!author.openId && author.openId === projection.botOpenId))) {
-          const sender = store.confirmedSender(known.chatId, messageId);
-          if (sender?.sessionId) {
-            const proposalId = sender.proposalId ?? proposalIdFromTurnId(sender.turnId);
-            event.correlation = proposalId ? { ...sender, proposalId } : sender;
-          }
-        }
-        event.reactionTargetMode = 'location';
-        const [proposer, competing] = reactionStartProposers(observers, known.chatId);
-        const host = options.proposals?.host;
-        // Removals carry the same classification so the plugin can cancel its batch.
-        const candidate = { ...event, providerType: REACTION_CREATED, reactionStartEligible: true };
-        event.reactionStartEligible = !lookupFailed && !!known.target?.author && (!refreshMain || !!resolved)
-          && !!host && !!proposer && !competing && canPropose(proposer, candidate)
-          && host.hasReactionTarget?.(event) === true
-          && host.canStart(event, { untrusted: false });
+        classifyReaction(store, event, known, observers, !lookupFailed && (!refreshMain || !!resolved));
       }
       if (options.proposals && isMessageEvent(type)) {
         const addressing = messageAddressing(event, options.appId, projection.botOpenId,
@@ -285,14 +348,19 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
   /** Deliver a lane's head event. Journal writes settle it; the outcome says
    * when the lane may go on. */
   const send = async (store: EventJournal, pending: PendingEvent): Promise<DeliveryOutcome> => {
-    const { pluginId, event } = pending;
-    const observers = options.observers();
-    const observer = observers.find(o => o.pluginId === pluginId);
+    const { pluginId } = pending;
+    let { event } = pending;
+    if (event.reactionRefreshRecipients?.includes(pluginId)) {
+      const checked = await verifiedReaction(store, event, event.reactionRefreshRecipients);
+      if (!checked || abort.signal.aborted) return { kind: 'stalled' };
+      event = checked;
+    }
+    const observer = options.observers().find(o => o.pluginId === pluginId);
     if (!observer?.types.has(event.providerType) || !eventGranted(observer.grant, event)) {
       store.advance(pending);
       return { kind: 'done' };
     }
-    const { raw, proposalRecipients, ...envelope } = event;
+    const { raw, proposalRecipients, reactionRefreshRecipients: _refresh, ...envelope } = event;
     const propose = !!options.proposals && proposalRecipients?.includes(pluginId) === true && canPropose(observer, envelope);
     let payload = raw !== undefined && eventAllows(observer.grant, 'raw', event) ? { ...envelope, raw } : envelope;
     let submitted = false;
