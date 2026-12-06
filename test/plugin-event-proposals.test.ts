@@ -302,10 +302,7 @@ it('permits human reactions at a verified location and observes bot reactions wi
   }
 });
 
-it('delivers an indexed main-line reaction to observers before verifying the wake location', async () => {
-  const { dir } = fixture();
-  const journal = new EventJournal(':memory:');
-  const adapter = host();
+function splitReactionObservers() {
   const observer: EventObserver = {
     pluginId: 'observe-only', types: new Set([REACTION_CREATED]),
     grant: [{ events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['observe'] }],
@@ -318,6 +315,14 @@ it('delivers an indexed main-line reaction to observers before verifying the wak
       { events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['turn.start'] },
     ],
   };
+  return { observer, wake };
+}
+
+it('delivers an indexed main-line reaction to observers before verifying the wake location', async () => {
+  const { dir } = fixture();
+  const journal = new EventJournal(':memory:');
+  const adapter = host();
+  const { observer, wake } = splitReactionObservers();
   const author = { kind: 'user' as const, openId: 'ou_author' };
   const location = { chatId, target: { author } };
   journal.rememberLocation('', message, location, now());
@@ -344,7 +349,6 @@ it('delivers an indexed main-line reaction to observers before verifying the wak
     const early = deliver.mock.calls[0]![1];
     expect(early.reactionStartEligible).toBe(false);
     expect(early.reactionRefreshRecipients).toBeUndefined();
-    tap();
     const next = 'om_ready';
     journal.rememberLocation('', next, { ...location, threadId: 'omt_ready' }, now());
     tap(next);
@@ -373,18 +377,7 @@ it('checks wake location at ingress even while an older plugin delivery is pendi
   const { dir } = fixture();
   const journal = new EventJournal(':memory:');
   const adapter = host();
-  const observer: EventObserver = {
-    pluginId: 'observe-only', types: new Set([REACTION_CREATED]),
-    grant: [{ events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['observe'] }],
-  };
-  const wake: EventObserver = {
-    ...observer, pluginId, types: new Set([REACTION_CREATED, REACTION_DELETED]),
-    proposeTypes: new Set([REACTION_CREATED]),
-    grant: [
-      { events: [REACTION_CREATED, REACTION_DELETED], scope: { chats: [chatId] }, capabilities: ['observe'] },
-      { events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['turn.start'] },
-    ],
-  };
+  const { observer, wake } = splitReactionObservers();
   const author = { kind: 'user' as const, openId: 'ou_author' };
   const earlier = 'om_earlier';
   journal.rememberLocation('', earlier, { chatId, threadId: 'omt_earlier', target: { author } }, now());
@@ -431,22 +424,48 @@ it('checks wake location at ingress even while an older plugin delivery is pendi
   }
 });
 
+it('lets a duplicate rescue an in-flight wake read without duplicating observation', async () => {
+  const { dir } = fixture();
+  const journal = new EventJournal(':memory:');
+  const adapter = host();
+  const { observer, wake } = splitReactionObservers();
+  const author = { kind: 'user' as const, openId: 'ou_author' };
+  const location = { chatId, target: { author } };
+  journal.rememberLocation('', message, location, now());
+  let failFirst!: (error: Error) => void;
+  const delayed = new Promise<typeof location>((_resolve, reject) => { failFirst = reject; });
+  const read = vi.fn(async () => location).mockImplementationOnce(() => delayed);
+  const deliver = vi.fn(async (_plugin: string, event: EventV1, _signal: AbortSignal, propose?: boolean) =>
+    propose ? [{ ...start, eventId: event.id }] : undefined);
+  const runtime = createEventObserverRuntime({
+    appId: app, observers: () => [wake, observer], openJournal: () => journal, report: vi.fn(), now,
+    readMessageLocation: read, deliver, proposals: { dataDir: dir, host: adapter }, exchange: vi.fn(async () => []),
+  });
+  const tap = () => runtime.tap(REACTION_CREATED, {
+    message_id: message, action_time: now(), reaction_type: { emoji_type: 'OK' },
+    operator_type: 'user', user_id: { open_id: 'ou_fixture' },
+  }, { stableId: 'retry-staged' });
+  try {
+    tap();
+    await vi.waitFor(() => expect(deliver.mock.calls.map(([id]) => id)).toEqual([observer.pluginId]));
+    tap();
+    await vi.waitFor(() => expect(adapter.start).toHaveBeenCalledTimes(1));
+    failFirst(new Error('first lookup lost connection'));
+    await sweep(runtime);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(deliver.mock.calls.map(([id]) => id)).toEqual([observer.pluginId, wake.pluginId]);
+    expect(journal.pendingReactionRefreshes()).toHaveLength(0);
+  } finally {
+    failFirst(new Error('cleanup'));
+    await runtime.close();
+  }
+});
+
 it('resumes a staged reaction after host shutdown without redelivering the observer event', async () => {
   const { dir } = fixture();
   const journal = new EventJournal(':memory:');
   const { report, deliver } = { report: vi.fn(), deliver: vi.fn(async (_plugin: string, _event: EventV1) => {}) };
-  const observer: EventObserver = {
-    pluginId: 'observe-only', types: new Set([REACTION_CREATED]),
-    grant: [{ events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['observe'] }],
-  };
-  const wake: EventObserver = {
-    ...observer, pluginId, types: new Set([REACTION_CREATED, REACTION_DELETED]),
-    proposeTypes: new Set([REACTION_CREATED]),
-    grant: [
-      { events: [REACTION_CREATED, REACTION_DELETED], scope: { chats: [chatId] }, capabilities: ['observe'] },
-      { events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['turn.start'] },
-    ],
-  };
+  const { observer, wake } = splitReactionObservers();
   const author = { kind: 'user' as const, openId: 'ou_author' };
   const location = { chatId, target: { author } };
   journal.rememberLocation('', message, location, now());
