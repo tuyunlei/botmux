@@ -278,22 +278,20 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
         const refreshMain = !!known && !known.threadId && !!options.proposals && event.actor?.kind === 'user'
           && reactionStartProposers(observers, known.chatId).length !== 0;
         const staged = type === REACTION_CREATED ? store.reactionObservation(event.id) : undefined;
-        if (staged) {
-          if (staged.reactionRefreshRecipients) {
-            // The observation is already durable. Duplicate provider deliveries can
-            // still compete to fill the wake row, as on the unsplit path.
-            const retry = { ...staged, receivedAt };
-            if (!resolved && !lookupFailed) startReactionRefresh(store, retry);
-            else finishReactionRefresh(store, retry, staged.scope.kind === 'chat' && resolved?.chatId === staged.scope.id
-              ? resolved : undefined);
-          }
+        if (staged?.reactionRefreshRecipients) {
+          // The observation is already durable. Duplicate provider deliveries can
+          // still compete to fill the wake row, as on the unsplit path.
+          const retry = { ...staged, receivedAt };
+          if (!resolved && !lookupFailed) startReactionRefresh(store, retry);
+          else finishReactionRefresh(store, retry, staged.scope.kind === 'chat' && resolved?.chatId === staged.scope.id
+            ? resolved : undefined);
           return;
         }
         if (!resolved && !lookupFailed && (!known?.target?.author || refreshMain) && options.readMessageLocation) {
           // Creation-only observers already have a trusted chat and target.
           // Keep the original wake read at ingress; enqueue wake consumers
           // only when it settles, so unrelated events can still pass it.
-          if (type === REACTION_CREATED && refreshMain && known?.target?.author
+          if (!staged && type === REACTION_CREATED && refreshMain && known?.target?.author
             && lookups.size + reactionRefreshes.size < 8) {
             const bounded = grants.slice(0, 64);
             const early = bounded.filter(observer => !observer.types.has(REACTION_DELETED)
@@ -306,9 +304,13 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
               const staged = { ...(bounded.some(observer => eventAllows(observer.grant, 'raw', event)) ? event : normalized),
                 reactionRefreshRecipients: waiting };
               const lost = store.appendReactionObservation(staged, early.map(o => o.pluginId));
-              if (lost) coverageGap('retention', lost);
-              startReactionRefresh(store, staged);
-              return;
+              if (lost !== undefined) {
+                if (lost) coverageGap('retention', lost);
+                startReactionRefresh(store, staged);
+                return;
+              }
+              // Keep the legacy read, which may update the location index even
+              // though the canonical row prevents a second delivery.
             }
           }
           if (lookups.size + reactionRefreshes.size >= 8) {
