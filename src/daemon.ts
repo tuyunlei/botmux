@@ -922,9 +922,10 @@ import { offerAuthorizationAtCreation, clearRestoredLapses, privateNoticeSender,
 import { stopAllMeegoPollers } from './services/meego-auth.js';
 import { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId } from './core/workflow-event-turn.js';
 import { resolveRunAs } from './core/run-as.js';
+import { setOpeningRouteRelease } from './core/opening-route-release.js';
 import { capabilityOn, delegatesOnMention, dispatchOnlyToolsForTurn, TRIGGER_USER_AUTH_TOOLS } from './services/trigger-user-auth.js';
 import { capabilityOfTool } from './core/identity-policy.js';
-import { triggerSessionTurn, reconcileIdempotencyLeasesOnBoot, convergeIdempotentAsyncTurnOnWorkerExit, externalEventOpensOwnTopic } from './core/trigger-session.js';
+import { triggerSessionTurn, reconcileIdempotencyLeasesOnBoot, convergeIdempotentAsyncTurnOnWorkerExit, externalEventOpensOwnTopic, type TriggerSessionInternalOptions } from './core/trigger-session.js';
 import {
   runIdempotencyFailClose,
   runWithdrawAutoClose,
@@ -26976,6 +26977,15 @@ function forkReservedInitialSession(
     setActiveInteractiveTurn(ds, turnId, trustedCaller);
   }
   ds.pendingTurnId = undefined;
+  clearInitialStartBuffers(ds);
+  releaseOpeningRouteAfterFork(ds);
+  return true;
+}
+
+/** Release the route an opening held while it started, right after its fork.
+ * Shared by native openings and trigger (Router) openings, so a turn admitted
+ * behind either one is handed to the new worker in FIFO order. */
+function releaseOpeningRouteAfterFork(ds: DaemonSession): void {
   // A no-project pendingRepo fallback enters forkWorker with `session.queued`
   // still set. forkWorker materializes the exact opening as a tokened
   // activation journal before returning; keep the route gate until the
@@ -26984,7 +26994,6 @@ function forkReservedInitialSession(
   ds.initialStartPending = waitsForQueuedAck
     || (ds.session.queuedActivationTail?.length ?? 0) > 0
     || hasPendingSessionTurns(ds.session.sessionId);
-  clearInitialStartBuffers(ds);
   if (!waitsForQueuedAck && ds.initialStartPending) {
     // A follower may still be building its prompt behind this opening. The
     // release is queued behind it, so the handoff sees every admitted entry.
@@ -26997,7 +27006,23 @@ function forkReservedInitialSession(
       );
     });
   }
-  return true;
+}
+setOpeningRouteRelease(releaseOpeningRouteAfterFork);
+
+/** Dispatch controls of a plugin proposal start. A plugin does not retry a
+ * refused start, so a start reaching a topic whose opening is still starting
+ * queues behind that opening instead of being refused. */
+export function pluginProposalTriggerOptions(id: string, start: {
+  queueAfterActiveTurn?: boolean;
+  delegatedMessage: NonNullable<TriggerSessionInternalOptions['delegatedMessage']>;
+  authorized: () => boolean;
+}): TriggerSessionInternalOptions {
+  return {
+    stableTurnId: proposalTurnId(id), atMostOnce: true, queueBehindOpening: true,
+    ...(start.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
+    delegatedMessage: start.delegatedMessage,
+    validateBeforeDispatch: () => { if (!start.authorized()) throw new Error('event_proposal_grant_revoked'); },
+  };
 }
 
 const CROSS_PRINCIPAL_CONFIRM_TIMEOUT_MS = 10 * 60 * 1000;
@@ -40730,13 +40755,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             ...(trusted ? { payloadTrusted: true } : {}),
             presentation: { topicMessage: null, ...(quiet ? { thinking: 'hidden' } : {}) },
             ...(quiet ? { options: { suppressFinalOutput: true } } : {}),
-          }, { larkAppId: cfg.larkAppId, activeSessions }, {
-            stableTurnId: proposalTurnId(id), atMostOnce: true,
-            ...(plan.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
+          }, { larkAppId: cfg.larkAppId, activeSessions }, pluginProposalTriggerOptions(id, {
+            queueAfterActiveTurn: plan.queueAfterActiveTurn,
             delegatedMessage: route?.delegatedMessage
               ?? { messageId, replyRootId: sourceRoot ?? messageId, quoteOnly: !sourceRoot },
-            validateBeforeDispatch: () => { if (!authorized()) throw new Error('event_proposal_grant_revoked'); },
-          });
+            authorized,
+          }));
           if (result.ok && result.action !== 'ignored' && result.triggerId && result.target?.sessionId) {
             return { turnId: result.triggerId, sessionId: result.target.sessionId, chatId,
               ...(plan.receipt ? { delivery: plan.receipt } : {}) };
