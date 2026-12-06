@@ -241,6 +241,7 @@ export class EventJournal {
     if (cancelled) return false;
     const latest = this.db.prepare(`
       SELECT id FROM events WHERE json_extract(body,'$.kind') IN ('reaction.created','reaction.deleted')
+        AND json_type(body,'$.reactionRefreshRecipients') IS NULL
         AND json_extract(body,'$.scope.id')=? AND json_extract(body,'$.data.messageId')=?
         AND json_extract(body,'$.actor.openId')=? AND json_extract(body,'$.data.emoji')=?
       ORDER BY coalesce(json_extract(body,'$.occurredAt'),received) DESC,
@@ -307,6 +308,18 @@ export class EventJournal {
     });
     this.notify();
     return lost;
+  }
+
+  eventAt(seq: number): EventV1 | undefined {
+    const row = this.db.prepare('SELECT body FROM events WHERE seq=?').get(seq) as { body: string } | undefined;
+    return row ? { ...JSON.parse(row.body), seq } : undefined;
+  }
+
+  finishReactionRefresh(event: EventV1): boolean {
+    const { seq, ...body } = event;
+    return !!this.db.prepare(`
+      UPDATE events SET body=? WHERE seq=? AND json_type(body,'$.reactionRefreshRecipients')='array'
+    `).run(JSON.stringify(body), seq).changes;
   }
 
   appendWebhook(event: Omit<EventV1, 'seq'>, fingerprint: string, plugins: string[]) {
