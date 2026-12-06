@@ -302,6 +302,67 @@ it('permits human reactions at a verified location and observes bot reactions wi
   }
 });
 
+it('delivers an indexed main-line reaction to observers before verifying the wake location', async () => {
+  const { dir } = fixture();
+  const journal = new EventJournal(':memory:');
+  const adapter = host();
+  const observer: EventObserver = {
+    pluginId: 'observe-only', types: new Set([REACTION_CREATED]),
+    grant: [{ events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['observe'] }],
+  };
+  const wake: EventObserver = {
+    ...observer, pluginId, types: new Set([REACTION_CREATED, REACTION_DELETED]),
+    proposeTypes: new Set([REACTION_CREATED]),
+    grant: [
+      { events: [REACTION_CREATED, REACTION_DELETED], scope: { chats: [chatId] }, capabilities: ['observe'] },
+      { events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['turn.start'] },
+    ],
+  };
+  const author = { kind: 'user' as const, openId: 'ou_author' };
+  const location = { chatId, target: { author } };
+  journal.rememberLocation('', message, location, now());
+  const newer = { ...location, threadId: 'omt_new', target: { author, rootId: message } };
+  let resolveRead!: (value: typeof newer) => void;
+  const held = new Promise<typeof newer>(resolve => { resolveRead = resolve; });
+  const read = vi.fn(() => held);
+  const deliver = vi.fn(async (_plugin: string, _event: EventV1, _signal: AbortSignal, _propose?: boolean) => {});
+  const runtime = createEventObserverRuntime({
+    appId: app, observers: () => [wake, observer], openJournal: () => journal, report: vi.fn(), now,
+    readMessageLocation: read, deliver, proposals: { dataDir: dir, host: adapter }, exchange: vi.fn(async () => []),
+  });
+  const tap = () => runtime.tap(REACTION_CREATED, {
+    message_id: message, action_time: now(), reaction_type: { emoji_type: 'OK' },
+    operator_type: 'user', user_id: { open_id: 'ou_fixture' },
+  }, { stableId: 'observe-before-wake' });
+  try {
+    tap();
+    await vi.waitFor(() => {
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(deliver).toHaveBeenCalledTimes(1);
+      expect(deliver.mock.calls[0]?.[0]).toBe(observer.pluginId);
+    });
+    const early = deliver.mock.calls[0]![1];
+    expect(early.reactionStartEligible).toBe(false);
+    expect(early.reactionRefreshRecipients).toBeUndefined();
+    tap();
+    resolveRead(newer);
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(2));
+    const [recipient, verified, , propose] = deliver.mock.calls[1]!;
+    expect(recipient).toBe(wake.pluginId);
+    expect(verified).toMatchObject({ id: early.id, seq: early.seq, scope: { threadId: newer.threadId },
+      reactionStartEligible: true });
+    expect(propose).toBe(true);
+    expect(verified.reactionRefreshRecipients).toBeUndefined();
+    tap();
+    await sweep(runtime);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(deliver).toHaveBeenCalledTimes(2);
+  } finally {
+    resolveRead?.(newer);
+    await runtime.close();
+  }
+});
+
 it('refreshes a pre-topic position, holds unverified targets, and cancels an already delivered start on recall', async () => {
   const { store, dir } = fixture();
   const journal = new EventJournal(':memory:');
