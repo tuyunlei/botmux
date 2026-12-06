@@ -49,7 +49,9 @@ import {
   forkWorker,
   getCurrentCliVersion,
   getDaemonBootId,
+  admitQueuedActivationTail,
   hasQueuedActivationAdmissionGate,
+  reserveQueuedActivationTailAdmission,
   sendWorkerInput,
   setActiveSessionIfActive,
   withActiveSessionKeyLock,
@@ -68,7 +70,8 @@ import { logger } from '../utils/logger.js';
 import type { CliTurnPayload, LarkAttachment } from '../types.js';
 import { withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { stagePendingRepoSetup } from './pending-repo-journal.js';
-import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
+import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from './session-mutation-guard.js';
+import { releaseOpeningRouteAfterFork } from './opening-route-release.js';
 import { cliLaunchAcceptsReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { allowsTaskModelOverride } from './launch-model-capability.js';
 import { selectEntryAgent } from './entry-agent.js';
@@ -112,6 +115,10 @@ export interface TriggerSessionInternalOptions {
   operatorAttachments?: LarkAttachment[];
   operatorCorrection?: true;
   delegatedMessage?: { messageId: string; replyRootId?: string; quoteOnly: boolean };
+  /** A session whose opening is still starting (worker not forked yet) takes
+   *  this turn into its opening FIFO instead of refusing it as not runnable.
+   *  For callers that do not retry a refusal (plugin proposals). */
+  queueBehindOpening?: true;
   /** Reject a host-only event before reserving its at-most-once turn lease. */
   validateBeforeClaim?: () => void;
   /** Final synchronous host-side policy fence for internal metadata events.
@@ -2010,6 +2017,19 @@ async function dispatchSessionTurn(
         ?? { openId: ownerOpenId, type: 'user' as const }
       : runAsPerson;
     if (ownerOpenId && getStrictOwnerOpenId(larkAppId) !== owner?.openId) return ownerUnresolved();
+    // The opening of this session is still starting (no worker forked yet):
+    // this turn joins the opening FIFO behind it, as a native @ does, instead
+    // of being refused. Only plain turns of callers that asked for it.
+    const queuesBehindOpening = (opening: DaemonSession): boolean =>
+      internal?.queueBehindOpening === true && !owner && !webhookCredential
+      && !req.options?.waitForFinalOutput && !req.options?.asyncReturnSessionId
+      && opening.initialStartPending === true && (!opening.worker || opening.worker.killed)
+      && !opening.pendingRepo && !opening.worktreeCreating && !opening.session.queued
+      && !opening.quarantinedActivationTailPromotion
+      // Only the opening itself and turns already queued behind it; any other
+      // durable owner (journal head, ledger, repo setup) keeps refusing.
+      && protectedSessionMutationReasons(opening)
+        .every(reason => reason === 'initial_start' || reason === 'activation_tail');
     const checkExistingRunnable = (): TriggerResponse | undefined => {
       const conflict = templateConflict(target.session);
       if (conflict) return conflict;
@@ -2038,7 +2058,7 @@ async function dispatchSessionTurn(
       if (owner && hasQueuedActivationAdmissionGate(target)) {
         return { ok: false, triggerId, errorCode: 'session_not_runnable', error: 'wait for the session activation to complete before sending as a named person' };
       }
-      if (!live && (target.pendingRepo || target.initialStartPending
+      if (!live && !queuesBehindOpening(target) && (target.pendingRepo || target.initialStartPending
         || target.worktreeCreating || target.session.queued
         || hasProtectedSessionMutationOwnership(target))) {
         const state = target.pendingRepo
@@ -2472,6 +2492,42 @@ async function dispatchSessionTurn(
         message: queuedBehindActivation
           ? 'durably queued behind the existing activation'
           : 'delivered to existing session',
+      };
+    }
+
+    if (queuesBehindOpening(target)) {
+      // The opening's own release (after its fork) hands this entry to the
+      // worker in FIFO order; accepted only once the entry is persisted.
+      let admitted: ReturnType<typeof admitQueuedActivationTail>;
+      try {
+        const dispatchAttempt = prepareExistingDispatch(false);
+        armFinalOutputSuppression(target, dispatchAttempt);
+        armLoudFinalSuppression(target);
+        admitted = admitQueuedActivationTail(target, {
+          userPrompt: prompt,
+          cliInput: content,
+          turnId: triggerId,
+          ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+        }, reserveQueuedActivationTailAdmission(target));
+      } catch (err) {
+        abortSharedTopicDispatch();
+        disarmLoudFinalSuppression(target);
+        throw err;
+      }
+      if (!admitted) {
+        abortSharedTopicDispatch();
+        internal?.onDispatchRefused?.();
+        disarmLoudFinalSuppression(target);
+        return { ok: false, triggerId, errorCode: 'trigger_failed', error: 'session refused trigger input before acceptance' };
+      }
+      // The release records it as the last CLI input when it reaches the worker.
+      markSessionActivity(target, excludedTurnActivityAt(target, triggerId) ?? Date.now());
+      return {
+        ok: true,
+        triggerId,
+        action: 'queued',
+        target: { kind: 'turn', sessionId: target.session.sessionId, chatId },
+        message: 'durably queued behind the session opening',
       };
     }
 
@@ -3087,11 +3143,13 @@ async function dispatchSessionTurn(
   rememberInput(newDs, prompt, promptInput);
 
   const releaseInitialReservation = (): void => {
-    newDs.initialStartPending = false;
     newDs.pendingPrompt = undefined;
     newDs.pendingCodexAppText = undefined;
     newDs.pendingCodexAppApplicationContext = undefined;
     newDs.pendingCodexAppMessageContext = undefined;
+    // A native @ admitted behind this opening while it was starting waits in
+    // the opening FIFO; the release hands it to the new worker in order.
+    releaseOpeningRouteAfterFork(newDs);
   };
 
   // Idempotency claim (fresh async virtual only — validator guarantees this is
