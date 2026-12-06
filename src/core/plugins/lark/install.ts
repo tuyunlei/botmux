@@ -38,7 +38,14 @@ import { readPluginCardActionToken } from '../card-actions/auth.js';
 import { appendLarkCallLedger, chatOfMessageDirect, readFeishuDirect } from './direct-read.js';
 import { resolveSessionContext } from '../../session-marker.js';
 import { handlePluginEventLanes, PLUGIN_EVENT_LANES_ROUTE } from '../events/lanes-api.js';
-import { constantTimeEqual, handlePluginLarkRead, PLUGIN_LARK_READ_PREFIX, writeHostApiResult, type HostApiDeps } from './host-api.js';
+import {
+  constantTimeEqual, handlePluginLarkRead, PLUGIN_DOC_TITLES_PREFIX, PLUGIN_LARK_READ_PREFIX, writeHostApiResult,
+  type HostApiDeps,
+} from './host-api.js';
+import { handlePluginDocTitles, type DocTitlesDeps } from './doc-titles.js';
+import { executeWithLarkGate } from '../../../im/lark/api-gate.js';
+import { normalizeBrand } from '../../../im/lark/lark-hosts.js';
+import { resolveDocumentTitle, type TenantRequest } from '../../../services/message-listener-document-titles.js';
 
 export type IpcRoute = (
   method: string, path: string,
@@ -178,6 +185,45 @@ export function hostApiDeps(): HostApiDeps {
   };
 }
 
+/** Document title lookups for a plugin: the bot's tenant client through the
+ * host's rate gate, within the read's deadline, one ledger line per call. */
+export function docTitlesDeps(deps: HostApiDeps): DocTitlesDeps {
+  return {
+    ...deps,
+    brand: appId => normalizeBrand(getBot(appId).config.brand),
+    documentTitle: (appId, link, { pluginId, reason, budget }) => {
+      const request: TenantRequest = async config => {
+        const at = Date.now();
+        let queueMs = 0;
+        let status = 0;
+        let code: number | undefined;
+        try {
+          const left = budget.deadlineAt - Date.now();
+          if (left <= 0) throw new Error('lark_read_deadline');
+          const signals = [AbortSignal.timeout(left), budget.signal].filter((item): item is AbortSignal => !!item);
+          const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+          const answer = await executeWithLarkGate(appId, 'pluginDocTitles', () => {
+            queueMs = Date.now() - at;
+            return getBotClient(appId).request({ ...config, timeout: Math.max(1, budget.deadlineAt - Date.now()), signal } as any);
+          }, { retryMaxAttempts: 0, signal });
+          status = 200;
+          code = typeof answer?.code === 'number' ? answer.code : undefined;
+          return answer;
+        } catch (error) {
+          const response = (error as { response?: { status?: unknown; data?: { code?: unknown } } })?.response;
+          status = typeof response?.status === 'number' ? response.status : 0;
+          code = typeof response?.data?.code === 'number' ? response.data.code : undefined;
+          throw error;
+        } finally {
+          deps.ledger(appId, { at, plugin: pluginId, route: `${config.method} ${config.url}`, reason, queueMs,
+            durationMs: Date.now() - at, status, ...(code !== undefined ? { code } : {}) });
+        }
+      };
+      return resolveDocumentTitle(appId, link, request);
+    },
+  };
+}
+
 /** Daemon: record exchanges in the journal this daemon owns; let plugins read
  * Feishu through it. */
 export function installPluginLarkReads(options: { ipcRoute: IpcRoute }): void {
@@ -195,6 +241,12 @@ export function installPluginLarkReads(options: { ipcRoute: IpcRoute }): void {
     const gone = new AbortController();
     res.on('close', () => { if (!res.writableFinished) gone.abort(new Error('plugin_reader_gone')); });
     writeHostApiResult(res, await handlePluginLarkRead(req, deps, gone.signal));
+  });
+  const titles = docTitlesDeps(deps);
+  options.ipcRoute('GET', `${PLUGIN_DOC_TITLES_PREFIX}om_[A-Za-z0-9_-]+`, async (req, res) => {
+    const gone = new AbortController();
+    res.on('close', () => { if (!res.writableFinished) gone.abort(new Error('plugin_reader_gone')); });
+    writeHostApiResult(res, await handlePluginDocTitles(req, titles, gone.signal));
   });
   // A plugin asks which of its event lanes still owe it something.
   options.ipcRoute('GET', PLUGIN_EVENT_LANES_ROUTE, async (req, res) => {
