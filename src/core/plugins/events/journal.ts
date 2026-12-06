@@ -241,7 +241,7 @@ export class EventJournal {
     if (cancelled) return false;
     const latest = this.db.prepare(`
       SELECT id FROM events WHERE json_extract(body,'$.kind') IN ('reaction.created','reaction.deleted')
-        AND json_type(body,'$.reactionRefreshRecipients') IS NULL
+        AND id NOT GLOB 'observation:*'
         AND json_extract(body,'$.scope.id')=? AND json_extract(body,'$.data.messageId')=?
         AND json_extract(body,'$.actor.openId')=? AND json_extract(body,'$.data.emoji')=?
       ORDER BY coalesce(json_extract(body,'$.occurredAt'),received) DESC,
@@ -310,16 +310,40 @@ export class EventJournal {
     return lost;
   }
 
-  eventAt(seq: number): EventV1 | undefined {
-    const row = this.db.prepare('SELECT body FROM events WHERE seq=?').get(seq) as { body: string } | undefined;
-    return row ? { ...JSON.parse(row.body), seq } : undefined;
+  /** Observation-only rows expose the provider ID but do not own its wake row. */
+  private reactionObservationKey(id: string): string {
+    return `observation:${id}`;
   }
 
-  finishReactionRefresh(event: EventV1): boolean {
-    const { seq, ...body } = event;
-    return !!this.db.prepare(`
-      UPDATE events SET body=? WHERE seq=? AND json_type(body,'$.reactionRefreshRecipients')='array'
-    `).run(JSON.stringify(body), seq).changes;
+  hasReactionObservation(id: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM events WHERE id IN (?, ?)').get(id, this.reactionObservationKey(id));
+  }
+
+  appendReactionObservation(event: Omit<EventV1, 'seq'>, plugins: string[]): number {
+    const lost = this.transaction(() =>
+      this.insert(event, plugins, this.reactionObservationKey(event.id)) ? this.trimEvents(-1) : 0);
+    this.notify();
+    return lost;
+  }
+
+  pendingReactionRefreshes(): Array<Omit<EventV1, 'seq'>> {
+    const rows = this.db.prepare(`
+      SELECT body FROM events WHERE id GLOB 'observation:*'
+        AND json_type(body,'$.reactionRefreshRecipients')='array' ORDER BY seq
+    `).all() as Array<{ body: string }>;
+    return rows.map(row => JSON.parse(row.body));
+  }
+
+  finishReactionRefresh(event: Omit<EventV1, 'seq'>, plugins: string[]): number {
+    const lost = this.transaction(() => {
+      const resolved = this.db.prepare(`
+        UPDATE events SET body=json_remove(body,'$.reactionRefreshRecipients')
+        WHERE id=? AND json_type(body,'$.reactionRefreshRecipients')='array'
+      `).run(this.reactionObservationKey(event.id));
+      return resolved.changes && this.insert(event, plugins) ? this.trimEvents(-1) : 0;
+    });
+    this.notify();
+    return lost;
   }
 
   appendWebhook(event: Omit<EventV1, 'seq'>, fingerprint: string, plugins: string[]) {
@@ -343,12 +367,12 @@ export class EventJournal {
     return result;
   }
 
-  private insert(event: Omit<EventV1, 'seq'>, plugins: string[]): boolean {
+  private insert(event: Omit<EventV1, 'seq'>, plugins: string[], storageId = event.id): boolean {
     const body = JSON.stringify(event);
     if (Buffer.byteLength(body) > MAX_EVENT_BYTES) throw new Error('event_body_too_large');
     const insert = this.db.prepare(
       'INSERT INTO events(id, partition, received, body, pool) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING',
-    ).run(event.id, event.partition, event.receivedAt, body, poolOf(event));
+    ).run(storageId, event.partition, event.receivedAt, body, poolOf(event));
     if (!insert.changes) return false;
     const recipient = this.db.prepare('INSERT INTO recipients(seq, plugin, partition) VALUES (?, ?, ?)');
     for (const plugin of plugins) {
@@ -377,7 +401,10 @@ export class EventJournal {
     const cutoff = cutoffOf(POOL_EVENTS, MAX_ROWS);
     const exchangeCutoff = cutoffOf(POOL_EXCHANGES, MAX_EXCHANGE_ROWS);
     if (cutoff === undefined && exchangeCutoff === undefined && expireBefore < 0) return 0;
-    const expired = `e.received <= ? OR (e.pool=${POOL_EVENTS} AND e.seq <= ?) OR (e.pool=${POOL_EXCHANGES} AND e.seq <= ?)`;
+    // A location read is bounded by the runtime lookup limit. Its durable
+    // continuation survives short event-ring bursts, up to normal age retention.
+    const expired = `e.received <= ? OR (json_type(e.body,'$.reactionRefreshRecipients') IS NULL
+      AND ((e.pool=${POOL_EVENTS} AND e.seq <= ?) OR (e.pool=${POOL_EXCHANGES} AND e.seq <= ?)))`;
     const args = [expireBefore, cutoff ?? 0, exchangeCutoff ?? 0];
     const rows = this.db.prepare(`
       SELECT r.plugin, r.partition, e.seq, e.received, json_extract(e.body, '$.scope') AS scope

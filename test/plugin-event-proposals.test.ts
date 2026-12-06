@@ -330,10 +330,10 @@ it('delivers an indexed main-line reaction to observers before verifying the wak
     appId: app, observers: () => [wake, observer], openJournal: () => journal, report: vi.fn(), now,
     readMessageLocation: read, deliver, proposals: { dataDir: dir, host: adapter }, exchange: vi.fn(async () => []),
   });
-  const tap = () => runtime.tap(REACTION_CREATED, {
-    message_id: message, action_time: now(), reaction_type: { emoji_type: 'OK' },
+  const tap = (id = message) => runtime.tap(REACTION_CREATED, {
+    message_id: id, action_time: now(), reaction_type: { emoji_type: 'OK' },
     operator_type: 'user', user_id: { open_id: 'ou_fixture' },
-  }, { stableId: 'observe-before-wake' });
+  }, { stableId: id });
   try {
     tap();
     await vi.waitFor(() => {
@@ -345,21 +345,139 @@ it('delivers an indexed main-line reaction to observers before verifying the wak
     expect(early.reactionStartEligible).toBe(false);
     expect(early.reactionRefreshRecipients).toBeUndefined();
     tap();
+    const next = 'om_ready';
+    journal.rememberLocation('', next, { ...location, threadId: 'omt_ready' }, now());
+    tap(next);
+    await vi.waitFor(() => expect(deliver.mock.calls.some(([recipient, vote, , propose]) =>
+      recipient === wake.pluginId && vote.subject?.id === next && propose)).toBe(true));
     resolveRead(newer);
-    await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(2));
-    const [recipient, verified, , propose] = deliver.mock.calls[1]!;
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(4));
+    const [recipient, verified, , propose] = deliver.mock.calls[3]!;
     expect(recipient).toBe(wake.pluginId);
-    expect(verified).toMatchObject({ id: early.id, seq: early.seq, scope: { threadId: newer.threadId },
+    expect(verified).toMatchObject({ id: early.id, scope: { threadId: newer.threadId },
       reactionStartEligible: true });
+    expect(verified.seq).toBeGreaterThan(early.seq);
     expect(propose).toBe(true);
     expect(verified.reactionRefreshRecipients).toBeUndefined();
     tap();
     await sweep(runtime);
     expect(read).toHaveBeenCalledTimes(1);
-    expect(deliver).toHaveBeenCalledTimes(2);
+    expect(deliver).toHaveBeenCalledTimes(4);
   } finally {
     resolveRead?.(newer);
     await runtime.close();
+  }
+});
+
+it('checks wake location at ingress even while an older plugin delivery is pending', async () => {
+  const { dir } = fixture();
+  const journal = new EventJournal(':memory:');
+  const adapter = host();
+  const observer: EventObserver = {
+    pluginId: 'observe-only', types: new Set([REACTION_CREATED]),
+    grant: [{ events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['observe'] }],
+  };
+  const wake: EventObserver = {
+    ...observer, pluginId, types: new Set([REACTION_CREATED, REACTION_DELETED]),
+    proposeTypes: new Set([REACTION_CREATED]),
+    grant: [
+      { events: [REACTION_CREATED, REACTION_DELETED], scope: { chats: [chatId] }, capabilities: ['observe'] },
+      { events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['turn.start'] },
+    ],
+  };
+  const author = { kind: 'user' as const, openId: 'ou_author' };
+  const earlier = 'om_earlier';
+  journal.rememberLocation('', earlier, { chatId, threadId: 'omt_earlier', target: { author } }, now());
+  journal.rememberLocation('', message, { chatId, target: { author } }, now());
+  const location = { chatId, threadId: 'omt_new', target: { author } };
+  let online = true;
+  const read = vi.fn(async () => {
+    if (!online) throw new Error('fixture API outage');
+    return location;
+  });
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const deliver = vi.fn(async (plugin: string, event: EventV1, _signal: AbortSignal, _propose?: boolean) => {
+    if (plugin === wake.pluginId && event.subject?.id === earlier) await blocked;
+  });
+  const runtime = createEventObserverRuntime({
+    appId: app, observers: () => [wake, observer], openJournal: () => journal, report: vi.fn(), now,
+    readMessageLocation: read, deliver, proposals: { dataDir: dir, host: adapter }, exchange: vi.fn(async () => []),
+  });
+  const tap = (id: string) => runtime.tap(REACTION_CREATED, {
+    message_id: id, action_time: now(), reaction_type: { emoji_type: 'OK' },
+    operator_type: 'user', user_id: { open_id: 'ou_fixture' },
+  }, { stableId: id });
+  try {
+    tap(earlier);
+    await vi.waitFor(() => expect(deliver.mock.calls.some(([plugin, event]) =>
+      plugin === wake.pluginId && event.subject?.id === earlier)).toBe(true));
+    tap(message);
+    await vi.waitFor(() => {
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(journal.pendingReactionRefreshes()).toHaveLength(0);
+    });
+    online = false;
+    release();
+    await vi.waitFor(() => expect(deliver.mock.calls.some(([plugin, event, , propose]) =>
+      plugin === wake.pluginId && event.subject?.id === message && propose)).toBe(true));
+    tap(message);
+    await sweep(runtime);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(deliver.mock.calls.filter(([, event]) => event.subject?.id === message)).toHaveLength(2);
+  } finally {
+    release();
+    await runtime.close();
+  }
+});
+
+it('resumes a staged reaction after host shutdown without redelivering the observer event', async () => {
+  const { dir } = fixture();
+  const journal = new EventJournal(':memory:');
+  const { report, deliver } = { report: vi.fn(), deliver: vi.fn(async (_plugin: string, _event: EventV1) => {}) };
+  const observer: EventObserver = {
+    pluginId: 'observe-only', types: new Set([REACTION_CREATED]),
+    grant: [{ events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['observe'] }],
+  };
+  const wake: EventObserver = {
+    ...observer, pluginId, types: new Set([REACTION_CREATED, REACTION_DELETED]),
+    proposeTypes: new Set([REACTION_CREATED]),
+    grant: [
+      { events: [REACTION_CREATED, REACTION_DELETED], scope: { chats: [chatId] }, capabilities: ['observe'] },
+      { events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['turn.start'] },
+    ],
+  };
+  const author = { kind: 'user' as const, openId: 'ou_author' };
+  const location = { chatId, target: { author } };
+  journal.rememberLocation('', message, location, now());
+  const shared = { appId: app, observers: () => [wake, observer], openJournal: () => journal, report,
+    now, deliver, proposals: { dataDir: dir, host: host() }, exchange: vi.fn(async () => []) };
+  const first = createEventObserverRuntime({
+    ...shared, closeJournal: () => {},
+    readMessageLocation: (_id, signal) => new Promise(resolve => {
+      signal.addEventListener('abort', () => resolve(undefined), { once: true });
+    }),
+  });
+  try {
+    first.tap(REACTION_CREATED, {
+      message_id: message, action_time: now(), reaction_type: { emoji_type: 'OK' },
+      operator_type: 'user', user_id: { open_id: 'ou_fixture' },
+    }, { stableId: 'resume-staged' });
+    await vi.waitFor(() => expect(deliver.mock.calls.map(([id]) => id)).toEqual([observer.pluginId]));
+  } finally {
+    await first.close();
+  }
+  expect(journal.pendingReactionRefreshes()).toHaveLength(1);
+  const read = vi.fn(async () => location);
+  const resumed = createEventObserverRuntime({ ...shared, readMessageLocation: read });
+  try {
+    await sweep(resumed);
+    await vi.waitFor(() => expect(deliver.mock.calls.map(([id]) => id)).toEqual([observer.pluginId, wake.pluginId]));
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(journal.pendingReactionRefreshes()).toHaveLength(0);
+    expect(deliver.mock.calls[1]![1].id).toBe(deliver.mock.calls[0]![1].id);
+  } finally {
+    await resumed.close();
   }
 });
 
