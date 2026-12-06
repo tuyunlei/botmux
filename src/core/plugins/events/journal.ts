@@ -323,9 +323,13 @@ export class EventJournal {
     return row ? JSON.parse(row.body) : undefined;
   }
 
-  appendReactionObservation(event: Omit<EventV1, 'seq'>, plugins: string[]): number {
-    const lost = this.transaction(() =>
-      this.insert(event, plugins, this.reactionObservationKey(event.id)) ? this.trimEvents(-1) : 0);
+  appendReactionObservation(event: Omit<EventV1, 'seq'>, plugins: string[]): number | undefined {
+    const lost = this.transaction(() => {
+      // A previous arrival may already have reached every observer through
+      // the ordinary path, including the lookup-limit fallback.
+      if (this.db.prepare('SELECT 1 FROM events WHERE id=?').get(event.id)) return;
+      if (this.insert(event, plugins, this.reactionObservationKey(event.id))) return this.trimEvents(-1);
+    });
     this.notify();
     return lost;
   }
