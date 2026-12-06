@@ -461,6 +461,45 @@ it('lets a duplicate rescue an in-flight wake read without duplicating observati
   }
 });
 
+it('does not split a duplicate already journaled by the lookup-limit fallback', async () => {
+  const { dir } = fixture();
+  const journal = new EventJournal(':memory:');
+  const { observer, wake } = splitReactionObservers();
+  const author = { kind: 'user' as const, openId: 'ou_author' };
+  const location = { chatId, target: { author } };
+  journal.rememberLocation('', message, location, now());
+  const releases: Array<(value: undefined) => void> = [];
+  const read = vi.fn(async (id: string) => id === message ? { ...location, threadId: 'omt_new' }
+    : new Promise<undefined>(resolve => releases.push(resolve)));
+  const deliver = vi.fn(async (_plugin: string, _event: EventV1, _signal: AbortSignal, _propose?: boolean) => {});
+  const runtime = createEventObserverRuntime({
+    appId: app, observers: () => [wake, observer], openJournal: () => journal, report: vi.fn(), now,
+    readMessageLocation: read, deliver, proposals: { dataDir: dir, host: host() }, exchange: vi.fn(async () => []),
+  });
+  const tap = (id: string) => runtime.tap(REACTION_CREATED, {
+    message_id: id, action_time: now(), reaction_type: { emoji_type: 'OK' },
+    operator_type: 'user', user_id: { open_id: 'ou_fixture' },
+  }, { stableId: id });
+  try {
+    for (let index = 0; index < 8; index++) tap(`om_lookup${index}`);
+    await vi.waitFor(() => expect(releases).toHaveLength(8));
+    tap(message);
+    await vi.waitFor(() => expect(deliver.mock.calls).toHaveLength(2));
+    expect(deliver.mock.calls.every(([, event, , propose]) =>
+      event.subject?.id === message && event.reactionStartEligible === false && !propose)).toBe(true);
+    for (const release of releases) release(undefined);
+    await sweep(runtime);
+    tap(message);
+    await vi.waitFor(() => expect(journal.locate('', message)?.threadId).toBe('omt_new'));
+    await sweep(runtime);
+    expect(deliver.mock.calls.map(([plugin]) => plugin).sort()).toEqual([observer.pluginId, wake.pluginId].sort());
+    expect(deliver.mock.calls[0]![1].id).toBe(deliver.mock.calls[1]![1].id);
+  } finally {
+    for (const release of releases) release(undefined);
+    await runtime.close();
+  }
+});
+
 it('resumes a staged reaction after host shutdown without redelivering the observer event', async () => {
   const { dir } = fixture();
   const journal = new EventJournal(':memory:');
