@@ -6,6 +6,7 @@ import {
   findStdinAliasAttachment,
   normalizeInteractiveCardInput,
   primaryCardBodyMissing,
+  receiptOptionsForSend,
   sendFileAttachments,
   sendVideoAttachments,
   shouldSendAsPureVideo,
@@ -81,6 +82,27 @@ describe('dispatchPrimaryMessage hook context wiring', () => {
       receiptCorrelation, dispatch: vi.fn(async () => 'unused'),
     });
     expect(replyMessage.mock.calls[0]?.at(-1)).toEqual({ receiptCorrelation });
+  });
+
+  it('attributes a quoted explicit topic send to the authenticated source turn', async () => {
+    const origin = {
+      originSessionId: 'fixture-session', sessionId: 'fixture-session',
+      originTurnId: 'om_source', originDispatchAttempt: 2,
+      sessionChatId: 'oc_chat', overrideChatId: 'oc_chat', sendInto: 'om_other_topic',
+    };
+    const replyMessage = vi.fn(async () => 'om_reply');
+    await dispatchPrimaryMessage({ replyMessage, sendMessage: vi.fn(async () => 'om_send') }, {
+      ...baseOptions, quoteTargetId: 'om_quote', content: 'answer', msgType: 'interactive',
+      ...receiptOptionsForSend(origin), dispatch: vi.fn(async () => 'unused'),
+    });
+    expect(replyMessage.mock.calls[0]?.at(-1)).toEqual({ receiptPublicationOrigin: {
+      sessionId: 'fixture-session', turnId: 'om_source', dispatchAttempt: 2,
+      sourceMessageId: 'om_source', chatId: 'oc_chat',
+    } });
+    expect(receiptOptionsForSend({ ...origin, sessionId: 'target-session' })).toEqual({});
+    expect(receiptOptionsForSend({ ...origin, originTurnId: undefined })).toEqual({});
+    expect(receiptOptionsForSend({ ...origin, overrideChatId: 'oc_elsewhere' }).receiptPublicationOrigin)
+      .toMatchObject({ chatId: 'oc_chat', sessionId: 'fixture-session' });
   });
 
   it('passes hookContext when quote reply succeeds', async () => {
