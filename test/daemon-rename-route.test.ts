@@ -21,7 +21,7 @@
  *
  * Run:  pnpm vitest run test/daemon-rename-route.test.ts
  */
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -1729,6 +1729,11 @@ describe('/rename production routing — must not pre-create a session (review P
   );
 
   it.each(['idle', 'working'] as const)('/queue publishes this turn and caller identity before IPC while %s', async state => {
+    // The proven identity model exists only on Linux (identityBindingAllowsProven);
+    // pin the platform so the fixture's proven worker report is honored on any host.
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+    onTestFinished(() => { Object.defineProperty(process, 'platform', platform); });
     const root = 'om_queue_identity';
     const bot = registerBot({ larkAppId: APP, larkAppSecret: 'fixture', cliId: 'codex-app',
       allowedUsers: [OWNER], triggerUserAuth: { enabled: true, tools: ['lark-cli'], unauthorized: {} } as any });
