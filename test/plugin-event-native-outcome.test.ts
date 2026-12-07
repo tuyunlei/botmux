@@ -35,10 +35,10 @@ const optIn = (capability: 'turn.start.mentions_other' | 'turn.start.untrusted')
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
 
-function runtime(listener: EventObserver = observer) {
-  const dir = mkdtempSync(join(tmpdir(), 'botmux-native-outcome-'));
-  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
-  const journal = new EventJournal(':memory:');
+function runtime(listener: EventObserver = observer, clock = now, persistentDir?: string) {
+  const dir = persistentDir ?? mkdtempSync(join(tmpdir(), 'botmux-native-outcome-'));
+  if (!persistentDir) cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const journal = new EventJournal(persistentDir ? join(dir, 'journal.sqlite') : ':memory:');
   const delivered: EventV1[] = [];
   const deliver = vi.fn(async (_plugin: string, event: EventV1, _signal: AbortSignal, _propose?: boolean) => {
     delivered.push(event);
@@ -46,12 +46,19 @@ function runtime(listener: EventObserver = observer) {
   });
   const host: ProposalHost = { ready: () => true, canStart: () => true, start: vi.fn(), action: vi.fn() };
   const value = createEventObserverRuntime({
-    appId: app, observers: () => [listener], deliver: deliver as never, report: vi.fn(), now,
+    appId: app, observers: () => [listener], deliver: deliver as never, report: vi.fn(), now: clock,
     botOpenId: () => bot, openJournal: () => journal, closeJournal: () => {},
     proposals: { dataDir: dir, host },
   });
-  cleanup.push(async () => { await value.close(); journal.close(); });
-  return { value, journal, delivered, deliver, dir, host };
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await value.close();
+    journal.close();
+  };
+  cleanup.push(close);
+  return { value, journal, delivered, deliver, dir, host, close };
 }
 
 const feishuMessage = (extra: Record<string, unknown> = {}) => ({
@@ -64,6 +71,11 @@ const feishuMessage = (extra: Record<string, unknown> = {}) => ({
   },
 });
 
+const appMessage = (openId = 'ou_other_bot', extra: Record<string, unknown> = {}) => ({
+  ...feishuMessage({ mentions: [], ...extra }),
+  sender: { sender_type: 'app', sender_id: { open_id: openId } },
+});
+
 it.each([
   ['eligible', 'eligible', 'declined'],
   ['claimed', 'claimed', 'claimed'],
@@ -71,10 +83,7 @@ it.each([
 ] as const)('reports an app message with native state %s without granting a proposal', async (state, expected, outcome) => {
   const { value, delivered, deliver, dir, host } = runtime();
   const disposition = value.native!.begin(message, chatId)!;
-  value.tap(receive, {
-    ...feishuMessage({ mentions: [] }),
-    sender: { sender_type: 'app', sender_id: { open_id: 'ou_other_bot' } },
-  });
+  value.tap(receive, appMessage());
   await sweep(value);
   expect(delivered).toHaveLength(0);
   value.native!.settle(message, state, disposition.revision);
@@ -97,6 +106,78 @@ it.each([
   } finally {
     store.close();
   }
+});
+
+it('quickly releases the lane when an observed app message never gets a native decision', async () => {
+  let at = now();
+  const { value, delivered } = runtime(observer, () => at);
+  value.native!.begin(message, chatId);
+  value.tap(receive, appMessage());
+  const human = 'om_human';
+  value.native!.begin(human, chatId);
+  value.tap(receive, feishuMessage({ message_id: human, mentions: [] }));
+  value.native!.settle(human, 'eligible');
+  await sweep(value);
+  expect(delivered).toEqual([]);
+  at += 3_001;
+  await sweep(value);
+  expect(delivered).toMatchObject([
+    { subject: { id: message }, nativeDisposition: 'prohibited', native: { reason: 'unclassified', delegable: false } },
+    { subject: { id: human }, nativeDisposition: 'eligible' },
+  ]);
+});
+
+it('reopens a persisted pending app message without blocking either chat', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-native-restart-'));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const otherChat = 'oc_other';
+  const listener = { ...observer, grant: observer.grant.map(grant =>
+    ({ ...grant, scope: { chats: [chatId, otherChat] } })) };
+  const before = runtime(listener, now, dir);
+  before.value.native!.begin(message, chatId);
+  before.value.tap(receive, appMessage());
+  for (const [id, chat] of [['om_human', chatId], ['om_other', otherChat]] as const) {
+    before.value.native!.begin(id, chat);
+    before.value.tap(receive, feishuMessage({ message_id: id, chat_id: chat, mentions: [] }));
+    before.value.native!.settle(id, 'eligible');
+  }
+  await before.close();
+  const after = runtime(listener, () => now() + 100, dir);
+  await sweep(after.value);
+  expect(after.delivered.map(event => event.subject?.id).sort()).toEqual([message, 'om_human', 'om_other']);
+  expect(after.delivered.find(event => event.subject?.id === message)).toMatchObject({
+    nativeDisposition: 'prohibited', native: { reason: 'host_restart', delegable: false },
+  });
+  expect(after.delivered.findIndex(event => event.subject?.id === message))
+    .toBeLessThan(after.delivered.findIndex(event => event.subject?.id === 'om_human'));
+});
+
+it('does not offer the bot its own app message for judgment', async () => {
+  const { value, delivered, deliver } = runtime();
+  value.native!.begin(message, chatId);
+  value.tap(receive, appMessage(bot));
+  value.native!.settle(message, 'eligible');
+  await sweep(value);
+  expect(delivered).toHaveLength(1);
+  expect(delivered[0]?.nativeDisposition).toBeUndefined();
+  expect(deliver.mock.calls[0]?.[3]).toBeUndefined();
+});
+
+it('reports another app replying to a plugin turn without granting actions on the reply', async () => {
+  const listener: EventObserver = { ...observer, grant: observer.grant.map(grant =>
+    ({ ...grant, capabilities: [...grant.capabilities, 'reaction.add'] })) };
+  const { value, journal, delivered, deliver } = runtime(listener);
+  const parent = 'om_plugin_reply';
+  journal.rememberSender(chatId, parent, { sessionId: 'session_fixture', turnId: proposalTurnId('p1') }, now());
+  value.native!.begin(message, chatId);
+  value.tap(receive, appMessage('ou_other_bot', { parent_id: parent, root_id: parent }));
+  value.native!.settle(message, 'eligible');
+  await sweep(value);
+  expect(delivered[0]).toMatchObject({
+    nativeDisposition: 'eligible', native: { delegable: false },
+    addressing: { repliesTo: { messageId: parent, author: 'bot', pluginTurn: true } },
+  });
+  expect(deliver.mock.calls[0]?.[3]).toBeUndefined();
 });
 
 it('reports the reason, the sender permission and addressing to an old grant without offering a cc as delegable', async () => {
