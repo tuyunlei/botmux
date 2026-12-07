@@ -10,6 +10,7 @@ import type { EventV1 } from '../src/core/plugins/events/contract.js';
 import type { EventObserver } from '../src/core/plugins/events/grants.js';
 import { REACTION_CREATED, REACTION_DELETED } from '../src/core/plugins/events/feishu.js';
 import { EventJournal } from '../src/core/plugins/events/journal.js';
+import { buildHostEvent } from '../src/core/plugins/events/host-events.js';
 import { createEventObserverRuntime } from '../src/core/plugins/events/runtime.js';
 import { proposalTurnId } from '../src/core/plugins/events/proposal-contract.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
@@ -318,14 +319,25 @@ function splitReactionObservers() {
   return { observer, wake };
 }
 
-it.each([true, false])('delivers an indexed main-line reaction before verifying wake location (indexed author: %s)', async indexedAuthor => {
+it.each([
+  { indexedAuthor: true, receiptThread: undefined },
+  { indexedAuthor: false, receiptThread: undefined },
+  { indexedAuthor: false, receiptThread: 'omt_new' },
+])('delivers an indexed reaction before verifying wake location (%j)', async ({ indexedAuthor, receiptThread }) => {
   const { dir } = fixture();
   const journal = new EventJournal(':memory:');
   const adapter = host();
   const { observer, wake } = splitReactionObservers();
   const author = { kind: 'user' as const, openId: 'ou_author' };
   const location = { chatId, target: { author } };
-  journal.rememberLocation('', message, indexedAuthor ? location : { chatId }, now());
+  if (receiptThread) {
+    journal.index(buildHostEvent({
+      op: 'delivery', appId: app, operation: 'send', messageId: message, chatId, threadId: receiptThread,
+    }, () => undefined));
+    expect(journal.locate('', message)).toMatchObject({ chatId, threadId: receiptThread, target: undefined });
+  } else {
+    journal.rememberLocation('', message, indexedAuthor ? location : { chatId }, now());
+  }
   const newer = { ...location, threadId: 'omt_new', target: { author, rootId: message } };
   let resolveRead!: (value: typeof newer) => void;
   const held = new Promise<typeof newer>(resolve => { resolveRead = resolve; });
@@ -349,6 +361,7 @@ it.each([true, false])('delivers an indexed main-line reaction before verifying 
     const early = deliver.mock.calls[0]![1];
     expect(early.reactionStartEligible).toBe(false);
     expect(early.reactionRefreshRecipients).toBeUndefined();
+    if (receiptThread) expect(early.scope).toMatchObject({ id: chatId, threadId: receiptThread });
     const next = 'om_ready';
     journal.rememberLocation('', next, { ...location, threadId: 'omt_ready' }, now());
     tap(next);
@@ -367,6 +380,9 @@ it.each([true, false])('delivers an indexed main-line reaction before verifying 
     await sweep(runtime);
     expect(read).toHaveBeenCalledTimes(1);
     expect(deliver).toHaveBeenCalledTimes(4);
+    expect(deliver.mock.calls.filter(([, vote]) => vote.subject?.id === message)
+      .map(([recipient, , , propose]) => [recipient, !!propose]))
+      .toEqual([[observer.pluginId, false], [wake.pluginId, true]]);
   } finally {
     resolveRead?.(newer);
     await runtime.close();
