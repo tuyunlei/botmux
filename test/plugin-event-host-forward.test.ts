@@ -30,8 +30,9 @@ vi.mock('../src/core/daemon-ipc-auth.js', async importOriginal => ({
 }));
 
 import { HOST_DELIVERY_EVENT } from '../src/core/plugins/events/contract.js';
+import { buildHostEvent, parseHostEventRequest } from '../src/core/plugins/events/host-events.js';
 import { publishDeliveryConfirmed, publishTurnLifecycle } from '../src/core/plugins/events/lifecycle.js';
-import { acceptHostEventRequest, claimEventJournal, errorSummary, HOST_EVENT_ROUTE, releaseEventJournal } from '../src/core/plugins/events/publisher.js';
+import { acceptHostEventRequest, claimEventJournal, errorSummary, HOST_EVENT_ROUTE, ownedEventJournal, releaseEventJournal } from '../src/core/plugins/events/publisher.js';
 import { logger } from '../src/utils/logger.js';
 
 const appId = 'cli_fixture';
@@ -66,6 +67,26 @@ it('does not contact the daemon when no plugin is granted the event', async () =
   await publishDeliveryConfirmed({ appId, chatId, operation: 'send', messageId: 'om_out' });
   publishTurnLifecycle({ larkAppId: appId, chatId, session: { sessionId: 'fixture-session' } }, 'admitted', { turnId: 'om_source' });
   expect(ipc.calls).toEqual([]);
+});
+
+it('keeps the observation origin outside the routing slot on the forwarded IPC request', async () => {
+  const publicationOrigin = { chatId, sessionId: 'fixture-session', turnId: 'om_source' };
+  await publishDeliveryConfirmed({
+    appId, chatId: 'oc_other', operation: 'send', messageId: 'om_detour', publicationOrigin,
+  });
+  const request = ipc.calls[0]?.body;
+  expect(request).toEqual({
+    op: 'delivery', operation: 'send', appId, chatId: 'oc_other', messageId: 'om_detour', publicationOrigin,
+  });
+  expect(request).not.toHaveProperty('correlation');
+  const parsed = parseHostEventRequest(request);
+  if (parsed?.op !== 'delivery') throw new Error('expected the host to parse the forwarded receipt');
+  const event = buildHostEvent(parsed, () => undefined);
+  expect(event.correlation).toBeUndefined();
+  expect(event.data).not.toHaveProperty('publicationOrigin');
+  claimEventJournal(appId, dataDir);
+  expect(acceptHostEventRequest(request).status).toBe(200);
+  expect(ownedEventJournal(appId).confirmedSender('oc_other', 'om_detour')).toBeUndefined();
 });
 
 it('logs a lost receipt with its cause instead of swallowing it', async () => {

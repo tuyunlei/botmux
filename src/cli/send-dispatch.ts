@@ -36,6 +36,29 @@ export type DispatchPrimaryDeps = {
   replyMessage: ReplyMessageFn;
 };
 
+export function receiptOptionsForSend(input: {
+  originSessionId?: string;
+  sessionId: string;
+  originTurnId?: string;
+  originDispatchAttempt?: number;
+  sessionChatId: string;
+  overrideChatId?: string;
+  sendInto?: string;
+}): Pick<OutboundMessageOptions, 'receiptCorrelation' | 'receiptPublicationOrigin'> {
+  const { originSessionId, sessionId, originTurnId, originDispatchAttempt, sessionChatId, overrideChatId, sendInto } = input;
+  if (originSessionId !== sessionId || !originTurnId) return {};
+  const turn = {
+    sessionId, turnId: originTurnId, dispatchAttempt: originDispatchAttempt,
+    ...(originTurnId.startsWith('om_') ? { sourceMessageId: originTurnId } : {}),
+  };
+  if (sendInto) {
+    // The provider chooses the destination of --into. The host checks the actual
+    // chat before exposing this origin, separately from the routing correlation.
+    return sessionChatId.startsWith('oc_') ? { receiptPublicationOrigin: { ...turn, chatId: sessionChatId } } : {};
+  }
+  return !overrideChatId || overrideChatId === sessionChatId ? { receiptCorrelation: turn } : {};
+}
+
 /** Keep provider details visible without leaking Axios config or headers.
  *  Content-audit rejections are permanent and content-specific: append an
  *  actionable remediation line so the model in the worker PTY corrects the
@@ -358,6 +381,7 @@ export type DispatchPrimaryOptions = {
   beforeWrite?: () => void | Promise<void>;
   /** The turn that sent this message, for the delivery receipt (see OutboundMessageOptions). */
   receiptCorrelation?: OutboundMessageOptions['receiptCorrelation'];
+  receiptPublicationOrigin?: OutboundMessageOptions['receiptPublicationOrigin'];
   needsAttentionFrom?: string;
   /** Revalidate managed authority immediately before each provider call. */
   beforeEffect?: () => void | Promise<void>;
@@ -386,7 +410,7 @@ export async function dispatchPrimaryMessage(
   }
 
   const hookOptions: OutboundMessageOptions | undefined = opts.suppressHook || opts.beforeHook || opts.groupContextAuthorOrigin
-    || opts.beforeWrite || opts.receiptCorrelation || opts.needsAttentionFrom
+    || opts.beforeWrite || opts.receiptCorrelation || opts.receiptPublicationOrigin || opts.needsAttentionFrom
     ? {
         ...(opts.suppressHook ? { suppressHook: true } : opts.beforeHook ? {
           beforeHook: opts.beforeHook,
@@ -395,6 +419,7 @@ export async function dispatchPrimaryMessage(
         ...(opts.groupContextAuthorOrigin ? { groupContextAuthorOrigin: opts.groupContextAuthorOrigin } : {}),
         ...(opts.beforeWrite ? { beforeWrite: opts.beforeWrite } : {}),
         ...(opts.receiptCorrelation ? { receiptCorrelation: opts.receiptCorrelation } : {}),
+        ...(opts.receiptPublicationOrigin ? { receiptPublicationOrigin: opts.receiptPublicationOrigin } : {}),
         ...(opts.needsAttentionFrom ? { needsAttentionFrom: opts.needsAttentionFrom } : {}),
       }
     : undefined;
