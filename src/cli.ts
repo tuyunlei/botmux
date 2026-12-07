@@ -245,7 +245,7 @@ import { prepareManagedHcAttach, runManagedHcAttach } from './cli/hc-managed-att
 import {
   FLEET_DAEMON_EXIT_WAIT_MS,
 } from './core/shutdown-budgets.js';
-import { describeSendFailure, dispatchPrimaryMessage, findStdinAliasAttachment, normalizeInteractiveCardInput, primaryCardBodyMissing, sendBodyRequiredMessage, sendFileAttachments, sendVideoAttachments, shouldSendAsPureFile, shouldSendAsPureVideo, validateSlashSend, validateVideoAttachments } from './cli/send-dispatch.js';
+import { describeSendFailure, dispatchPrimaryMessage, findStdinAliasAttachment, normalizeInteractiveCardInput, primaryCardBodyMissing, receiptOptionsForSend, sendBodyRequiredMessage, sendFileAttachments, sendVideoAttachments, shouldSendAsPureFile, shouldSendAsPureVideo, validateSlashSend, validateVideoAttachments } from './cli/send-dispatch.js';
 import { dispatchDurableSessionMessage, durablePrimaryFinalProviderUuid } from './cli/durable-session-send.js';
 import { assertCardPatchChat, buildCardPatchSuccessOutput, CARD_COMMAND_USAGE, CARD_PATCH_USAGE, cardPatchArgsWantHelp, executeCardPatch, parseCardPatchArgs, readCardPatchInput } from './cli/card-dispatch.js';
 import {
@@ -14602,6 +14602,10 @@ async function cmdSend(
         cliId: originSession.cliLaunchSnapshot?.cliId ?? originSession.cliId,
         workerGeneration: originSession.workerGeneration,
       }, resolveDataDir()) : undefined;
+  const outboundReceiptOptions = () => receiptOptionsForSend({
+    originSessionId, sessionId: sid, originTurnId, originDispatchAttempt,
+    sessionChatId: s.chatId, overrideChatId, sendInto,
+  });
   // Outbound hooks are a distinct post-provider effect. Preserve normal hook
   // behavior, but bind it to a fresh challenge of this command's original
   // protected claim. The Lark client treats fence failure as hook-only loss so
@@ -14619,10 +14623,7 @@ async function cmdSend(
       ...(hookOptions ?? {}),
       ...(!titleOnly && needsAttentionFrom ? { needsAttentionFrom } : {}),
       ...(groupContextAuthorOrigin ? { groupContextAuthorOrigin } : {}),
-      ...(originSessionId === sid && originTurnId && !sendInto && (!overrideChatId || overrideChatId === s.chatId)
-        ? { receiptCorrelation: { sessionId: sid, turnId: originTurnId, dispatchAttempt: originDispatchAttempt,
-            ...(originTurnId.startsWith('om_') ? { sourceMessageId: originTurnId } : {}) } }
-        : {}),
+      ...outboundReceiptOptions(),
     };
   };
 
@@ -17111,10 +17112,7 @@ async function cmdSend(
             }
           : dispatchAfterOriginGate,
         beforeWrite: fenceScheduledProviderWrite,
-        // A quoted primary is a reply: it must carry the same turn receipt as
-        // an unquoted send, or reactions to it cannot find the sending session.
-        ...(outboundMessageOptions().receiptCorrelation
-          ? { receiptCorrelation: outboundMessageOptions().receiptCorrelation } : {}),
+        ...outboundReceiptOptions(),
         ...(needsAttentionFrom ? { needsAttentionFrom } : {}),
         beforeEffect: originAlreadyRevalidated
           ? undefined

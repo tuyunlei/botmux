@@ -17,10 +17,14 @@ import type { EventObserver } from '../src/core/plugins/events/grants.js';
 import { EventJournal } from '../src/core/plugins/events/journal.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
-const { state } = vi.hoisted(() => ({ state: { config: {} as Record<string, unknown>, observers: [] as unknown[] } }));
+const { state, provider } = vi.hoisted(() => ({
+  state: { config: {} as Record<string, unknown>, observers: [] as unknown[] },
+  provider: { reply: vi.fn(), create: vi.fn() },
+}));
 vi.mock('../src/bot-registry.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/bot-registry.js')>(),
   getBot: () => ({ config: state.config }),
+  getBotClient: () => ({ im: { v1: { message: provider } } }),
 }));
 vi.mock('../src/core/plugins/events/grants.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/core/plugins/events/grants.js')>(),
@@ -28,7 +32,10 @@ vi.mock('../src/core/plugins/events/grants.js', async importOriginal => ({
 }));
 
 import { publishDeliveryConfirmed } from '../src/core/plugins/events/lifecycle.js';
-import { claimEventJournal, ownedEventJournal, releaseEventJournal } from '../src/core/plugins/events/publisher.js';
+import { acceptHostEventRequest, claimEventJournal, ownedEventJournal, releaseEventJournal } from '../src/core/plugins/events/publisher.js';
+import { createEventObserverRuntime } from '../src/core/plugins/events/runtime.js';
+import { dispatchPrimaryMessage, receiptOptionsForSend } from '../src/cli/send-dispatch.js';
+import { replyMessage, sendMessage } from '../src/im/lark/client.js';
 
 const appId = 'cli_fixture';
 const chatId = 'oc_fixture_chat';
@@ -77,12 +84,155 @@ it('carries senders over from a journal written before the index existed', () =>
   const first = { ...receipt(1, now), subject: { kind: 'message', id: 'om_reply' }, correlation: { sessionId: 'older-session' } };
   const second = { ...receipt(2, now + 1), subject: { kind: 'message', id: 'om_reply' } };
   const update = { ...receipt(3, now + 2), data: { operation: 'update' } };
-  for (const event of [first, second, update]) insert.run(event.id, event.partition, event.receivedAt, JSON.stringify(event));
+  const detour = { ...receipt(4, now + 3), correlation: undefined,
+    data: { operation: 'send', publicationOrigin: { ...correlation, chatId } } };
+  for (const event of [first, second, update, detour]) insert.run(event.id, event.partition, event.receivedAt, JSON.stringify(event));
   db.close();
   const journal = new EventJournal(path);
   cleanup.push(() => journal.close());
   expect(journal.confirmedSender(chatId, 'om_reply')).toEqual(correlation);
   expect(journal.confirmedSender(chatId, 'om_3')).toBeUndefined();
+  expect(journal.confirmedSender(chatId, 'om_4')).toBeUndefined();
+});
+
+const other = 'oc_fixture_other';
+
+function observePublications(dir: string) {
+  claimEventJournal(appId, dir);
+  cleanup.push(() => releaseEventJournal(appId));
+  const observers = [chatId, other].map((chat, index) => {
+    const grant: EventObserver['grant'] = [
+      { events: [HOST_DELIVERY_EVENT, REACTION_CREATED], scope: { chats: [chat] }, capabilities: ['observe'] },
+    ];
+    return { pluginId: `fixture-observer-${index}`, grant, types: new Set([HOST_DELIVERY_EVENT, REACTION_CREATED]) };
+  });
+  state.config = { pluginGrants: Object.fromEntries(observers.map(({ pluginId, grant }) => [pluginId, grant])) };
+  state.observers = observers;
+  return observers;
+}
+
+it.each([
+  { providerChat: chatId, providerThread: 'omt_provider', chat: chatId, thread: 'omt_provider', attributed: true },
+  { providerChat: chatId, providerThread: undefined, chat: chatId, thread: 'omt_anchor', attributed: true },
+  { providerChat: undefined, providerThread: 'omt_provider', chat: chatId, thread: 'omt_provider', attributed: true },
+  { providerChat: other, providerThread: undefined, chat: other, thread: undefined, attributed: false },
+])('uses the actual provider destination for a quoted topic send ($providerChat/$providerThread)', async fixture => {
+  const dir = tempDir();
+  const observers = observePublications(dir);
+  const journal = ownedEventJournal(appId);
+  journal.rememberLocation('', 'om_quote', { chatId, threadId: 'omt_anchor' }, Date.now());
+  provider.reply.mockReset().mockResolvedValue({ code: 0, data: {
+    message_id: 'om_detour', chat_id: fixture.providerChat, thread_id: fixture.providerThread,
+  } });
+  await expect(dispatchPrimaryMessage({ replyMessage, sendMessage }, {
+    appId, targetChatId: chatId, quoteTargetId: 'om_quote', content: 'fixture', msgType: 'text',
+    hookContext: {}, suppressHook: true, MessageWithdrawnError: class extends Error {},
+    dispatch: vi.fn(async () => { throw new Error('unexpected fallback'); }),
+    ...receiptOptionsForSend({
+      originSessionId: correlation.sessionId, sessionId: correlation.sessionId, originTurnId: correlation.turnId,
+      sessionChatId: chatId, overrideChatId: chatId, sendInto: 'om_thread_root',
+    }),
+  })).resolves.toMatchObject({ messageId: 'om_detour', primaryQuotedId: 'om_quote' });
+  expect(provider.reply).toHaveBeenCalledWith(expect.objectContaining({ path: { message_id: 'om_quote' } }));
+  const expectedObserver = observers[fixture.chat === chatId ? 0 : 1]!;
+  expect(journal.pendingLanes()).toEqual([{
+    pluginId: expectedObserver.pluginId, partition: JSON.stringify([appId, 'host', 'chat', fixture.chat]),
+  }]);
+  const head = journal.head(journal.pendingLanes()[0]!);
+  if (head?.kind !== 'event') throw new Error('expected confirmed provider send');
+  expect(head.pending.event.scope).toEqual({
+    kind: 'chat', id: fixture.chat, ...(fixture.thread ? { threadId: fixture.thread } : {}),
+  });
+  expect(head.pending.event.data).toMatchObject({ parentId: 'om_quote' });
+  expect((head.pending.event.data as Record<string, unknown>).publicationOrigin).toEqual(fixture.attributed
+    ? { ...correlation, chatId, sourceMessageId: 'om_source' } : undefined);
+  expect(head.pending.event.correlation).toBeUndefined();
+  expect(journal.locate('', 'om_detour')).toMatchObject({ chatId: fixture.chat, threadId: fixture.thread });
+  expect(journal.confirmedSender(fixture.chat, 'om_detour')).toBeUndefined();
+});
+
+it('uses the provider topic for an unquoted explicit reply with a mismatched chat argument', async () => {
+  const observers = observePublications(tempDir());
+  const journal = ownedEventJournal(appId);
+  const origin = {
+    originSessionId: correlation.sessionId, sessionId: correlation.sessionId, originTurnId: correlation.turnId,
+    sessionChatId: chatId,
+  };
+  const topic = 'om_target_root';
+  provider.reply.mockReset().mockResolvedValue({ code: 0, data: {
+    message_id: 'om_topic_send', chat_id: chatId, thread_id: 'omt_destination',
+  } });
+  await replyMessage(appId, topic, 'fixture', 'text', true, undefined, undefined, {
+    suppressHook: true, ...receiptOptionsForSend({ ...origin, overrideChatId: other, sendInto: topic }),
+  });
+  expect(provider.reply).toHaveBeenCalledWith(expect.objectContaining({
+    path: { message_id: topic }, data: expect.objectContaining({ reply_in_thread: true }),
+  }));
+  const read = () => journal.head({ pluginId: observers[0]!.pluginId, partition: JSON.stringify([appId, 'host', 'chat', chatId]) });
+  const topicEvent = read();
+  if (topicEvent?.kind !== 'event') throw new Error('expected confirmed topic send');
+  expect(topicEvent.pending.event).toMatchObject({ scope: { kind: 'chat', id: chatId, threadId: 'omt_destination' },
+    data: { publicationOrigin: { ...correlation, chatId } } });
+  expect(journal.confirmedSender(chatId, 'om_topic_send')).toBeUndefined();
+  journal.advance(topicEvent.pending);
+
+  provider.create.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_plain', chat_id: chatId } });
+  await sendMessage(appId, chatId, 'fixture', 'text', undefined, undefined,
+    { suppressHook: true, ...receiptOptionsForSend(origin) });
+  expect(read()).toMatchObject({ kind: 'event', pending: { event: { correlation } } });
+  expect(journal.confirmedSender(chatId, 'om_plain')).toMatchObject(correlation);
+});
+
+it('does not infer a topic send location from the originating session when Feishu omits the chat', async () => {
+  observePublications(tempDir());
+  const journal = ownedEventJournal(appId);
+  provider.reply.mockReset().mockResolvedValue({ code: 0, data: {
+    message_id: 'om_unlocated_topic_send', thread_id: 'omt_provider',
+  } });
+  await replyMessage(appId, 'om_unindexed_parent', 'fixture', 'text', true, undefined, undefined, {
+    suppressHook: true, receiptPublicationOrigin: { ...correlation, chatId },
+  });
+  expect(journal.pendingLanes()).toEqual([]);
+  expect(journal.locate('', 'om_unlocated_topic_send')).toBeUndefined();
+  expect(journal.confirmedSender(chatId, 'om_unlocated_topic_send')).toBeUndefined();
+});
+
+it('keeps reactions on a detour observable once without a correlated sender after reopening', async () => {
+  const dir = tempDir();
+  const observers = observePublications(dir);
+  const publicationOrigin = { ...correlation, chatId };
+  const request = { op: 'delivery', operation: 'send', appId, chatId, messageId: 'om_detour',
+    threadId: 'omt_topic', publicationOrigin };
+  expect(acceptHostEventRequest(request).status).toBe(200);
+  // A rollback-era daemon ignores the new top-level field. The compatible IPC
+  // payload has no correlation to project and no sender to index.
+  const { publicationOrigin: _, ...legacyRequest } = request;
+  expect(acceptHostEventRequest({ ...legacyRequest, chatId: other, messageId: 'om_rollback' }).status).toBe(200);
+  expect(acceptHostEventRequest({ ...request, correlation }).status).toBe(400);
+  releaseEventJournal(appId);
+  claimEventJournal(appId, dir);
+  const journal = ownedEventJournal(appId);
+  expect(journal.confirmedSender(chatId, 'om_detour')).toBeUndefined();
+  expect(journal.confirmedSender(other, 'om_rollback')).toBeUndefined();
+
+  const delivered: EventV1[] = [];
+  const runtime = createEventObserverRuntime({
+    appId, openJournal: () => journal, closeJournal: () => {}, observers: () => observers,
+    deliver: (async (_plugin: string, event: EventV1) => { delivered.push(event); }) as never, report: vi.fn(),
+    readMessageLocation: async () => ({ chatId, threadId: 'omt_topic', target: { author: { kind: 'app', appId } } }),
+  });
+  cleanup.push(() => runtime.close());
+  runtime.start();
+  const reaction = { message_id: 'om_detour', operator_type: 'user', user_id: { open_id: 'ou_fixture' },
+    reaction_type: { emoji_type: 'OK' }, action_time: '1795667000000' };
+  runtime.tap(REACTION_CREATED, reaction);
+  await runtime.settled();
+  runtime.tap(REACTION_CREATED, reaction);
+  await runtime.settled();
+  const reactions = delivered.filter(event => event.providerType === REACTION_CREATED);
+  expect(reactions).toHaveLength(1);
+  expect(reactions[0]?.scope).toEqual({ kind: 'chat', id: chatId, threadId: 'omt_topic' });
+  expect(reactions[0]?.correlation).toBeUndefined();
 });
 
 it('indexes the sender of a confirmed send without journaling an unobserved receipt', async () => {
