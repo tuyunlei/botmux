@@ -31,6 +31,7 @@ export function eventObserversForBot(larkAppId: string): EventObserver[] {
 }
 
 type ReadMessageLocation = (messageId: string, signal: AbortSignal) => Promise<FeishuMessageLocation | undefined>;
+const APP_NATIVE_OUTCOME_WAIT_MS = 3_000;
 
 interface RuntimeOptions {
   appId: string;
@@ -401,8 +402,12 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
         // decision. The revision binds a start to it: a newer decision
         // (an edit the host acts on) makes that start fail at commit.
         const disposition = effects.native(event.subject.id);
-        if (disposition?.state === 'pending' && disposition.modified + proposalTtl() > now()) {
-          return { kind: 'held', message: event.subject.id, until: disposition.modified + proposalTtl() };
+        if (disposition?.state === 'pending') {
+          // Observation alone must not hold up later messages for the entire
+          // proposal window. An unsettled decision is reported as prohibited.
+          const wait = propose ? proposalTtl() : APP_NATIVE_OUTCOME_WAIT_MS;
+          const until = disposition.modified + wait;
+          if (until > now()) return { kind: 'held', message: event.subject.id, until };
         }
         // The decline reason is a fact for every plugin; whether it is
         // delegable to this one depends on its grant (delegableFor).
