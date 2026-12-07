@@ -6,6 +6,10 @@ import { proposalIdFromTurnId } from './proposal-contract.js';
 type Correlation = NonNullable<EventV1['correlation']>;
 type Draft = Omit<EventV1, 'seq'>;
 export type TurnStage = keyof typeof HOST_TURN_EVENTS;
+/** Origin for observing an explicit topic send. This is never a routing correlation. */
+export type PublicationOrigin = {
+  chatId: string; sessionId: string; turnId: string; dispatchAttempt?: number; sourceMessageId?: string;
+};
 
 /**
  * A host event as plain data, so a process that does not own the journal can
@@ -21,6 +25,7 @@ export type HostEventRequest =
     op: 'delivery'; appId: string; operation: 'send' | 'update'; messageId: string;
     chatId?: string; threadId?: string; parentId?: string; operationId?: string;
     revision?: string | number; messageType?: string; needsAttentionFrom?: string; correlation?: Correlation;
+    publicationOrigin?: PublicationOrigin;
   }
   | { op: 'webhook'; appId: string; event: Draft; fingerprint: string }
   | { op: 'exchange'; appId: string; exchange: LarkExchangeV1 };
@@ -37,7 +42,7 @@ export function eventId(...parts: (string | number | undefined)[]): string {
 
 export function chatScope(chatId?: string, threadId?: string): EventScope {
   return chatId?.startsWith('oc_')
-    ? { kind: 'chat', id: chatId, ...(threadId?.startsWith('om_') ? { threadId } : {}) }
+    ? { kind: 'chat', id: chatId, ...(threadId && /^(?:om|omt)_/.test(threadId) ? { threadId } : {}) }
     : { kind: 'unresolved' };
 }
 
@@ -71,9 +76,12 @@ export function buildHostEvent(
       data: stage === 'terminal' ? { status } : stage === 'committed' ? { evidence: 'worker_queue_commit' } : {},
     };
   }
-  const { operation, messageId, parentId, correlation, revision } = request;
-  const location = request.chatId ? undefined : locate('', parentId ?? messageId);
-  const scope = chatScope(request.chatId ?? location?.chatId, request.threadId ?? location?.threadId);
+  const { operation, messageId, parentId, correlation, revision, publicationOrigin } = request;
+  const location = request.chatId && request.threadId ? undefined
+    : locate('', messageId) ?? (parentId ? locate('', parentId) : undefined);
+  const chatId = request.chatId ?? location?.chatId;
+  const threadId = request.threadId ?? (location?.chatId === chatId ? location?.threadId : undefined);
+  const scope = chatScope(chatId, threadId);
   return {
     id: eventId(appId, HOST_DELIVERY_EVENT, operation, messageId,
       operation === 'update' ? request.operationId : undefined),
@@ -81,6 +89,8 @@ export function buildHostEvent(
     providerType: HOST_DELIVERY_EVENT, partition: partition(appId, scope, correlation?.sessionId),
     receivedAt: Date.now(), provenance: 'live', subject: { kind: 'message', id: messageId }, correlation,
     data: { operation, messageType: request.messageType, parentId, revision,
+      ...(operation === 'send' && scope.kind === 'chat' && publicationOrigin?.chatId === scope.id
+        ? { publicationOrigin } : {}),
       ...(operation === 'send' && request.needsAttentionFrom ? { needsAttentionFrom: request.needsAttentionFrom } : {}) },
   };
 }
@@ -104,6 +114,13 @@ function parseCorrelation(value: unknown): boolean {
     && optional(value.proposalId, text);
 }
 
+function parsePublicationOrigin(value: unknown): boolean {
+  return record(value) && typeof value.chatId === 'string' && value.chatId.startsWith('oc_') && text(value.chatId)
+    && text(value.sessionId) && text(value.turnId)
+    && Object.keys(value).every(key => ['chatId', 'sessionId', 'turnId', 'dispatchAttempt', 'sourceMessageId'].includes(key))
+    && optional(value.dispatchAttempt, count) && optional(value.sourceMessageId, text);
+}
+
 /** Validate a request received over IPC. Returns undefined for any other shape. */
 export function parseHostEventRequest(raw: unknown): HostEventRequest | undefined {
   if (!record(raw) || !text(raw.appId)) return;
@@ -119,6 +136,8 @@ export function parseHostEventRequest(raw: unknown): HostEventRequest | undefine
       || !optional(raw.operationId, text) || !optional(raw.messageType, text)
       || !optional(raw.revision, value => text(value) || count(value))
       || !optional(raw.needsAttentionFrom, value => raw.operation === 'send' && isAttentionRecipient(value))
+      || !optional(raw.publicationOrigin, value => raw.operation === 'send'
+        && raw.correlation === undefined && parsePublicationOrigin(value))
       || !optional(raw.correlation, parseCorrelation)) return;
     return raw as HostEventRequest;
   }
