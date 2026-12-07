@@ -84,11 +84,13 @@ export interface EventV1 {
   reactionStartEligible?: boolean;
   data: unknown;
   raw?: unknown;
-  /** Legacy summary of `native`: `eligible` means declined and delegable. */
+  /** Routing summary of `native`. For observed app messages, `eligible`
+   * means the host declined and the plugin may judge the message. The
+   * `native.delegable` flag describes start permission. */
   nativeDisposition?: 'claimed' | 'eligible' | 'prohibited';
   nativeRevision?: number;
-  /** What the host's own message handling did with this message. Present on
-   * message events delivered to a plugin in propose mode. */
+  /** What the host's own message handling did with this message. Present for
+   * proposal recipients and for turn routers observing other apps' messages. */
   native?: NativeOutcomeV1;
   /** Verifiable addressing facts of a message event, computed by the host. */
   addressing?: MessageAddressingV1;
