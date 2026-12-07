@@ -275,9 +275,10 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
           ? eventGranted(grant, { ...event, scope: { kind: 'chat', id: known.chatId } })
           : grantReachesChats(grant, 'observe', type));
         if (!grants.length) return;
-        // An indexed main-line message may since have become a topic opener.
-        const refreshMain = !!known && !known.threadId && !!options.proposals && event.actor?.kind === 'user'
+        const hasWakeConsumer = !!known && !!options.proposals && event.actor?.kind === 'user'
           && reactionStartProposers(observers, known.chatId).length !== 0;
+        // An indexed main-line message may since have become a topic opener.
+        const refreshMain = hasWakeConsumer && !known?.threadId;
         const staged = type === REACTION_CREATED ? store.reactionObservation(event.id) : undefined;
         if (staged?.reactionRefreshRecipients) {
           // The observation is already durable. Duplicate provider deliveries can
@@ -289,10 +290,9 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
           return;
         }
         if (!resolved && !lookupFailed && (!known?.target?.author || refreshMain) && options.readMessageLocation) {
-          // Creation-only observers already have a trusted chat and target.
-          // Keep the original wake read at ingress; enqueue wake consumers
-          // only when it settles, so unrelated events can still pass it.
-          if (!staged && type === REACTION_CREATED && refreshMain && known
+          // The indexed chat is sufficient for creation-only observers, even
+          // when a topic send still needs author evidence for the wake.
+          if (!staged && type === REACTION_CREATED && hasWakeConsumer && known
             && lookups.size + reactionRefreshes.size < 8) {
             const bounded = grants.slice(0, 64);
             const early = bounded.filter(observer => !observer.types.has(REACTION_DELETED)
