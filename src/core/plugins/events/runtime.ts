@@ -384,40 +384,44 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
     }
     const { raw, proposalRecipients, reactionRefreshRecipients: _refresh, ...envelope } = event;
     const propose = !!options.proposals && proposalRecipients?.includes(pluginId) === true && canPropose(observer, envelope);
+    const actor = event.actor;
+    const self = actor?.kind === 'app' && (actor.appId === options.appId
+      || (!!actor.openId && actor.openId === options.botOpenId?.()));
+    // A message router can judge another app's unclaimed message without
+    // gaining a permit to start a turn from it.
+    const observeAppOutcome = !!options.proposals && actor?.kind === 'app' && !self
+      && event.provenance === 'live' && observer.proposeTypes?.has(event.providerType) === true
+      && eventAllows(observer.grant, 'turn.start', envelope);
     let payload = raw !== undefined && eventAllows(observer.grant, 'raw', event) ? { ...envelope, raw } : envelope;
     let submitted = false;
     try {
-      if (propose) {
+      if ((propose || observeAppOutcome) && isMessageEvent(event.providerType) && event.subject?.kind === 'message') {
         const effects = proposalStore(true)!;
-        if (isMessageEvent(event.providerType) && event.subject?.kind === 'message') {
-          // Receive and edit events of one message carry the same, latest
-          // decision. The revision binds a start to it: a newer decision
-          // (an edit the host acts on) makes that start fail at commit.
-          const disposition = effects.native(event.subject.id);
-          if (disposition?.state === 'pending' && disposition.modified + proposalTtl() > now()) {
-            return { kind: 'held', message: event.subject.id, until: disposition.modified + proposalTtl() };
-          }
-          // The decline reason is a fact for every plugin; whether it is
-          // delegable to this one depends on its grant (delegableFor).
-          const shared = deliveryDisposition(disposition?.state) ?? 'prohibited';
-          const legacy = shared === 'eligible' && !delegableFor(observer.grant, envelope, disposition) ? 'prohibited' : shared;
-          const reason = disposition?.state === 'pending' ? 'unclassified'
-            : disposition?.state === 'recalled' ? undefined : disposition?.reason ?? undefined;
-          payload = { ...payload,
-            nativeDisposition: legacy,
-            nativeRevision: disposition?.revision,
-            native: legacy === 'claimed'
-              ? { disposition: 'claimed', delegable: false, revision: disposition?.revision ?? 0 }
-              : { disposition: 'declined', ...(reason ? { reason } : {}), delegable: legacy === 'eligible',
-                ...(disposition?.talk ? { talk: disposition.talk } : {}), revision: disposition?.revision ?? 0 },
-          };
+        // Receive and edit events of one message carry the same, latest
+        // decision. The revision binds a start to it: a newer decision
+        // (an edit the host acts on) makes that start fail at commit.
+        const disposition = effects.native(event.subject.id);
+        if (disposition?.state === 'pending' && disposition.modified + proposalTtl() > now()) {
+          return { kind: 'held', message: event.subject.id, until: disposition.modified + proposalTtl() };
         }
-        const actor = event.actor;
-        const self = actor?.kind === 'app' && (actor.appId === options.appId
-          || (!!actor.openId && actor.openId === options.botOpenId?.()));
-        if (!self) {
-          effects.permit(pluginId, payload, now());
-        }
+        // The decline reason is a fact for every plugin; whether it is
+        // delegable to this one depends on its grant (delegableFor).
+        const shared = deliveryDisposition(disposition?.state) ?? 'prohibited';
+        const delegable = delegableFor(observer.grant, envelope, disposition);
+        const legacy = shared === 'eligible' && !observeAppOutcome && !delegable ? 'prohibited' : shared;
+        const reason = disposition?.state === 'pending' ? 'unclassified'
+          : disposition?.state === 'recalled' ? undefined : disposition?.reason ?? undefined;
+        payload = { ...payload,
+          nativeDisposition: legacy,
+          nativeRevision: disposition?.revision,
+          native: legacy === 'claimed'
+            ? { disposition: 'claimed', delegable: false, revision: disposition?.revision ?? 0 }
+            : { disposition: 'declined', ...(reason ? { reason } : {}), delegable,
+              ...(disposition?.talk ? { talk: disposition.talk } : {}), revision: disposition?.revision ?? 0 },
+        };
+      }
+      if (propose && !self) {
+        proposalStore(true)!.permit(pluginId, payload, now());
       }
       const intents = propose
         ? await options.deliver(pluginId, payload, abort.signal, true)

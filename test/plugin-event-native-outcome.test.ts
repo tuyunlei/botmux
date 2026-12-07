@@ -40,7 +40,10 @@ function runtime(listener: EventObserver = observer) {
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const journal = new EventJournal(':memory:');
   const delivered: EventV1[] = [];
-  const deliver = vi.fn(async (_plugin: string, event: EventV1) => { delivered.push(event); return []; });
+  const deliver = vi.fn(async (_plugin: string, event: EventV1, _signal: AbortSignal, _propose?: boolean) => {
+    delivered.push(event);
+    return [];
+  });
   const host: ProposalHost = { ready: () => true, canStart: () => true, start: vi.fn(), action: vi.fn() };
   const value = createEventObserverRuntime({
     appId: app, observers: () => [listener], deliver: deliver as never, report: vi.fn(), now,
@@ -48,7 +51,7 @@ function runtime(listener: EventObserver = observer) {
     proposals: { dataDir: dir, host },
   });
   cleanup.push(async () => { await value.close(); journal.close(); });
-  return { value, journal, delivered };
+  return { value, journal, delivered, deliver, dir, host };
 }
 
 const feishuMessage = (extra: Record<string, unknown> = {}) => ({
@@ -59,6 +62,41 @@ const feishuMessage = (extra: Record<string, unknown> = {}) => ({
     mentions: [{ key: '@_user_1', name: 'Other', id: { open_id: 'ou_other' } }],
     ...extra,
   },
+});
+
+it.each([
+  ['eligible', 'eligible', 'declined'],
+  ['claimed', 'claimed', 'claimed'],
+  ['prohibited', 'prohibited', 'declined'],
+] as const)('reports an app message with native state %s without granting a proposal', async (state, expected, outcome) => {
+  const { value, delivered, deliver, dir, host } = runtime();
+  const disposition = value.native!.begin(message, chatId)!;
+  value.tap(receive, {
+    ...feishuMessage({ mentions: [] }),
+    sender: { sender_type: 'app', sender_id: { open_id: 'ou_other_bot' } },
+  });
+  await sweep(value);
+  expect(delivered).toHaveLength(0);
+  value.native!.settle(message, state, disposition.revision);
+  await sweep(value);
+  expect(delivered).toHaveLength(1);
+  expect(delivered[0]).toMatchObject({
+    actor: { kind: 'app', openId: 'ou_other_bot' },
+    nativeDisposition: expected, nativeRevision: 0,
+    native: { disposition: outcome, delegable: false, revision: 0 },
+  });
+  expect(deliver.mock.calls[0]?.[3]).toBeUndefined();
+  const store = new ProposalStore(dir, app);
+  try {
+    const result = submitProposals(store, pluginId, [{
+      eventId: delivered[0]!.id, proposal: { kind: 'start', key: 'app-start', target: {}, input: 'app input' },
+    }], now());
+    expect(result[0]?.state).toBe('denied');
+    await drainProposals(store, host, () => [observer], now);
+    expect(host.start).not.toHaveBeenCalled();
+  } finally {
+    store.close();
+  }
 });
 
 it('reports the reason, the sender permission and addressing to an old grant without offering a cc as delegable', async () => {
