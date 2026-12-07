@@ -13,6 +13,7 @@ import { config } from '../../config.js';
 import { emitHookEvent, type ManagedHookOrigin } from '../../services/hook-runner.js';
 import { logger } from '../../utils/logger.js';
 import type { publishDeliveryConfirmed as PublishDeliveryConfirmed } from '../../core/plugins/events/lifecycle.js';
+import type { PublicationOrigin } from '../../core/plugins/events/host-events.js';
 import type { EventV1 } from '../../core/plugins/events/contract.js';
 import { BoundedMap } from '../../utils/bounded-map.js';
 import { resolveUserTokenWithScopes } from '../../utils/user-token.js';
@@ -291,6 +292,8 @@ export interface OutboundMessageOptions {
   singleAttempt?: boolean;
   /** Proven host turn lineage for a confirmed provider write. */
   receiptCorrelation?: EventV1['correlation'];
+  /** Observer-only origin for a confirmed explicit topic send. */
+  receiptPublicationOrigin?: PublicationOrigin;
   /** Participant whose attention the author requests for this new message. */
   needsAttentionFrom?: string;
   /** Revalidate the frozen source immediately before every provider attempt. */
@@ -479,9 +482,12 @@ export async function sendMessage(
     if (!messageId) throw new Error('No message_id in response');
     threadPositionCache.markDirty(larkAppId, res.data?.thread_id);
     threadPositionCache.observeMessage(larkAppId, res.data?.thread_id, messageId);
+    const deliveryChatId = res.data?.chat_id ?? chatId;
     if (msgType === 'interactive') recordCardSnapshot(messageId, body, { larkAppId, chatId });
-    await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId, chatId,
-      messageType: msgType, correlation: options?.receiptCorrelation,
+    await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId,
+      chatId: deliveryChatId, threadId: res.data?.thread_id,
+      messageType: msgType, correlation: deliveryChatId === chatId ? options?.receiptCorrelation : undefined,
+      ...(options?.receiptPublicationOrigin ? { publicationOrigin: options.receiptPublicationOrigin } : {}),
       ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
@@ -649,6 +655,7 @@ export async function replyMessage(
     await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId: replyId, parentId: effectiveTargetId,
       chatId: res.data?.chat_id, threadId: res.data?.thread_id, messageType: msgType,
       correlation: options?.receiptCorrelation,
+      ...(options?.receiptPublicationOrigin ? { publicationOrigin: options.receiptPublicationOrigin } : {}),
       ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
     logger.info(`Replied ${replyId} to message ${effectiveTargetId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: effectiveTargetId }, body, msgType,

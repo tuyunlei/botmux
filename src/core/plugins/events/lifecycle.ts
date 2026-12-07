@@ -1,5 +1,5 @@
 import type { EventV1 } from './contract.js';
-import { chatScope, type TurnStage } from './host-events.js';
+import { chatScope, type PublicationOrigin, type TurnStage } from './host-events.js';
 import { ownedEventJournal, ownsEventJournal, publishHostEvent } from './publisher.js';
 import { appendLarkExchange, exchangeObserved, exchangeObservers } from './lark-exchange.js';
 
@@ -65,6 +65,7 @@ export function publishDeliveryConfirmed(input: {
   messageType?: string;
   needsAttentionFrom?: string;
   correlation?: Correlation;
+  publicationOrigin?: PublicationOrigin;
 }): Promise<void> {
   return publishHostEvent({ op: 'delivery', ...input });
 }
