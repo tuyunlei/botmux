@@ -37393,6 +37393,19 @@ function claudeForegroundRuntime() {
   return { pid: bridgeCliPid, birth, path: runtime.path, nativeId: runtime.cliSessionId };
 }
 
+function claudeForegroundComposerVerified(allowOwnedDraft = false, allowBusy = false, requireDraft = false): boolean {
+  const screen = unattendedComposerScreen();
+  return !!screen?.rows.length && verifyClaudeStartupComposerClean({
+    screenCells: screen.rows,
+    readyPattern: cliAdapter?.readyPattern,
+    busyPattern: cliAdapter?.busyPattern,
+    cliId: 'claude-code',
+    allowOwnedDraft,
+    allowBusy,
+    requireDraft,
+  });
+}
+
 function claudeForegroundHold(allowOwnedDraft = false, steer = false, requireDraft = false): string | undefined {
   if (backgroundTaskTracker.hasQueuedTaskWake()
     || backgroundAuthorityHold.phase() === 'WAKE_PENDING' || backgroundAuthorityHold.isWakeActive()) return 'background-wake';
@@ -37403,17 +37416,7 @@ function claudeForegroundHold(allowOwnedDraft = false, steer = false, requireDra
       && receipt.item.turnId === turn.turnId && receipt.item.dispatchAttempt === turn.dispatchAttempt)))) {
     return 'native-input-unsettled';
   }
-  const screen = unattendedComposerScreen();
-  const composerOpen = !!screen?.rows.length && verifyClaudeStartupComposerClean({
-    screenCells: screen.rows,
-    readyPattern: cliAdapter?.readyPattern,
-    busyPattern: cliAdapter?.busyPattern,
-    cliId: 'claude-code',
-    allowOwnedDraft,
-    allowBusy: steer,
-    requireDraft,
-  });
-  return composerOpen ? undefined : 'composer-not-open';
+  return claudeForegroundComposerVerified(allowOwnedDraft, steer, requireDraft) ? undefined : 'composer-not-open';
 }
 
 /** Reorder only an authorized interactive steer, never settle its host turn. */
@@ -40744,7 +40747,7 @@ function sendToPty(
   // wedged blocking flag silently swallows every subsequent message — without
   // this override the user has no way to recover from Lark. Mirrors the
   // web-terminal text-input path (handleTuiTextInput).
-  if (tuiPromptBlocking && !queueAfterActiveTurn) {
+  if (tuiPromptBlocking && (serialClaude ? claudeForegroundComposerVerified(false, true) : !queueAfterActiveTurn)) {
     log(`User override: incoming Lark message clears tuiPromptBlocking — "${content.substring(0, 80)}"`);
     tuiPromptBlocking = false;
     // Tear down the prompt card so the user doesn't see stale options.
@@ -59491,11 +59494,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           supersedeBackgroundAuthorityHold('superseded_by_message');
         }
       }
-      // Cross-principal turns are rejected at this worker boundary. The daemon
-      // normally isolates them before worker IPC; this closes races/restarts so
-      // another human can never steer the active turn directly.
+      // Managed Claude admits ordinary prompts to the session's FIFO. Only
+      // its eventual write decides between the current host and a new turn.
       const managedClaudePrompt = typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo()
-        && !msg.content.trimStart().startsWith('/');
+        && lastInitConfig?.claudeSteer !== false && !msg.nativeQuestionAnswer && !msg.content.trimStart().startsWith('/');
       const messageActiveTurnBlocked = !managedClaudePrompt && activeTurnBlocks({
         turnId: msg.turnId,
         dispatchAttempt: msg.dispatchAttempt,
