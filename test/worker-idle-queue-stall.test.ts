@@ -175,6 +175,42 @@ function installRealQueueWriteDrain(h: Record<string, any>, written: string[]): 
   });
 }
 
+describe('managed Claude foreground FIFO', () => {
+  it.each(['trg_proposal_test', 'schedule:test'])('waits for foreground evidence, then selects a %s head ahead of a human IM', async turnId => {
+    const h = harness('claude-code');
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = false;
+    const first = { turnId, content: 'first', queueAfterActiveTurn: true };
+    const second = { turnId: 'om_second', content: 'second' };
+    h.pendingMessages = [first, second];
+    Object.assign(h, {
+      usesClaudeForegroundFifo: () => true,
+      claudeForegroundBoundary: 0,
+      claudeForegroundParkedDraft: undefined,
+      promptReadyEdges: 0,
+      claudeForegroundRuntime: () => ({ nativeId: 'same-native-session' }),
+      claudeForegroundHold: vi.fn<() => string | undefined>(() => 'composer-not-open'),
+      shortCorrelationId: (id: string) => id,
+      backgroundTaskTracker: { backgroundWait: () => 1, hasQueuedTaskWake: () => false },
+      requestScheduledWriteAdmission: vi.fn(async () => 'allow'),
+      coalescePendingScheduledInputs: () => undefined,
+      scheduledAdmissionWasLiteralInvalidated: () => false,
+      cancelScheduledAdmissionRetry: () => undefined,
+      freshnessInputQueue: { takeNormal: vi.fn(() => {
+        expect(h.pendingMessages.shift()).toBe(first);
+        return undefined;
+      }) },
+    });
+    await h.flushPending();
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages).toEqual([first, second]);
+    h.claudeForegroundHold.mockReturnValue(undefined);
+    await h.flushPending();
+    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
+    expect(h.pendingMessages).toEqual([second]);
+  });
+});
+
 describe('scheduled queue heads do not swallow human input', () => {
   it('retains raw commands and their bundled follow-up until a full runtime grant redrives the queue', async () => {
     const h = harness();

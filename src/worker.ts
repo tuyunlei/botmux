@@ -15542,6 +15542,11 @@ function observeClaudeBackgroundTasks(
     );
   }
   refreshBackgroundWait();
+  if (typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo()
+    && holdEvents.some(isClaudeTurnDurationEvent)) {
+    claudeForegroundBoundary++;
+    if (pendingMessages.length > 0) queueMicrotask(() => { void flushPending(); });
+  }
 }
 
 /** Set by spawnCli when it launched a NEW process to resume the same
@@ -35543,6 +35548,7 @@ function handlePtyDataChunk(data: string): void {
   ptyOutputSeenThisSpawn = true;
   idleDetector?.feed(data);
   observeRestoredStartupHistory();
+  if (typeof redriveClaudeForegroundAfterPaint === 'function') redriveClaudeForegroundAfterPaint();
 }
 
 /**
@@ -38582,8 +38588,58 @@ let pendingInterruptionPromotion: {
   steeredBot: boolean;
 } | null = null;
 
+/** Managed Claude prompts, regardless of origin, start whole foreground turns. */
+function usesClaudeForegroundFifo(): boolean {
+  return lastInitConfig?.cliId === 'claude-code' && !lastInitConfig.adoptMode
+    && !!backend && !backend.submitTurn && !isRemoteBackendType(effectiveBackendType);
+}
+
+let claudeForegroundBoundary = 0;
+/** An owned paste whose Enter was vetoed may still occupy this composer. */
+let claudeForegroundParkedDraft: { backend: SessionBackend; generation: number } | undefined;
+let claudeForegroundRedrive: ReturnType<typeof setTimeout> | undefined;
+
+function redriveClaudeForegroundAfterPaint(): void {
+  if (claudeForegroundRedrive || isFlushing || !pendingMessages.length || !usesClaudeForegroundFifo()) return;
+  if (!claudeForegroundParkedDraft && (isPromptReady || !backgroundTaskTracker.canStartForegroundTurn()
+    || !backgroundTaskTracker.backgroundWait())) return;
+  const generation = cliSpawnGeneration;
+  claudeForegroundRedrive = setTimeout(() => {
+    claudeForegroundRedrive = undefined;
+    if (generation === cliSpawnGeneration) void flushPending();
+  }, READY_FLUSH_SETTLE_MS);
+  claudeForegroundRedrive.unref?.();
+}
+
+function claudeForegroundRuntime() {
+  if (!bridgeBaselineDone || !bridgeJsonlPath || !bridgeCliPid || !bridgeCliCwd) return;
+  const runtime = resolveJsonlFromPidState(bridgeCliPid, bridgeCliCwd, bridgeDataDir);
+  if (!runtime || runtime === 'mid-rewrite' || runtime.path !== bridgeJsonlPath) return;
+  const birth = readProcessStartIdentity(bridgeCliPid);
+  if (!birth || !isPidAlive(bridgeCliPid)) return;
+  return { pid: bridgeCliPid, birth, path: runtime.path, nativeId: runtime.cliSessionId };
+}
+
+function claudeForegroundHold(allowOwnedDraft = false): string | undefined {
+  if (backgroundTaskTracker.hasQueuedTaskWake()
+    || backgroundAuthorityHold.phase() === 'WAKE_PENDING' || backgroundAuthorityHold.isWakeActive()) return 'background-wake';
+  if (!backgroundTaskTracker.canStartForegroundTurn()) return 'foreground-turn-open';
+  if ((idleDetector?.programStatusBlock?.() ?? null) !== null || tuiPromptBlocking) return 'prompt-blocked';
+  if (queuedTypeAheadTurns.some(turn => turn.inputConsumed !== true)) return 'native-input-unsettled';
+  const screen = unattendedComposerScreen();
+  const composerOpen = !!screen?.rows.length && verifyClaudeStartupComposerClean({
+    screenCells: screen.rows,
+    readyPattern: cliAdapter?.readyPattern,
+    busyPattern: cliAdapter?.busyPattern,
+    cliId: 'claude-code',
+    allowOwnedDraft,
+  });
+  return composerOpen ? undefined : 'composer-not-open';
+}
+
 /** Reorder only an authorized interactive steer, never settle its host turn. */
 function promotePendingHumanInterruption(): boolean {
+  if (typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo()) return false;
   if (!backend || !cliAdapter || cliRestartInProgress || currentInputDeliveryQuarantine()) return false;
   if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isWakeActive()) return false;
   const runtimeSupportsTypeAhead = runtimePtyInputPolicy().supportsTypeAhead;
@@ -38923,17 +38979,38 @@ async function flushPending(): Promise<void> {
   if (claudeBridgeActive && bridgeBaselineDone && typeof bridgeIngest === 'function') {
     try { bridgeIngest(); } catch { /* best-effort */ }
   }
+  const serialClaude = typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo();
+  const foregroundBoundaryAtEntry = serialClaude ? claudeForegroundBoundary : 0;
+  const foregroundReadyEdgesAtEntry = serialClaude ? promptReadyEdges : 0;
+  const head = pendingMessages[0];
+  const headTurnId = head?.turnId ?? '-';
+  if (serialClaude && claudeForegroundParkedDraft) {
+    const parked = claudeForegroundParkedDraft;
+    if (parked.backend === backend && parked.generation === cliSpawnGeneration
+      && !isStartupComposerVerifiedReadyForProgramStatusFallback(backend)) {
+      log(`Holding CLI input head=${headTurnId} reason=unsettled-composer-draft`);
+      return;
+    }
+    claudeForegroundParkedDraft = undefined;
+  }
+  const passiveForeground = serialClaude && !isPromptReady && head && !head.content?.trimStart().startsWith('/')
+    && backgroundTaskTracker.backgroundWait() > 0;
+  const foregroundRuntime = passiveForeground ? claudeForegroundRuntime() : undefined;
+  const foregroundHold = foregroundRuntime ? claudeForegroundHold() : 'unverified-native-session';
+  const foregroundReady = !!foregroundRuntime && !foregroundHold;
   const { supportsTypeAhead: runtimeSupportsTypeAhead, allowBackToBackWrites } = runtimePtyInputPolicy();
   // Do not fold another message into a turn whose only start signal is a host
   // write. Real start evidence restores the adapter's ordinary type-ahead path.
   if (typeof currentUnstartedDeferredClaudePtyReady === 'function' && currentUnstartedDeferredClaudePtyReady()) return;
   // Hold incoming writes while a background wake-up micro-turn is actively
   // running so another message cannot type-ahead/fold into principal A's wake.
-  if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isWakeActive()) {
-    log(`Holding pending write while background wake-up micro-turn is active`);
+  if (typeof backgroundAuthorityHold !== 'undefined' && (backgroundAuthorityHold.isWakeActive()
+    || (serialClaude && (backgroundAuthorityHold.phase() === 'WAKE_PENDING'
+      || backgroundTaskTracker.hasQueuedTaskWake())))) {
+    log(`Holding CLI input head=${headTurnId} reason=background-wake`);
     return;
   }
-  promotePendingHumanInterruption();
+  if (!serialClaude) promotePendingHumanInterruption();
   const effectiveSupportsTypeAhead = typeof shouldAllowTypeAheadOnReattach === 'function'
     ? shouldAllowTypeAheadOnReattach(
         typeof reattachOpenTurnGate === 'boolean' && reattachOpenTurnGate && !isCodexAppCliId(lastInitConfig?.cliId),
@@ -38977,7 +39054,7 @@ async function flushPending(): Promise<void> {
   if (pendingMessages.length > 0 && canSupersedeIdleHoldFor(pendingMessages[0]!)) {
     const nextMsg = pendingMessages[0]!;
     const nextMsgIsScheduled = !!(nextMsg.turnId && typeof parseScheduledTurnId === 'function' && parseScheduledTurnId(nextMsg.turnId));
-    const nextMsgCanDrain = !nextMsgIsScheduled && (
+    const nextMsgCanDrain = !serialClaude && !nextMsgIsScheduled && (
       isPromptReady
       || pendingInputAllowsTypeAhead(
         effectiveSupportsTypeAhead,
@@ -38991,7 +39068,7 @@ async function flushPending(): Promise<void> {
       supersedeBackgroundAuthorityHold('superseded_by_message');
     }
   }
-  const typeAheadAllowed = (pendingInputAllowsTypeAhead(
+  const typeAheadAllowed = !serialClaude && (pendingInputAllowsTypeAhead(
     effectiveSupportsTypeAhead,
     durableTurnInFlight,
     pendingMessages[0],
@@ -39019,7 +39096,17 @@ async function flushPending(): Promise<void> {
     if (pendingMessages.length === 0 && pendingAdoptMessages.length === 0 && pendingRawInputs.length === 0) return;
   }
   if (!isPromptReady && pendingMessages.length === 0) return;
-  if (!isPromptReady && !typeAheadAllowed) return;
+  if (serialClaude && !rawInputReady && !supportedSessionRenameReady
+    && activeTurnAuthority.snapshot()?.started && !(head && canSupersedeIdleHoldFor(head))) {
+    log(`Holding CLI input head=${headTurnId} reason=foreground-turn-active`);
+    return;
+  }
+  if (!isPromptReady && !foregroundReady && !typeAheadAllowed) {
+    if (serialClaude) log(`Holding CLI input head=${headTurnId} reason=${
+      passiveForeground ? foregroundHold : 'foreground-not-ready'
+    }`);
+    return;
+  }
   // While an unconfirmed startup command holds the queue, bail BEFORE
   // `beginCliWriteCycle()` so we do not revoke `isPromptReady` or reset
   // `idleDetector`'s OSC 7501 authority on every idle/poll re-kick without
@@ -39041,6 +39128,7 @@ async function flushPending(): Promise<void> {
   // `already-ready`.
   if (!rawInputReady && !supportedSessionRenameReady && !adoptInputReady
     && pendingMessages.length > 0 && activeTurnBlocks(pendingMessages[0]!)
+    && !(serialClaude && (isPromptReady || foregroundReady) && canSupersedeIdleHoldFor(pendingMessages[0]!))
     && !isDeferredIdleHoldScheduledHead(pendingMessages[0], isPromptReady)
     && typeof backgroundAuthorityHold !== 'undefined'
     && backgroundAuthorityHold.isIdleWaiting()) {
@@ -39118,7 +39206,7 @@ async function flushPending(): Promise<void> {
   // pending adopt writes re-arm inside writeAdoptMessage. Clearing readiness
   // here would make an adopt rename's in-queue readiness recheck always see a
   // synthetic false. Normal prompt/startup flushes keep the original re-arm.
-  if (!rawInputReady && !supportedSessionRenameReady && !adoptInputReady) {
+  if (!rawInputReady && !supportedSessionRenameReady && !adoptInputReady && !foregroundReady) {
     beginCliWriteCycle();
   }
 
@@ -39307,6 +39395,8 @@ async function flushPending(): Promise<void> {
     let holdDrainForPreferredReset = false;
     while (pendingMessages.length > 0 && backend && cliAdapter && !holdDrainForPreferredReset
       && !webTerminalInputWireDirty()) {
+      if (serialClaude && (itemsWrittenInThisFlush > 0
+        || (!promptReadyAtFlushStart && (!foregroundReady || pendingMessages[0] !== head)))) break;
       if (guardTraexFirstAdmission && webTerminalInputGeneration !== firstAdmissionWebInputGeneration) {
         holdFirstAdmissionAfterWebInput();
         break;
@@ -39338,6 +39428,7 @@ async function flushPending(): Promise<void> {
         if (pendingMessages.length === 0) break;
       }
       if (activeTurnBlocks(pendingMessages[0]!)
+        && !(serialClaude && canSupersedeIdleHoldFor(pendingMessages[0]!))
         && !isDeferredIdleHoldScheduledHead(pendingMessages[0], promptReadyAtFlushStart && itemsWrittenInThisFlush === 0)) {
         if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isIdleWaiting()) {
           keepPromptReadyAfterHold();
@@ -39349,7 +39440,7 @@ async function flushPending(): Promise<void> {
       // must never be written while the CLI is busy or as item #2+ of a batch,
       // even when activeTurnAuthority is empty.
       if ((!promptReadyAtFlushStart || itemsWrittenInThisFlush > 0)
-        && !pendingInputAllowsTypeAhead(
+        && !foregroundReady && !pendingInputAllowsTypeAhead(
           effectiveSupportsTypeAhead,
           durableTurnInFlight,
           pendingMessages[0],
@@ -39513,10 +39604,13 @@ async function flushPending(): Promise<void> {
           break;
         }
         cancelScheduledAdmissionRetry(scheduledHead);
-        if (canSupersedeIdleHoldFor(scheduledHead)) {
+        if (!serialClaude && canSupersedeIdleHoldFor(scheduledHead)) {
           supersedeBackgroundAuthorityHold('superseded_by_message');
         }
-        if (activeTurnBlocks(scheduledHead)) { keepPromptReadyAfterHold(); break; }
+        if (activeTurnBlocks(scheduledHead) && !(serialClaude && canSupersedeIdleHoldFor(scheduledHead))) {
+          keepPromptReadyAfterHold();
+          break;
+        }
       }
       // Explicit FIFO, non-interactive input and a rejected steer remain at
       // the head until the native task closes. A stale ready screen cannot
@@ -39573,7 +39667,8 @@ async function flushPending(): Promise<void> {
           break;
         }
         if (pendingMessages[0] !== catalogAdmissionHead) continue;
-        if (activeTurnBlocks(catalogAdmissionHead) || hookReviewHoldsQueuedWrite()) break;
+        if ((activeTurnBlocks(catalogAdmissionHead) && !(serialClaude && canSupersedeIdleHoldFor(catalogAdmissionHead)))
+          || hookReviewHoldsQueuedWrite()) break;
       }
       const item = freshnessInputQueue.takeNormal();
       if (!item) break;
@@ -39653,8 +39748,11 @@ async function flushPending(): Promise<void> {
         itemsDroppedInThisFlush++;
         continue;
       }
-      if (continuedExecution && item.turnId) workerSessionEventScope?.enterContinuation(item.turnId, continuedExecution);
-      else workerSessionEventScope?.enterTurn(item.turnId, item.dispatchAttempt);
+      const enterInputTurn = (): void => {
+        if (continuedExecution && item.turnId) workerSessionEventScope?.enterContinuation(item.turnId, continuedExecution);
+        else workerSessionEventScope?.enterTurn(item.turnId, item.dispatchAttempt);
+      };
+      if (!foregroundReady) enterInputTurn();
       if (failedTurnRewindWriteEdge(item) === 'stopped') {
         // Stopped while the failed-turn rewind held it: it never ran.
         if (item.turnId) emitTurnTerminal(item.turnId, 'cancelled', FAILED_TURN_REWIND_STOPPED, item.dispatchAttempt);
@@ -39675,7 +39773,7 @@ async function flushPending(): Promise<void> {
       applyMojoLivePatch(item.mojoLivePatch);
       // Type-ahead can drain several items in one flush. Each logical submit
       // starts its own readiness generation before transcript marking/writing.
-      if (!item.activeTurnSteer) beginCliWriteCycle();
+      if (!item.activeTurnSteer && !foregroundReady) beginCliWriteCycle();
       const writeGeneration = cliSpawnGeneration;
       const writeBackend = backend;
       const writeAdapter = cliAdapter;
@@ -39695,6 +39793,30 @@ async function flushPending(): Promise<void> {
         && !closeRequested
       );
       const durableWrite = item.dispatchAttempt !== undefined;
+      const foregroundRawGeneration = foregroundReady ? rawInputWriteGeneration : undefined;
+      let foregroundRevokedBeforeWrite = false;
+      let foregroundEnterVetoed = false;
+      const ownsForegroundRuntime = (): boolean => {
+        if (!foregroundRuntime || !writeContinuationIsCurrent() || webTerminalInputWireDirty()
+          || cliInterruptGeneration !== writeInterruptGeneration || webTerminalInputGeneration !== writeWebInputGeneration
+          || rawInputWriteGeneration !== foregroundRawGeneration
+          || (isScheduledWrite && cliSubmissionInFlight?.scheduledWriteCancelled)) return false;
+        const current = claudeForegroundRuntime();
+        return !!current && current.pid === foregroundRuntime.pid && current.birth === foregroundRuntime.birth
+          && current.path === foregroundRuntime.path && current.nativeId === foregroundRuntime.nativeId;
+      };
+      const foregroundAvailable = (ownedDraft = false): boolean => {
+        if (!ownsForegroundRuntime()) return false;
+        try { bridgeIngest(); } catch { return false; }
+        return ownsForegroundRuntime() && !claudeForegroundHold(ownedDraft)
+          && (statSafe(foregroundRuntime!.path)?.size ?? -1) === bridgeOffset
+          && (!activeTurnAuthority.snapshot() || canSupersedeIdleHoldFor(item));
+      };
+      const requireForegroundBeforeWrite = (): void => {
+        if (foregroundAvailable()) return;
+        foregroundRevokedBeforeWrite = true;
+        throw new SubmissionWriteError('Claude foreground lease changed before input write', undefined, false);
+      };
       // The turn-input result rewrites the text actually written (and its
       // logical record) the same way, so prompt matching sees what was typed.
       const turnInputText = turnInput ? applyTurnInput(item.content, turnInput) : item.content;
@@ -39768,7 +39890,11 @@ async function flushPending(): Promise<void> {
         // `item` so prior `turn_duration` or launches never mutate or destroy
         // the newly started foreground turn.
         if (claudeBridgeActive) {
-          try { bridgeIngest(); } catch { /* best-effort */ }
+          // A foreground lease already drained and checked this cursor at
+          // the physical edge, before beginCliWriteCycle marks the turn open.
+          if (!foregroundReady) {
+            try { bridgeIngest(); } catch { /* best-effort */ }
+          }
           if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isIdleWaiting()
             && typeof supersedeBackgroundAuthorityHold === 'function') {
             const canSupersede = !crossPrincipalIsolationOn()
@@ -39781,6 +39907,7 @@ async function flushPending(): Promise<void> {
             if (canSupersede) supersedeBackgroundAuthorityHold('superseded_by_message');
           }
         }
+        if (foregroundReady) enterInputTurn();
         syncQueuedTurnsFromMarkerDisk();
 
         let currentTurnFinalDelivered = currentTurnHasFinalEvidence();
@@ -39811,7 +39938,8 @@ async function flushPending(): Promise<void> {
             && !!currentBotmuxTurnId
             && q.absorbedIntoTurnId === currentBotmuxTurnId
             && q.absorbedIntoDispatchAttempt === currentBotmuxDispatchAttempt));
-        const isTypeAhead = !!currentBotmuxTurnId
+        // Managed Claude admits a single independent foreground item.
+        const isTypeAhead = !serialClaude && !!currentBotmuxTurnId
           && !currentTurnFinalDelivered
           && !!item.turnId
           && item.turnId !== currentBotmuxTurnId
@@ -40102,7 +40230,7 @@ async function flushPending(): Promise<void> {
             + `replyTurn=${shortCorrelationId(item.turnId)} chars=${msg.length}`,
           );
         } else {
-          log(`Writing to PTY (flush): "${msg.substring(0, 80)}"`);
+          if (!serialClaude) log(`Writing to PTY (flush): "${msg.substring(0, 80)}"`);
           noteOwnerChooserInputWrite(msg);
         }
       };
@@ -40460,15 +40588,38 @@ async function flushPending(): Promise<void> {
                 // ownership check: the adapter's own precheck can still await,
                 // and a veto there cannot undo the capture identity, started
                 // active turn or written marks preparation commits.
-                if (!deferredQueueOwned) prepareNormalWrite();
+                if (!deferredQueueOwned && !foregroundReady) prepareNormalWrite();
               } : () => {},
               () => {
-              const terminal = () => writeAdapter.writeInput(
+              const terminal = async () => {
+              const terminalReceipt = await writeAdapter.writeInput(
               frozenInputHandle,
               msg,
               {
                 turnId: item.turnId,
                 dispatchAttempt: item.dispatchAttempt,
+                ...(foregroundReady ? {
+                  beforeSubmit: requireForegroundBeforeWrite,
+                  beforeClaudeEnter: async () => {
+                    // The draft belongs to this flush. If a task completion
+                    // arrived during paste, let its native turn finish before
+                    // sending the single Enter, without pasting again.
+                    const deadline = Date.now() + 30_000;
+                    while (ownsForegroundRuntime() && Date.now() < deadline) {
+                      if (foregroundAvailable(true)) {
+                        beginCliWriteCycle();
+                        prepareNormalWrite();
+                        log(`Submitting CLI input turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType}`);
+                        return true;
+                      }
+                      await new Promise(resolve => setTimeout(resolve, 100));
+                    }
+                    foregroundEnterVetoed = true;
+                    return false;
+                  },
+                } : serialClaude ? {
+                  beforeSubmit: () => log(`Submitting CLI input turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType}`),
+                } : {}),
                 ...(writeAdapter.writeInputDefersPreparation === true ? { beforeSubmit: () => {
                   // The adapter's asynchronous precheck may outlive its CLI
                   // generation. Refuse before committing ANY global turn state
@@ -40520,6 +40671,12 @@ async function flushPending(): Promise<void> {
                 ...(submitGuard ? { submitGuard } : {}),
               },
               );
+              if (serialClaude) log(`CLI input receipt turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType} status=${
+                terminalReceipt?.submitted === true ? 'confirmed' : terminalReceipt?.submissionDisposition
+                  ?? (terminalReceipt?.submitted === false ? 'unconfirmed' : 'adapter-complete')
+              }`);
+              return terminalReceipt;
+              };
               if (!transport) return terminal();
               const fingerprint = fingerprintPromptText(msg);
               let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -40528,22 +40685,31 @@ async function flushPending(): Promise<void> {
                 timeout = setTimeout(() => resolve(false), 5000);
               });
               return submitCliInput(
-                transport, item.chatPrompt ? 'prompt' : 'terminal-control', msg,
+                transport, (item.chatPrompt || (serialClaude && !item.content.trimStart().startsWith('/')))
+                  ? 'prompt' : 'terminal-control', msg,
                 writeContinuationIsCurrent, terminal,
-                async () => {
-                  if (await accepted) return { submitted: true };
+                async disposition => {
+                  const confirmed = await accepted;
+                  if (serialClaude) log(`CLI input receipt turn=${shortCorrelationId(item.turnId)} transport=inbox status=${confirmed ? 'confirmed' : disposition + '-unconfirmed'}`);
+                  if (confirmed) return { submitted: true };
                   return { submitted: false, submissionDisposition: 'dirty_unknown' as const };
                 },
                 () => {
                   // Record proof before Claude can read the frame. An untouched
                   // socket fallback must never arm peer attribution or disable replay.
+                  if (foregroundReady) {
+                    requireForegroundBeforeWrite();
+                    beginCliWriteCycle();
+                    prepareNormalWrite();
+                  }
+                  if (serialClaude) log(`Submitting CLI input turn=${shortCorrelationId(item.turnId)} transport=inbox`);
                   item.noReplay = true;
                   if (bridgeTurnId) recordClaudeInboxWrite(bridgeTurnId, item.dispatchAttempt, fingerprint);
                 },
               ).finally(() => { clearTimeout(timeout); inputTransportReceipt = undefined; });
               }, recordScheduledHold),
             settleVerifiableSubmissionForJournal,
-            (isScheduledWrite || writeAdapter.writeInputDefersPreparation === true || reattachSteerFence)
+            (foregroundReady || isScheduledWrite || writeAdapter.writeInputDefersPreparation === true || reattachSteerFence)
               ? undefined : prepareNormalWrite,
           ).finally(() => { traexQuestionDraftWaiting = false; });
           // beforeSubmit held it: settle exactly like a held write edge.
@@ -40576,6 +40742,13 @@ async function flushPending(): Promise<void> {
         }
         if (!writeContinuationIsCurrent()) {
           handleStaleWriteContinuation('write_generation_changed');
+          break;
+        }
+        if (foregroundEnterVetoed) {
+          // No Enter was sent, but a partial draft may still be on screen.
+          // Keep its successor off the composer until it is positively empty.
+          claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
+          if (item.turnId) emitTurnTerminal(item.turnId, 'ambiguous', 'claude_foreground_draft_held', item.dispatchAttempt);
           break;
         }
         if (typeAheadWriteId && item.turnId && result?.submitted !== false) {
@@ -40619,6 +40792,16 @@ async function flushPending(): Promise<void> {
           scheduleBusyPatternIdleProbe(`${cliName()} frozen-escalation post-write`);
         }
       } catch (err: any) {
+        if (foregroundRevokedBeforeWrite && writeContinuationIsCurrent()) {
+          if (isScheduledWrite && cliSubmissionInFlight?.scheduledWriteCancelled) {
+            discardUnwrittenScheduledInput(item);
+            itemsDroppedInThisFlush++;
+            break;
+          }
+          pendingMessages.unshift(item);
+          log(`Holding CLI input head=${item.turnId ?? '-'} reason=foreground-changed-before-write`);
+          break;
+        }
         if ((lateScheduledHold || retiredAfterAdmission) && !normalWritePrepared) {
           const queuedIndex = pendingMessages.indexOf(item);
           // A queue-owned item that left the queue during the admission await
@@ -41420,7 +41603,13 @@ async function flushPending(): Promise<void> {
     // held. Consume that terminal edge after release, once, so the next exact
     // FIFO turn cannot be stranded. A blocked flush writes zero items and never
     // schedules itself again.
-    if (serialRemoteTurns && itemsWrittenInThisFlush > 0 && isPromptReady && pendingMessages.length > 0) {
+    if (pendingMessages.length > 0 && (((serialRemoteTurns || serialClaude)
+      && itemsWrittenInThisFlush > 0 && isPromptReady)
+      || (serialClaude && (
+        claudeForegroundBoundary !== foregroundBoundaryAtEntry
+        || (isPromptReady && foregroundReadyEdgesAtEntry !== promptReadyEdges)
+        || (itemsDroppedInThisFlush > 0 && (foregroundReady || isPromptReady))
+      )))) {
       queueMicrotask(() => { void flushPending(); });
     }
     // A write that failed or stopped the batch skipped the post-write re-drive.
@@ -41430,7 +41619,7 @@ async function flushPending(): Promise<void> {
     // edge will wake the interruption. Re-kick only after a real promotion;
     // blocked/non-interactive queues cannot create a microtask retry loop.
     if ((itemsWrittenInThisFlush > 0 || itemsDroppedInThisFlush > 0)
-      && !stopFlushBatchForCodexCaller
+      && !serialClaude && !stopFlushBatchForCodexCaller
       && promotePendingHumanInterruption()) {
       queueMicrotask(() => { void flushPending(); });
     }
@@ -41688,7 +41877,8 @@ function sendToPty(
     && traexPersistentReattachSteeringFence(next) !== undefined;
   const argvFirstTurnBooted = typeof argvFirstTurnTypeAheadBooted === 'function'
     && argvFirstTurnTypeAheadBooted(supportsTypeAhead);
-  const shouldMergeQueued = !traexAutoModelRuntimeEligible()
+  const serialClaude = typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo();
+  const shouldMergeQueued = !serialClaude && !traexAutoModelRuntimeEligible()
     && opts.dispatchAttempt === undefined && !durableTurnInFlight
     && !isFlushing && !shouldWriteNow({
     isPromptReady,
@@ -41746,13 +41936,15 @@ function sendToPty(
   if (!recoverSessionRenameAfterPersistentReattach(next) && !sessionRenameInFlight() && commandLineWritesPending === 0 && shouldWriteNow({
     isPromptReady,
     isFlushing,
-    supportsTypeAhead,
+    supportsTypeAhead: serialClaude || supportsTypeAhead,
     awaitingFirstPrompt,
     startupComplete: reattachSteerReady || idleDetector?.isStartupComplete() || argvFirstTurnBooted,
     holdForRunnerReload: shouldHoldCodexRunnerInput(codexRunnerFreshness),
     holdForPiSubmitReady: piSubmitReadyGate.shouldHold(),
   })) {
-    if (!mergedQueued) {
+    if (serialClaude && isFlushing) {
+      log(`Holding CLI input head=${pendingMessages[0]?.turnId ?? '-'} reason=submission-in-progress`);
+    } else if (!serialClaude && !mergedQueued) {
       if (activeTurnBlocks(next)) {
         log(`Queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}" — waiting for active turn ${activeTurnAuthority.snapshot()?.turnId?.slice(0, 12) ?? '-'}`);
       } else {
@@ -41761,7 +41953,10 @@ function sendToPty(
     }
     flushPending();  // fire-and-forget async; no-op if already flushing
   } else {
-    if (!mergedQueued) log(`Queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}" — ${cliName()} ${awaitingFirstPrompt ? 'still booting' : 'is busy'}`);
+    if (serialClaude) log(`Holding CLI input head=${pendingMessages[0]?.turnId ?? '-'} reason=${
+      isFlushing ? 'submission-in-progress' : awaitingFirstPrompt ? 'startup' : 'foreground-not-ready'
+    }`);
+    else if (!mergedQueued) log(`Queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}" — ${cliName()} ${awaitingFirstPrompt ? 'still booting' : 'is busy'}`);
     if (typeof shouldArmArgvFirstTurnTypeAheadRecheck === 'function'
       && typeof armFirstWriteLivenessRecheck === 'function'
       && shouldArmArgvFirstTurnTypeAheadRecheck({
@@ -60320,7 +60515,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // let flushPending decide after promotion/admission). Never let a live
       // draining turn adopt principal A's held background authority via
       // adoptEnvelopePreservingPrincipal.
-      if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isIdleWaiting()
+      if (!(typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo())
+        && typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isIdleWaiting()
         && typeof supersedeBackgroundAuthorityHold === 'function'
         && pendingMessages.length === 0) {
         const msgIsScheduled = !!(msg.turnId && typeof parseScheduledTurnId === 'function' && parseScheduledTurnId(msg.turnId));
