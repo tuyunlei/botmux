@@ -10281,7 +10281,7 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
                          按精确工作区发现、回收会话并读取资源验证结果
   execution internal --json
     查询可信内部执行原身份（不改变普通 current 协议）。
-  execution current --json [--cli]
+  execution current --json [--cli | --reply-origin]
               --cli 另返回实际启动模式、系统执行账号与原生操作权限；只读核验当前进程所属的 bot/session/turn、执行尝试和 Worker 代次
   execution background [--ttl-seconds <秒>] -- <命令> [参数...]
               在已验证定时轮次登记并启动后台任务，返回任务 ID、PID 与日志位置
@@ -28001,14 +28001,15 @@ switch (command) {
     }
     const { CURRENT_EXECUTION_SCHEMA, parseCurrentExecutionArgs, resolveCurrentExecution } = await import('./cli/current-execution.js');
     if (!parseCurrentExecutionArgs(process.argv.slice(3))) {
-      console.error('用法: botmux execution current --json [--cli]');
+      console.error('用法: botmux execution current --json [--cli | --reply-origin]');
       process.exitCode = 2;
       break;
     }
     try {
       const { resolveBotmuxAncestorContext } = await import('./cli/current-actor.js');
       const document = await resolveCurrentExecution({ ...resolveBotmuxAncestorContext(),
-        includeCli: process.argv.slice(3).includes('--cli') });
+        includeCli: process.argv.slice(3).includes('--cli'),
+        includeReplyOrigin: process.argv.slice(3).includes('--reply-origin') });
       process.stdout.write(`${JSON.stringify(document)}\n`);
     } catch {
       process.stdout.write(`${JSON.stringify({ schema: CURRENT_EXECUTION_SCHEMA,
