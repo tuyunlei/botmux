@@ -1,3 +1,4 @@
+import { formatAgentTime } from '../utils/agent-time.js';
 import { selectGroupContextConversation, type GroupContextConversationOptions } from './group-context-scope.js';
 import type { GroupContextConversationScope } from './group-context-store.js';
 import { isGroupContextNoise, isUnavailableGroupContextCard, sanitizeGroupContextText } from './group-context-content.js';
@@ -31,6 +32,7 @@ export interface GroupContextRenderMessage {
 
 export interface GroupContextRenderOptions extends GroupContextConversationOptions {
   maxContextChars: number;
+  timeZone?: string;
   /** Routing evidence outside the visible body window; never rendered itself. */
   scopeEvidence?: readonly GroupContextRenderMessage[];
   currentMessageId?: string;
@@ -140,7 +142,7 @@ export function buildGroupContextBlock(
   const fullVariant = (candidate: Candidate): RenderedMessage => {
     let rendered = fullVariants.get(candidate);
     if (!rendered) {
-      rendered = renderMessage(candidate.source, Infinity, candidate.queryAt, candidate.safeText);
+      rendered = renderMessage(candidate.source, Infinity, candidate.queryAt, candidate.safeText, options.timeZone);
       fullVariants.set(candidate, rendered);
     }
     return rendered;
@@ -165,7 +167,7 @@ export function buildGroupContextBlock(
   // allocating full quotes for thousands of records which cannot all fit.
   let minimumFullSize = overhead;
   for (const candidate of candidates) {
-    minimumFullSize += messageHeader(candidate.source).length + '</message>\n'.length
+    minimumFullSize += messageHeader(candidate.source, options.timeZone).length + '</message>\n'.length
       + (candidate.source.deleted ? 0 : candidate.source.text.length);
     if (minimumFullSize > budget) break;
   }
@@ -187,12 +189,12 @@ export function buildGroupContextBlock(
   let remaining = budget - overhead;
   const select = (candidate: Candidate): void => {
     if (selected.has(candidate)) return;
-    if (messageHeader(candidate.source).length + '</message>'.length > remaining) return;
+    if (messageHeader(candidate.source, options.timeZone).length + '</message>'.length > remaining) return;
     // A smaller final excerpt can still fit, while attribution stays intact.
     let rendered = renderMessage(candidate.source,
-      candidate.source.senderType === 'user' ? 240 : 140, candidate.queryAt, candidate.safeText);
+      candidate.source.senderType === 'user' ? 240 : 140, candidate.queryAt, candidate.safeText, options.timeZone);
     if (rendered.text.length + 1 > remaining) {
-      rendered = renderMessage(candidate.source, Math.max(0, Math.min(80, remaining / 3)), candidate.queryAt, candidate.safeText);
+      rendered = renderMessage(candidate.source, Math.max(0, Math.min(80, remaining / 3)), candidate.queryAt, candidate.safeText, options.timeZone);
     }
     if (rendered.text.length + 1 <= remaining) {
       selected.set(candidate, rendered);
@@ -238,8 +240,8 @@ function attr(name: string, value: string | undefined): string {
 
 interface RenderedMessage { text: string; truncated: boolean }
 
-function renderMessage(message: GroupContextRenderMessage, quoteBudget: number, queryAt: number, safeText: string): RenderedMessage {
-  const open = messageHeader(message);
+function renderMessage(message: GroupContextRenderMessage, quoteBudget: number, queryAt: number, safeText: string, timeZone: string | undefined): RenderedMessage {
+  const open = messageHeader(message, timeZone);
   if (message.deleted) {
     return { text: `${open}<revoked>Content revoked; original content is unavailable.</revoked></message>`, truncated: false };
   }
@@ -257,13 +259,13 @@ function renderMessage(message: GroupContextRenderMessage, quoteBudget: number, 
   return { text: `${open}${body}${resources}</message>`, truncated: quote.truncated || omittedReferences };
 }
 
-function messageHeader(message: GroupContextRenderMessage): string {
+function messageHeader(message: GroupContextRenderMessage, timeZone?: string): string {
   return `<message seq="${message.seq}"${attr('message_id', message.messageId)}${attr('chat_id', message.chatId)}`
     + `${attr('root_id', message.rootId)}${attr('thread_id', message.threadId)}`
     + `${attr('sender_type', message.senderType)}${attr('sender_id', message.senderId)}`
-    + `${attr('sender_name', message.senderName)}${attr('msg_type', message.msgType)}${attr('create_time', message.createTime)}`
-    + attr('update_time', message.updateTime === undefined ? undefined : String(message.updateTime))
-    + attr('deleted_at', message.deleted && message.deletedAt !== undefined ? String(message.deletedAt) : undefined)
+    + `${attr('sender_name', message.senderName)}${attr('msg_type', message.msgType)}${attr('create_time', formatAgentTime(message.createTime, timeZone))}`
+    + attr('update_time', formatAgentTime(message.updateTime, timeZone))
+    + attr('deleted_at', message.deleted ? formatAgentTime(message.deletedAt, timeZone) : undefined)
     + '>';
 }
 
