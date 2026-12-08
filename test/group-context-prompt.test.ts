@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setGroupContextSettings } from '../src/services/group-context-settings-store.js';
-import { writePreparedGroupContext, getDeliveredGroupContextSeqs, readGroupContextDeliveryBinding } from '../src/services/group-context-delivery-store.js';
-import { groupContextEpoch, groupContextForPrompt } from '../src/services/group-context-prompt.js';
+import { readPreparedGroupContext, writePreparedGroupContext, getDeliveredGroupContextSeqs, readGroupContextDeliveryBinding } from '../src/services/group-context-delivery-store.js';
+import { commitGroupContextDispatchIntoPayload, groupContextEpoch, groupContextForPrompt } from '../src/services/group-context-prompt.js';
 
 let dataDir: string;
 beforeEach(() => { dataDir = mkdtempSync(join(tmpdir(), 'group-context-prompt-')); });
@@ -35,6 +35,21 @@ describe('group background input lookup', () => {
     const result = groupContextForPrompt({ ...input, appId: 'cli_b' }, dataDir);
     expect(result?.body).not.toContain('APP A PRIVATE OBSERVATION');
     expect(result?.incomplete).toBe(true);
+  });
+
+
+  it('renders old frozen metadata at dispatch and leaves the stored replay intact', async () => {
+    await setGroupContextSettings('oc_room', { enabled: true }, dataDir);
+    const epoch = '1796734231098';
+    const body = '<shared_group_context>\n<message seq="4" create_time="' + epoch
+      + '"><quote>Reference number ' + epoch + '</quote></message>\n</shared_group_context>';
+    writePreparedGroupContext({ ...input, createdAt: Date.now(), body, includedSeqs: [4], throughSeq: 4, incomplete: false }, dataDir);
+    expect(groupContextForPrompt(input, dataDir)?.body).toMatch(/create_time="\d{4}-\d{2}-\d{2}T\d\d:\d\d:\d\d[+-]\d\d:\d\d"/);
+    const payload = { content: body };
+    expect(commitGroupContextDispatchIntoPayload(payload, input, dataDir)?.dispatched.includedSeqs).toEqual([4]);
+    expect(payload.content).not.toContain('create_time="' + epoch + '"');
+    expect(payload.content).toContain('Reference number ' + epoch);
+    expect(readPreparedGroupContext(input.appId, input.chatId, input.turnId, dataDir, input.epoch)?.body).toBe(body);
   });
 
   it('fresh native context does not inherit another native conversation’s coverage', () => {
