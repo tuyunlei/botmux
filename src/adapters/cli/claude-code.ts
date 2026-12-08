@@ -1664,6 +1664,11 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       if (context?.beforeSubmit?.() === false) return { ...buildResult(false), submissionDisposition: 'untouched' };
       if (pty.sendBracketedPaste) {
         if (pty.sendBracketedPaste(sanitizedContent) === false) return unconfirmed();
+      } else if ((context?.protectedClaudePaste || context?.claudeWorkerVerifiesSubmit) && sanitizedContent.includes('\n')) {
+        // An owned draft needs exact transcript matching. The soft-newline
+        // path can retain literal backslashes or submit early on a custom
+        // Claude keybinding. Bracketed paste keeps the body and Enter separate.
+        if (pty.write(wrapBracketedPaste(sanitizedContent)) === false) return unconfirmed();
       } else if (pty.sendText && pty.sendSpecialKeys) {
         const lines = sanitizedContent.split('\n');
         for (let i = 0; i < lines.length; i++) {
@@ -1693,7 +1698,8 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       if (context?.beforeClaudeEnter && !await context.beforeClaudeEnter()) {
         return { ...buildResult(false), submissionDisposition: 'dirty_unknown' };
       }
-      if (!sendSubmit()) {
+      context?.beforeClaudeFirstEnter?.();
+      if (!(context?.submitClaudeInput ? context.submitClaudeInput(sendSubmit) : sendSubmit())) {
         return unconfirmed();
       }
 
@@ -1790,7 +1796,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         }
         // A foreground lease owns one Enter. Without a receipt, a retry
         // could attach to a task wake or a newly typed operator draft.
-        if (context?.beforeClaudeEnter || !sendSubmit()) break;
+        if (context?.beforeClaudeEnter || context?.beforeClaudeFirstEnter || context?.submitClaudeInput || !sendSubmit()) break;
       }
       // Final grace check.
       if (await confirmSubmit(800)) {

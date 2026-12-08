@@ -705,6 +705,7 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
         undefined,
         context?.dispatchAttempt,
         undefined,
+        undefined,
         context?.localImages,
       );
     },
@@ -721,6 +722,7 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
         undefined,
         undefined,
         context?.dispatchAttempt,
+        undefined,
         undefined,
         localImages,
       );
