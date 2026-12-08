@@ -1759,7 +1759,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return estimateClaudeKeyedInputMs(content, !!keybindings.enterIsNewline);
     },
 
-    async writeInput(pty, content) {
+    async writeInput(pty, content, context) {
       // Backends with explicit bracketed paste (`TmuxPipeBackend` via explicit
       // ESC[200~ + `paste-buffer -r` + ESC[201~, and HERDR) send the complete
       // sanitized payload in one frame so embedded newlines and `@mention`
@@ -1906,6 +1906,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         return buildResult(false, keybindings.failureReason ?? UNSUPPORTED_SUBMIT_KEY_FAILURE);
       }
 
+      if (context?.beforeSubmit?.() === false) return { ...buildResult(false), submissionDisposition: 'untouched' };
       if (pty.sendBracketedPaste) {
         if (pty.sendBracketedPaste(sanitizedContent) === false) return unconfirmed();
       } else if (pty.sendText && pty.sendSpecialKeys) {
@@ -1934,6 +1935,9 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         if (pty.write(wrapBracketedPaste(sanitizedContent)) === false) return unconfirmed();
       }
       await delay(submitDelay);
+      if (context?.beforeClaudeEnter && !await context.beforeClaudeEnter()) {
+        return { ...buildResult(false), submissionDisposition: 'dirty_unknown' };
+      }
       if (!sendSubmit()) {
         return unconfirmed();
       }
@@ -2027,7 +2031,9 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         if (await confirmSubmit(800)) {
           return observedCliSessionId ? buildResult(true) : undefined;
         }
-        if (!sendSubmit()) break;
+        // A foreground lease owns one Enter. Without a receipt, a retry
+        // could attach to a task wake or a newly typed operator draft.
+        if (context?.beforeClaudeEnter || !sendSubmit()) break;
       }
       // Final grace check.
       if (await confirmSubmit(800)) {

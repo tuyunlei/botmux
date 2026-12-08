@@ -132,6 +132,7 @@ export function claudeComposerHoldsExactCommand(
 export function verifyClaudeStartupComposerClean(input: {
   screenCells?: readonly ScreenRow[];
   rawScreenText?: string;
+  allowOwnedDraft?: boolean;
   readyPattern: RegExp | undefined;
   busyPattern: RegExp | undefined;
   cliId?: string;
@@ -150,7 +151,8 @@ export function verifyClaudeStartupComposerClean(input: {
   if (input.screenCells && input.screenCells.length > 0) {
     const promptRow = lastPromptRowIndex(input.screenCells, input.readyPattern);
     if (promptRow < 0) return false;
-    return composerContent(input.screenCells[promptRow], input.readyPattern) !== 'draft';
+    return input.allowOwnedDraft === true
+      || composerContent(input.screenCells[promptRow], input.readyPattern) !== 'draft';
   }
   const lines = text.split('\n');
   const pattern = singleMatch(input.readyPattern);

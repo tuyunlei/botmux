@@ -35,7 +35,7 @@ export function createClaudeInboxTransport(nonce: string): InputTransport {
         message: { role: 'user', content: prompt },
         session_id: target.nativeSessionId,
       }) + '\n';
-      return new Promise(resolve => {
+      return new Promise((resolve, reject) => {
         const socket = createConnection(target.address);
         let attempted = false;
         const finish = (result: 'written' | 'unknown' | 'untouched') => {
@@ -51,7 +51,13 @@ export function createClaudeInboxTransport(nonce: string): InputTransport {
             finish('untouched');
             return;
           }
-          onWriteAttempt?.();
+          try {
+            onWriteAttempt?.();
+          } catch (error) {
+            socket.destroy();
+            reject(error);
+            return;
+          }
           attempted = true;
           socket.end(frame, () => finish('written'));
         });
