@@ -1,3 +1,4 @@
+import { agentTimeZone } from './agent-time-zone.js';
 import { withLarkReadDeadline } from '../im/lark/transport/hooks.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, extname, join } from 'node:path';
@@ -356,7 +357,7 @@ async function resolveAttachments(request: GroupContextTurnRequest, records: Gro
 }
 
 const prepareHistory = createGroupContextPreparer({
-  settings: getGroupContextSettings,
+  settings: (appId, chatId) => ({ ...getGroupContextSettings(appId, chatId), timeZone: agentTimeZone(appId) }),
   readPrepared: (appId, chatId, turnId, epoch) => readPreparedGroupContext(appId, chatId, turnId, undefined, epoch),
   writePrepared: input => {
     const settings = getGroupContextSettings(input.appId, input.chatId);

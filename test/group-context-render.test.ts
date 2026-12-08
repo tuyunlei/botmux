@@ -147,7 +147,7 @@ describe('buildGroupContextBlock', () => {
       message(1, { createTime: '2026-10-05T10:00:00.000Z', text: 'Newest decision: budget 3000.' }),
       message(100, { createTime: String(Date.parse('2026-10-01T10:00:00.000Z')), text: 'Superseded decision: budget 9000.' }),
     ];
-    const full = buildGroupContextBlock(sources, { maxContextChars: 6000 });
+    const full = buildGroupContextBlock(sources, { maxContextChars: 6000, timeZone: 'Asia/Singapore' });
     expect(full.includedSeqs).toEqual([100, 1]);
     expect(full.text.indexOf('Superseded decision')).toBeLessThan(full.text.indexOf('Newest decision'));
     expect(full.throughSeq).toBe(100);
@@ -164,9 +164,10 @@ describe('buildGroupContextBlock', () => {
       message(1, { createTime: created, updateTime: updated, text: 'Edited decision: budget 2500.' }),
       message(100, { createTime: '2026-10-05T10:00:00.000Z', updateTime: Date.parse('2026-08-01T10:00:00.000Z'), text: 'Earlier decision: budget 3000.' }),
     ];
-    const full = buildGroupContextBlock(sources, { maxContextChars: 6000 });
+    const full = buildGroupContextBlock(sources, { maxContextChars: 6000, timeZone: 'Asia/Singapore' });
     expect(full.includedSeqs).toEqual([100, 1]);
-    expect(full.text).toContain(`create_time="${created}" update_time="${updated}"`);
+    expect(full.text).toContain('create_time="2026-09-01T18:00:00+08:00" update_time="2026-10-06T18:00:00+08:00"');
+    expect(full.text).not.toContain(String(updated));
     expect(full.throughSeq).toBe(100);
     const limited = buildGroupContextBlock(sources, { maxContextChars: 1000 });
     expect(limited.includedSeqs).toEqual([1]);
@@ -179,9 +180,9 @@ describe('buildGroupContextBlock', () => {
     const result = buildGroupContextBlock([
       message(1, { createTime: '2026-09-01T10:00:00.000Z', deletedAt, deleted: true, text: 'RECALLED_PRIVATE_BODY' }),
       message(100, { createTime: '2026-10-05T10:00:00.000Z', text: 'An older discussion.' }),
-    ], { maxContextChars: 1000 });
+    ], { maxContextChars: 1000, timeZone: 'America/New_York' });
     expect(result.includedSeqs).toEqual([1]);
-    expect(result.text).toContain(`deleted_at="${deletedAt}"`);
+    expect(result.text).toContain('deleted_at="2026-10-06T06:00:00-04:00"');
     expect(result.text).toContain('<revoked>');
     expect(result.text).not.toContain('RECALLED_PRIVATE_BODY');
     expect(result.throughSeq).toBe(100);
