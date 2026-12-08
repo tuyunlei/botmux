@@ -116,6 +116,8 @@ export interface WriteInputContext {
    * leaves no durable turn, bridge mark, type-ahead or activation side effects.
    * Returning false vetoes the paste when the worker's generation became stale. */
   beforeSubmit?: () => boolean | void;
+  /** Claude foreground admission, rechecked after paste and before Enter. */
+  beforeClaudeEnter?: () => Promise<boolean>;
   onInputPrepared?: (content: string) => void;
   /** Transport acknowledged both paste and submit key; not a native receipt. */
   onPasteAcknowledged?: () => void;

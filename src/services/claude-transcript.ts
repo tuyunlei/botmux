@@ -1307,9 +1307,22 @@ export class BackgroundTaskTracker {
    *  reopen the main turn in the nudge-only window; a late nudge after a
    *  duration must not. */
   private mainTurnAuthoritativelyClosed = false;
+  private readonly queuedTaskNotices = new Set<string>();
 
   observe(ev: TranscriptEvent): void {
     if (!ev || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return;
+    const notice = anyTaskNotificationText(ev)?.trim();
+    if (ev.type === 'queue-operation' && ev.operation === 'enqueue' && notice) {
+      const status = extractTaskNotificationParts(notice).metaText.match(/<status>([^<]*)<\/status>/)?.[1]?.trim();
+      // Explicit stop/kill notices do not wake the model. Event notices
+      // without a terminal status can still wake a running Monitor.
+      if ((!status || status === 'completed' || status === 'failed')
+        && (eventTimeMs(ev) ?? this.liveSinceMs) >= this.liveSinceMs) this.queuedTaskNotices.add(notice);
+    } else if (notice) {
+      this.queuedTaskNotices.delete(notice);
+    } else if (ev.type === 'queue-operation' && ev.operation === 'remove' && typeof ev.content === 'string') {
+      this.queuedTaskNotices.delete(ev.content.trim());
+    }
     if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
       this.mainTurnOpen = false;
       this.toolResponseId = undefined;
@@ -1484,6 +1497,15 @@ export class BackgroundTaskTracker {
     return this.mainTurnOpen ? 0 : this.pending(nowMs);
   }
 
+  /** Only a native terminal record can prove that a new turn may start. */
+  canStartForegroundTurn(): boolean {
+    return this.mainTurnAuthoritativelyClosed && !this.mainTurnOpen && !this.hasQueuedTaskWake();
+  }
+
+  hasQueuedTaskWake(): boolean {
+    return this.queuedTaskNotices.size > 0;
+  }
+
   /** Background agents dispatched since the latest genuine prompt. */
   pendingTurnAgents(): number {
     let n = 0;
@@ -1501,6 +1523,7 @@ export class BackgroundTaskTracker {
     this.settled.clear();
     this.ackByToolUse.clear();
     this.awaitingAck.clear();
+    this.queuedTaskNotices.clear();
     this.promptSeq = 0;
     this.liveSinceMs = liveSinceMs;
     this.mainTurnOpen = false;
