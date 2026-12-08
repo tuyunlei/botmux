@@ -1,18 +1,32 @@
+import { formatAgentTime } from '../utils/agent-time.js';
+import { agentTimeZone } from './agent-time-zone.js';
 import { getGroupContextSettings } from './group-context-settings-store.js';
 import { bindGroupContextDelivery, readPreparedGroupContext, readGroupContextDeliveryBinding, planGroupContextDispatch, recordGroupContextDispatch, type PreparedGroupContext } from './group-context-delivery-store.js';
 import { addCodexAppContext } from '../utils/codex-app-context.js';
 import { rekeyPromptContextWithFallback } from './prompt-context-store.js';
 import { logger } from '../utils/logger.js';
 
+/** Older prepared turns already contain rendered text. Only rewrite the
+ * host-generated attributes; escaped message bodies and receipt fragments
+ * are left intact in storage. */
+function renderPreparedTimes(body: string, timeZone?: string): string {
+  return body.replace(/^<message seq="\d+"[^>]*>/gm, header =>
+    header.replace(/ (create_time|update_time|deleted_at)="(-?\d+(?:\.\d+)?)"/g, (_match, key, epoch) => {
+      const time = formatAgentTime(epoch, timeZone);
+      return time ? ` ${key}="${time}"` : '';
+    }));
+}
+
 /** The content a dispatch of this turn carries: the frozen bundle, or the
  * dispatch snapshot once one real dispatch has crossed the delivery boundary.
  * Live coverage is applied only by `commitGroupContextDispatchIntoPayload`
  * at that boundary, never during prompt assembly or queueing. */
 function dispatchView(prepared: PreparedGroupContext): PreparedGroupContext {
-  if (!prepared.dispatch) return prepared;
+  const body = renderPreparedTimes(prepared.dispatch?.body ?? prepared.body, agentTimeZone(prepared.appId));
+  if (!prepared.dispatch) return { ...prepared, body };
   const { attachments: _frozenAttachments, ...rest } = prepared;
   const attachments = prepared.dispatch.attachments ?? prepared.attachments ?? [];
-  return { ...rest, body: prepared.dispatch.body, includedSeqs: [...prepared.dispatch.includedSeqs], ...(attachments.length ? { attachments } : {}) };
+  return { ...rest, body, includedSeqs: [...prepared.dispatch.includedSeqs], ...(attachments.length ? { attachments } : {}) };
 }
 
 export interface GroupContextDispatchPayload {
@@ -114,7 +128,9 @@ export function commitGroupContextDispatchIntoPayload(payload: GroupContextDispa
       ...(input.workerGeneration !== undefined ? { workerGeneration: input.workerGeneration } : {}) };
     const context = payload.codexAppInput?.additionalContext;
     // Locate the background in the payload before anything is recorded.
-    const candidates = [prepared.body, ...(prepared.dispatch ? [prepared.dispatch.body] : [])].filter(body => body.length > 0);
+    const timeZone = agentTimeZone(appId);
+    const storedBodies = [prepared.body, prepared.dispatch?.body ?? ''];
+    const candidates = [...new Set(storedBodies.flatMap(body => [body, renderPreparedTimes(body, timeZone)]))].filter(Boolean);
     const locate = (text: string) => candidates.find(candidate => replaceOnce(text, candidate, '') !== undefined);
     const inContent = locate(payload.content);
     let inContext: string | undefined;
@@ -126,17 +142,18 @@ export function commitGroupContextDispatchIntoPayload(payload: GroupContextDispa
     if (!planned) return undefined;
     const apply = (dispatch: PreparedGroupContext['dispatch'] & object): number => {
       let replaced = 0;
+      const body = renderPreparedTimes(dispatch.body, timeZone);
       const dropped = (prepared.attachments ?? []).map(attachment => attachment.path)
         .filter(path => !(dispatch.attachments ?? []).some(attachment => attachment.path === path));
       for (const candidate of candidates) {
-        if (candidate === dispatch.body) continue;
-        const next = replaceOnce(payload.content, candidate, dispatch.body);
+        if (candidate === body) continue;
+        const next = replaceOnce(payload.content, candidate, body);
         if (next !== undefined) { payload.content = next; replaced += 1; break; }
       }
       if (dropped.length) payload.content = stripAttachmentReferences(payload.content, dropped);
       if (context) {
         if (rewriteCodexContext(context, 'botmux_group_history', value => {
-          for (const candidate of candidates) { if (candidate === dispatch.body) continue; const next = replaceOnce(value, candidate, dispatch.body); if (next !== undefined) return next; }
+          for (const candidate of candidates) { if (candidate === body) continue; const next = replaceOnce(value, candidate, body); if (next !== undefined) return next; }
           return undefined;
         })) replaced += 1;
         if (dropped.length) rewriteCodexContext(context, 'botmux_attachments', value => stripAttachmentReferences(value, dropped));
