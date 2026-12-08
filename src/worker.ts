@@ -47846,6 +47846,8 @@ async function flushPending(): Promise<void> {
     && !directRpcTurnBlocksTypeAhead() && !programStatusBlockedHoldsTypeAhead()
     && !currentTurnHasFinalEvidence();
   const claudeTypeAhead = canClaudeTypeAhead(head);
+  const stillAdmitsClaudeSteer = (item: PendingCliInput): boolean =>
+    claudeTypeAhead && item === head && canClaudeTypeAhead(item);
   // Only a live Claude steer can share a durable attempt before its terminal.
   if (serialClaude && !claudeTypeAhead && !pendingInputMayFlush(durableTurnInFlight, head)) return;
   // A queued schedule run that meets an idle background hold (HELD_WAITING_BG)
@@ -48585,7 +48587,8 @@ async function flushPending(): Promise<void> {
         if (!serialClaude && canSupersedeIdleHoldFor(scheduledHead)) {
           supersedeBackgroundAuthorityHold('superseded_by_message');
         }
-        if (activeTurnBlocks(scheduledHead) && !(serialClaude && canSupersedeIdleHoldFor(scheduledHead))) {
+        if (activeTurnBlocks(scheduledHead) && !stillAdmitsClaudeSteer(scheduledHead)
+          && !(serialClaude && canSupersedeIdleHoldFor(scheduledHead))) {
           keepPromptReadyAfterHold();
           break;
         }
@@ -48614,7 +48617,8 @@ async function flushPending(): Promise<void> {
           break;
         }
         if (pendingMessages[0] !== catalogAdmissionHead) continue;
-        if ((activeTurnBlocks(catalogAdmissionHead) && !(serialClaude && canSupersedeIdleHoldFor(catalogAdmissionHead)))
+        if ((activeTurnBlocks(catalogAdmissionHead) && !stillAdmitsClaudeSteer(catalogAdmissionHead)
+          && !(serialClaude && canSupersedeIdleHoldFor(catalogAdmissionHead)))
           || hookReviewHoldsQueuedWrite()) break;
       }
       // Re-validate the flush-start promotion after every async admission await
