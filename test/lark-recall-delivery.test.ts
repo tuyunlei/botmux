@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { LarkTurnRecall, isRecallTurnId, larkRecallNoticeRequest, recalledLarkInput } from '../src/services/lark-turn-recall.js';
-import { appendAcceptedCodexAppDispatch, prepareCodexAppDispatch, cancelCodexAppDispatch, settleCodexAppDispatch } from '../src/utils/codex-app-dispatch-ledger.js';
+import { appendAcceptedCodexAppDispatch, prepareCodexAppDispatch, cancelCodexAppDispatch, settleCodexAppDispatch, retryPreparedCodexAppDispatch } from '../src/utils/codex-app-dispatch-ledger.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { freezeTurnHook, readTurnHook } from '../src/core/plugins/turn-input/store.js';
@@ -420,4 +420,49 @@ it('a replacement worker clears only its exact parked draft and settles the atte
   expect(draft).toBe('');
   expect(store.attempts(sid)).toEqual([]);
   expect(store.placeholders(sid, source.turnId)).toHaveLength(1);
+});
+
+it('reconciles the prepared prefix after an authenticated discard and leaves no orphaned dispatch', async () => {
+  const dir = scratch();
+  const sid = 'runner-recovered';
+  const app = 'cli_fixture';
+  const store = new LarkTurnRecall(dir, app);
+  const source = { chatId: 'oc_fixture', messageId: 'om_withdrawn', sessionId: sid, turnId: 'withdrawn' };
+  store.stage(source);
+  store.beginAttempt(sid, source.turnId, 'abandoned-frame', 'codex-app:retained', []);
+  store.recall(source.chatId, source.messageId);
+  const normal = { ...source, messageId: 'om_normal', turnId: 'normal' };
+  store.stage(normal);
+  store.beginAttempt(sid, normal.turnId, 'normal-frame', 'codex-app:retained', []);
+  const reservations = [
+    { dispatchId: 'withdrawn-dispatch', turnId: source.turnId, handle: 1 },
+    { dispatchId: 'normal-dispatch', turnId: normal.turnId, handle: 2 },
+  ];
+  let ledger = reservations.map(entry => ({ dispatchId: entry.dispatchId, turnId: entry.turnId,
+    state: 'prepared' as const, content: entry.turnId + ' body' }));
+  const scope = {
+    sessionId: sid, config: { session: { dataDir: dir } }, lastInitConfig: { larkAppId: app },
+    LarkTurnRecall, isRecallTurnId, codexAppRecoveredDispatches: [...ledger], pendingMessages: [],
+    emitTurnTerminal: vi.fn(), acknowledgeQueuedActivationToken: vi.fn(),
+    codexAppTurnDispatchQueue: {
+      recoveredPrefix: () => [...reservations],
+      cancelExact: (handle: number) => !!reservations.splice(reservations.findIndex(entry => entry.handle === handle), 1),
+    },
+    requestCodexAppDispatchTransition: async (operation: string, [entry]: typeof reservations) => {
+      const transition = operation === 'cancel' ? cancelCodexAppDispatch(ledger, entry) : retryPreparedCodexAppDispatch(ledger, entry);
+      if (transition.ok) ledger = transition.ledger as typeof ledger;
+      return transition.ok;
+    },
+  };
+  const recover = loadWorkerFunction<(generation: string) => Promise<boolean>>('recoverIdleCodexAppRecallDispatches', scope);
+  expect(await recover('retained')).toBe(true);
+  expect(reservations).toEqual([]);
+  expect(store.attempts(sid)).toEqual([]);
+  expect(scope.pendingMessages).toEqual([expect.objectContaining({ content: 'normal body', turnId: 'normal' })]);
+  expect(ledger).toEqual([expect.objectContaining({ dispatchId: 'normal-dispatch', state: 'accepted' })]);
+  const prepared = prepareCodexAppDispatch(ledger, ledger[0]!);
+  if (!prepared.ok) throw new Error(prepared.error);
+  const settled = settleCodexAppDispatch(prepared.ledger, [], ledger[0]!, 'retained', 1);
+  if (!settled.ok) throw new Error(settled.error);
+  expect(settled.ledger).toEqual([]);
 });

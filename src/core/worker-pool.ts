@@ -11768,7 +11768,7 @@ function clearTransferWorkerState(
  */
 export async function detachWorkerForTransfer(
   ds: DaemonSession,
-  opts: { timeoutMs?: number } = {},
+  opts: { timeoutMs?: number; preserveRecallInput?: true } = {},
 ): Promise<boolean> {
   const w = ds.worker;
   if (!w) {
@@ -11814,6 +11814,10 @@ export async function detachWorkerForTransfer(
   const onMessage = (raw: unknown): void => {
     const msg = raw as Partial<WorkerToDaemon>;
     if (msg.type !== 'transfer_detached' || msg.requestId !== requestId) return;
+    if (msg.refused) {
+      finish(false);
+      return;
+    }
     acked = true;
     armPostAckKill();
     maybeFinish();
@@ -11830,7 +11834,8 @@ export async function detachWorkerForTransfer(
 
   // Do not await ChildProcess.send() itself: its callback can stall forever.
   // The independent completion timer is the authority for this bounded fence.
-  void sendWorkerIpc(w, { type: 'detach_for_transfer', requestId })
+  void sendWorkerIpc(w, { type: 'detach_for_transfer', requestId,
+    ...(opts.preserveRecallInput ? { preserveRecallInput: true } : {}) })
     .catch(() => finish(false));
   const completed = await completion;
   if (postAckKillTimer) { clearTimeout(postAckKillTimer); postAckKillTimer = undefined; }
@@ -11839,7 +11844,7 @@ export async function detachWorkerForTransfer(
   // arrive later. Never hand new input back to that uncertain worker. SIGKILL
   // skips its ordinary process-exit cleanup, preserving sandbox state and the
   // persistent backing for a source-route cold reattach.
-  if (!completed && !exited) {
+  if (!completed && !exited && !opts.preserveRecallInput) {
     logger.warn(`[${tag(ds)}] Transfer detach timed out; hard-retiring old worker`);
     const forcedExit = new Promise<boolean>((resolve) => {
       let settled = false;
@@ -11865,6 +11870,7 @@ export async function detachWorkerForTransfer(
   w.off('exit', onExit);
   if (!completed || (ds.worker !== w && ds.worker !== null)) {
     if (exited) clearTransferWorkerState(ds, w, 'detachWorkerForTransfer:forced_exit');
+    else if (opts.preserveRecallInput) transferRetiringWorkers.delete(w);
     logger.warn(
       `[${tag(ds)}] Transfer detach fence failed; source routing remains unchanged`,
     );
@@ -31006,6 +31012,46 @@ function setupWorkerHandlers(
           requestId: msg.requestId,
           ...result,
         } satisfies DaemonToWorker);
+        break;
+      }
+      case 'claude_recall_rebind': {
+        if (!ownsWorkerSession() || ds.session.status !== 'active' || !ds.adoptedFrom
+          || ds.initConfig?.cliId !== 'claude-code' || !ds.initConfig.adoptMode) break;
+        const sid = ds.session.sessionId;
+        const store = new LarkTurnRecall(config.session.dataDir, ds.larkAppId);
+        const attempt = store.getAttempt(sid, msg.turnId);
+        if (attempt?.id !== msg.attemptId || !attempt.target.startsWith('claude:')
+          || !store.checkInput(sid, msg.turnId).length) break;
+        const gate = beginTransferInputGate(ds);
+        if (!gate) break;
+        try {
+          // The detached pane stays alive. A distinct native thread lets its
+          // human owner keep their composer without exposing it to BotMux.
+          if (!await detachWorkerForTransfer(ds, { preserveRecallInput: true })) break;
+          gate.needsWorker = true;
+          const prior = ds.session.adoptedFrom;
+          const priorFork = ds.session.pendingForkSession;
+          const priorBacking = ds.session.persistentBackendTarget;
+          const sourceThread = ds.session.cliSessionId ?? ds.adoptedFrom.sessionId;
+          const priorThread = ds.session.cliSessionId;
+          ds.session.cliSessionId = sourceThread;
+          ds.session.pendingForkSession = Boolean(sourceThread);
+          delete ds.session.adoptedFrom;
+          delete ds.session.persistentBackendTarget;
+          try {
+            sessionStore.updateSession(ds.session);
+          } catch (error) {
+            ds.session.adoptedFrom = prior;
+            ds.session.pendingForkSession = priorFork;
+            ds.session.cliSessionId = priorThread;
+            ds.session.persistentBackendTarget = priorBacking;
+            throw error;
+          }
+          ds.adoptedFrom = undefined;
+          ds.initConfig = undefined;
+        } finally {
+          releaseTransferInputGate(ds, gate, forkWorker);
+        }
         break;
       }
       case 'turn_input_request': {

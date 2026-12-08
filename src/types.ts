@@ -2767,7 +2767,7 @@ type DaemonToWorkerBase =
   /** Retire only this worker/observer during a routing transfer. Persistent
    * backends and Riff keep their owned CLI/task alive for the replacement
   * worker to reattach; PTY keeps its historical cold-resume behavior. */
-  | { type: 'detach_for_transfer'; requestId: string }
+  | { type: 'detach_for_transfer'; requestId: string; preserveRecallInput?: true }
   | { type: 'suspend' }
   /** The CLI's UserPromptSubmit hook ran; the fingerprint and prefix of the
    *  prompt it submitted, as the hook reported them. */
@@ -3274,7 +3274,8 @@ export type WorkerToDaemonBase =
   /** Transfer-only completion fence. Emitted after the old worker has detached
    * its backend observer and disarmed sandbox teardown, immediately before it
    * exits. The daemon also waits for that child exit before forking replacement. */
-  | { type: 'transfer_detached'; requestId: string }
+  | { type: 'transfer_detached'; requestId: string; refused?: true }
+  | { type: 'claude_recall_rebind'; turnId: string; attemptId: string }
   /** Trusted worker observation used only by the host activation transaction.
    * PID markers are child-writable diagnostics and are never security proof. */
   | {
