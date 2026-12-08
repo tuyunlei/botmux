@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import type { PendingCliInput } from '../utils/pending-input-queue.js';
+import { sameActiveClaudeDelivery, validActiveClaudeDeliveryId, type ActiveClaudeSteerInput,
+  type ActiveClaudeSteerReceipt } from '../core/active-claude-steer.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import {
@@ -45,7 +47,7 @@ export function observeClaudeInputReceipt(
 export interface ManagedClaudeSteerAttempt {
   attemptId: string;
   item: Pick<PendingCliInput, 'turnId' | 'content' | 'dispatchAttempt'
-    | 'durablePrimaryInbox' | 'structuredSourceTurnIds' | 'queuedActivationToken'>;
+    | 'durablePrimaryInbox' | 'structuredSourceTurnIds' | 'queuedActivationToken' | 'activeClaudeSteer'>;
   path: string;
   file: string;
   /** The first byte Claude could have written for this attempt. */
@@ -130,5 +132,39 @@ export function finishClaudeSteerAttempt(directory: string, attempt: ManagedClau
     const current: unknown = JSON.parse(readFileSync(path, 'utf8'));
     if (!validAttempt(current) || current.attemptId !== attempt.attemptId) return;
     unlinkSync(path);
+  }, { maxWaitMs: 0 });
+}
+
+type ActiveDeliveryBinding = Omit<ActiveClaudeSteerInput, 'content' | 'reconcileOnly'>;
+type ActiveDeliveryRecord = { binding: ActiveDeliveryBinding; receipt: ActiveClaudeSteerReceipt };
+
+function activeDeliveryReceiptPath(directory: string, id: string): string {
+  if (!validActiveClaudeDeliveryId(id)) throw new Error('Invalid Claude active delivery ID');
+  return join(directory, `receipt-${id}.json`);
+}
+
+export function readActiveClaudeDelivery(directory: string, id: string): ActiveDeliveryRecord | undefined {
+  const path = activeDeliveryReceiptPath(directory, id);
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (!stat.isFile()) throw new Error('Invalid Claude active delivery receipt');
+  const record = JSON.parse(readFileSync(path, 'utf8')) as ActiveDeliveryRecord;
+  if (record.binding?.deliveryId !== id || record.receipt?.deliveryId !== id
+    || typeof record.receipt.actualTurnId !== 'string' || typeof record.receipt.nativeSessionId !== 'string') {
+    throw new Error('Invalid Claude active delivery receipt');
+  }
+  return record;
+}
+
+export function recordActiveClaudeDelivery(directory: string, binding: ActiveDeliveryBinding, receipt: ActiveClaudeSteerReceipt): void {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const path = activeDeliveryReceiptPath(directory, binding.deliveryId);
+  withFileLockSync(path, () => {
+    const existing = readActiveClaudeDelivery(directory, binding.deliveryId);
+    if (existing) {
+      if (!sameActiveClaudeDelivery(existing.binding, binding)) throw new Error('Conflicting Claude active delivery');
+      return;
+    }
+    atomicWriteFileSync(path, JSON.stringify({ binding, receipt }) + '\n', { mode: 0o600, durable: true, followTargetSymlink: false });
   }, { maxWaitMs: 0 });
 }
