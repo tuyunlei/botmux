@@ -80,11 +80,12 @@ it('leaves no prepared structured dispatch after a pre-write recall', async () =
 
 it.each([['during paste', 1], ['before paste after the write lock wait', 0]])(
   'vetoes adopted Claude input when recall arrives %s', async (_timing, expectedPastes) => {
-  vi.useFakeTimers();
-  try {
     const { store, recall, input } = staged('adopted', 'original');
     const keys: string[] = [];
     const pastes: string[] = [];
+    let waitAfterPaste!: () => void;
+    let finishWait!: () => void;
+    const waitWasScheduled = new Promise<void>(resolve => { waitAfterPaste = resolve; });
     const backend = {
       write() {},
       sendText: (text: string) => { pastes.push(text); recall(); return true; },
@@ -92,6 +93,10 @@ it.each([['during paste', 1], ['before paste after the write lock wait', 0]])(
     };
     const scope = {
       cliAdapter: createClaudeCodeAdapter(), lastInitConfig: { cliId: 'claude-code', adoptMode: true },
+      setTimeout: (callback: () => void) => {
+        finishWait = callback;
+        waitAfterPaste();
+      },
       adoptWriteFenceIsCurrent: () => true, adoptComposerConflict: () => undefined,
       workerLarkRecall: () => store, sessionId: input.sessionId, recalledLarkInput,
       cliSpawnGeneration: 1, emitTurnTerminal: vi.fn(),
@@ -111,7 +116,10 @@ it.each([['during paste', 1], ['before paste after the write lock wait', 0]])(
     loadRecallHelpers(scope);
     const run = loadWorkerFunction<(...args: any[]) => Promise<string>>('writeAdoptMessage', scope);
     const result = run('withdrawn text', input.turnId, undefined, undefined, undefined, undefined, undefined, { backend });
-    await vi.advanceTimersByTimeAsync(250);
+    if (expectedPastes) {
+      await waitWasScheduled;
+      finishWait();
+    }
     expect(await result).toBe('refused-before-write');
     if (expectedPastes) {
       expect(await run('next', 'trg_bridge', undefined, undefined, undefined, undefined, undefined, { backend }))
@@ -119,9 +127,6 @@ it.each([['during paste', 1], ['before paste after the write lock wait', 0]])(
     }
     expect(pastes).toHaveLength(expectedPastes);
     expect(keys).toEqual([]);
-  } finally {
-    vi.useRealTimers();
-  }
 });
 
 it('managed Claude vetoes Enter and keeps successors off the owned draft', async () => {

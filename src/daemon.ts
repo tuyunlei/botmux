@@ -25312,6 +25312,49 @@ function stageStructuredLarkTurn(
   }
 }
 
+/** Populate a bare repo picker with its first exact inbound. The caller
+ * and source ID must change together before the worktree callback can fork. */
+function stageReservedLarkOpening(ds: DaemonSession, input: {
+  parsed: LarkMessage;
+  promptContent: string;
+  turnTrustedCaller?: TrustedCaller;
+  acceptedInput?: DaemonSession['pendingAcceptedInput'];
+  codexAppApplicationContext?: string;
+  codexAppMessageContext?: string;
+  attachments: LarkAttachment[];
+  followUpSender?: DaemonSession['pendingSender'];
+  codexAppSteerable: boolean;
+}): void {
+  const { parsed, promptContent, turnTrustedCaller, acceptedInput, codexAppApplicationContext,
+    codexAppMessageContext, attachments, followUpSender, codexAppSteerable } = input;
+  ds.pendingPrompt = promptContent;
+  ds.pendingTurnId = parsed.messageId;
+  ds.pendingStructuredOpeningTurnId = parsed.messageId;
+  ds.pendingTrustedCaller = turnTrustedCaller;
+  ds.pendingCodexAppText = parsed.content;
+  ds.pendingAcceptedInput = acceptedInput;
+  ds.pendingCodexAppApplicationContext = codexAppApplicationContext;
+  ds.pendingCodexAppMessageContext = codexAppMessageContext;
+  ds.pendingAttachments = attachments.length > 0 ? attachments : undefined;
+  ds.pendingInlineMention = openingPostMention(parsed, ds.larkAppId);
+  ds.pendingMentions = parsed.mentions;
+  ds.pendingSender = followUpSender;
+  // R6-B1: this inbound becomes the durable opening — freeze its plain-human
+  // steer authorization so the repo-selected opening isn't forced-serial.
+  ds.pendingCodexAppSteerable = codexAppSteerable ? true : undefined;
+  const existingSetup = ds.session.pendingRepoSetup;
+  stagePendingRepoSetup(ds, {
+    mode: existingSetup?.mode ?? 'picker',
+    ...(existingSetup?.baseDir ? { baseDir: existingSetup.baseDir } : {}),
+    ...(existingSetup?.force !== undefined ? { force: existingSetup.force } : {}),
+    ...(existingSetup?.worktreePath ? { worktreePath: existingSetup.worktreePath } : {}),
+    ...(existingSetup?.branch ? { branch: existingSetup.branch } : {}),
+    ...(existingSetup?.reuseExisting !== undefined ? { reuseExisting: existingSetup.reuseExisting } : {}),
+    ...(existingSetup?.targetSubdir ? { targetSubdir: existingSetup.targetSubdir } : {}),
+    turnId: parsed.messageId,
+  });
+}
+
 function buildReservedInitialInput(
   ds: DaemonSession,
   availableBots: AvailableBot[],
@@ -34734,33 +34777,9 @@ async function handleThreadReplyAdmittedInner(
       || !!ds.pendingRawInput;
     ds.session.queued = true;
     if (!hasOpening) {
-      // A bare /repo placeholder has no N yet. This inbound becomes the
-      // durable opening instead of an impossible successor to an empty ACK.
-      ds.pendingPrompt = promptContent;
-      ds.pendingTurnId = parsed.messageId;
-      ds.pendingStructuredOpeningTurnId = parsed.messageId;
-      ds.pendingTrustedCaller = turnTrustedCaller;
-      ds.pendingCodexAppText = parsed.content;
-      ds.pendingAcceptedInput = ctx.acceptedInput;
-      ds.pendingCodexAppApplicationContext = codexAppApplicationContext;
-      ds.pendingCodexAppMessageContext = codexAppMessageContext;
-      ds.pendingAttachments = attachments.length > 0 ? attachments : undefined;
-      ds.pendingInlineMention = openingPostMention(parsed, larkAppId);
-      ds.pendingMentions = parsed.mentions;
-      ds.pendingSender = followUpSender;
-      // R6-B1: this inbound becomes the durable opening — freeze its plain-human
-      // steer authorization so the repo-selected opening isn't forced-serial.
-      ds.pendingCodexAppSteerable = codexAppSteerable ? true : undefined;
-      const existingSetup = ds.session.pendingRepoSetup;
-      stagePendingRepoSetup(ds, {
-        mode: existingSetup?.mode ?? 'picker',
-        ...(existingSetup?.baseDir ? { baseDir: existingSetup.baseDir } : {}),
-        ...(existingSetup?.force !== undefined ? { force: existingSetup.force } : {}),
-        ...(existingSetup?.worktreePath ? { worktreePath: existingSetup.worktreePath } : {}),
-        ...(existingSetup?.branch ? { branch: existingSetup.branch } : {}),
-        ...(existingSetup?.reuseExisting !== undefined ? { reuseExisting: existingSetup.reuseExisting } : {}),
-        ...(existingSetup?.targetSubdir ? { targetSubdir: existingSetup.targetSubdir } : {}),
-        turnId: parsed.messageId,
+      stageReservedLarkOpening(ds, {
+        parsed, promptContent, turnTrustedCaller, acceptedInput: ctx.acceptedInput,
+        codexAppApplicationContext, codexAppMessageContext, attachments, followUpSender, codexAppSteerable,
       });
     } else {
       const pendingBot = getBot(ds.larkAppId);
