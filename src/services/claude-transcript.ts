@@ -1502,6 +1502,10 @@ export class BackgroundTaskTracker {
     return this.mainTurnAuthoritativelyClosed && !this.mainTurnOpen && !this.hasQueuedTaskWake();
   }
 
+  hasOpenForegroundTurn(): boolean {
+    return this.mainTurnOpen;
+  }
+
   hasQueuedTaskWake(): boolean {
     return this.queuedTaskNotices.size > 0;
   }
