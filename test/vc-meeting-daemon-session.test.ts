@@ -657,7 +657,7 @@ async function waitForPatchedCardTitle(title: string, afterIndex = patchedMessag
       const card = JSON.parse(msg.content);
       if (card?.header?.title?.content === title) return card;
     }
-    await Promise.resolve();
+    await nextTurn(i);
   }
   return undefined;
 }
@@ -669,9 +669,18 @@ async function waitForSentCardTitle(title: string, afterIndex = sentMessages.len
       const card = JSON.parse(msg.content);
       if (card?.header?.title?.content === title) return card;
     }
-    await Promise.resolve();
+    await nextTurn(i);
   }
   return undefined;
+}
+
+/** One more turn for work the daemon left in flight. Since fork.72 a send
+ * receipt renders its content through modules imported on first use
+ * (src/im/lark/delivery-content.ts); under Vitest that import needs more than
+ * microtasks, so every tenth turn also lets pending dynamic imports settle. */
+async function nextTurn(i: number): Promise<void> {
+  await Promise.resolve();
+  if (i % 10 === 9) await vi.dynamicImportSettled?.();
 }
 
 async function waitForConsumerApplyFinalCard(afterIndex = patchedMessages.length): Promise<any | undefined> {
@@ -681,7 +690,7 @@ async function waitForConsumerApplyFinalCard(afterIndex = patchedMessages.length
       const title = card?.header?.title?.content;
       if (title && title !== '会议处理设置中') return card;
     }
-    await Promise.resolve();
+    await nextTurn(i);
   }
   return undefined;
 }
@@ -5453,7 +5462,7 @@ describe('VC meeting daemon session lifecycle', () => {
     }, APP_ID);
     expect(processing.header.title.content).toBe('会议多 agent 设置中');
     for (let i = 0; i < 20 && addBotToChatHolds.resolvers.length === 0; i += 1) {
-      await Promise.resolve();
+      await nextTurn(i);
     }
     expect(addBotToChatHolds.resolvers).toHaveLength(1);
 
@@ -5927,7 +5936,7 @@ describe('VC meeting daemon session lifecycle', () => {
     expect(duplicate.toast.content).toContain('正在处理中');
 
     for (let i = 0; i < 20 && addBotToChatHolds.resolvers.length === 0; i += 1) {
-      await Promise.resolve();
+      await nextTurn(i);
     }
     expect(addBotToChatHolds.resolvers).toHaveLength(1);
     addBotToChatHolds.resolvers.shift()?.();
