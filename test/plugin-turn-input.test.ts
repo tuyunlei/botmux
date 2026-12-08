@@ -16,7 +16,7 @@ import {
   TURN_INPUT_BUDGET, TURN_INPUT_DEFAULT_TIMEOUT_MS, TURN_INPUT_ENDPOINT, TURN_INPUT_MAX_TIMEOUT_MS,
   TURN_INPUT_PROGRESS_IDLE_MS, TURN_INPUT_PROGRESS_TYPE,
   applyTurnInput, parseTurnInputResult,
-  type TurnInputRequestV1,
+  type TurnInputRequestV1, type TurnInputResult,
 } from '../src/core/plugins/turn-input/contract.js';
 import { collectTurnInput, turnInputForTurn } from '../src/core/plugins/turn-input/runtime.js';
 import { freezeTurnHook, readTurnHook } from '../src/core/plugins/turn-input/store.js';
@@ -297,10 +297,17 @@ it('collects sections at dispatch and freezes them for that attempt', async () =
   const received = await serve(id, () => ({ schemaVersion: 1, sections: [{ label: 'activity', text: activity }] }));
   const bot = { plugins: [id], pluginGrants: grants(id, ['turn.input']) };
   const root = temp();
-  const first = parseTurnInputResult(await turnInputForTurn(root, bot, turn, request, []))!;
+  const beforeFreeze = vi.fn((input: TurnInputResult) => ({
+    ...input, context: input.context.replace('at dispatch', 'from verified sources'),
+  }));
+  const encoded = await turnInputForTurn(root, bot, turn, request, [], undefined, undefined, undefined,
+    beforeFreeze);
+  const first = parseTurnInputResult(encoded)!;
+  expect(beforeFreeze).toHaveBeenCalledTimes(1);
+  expect(readTurnHook(root, turn, 'input')).toBe(encoded);
   activity = 'after dispatch';
   expect(parseTurnInputResult(await turnInputForTurn(root, { plugins: [] }, turn, request, []))).toEqual(first);
-  expect(applyTurnInput('<user_message>question</user_message>', first)).toContain('at dispatch &lt;new&gt;');
+  expect(applyTurnInput('<user_message>question</user_message>', first)).toContain('from verified sources &lt;new&gt;');
   expect(applyTurnInputToStructured({ text: 'question' }, first)?.additionalContext?.botmux_plugin_context)
     .toEqual({ kind: 'untrusted', value: first.context });
   // Without the externalize capability the plugin never sees segments.

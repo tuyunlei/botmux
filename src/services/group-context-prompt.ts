@@ -61,7 +61,7 @@ function replaceOnce(text: string, candidate: string, replacement: string): stri
  * the dispatched sources: `<image|file|video … path="…"/>` hint items, bridge
  * `- name (path)` lines, a video hint left without a video item, and empty hint
  * blocks left behind. */
-function stripAttachmentReferences(text: string, paths: readonly string[]): string {
+export function stripAttachmentReferences(text: string, paths: readonly string[]): string {
   let out = text;
   for (const path of paths) {
     out = out.replace(new RegExp(`^[ \\t]*<(?:image|file|video) n="\\d+" path="${escapeRegExp(xmlEscape(path))}"[^\\n]*\\/>\\n?`, 'gm'), '');
@@ -104,7 +104,7 @@ function stripAllContextAttachmentLines(text: string): string {
 const HISTORY_KEYS = ['botmux_group_history', 'botmux_groupHistory'];
 
 /** Reassemble a chunked Codex App context value, rewrite it, and re-chunk it. */
-function rewriteCodexContext(
+export function rewriteCodexContext(
   context: Record<string, { kind: 'untrusted' | 'application'; value: string }>, key: string,
   rewrite: (value: string) => string | undefined,
 ): boolean {
@@ -113,7 +113,7 @@ function rewriteCodexContext(
   const joined = keys.map(name => context[name].value).join('');
   const kind = context[keys[0]].kind;
   const next = rewrite(joined);
-  if (next === undefined) return false;
+  if (next === undefined || next === joined) return false;
   for (const name of keys) delete context[name];
   if (next) addCodexAppContext(context, key, next, kind);
   return true;

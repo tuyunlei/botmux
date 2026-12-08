@@ -1,3 +1,4 @@
+import { isRecallTurnId } from '../services/lark-turn-recall.js';
 import { hasDutyPublishPermission } from './duty-turn.js';
 import type {
   CodexAppDispatchLedgerEntry,
@@ -69,6 +70,7 @@ export function appendAcceptedCodexAppDispatch(
   entry: Omit<CodexAppDispatchLedgerEntry, 'state'>,
 ): CodexAppDispatchLedgerEntry[] {
   if (!entry.dispatchId || !entry.turnId) throw new Error('Codex App dispatch identity is incomplete');
+  if (isRecallTurnId(entry.turnId) && ledger.some(candidate => candidate.turnId === entry.turnId)) return [...ledger];
   if (ledger.some(candidate => candidate.dispatchId === entry.dispatchId)) {
     throw new Error('Codex App dispatch id is already present');
   }
