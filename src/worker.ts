@@ -39143,7 +39143,9 @@ async function flushPending(): Promise<void> {
         if (continuedExecution && item.turnId) workerSessionEventScope?.enterContinuation(item.turnId, continuedExecution);
         else workerSessionEventScope?.enterTurn(item.turnId, item.dispatchAttempt);
       };
-      const claudeSteering = claudeSteerAdmits(item);
+      // Keep the write on the guarded path selected for this head. Its native
+      // write lease rechecks eligibility before it can reach the composer.
+      const claudeSteering = claudeSteerReady && item === head;
       if (!foregroundReady && !claudeSteering) enterInputTurn();
       if (failedTurnRewindWriteEdge(item) === 'stopped') {
         // Stopped while the failed-turn rewind held it: it never ran.
