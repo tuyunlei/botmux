@@ -28484,7 +28484,8 @@ async function writeAdoptMessage(
   let adoptWritePrepared = false;
   const prepareAdoptWrite = (): void => {
     if (adoptWritePrepared) return;
-    const recalled = commitWorkerLarkInput(lastInitConfig, turnId);
+    const recalled = typeof commitWorkerLarkInput === 'function'
+      ? commitWorkerLarkInput(lastInitConfig, turnId) : [];
     if (recalled.length) content = recalledLarkInput(recalled);
     // A refused schedule must not acquire credentials, quota or active-turn ownership.
     if (isScheduledWrite) beginAdoptTurn();
@@ -38493,7 +38494,8 @@ async function flushPending(): Promise<void> {
           webWireWriteRefused = true;
           throw new SubmissionWriteError('Web terminal wire is dirty before the native write', 'web_terminal_input_wire_dirty', false);
         }
-        if (!writeRpcEngine && (writeAdapter.id !== 'claude-code' || !typedIntoComposer)) checkRecallSource('handoff');
+        if (typeof checkRecallSource === 'function'
+            && !writeRpcEngine && (writeAdapter.id !== 'claude-code' || !typedIntoComposer)) checkRecallSource('handoff');
         normalWritePrepared = true;
         if (cliSubmissionInFlight?.item === item) cliSubmissionInFlight.scheduledWritePending = undefined;
         if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
