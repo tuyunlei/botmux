@@ -28,6 +28,7 @@ export function observeClaudeInputReceipt(
   fingerprint: string,
   transport: 'terminal' | 'inbox',
   events: readonly TranscriptEvent[],
+  onConsumed?: (event: TranscriptEvent) => void,
 ): ClaudeInputReceipt {
   if (receipt === 'consumed') return receipt;
   for (const event of events) {
@@ -42,7 +43,10 @@ export function observeClaudeInputReceipt(
       : isMeaningfulUserEvent(event) || isMeaningfulQueuedCommand(event) || isMidTurnAbsorbedQueuedCommand(event)
         ? extractTurnStartText(event)
         : undefined;
-    if (prompt && fingerprintPromptText(prompt) === fingerprint) return 'consumed';
+    if (prompt && fingerprintPromptText(prompt) === fingerprint) {
+      onConsumed?.(event);
+      return 'consumed';
+    }
   }
   return receipt;
 }
@@ -91,23 +95,29 @@ export function claudeSteerProcessGone(attempt: ManagedClaudeSteerAttempt): bool
 
 /** An absence proof must cover the complete, unmodified file window. The
  * normal live transcript reader deliberately skips malformed records. */
-export function inspectRetiredClaudeSteer(attempt: ManagedClaudeSteerAttempt): 'unconsumed' | 'consumed' | 'unknown' {
+export function inspectRetiredClaudeSteer(attempt: ManagedClaudeSteerAttempt,
+  onConsumed?: (event: TranscriptEvent) => void,
+): 'unconsumed' | 'consumed' | 'unknown' {
   if (attempt.accountCopyPending) return 'unknown';
   try {
     const stamp = statSync(attempt.path);
     if (stamp.size < attempt.startOffset || `${stamp.dev}:${stamp.ino}` !== attempt.file) return 'unknown';
     let receipt: ClaudeInputReceipt = 'unseen';
+    let consumedEvent: TranscriptEvent | undefined;
     const scan = scanJsonlFromOffset(attempt.path, attempt.startOffset, {
       expectedStat: stamp, endOffset: stamp.size,
       onLine: line => {
         if (!line.trim()) return;
         const event = JSON.parse(line) as TranscriptEvent;
         if (!event || typeof event.type !== 'string') throw new Error('Invalid Claude transcript row');
-        receipt = observeClaudeInputReceipt(receipt, attempt.fingerprint, attempt.transport, [event]);
+        receipt = observeClaudeInputReceipt(receipt, attempt.fingerprint, attempt.transport, [event],
+          matched => { consumedEvent = matched; });
       },
     });
     if (!scan || scan.pendingTail || scan.newOffset !== stamp.size) return 'unknown';
-    return (receipt as ClaudeInputReceipt) === 'consumed' ? 'consumed' : 'unconsumed';
+    if (!consumedEvent) return 'unconsumed';
+    onConsumed?.(consumedEvent);
+    return 'consumed';
   } catch {
     return 'unknown';
   }
