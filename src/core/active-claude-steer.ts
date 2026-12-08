@@ -68,8 +68,10 @@ export type ActiveClaudeSteerRequest =
   | { op: 'append'; input: ActiveClaudeSteerInput };
 type SteerReply = Extract<WorkerToDaemon, { type: 'active_claude_steer_result' }>;
 
-/** Only the daemon's authenticated plugin integration calls this. An IPC
- * timeout means the worker may already own the delivery. */
+/** A local IPC budget for returning a pending result to the recall plugin.
+ * Only the queue admission ACK should be synchronous here. Source lookup and
+ * native consumption may outlive this budget. A caller reconciles the same
+ * deliveryId on timeout, since the worker may already own that delivery. */
 export async function requestActiveClaudeSteer(worker: ChildProcess | null | undefined,
   request: ActiveClaudeSteerRequest, timeoutMs = 2_000): Promise<SteerReply | undefined> {
   if (!worker?.connected || worker.killed) return;
