@@ -63,8 +63,12 @@ it('commits a managed durable steer only after its exact native consumption even
     basename, claudeSteerReceipts: [attempt], refreshClaudeSteerReceipt: vi.fn(),
     acknowledgeNativeInputConsumed: sendNative, acknowledgeTurnInputCommitted: commit,
     deferTurnInputCommitUntilSubmission: () => true,
+    persistClaudeSteerAttempt: vi.fn(), claudeSteerJournal: '/fixture',
   };
-  Object.assign(scope, { commitConsumedClaudeSteer: loadWorkerFunction('commitConsumedClaudeSteer', scope) });
+  Object.assign(scope, {
+    commitConsumedClaudeSteer: loadWorkerFunction('commitConsumedClaudeSteer', scope),
+    persistAndPublishDurableClaudeReceipt: loadWorkerFunction('persistAndPublishDurableClaudeReceipt', scope),
+  });
   const notify = loadWorkerFunction('notifyNativeTranscriptConsumedLarkTurn', scope);
   const turn = { turnId, dispatchAttempt: 7, userUuid: 'native-user' };
   const evidence = { fullContentMatch: true, sourceJsonlPath: path };
@@ -73,7 +77,10 @@ it('commits a managed durable steer only after its exact native consumption even
   expect(sendNative).not.toHaveBeenCalled();
   attempt.status = 'consumed';
   notify(turn, evidence);
-  expect(sendNative).toHaveBeenCalledExactlyOnceWith(turnId, 'claude_transcript_user_record', nativeSessionId, 'native-user', 7);
+  expect(sendNative).toHaveBeenCalledExactlyOnceWith(turnId, 'claude_transcript_user_record', nativeSessionId, 'native-user', 7, undefined);
+  expect(scope.persistClaudeSteerAttempt).toHaveBeenCalledWith('/fixture',
+    expect.objectContaining({ nativeReceipt: { nativeSessionId, nativeTurnId: 'native-user' } }), attempt);
+  expect(scope.persistClaudeSteerAttempt.mock.invocationCallOrder[0]).toBeLessThan(sendNative.mock.invocationCallOrder[0]!);
   expect(commit).toHaveBeenCalledExactlyOnceWith(turnId, 7, true);
   expect(sendNative.mock.invocationCallOrder[0]).toBeLessThan(commit.mock.invocationCallOrder[0]!);
 });
