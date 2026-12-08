@@ -44,6 +44,10 @@ function effectiveSettings(settings: GroupContextSettings): GroupContextSettings
   };
 }
 
+function unconfiguredGroupSettings(enabled = config.groupContextDefaultEnabled === true): GroupContextSettings {
+  return { ...DEFAULT_GROUP_CONTEXT_SETTINGS, enabled: enabled === true };
+}
+
 export interface GroupContextSettingsRegistry {
   schemaVersion: 1;
   configs: Record<string, GroupContextSettings>;
@@ -51,7 +55,8 @@ export interface GroupContextSettingsRegistry {
 
 interface GroupContextSettingsReadSnapshot {
   path: string;
-  read: () => GroupContextSettingsRegistry;
+  /** Undefined while no valid settings snapshot is available. */
+  read: () => GroupContextSettingsRegistry | undefined;
   /** Receives the registry a same-process write just committed. */
   publish?: (registry: GroupContextSettingsRegistry) => void;
 }
@@ -168,9 +173,11 @@ export function getGroupContextSettings(
   if (!GROUP_CHAT_ID_PATTERN.test(chatId)) return { ...DEFAULT_GROUP_CONTEXT_SETTINGS };
   try {
     const path = groupContextSettingsStorePath(dataDir);
-    const configs = (registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path)).configs;
+    const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    if (!registry) return { ...DEFAULT_GROUP_CONTEXT_SETTINGS };
+    const { configs } = registry;
     const settings = Object.hasOwn(configs, chatId) ? configs[chatId] : undefined;
-    return effectiveSettings(settings ?? DEFAULT_GROUP_CONTEXT_SETTINGS);
+    return effectiveSettings(settings ?? unconfiguredGroupSettings());
   } catch (error) {
     logger.warn(
       `[group-context-settings] failed to load settings; sharing disabled: ${error instanceof Error ? error.message : String(error)}`,
@@ -186,7 +193,8 @@ export function groupContextReadState(chatId: string, dataDir: string = config.s
   try {
     const path = groupContextSettingsStorePath(dataDir);
     const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
-    const settings = effectiveSettings(registry.configs[chatId] ?? DEFAULT_GROUP_CONTEXT_SETTINGS);
+    if (!registry) return { policy: 'strict' };
+    const settings = effectiveSettings(registry.configs[chatId] ?? unconfiguredGroupSettings());
     const policy = !settings.enabled ? 'normal' : settings.allowHistoryLookup === true ? 'on-demand' : 'strict';
     return { policy, generation: settings.progressGeneration };
   } catch { return { policy: 'strict' }; }
@@ -254,7 +262,7 @@ export async function setGroupContextSettings(
       let result!: GroupContextSettings;
       await withFileLock(path, async () => {
         const registry = readRegistry(path);
-        const previous = effectiveSettings(registry.configs[chatId] ?? DEFAULT_GROUP_CONTEXT_SETTINGS);
+        const previous = effectiveSettings(registry.configs[chatId] ?? unconfiguredGroupSettings(patch.enabled));
         result = { ...previous, ...patch };
         if (result.enabled) result.mode = 'progress';
         const lookupChanged = (previous.allowHistoryLookup === true) !== (result.allowHistoryLookup === true);
