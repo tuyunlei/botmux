@@ -51,6 +51,48 @@ function toolResult(uuid: string): TranscriptEvent {
   };
 }
 
+it.each([
+  ['tmux', 2], ['tmux', 3], ['inbox', 2], ['inbox', 3],
+] as const)('settles %s batches of %i native user records with their first turn', (transport, count) => {
+  const consumed: Array<[string, string | undefined]> = [];
+  const q = new BridgeTurnQueue(undefined, undefined, (turn, proof) => {
+    if (proof.fullContentMatch) consumed.push([turn.turnId, turn.absorbedIntoTurnId]);
+  });
+  const path = '/claude/native.jsonl';
+  const duration = (uuid: string): TranscriptEvent => ({ type: 'system', subtype: 'turn_duration', uuid });
+  const at = Date.now();
+  const messages = Array.from({ length: count }, (_, i) => ({
+    turnId: `om_batch_${i}`, text: `<user_message>Distinct queued message ${i}</user_message>`,
+  }));
+  for (const { turnId, text } of messages) {
+    q.mark(turnId, makeFingerprint(text), at, normaliseForFingerprint(text));
+    if (transport === 'inbox') q.recordInboxWrite(turnId, undefined, fingerprintPromptText(text));
+  }
+  if (transport === 'tmux') {
+    q.ingest(messages.map(({ text }) => ({ type: 'queue-operation', operation: 'enqueue', content: text,
+      timestamp: new Date(at + 1).toISOString() })), path);
+    q.ingest(messages.map(() => ({ type: 'queue-operation', operation: 'dequeue',
+      timestamp: new Date(at + 2).toISOString() })), path);
+  }
+  q.ingest([duration('prior-duration')], path);
+  for (const [i, { text }] of messages.entries()) {
+    const event: TranscriptEvent = transport === 'inbox'
+      ? { ...user(`user-${i}`, `Another Claude session sent a message:\n${text}`),
+        origin: { kind: 'peer' }, promptSource: 'system', isMeta: true }
+      : user(`user-${i}`, text);
+    event.parentUuid = i === 0 ? 'prior-duration' : `user-${i - 1}`;
+    const attributed = q.ingest([event], path);
+    expect(attributed.map(ev => ev.uuid)).toEqual(i === 0 ? ['user-0'] : []);
+  }
+  expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+  q.ingest([assistant('answer', 'One answer'), duration('final-duration')], path);
+  const settled = q.drainEmittable({ explicitTerminalOnly: true });
+  expect(settled.map(turn => turn.turnId)).toEqual(messages.map(message => message.turnId));
+  expect(settled.every(turn => turn.terminalObserved)).toBe(true);
+  expect(consumed).toEqual(messages.map(({ turnId }, i) => [turnId, i === 0 ? undefined : messages[0]!.turnId]));
+  expect(q.size()).toBe(0);
+});
+
 describe('BridgeTurnQueue peer reports', () => {
   const prompt = 'Inspect the current request';
   const peer = (uuid: string): TranscriptEvent => ({
