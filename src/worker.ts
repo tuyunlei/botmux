@@ -18367,12 +18367,15 @@ function tryRestoreInterruptedBridgeTurns(backgroundTasksCursor?: JsonlCursor): 
   // input. A worker can exit after Claude writes takeup but before that worker
   // attributes it. Rebuild its exact bridge mark only from proven takeup so
   // restart can attribute the host and recover the receipt without re-submitting.
-  const restorableSteers: BridgeTurnJournalEntry[] = [];
+  type BridgeRecoveryEntry = BridgeTurnJournalEntry & { recoveredNativeInputUuid?: string };
+  const restorableSteers: BridgeRecoveryEntry[] = [];
   for (const attempt of typeof claudeSteerReceipts === 'undefined' ? [] : claudeSteerReceipts) {
     const item = attempt.item;
     if (!item.turnId || item.dispatchAttempt === undefined || !item.durablePrimaryInbox || attempt.nativeReceipt
-      || attempt.armedAt === undefined || attempt.replayReady || attempt.path !== bridgeJsonlPath
-      || inspectRetiredClaudeSteer(attempt) !== 'consumed') continue;
+      || attempt.armedAt === undefined || attempt.replayReady || attempt.path !== bridgeJsonlPath) continue;
+    let recoveredNativeInputUuid: string | undefined;
+    inspectRetiredClaudeSteer(attempt, event => { recoveredNativeInputUuid = event.uuid; });
+    if (!recoveredNativeInputUuid) continue;
     restorableSteers.push({
       turnId: item.turnId,
       dispatchAttempt: item.dispatchAttempt,
@@ -18383,9 +18386,10 @@ function tryRestoreInterruptedBridgeTurns(backgroundTasksCursor?: JsonlCursor): 
       jsonlPath: attempt.path,
       offsetAtMark: attempt.startOffset,
       ...(attempt.transport === 'inbox' ? { inboxFingerprint: attempt.fingerprint } : {}),
+      recoveredNativeInputUuid,
     });
   }
-  const restorable = [...restorableReplies, ...restorableSteers].sort((a, b) => a.markTimeMs - b.markTimeMs);
+  const restorable: BridgeRecoveryEntry[] = [...restorableReplies, ...restorableSteers].sort((a, b) => a.markTimeMs - b.markTimeMs);
   if (restorable.length === 0) return false;
   let transcriptSize = backgroundTasksCursor?.newOffset ?? Number.NaN;
   if (backgroundTasksCursor === undefined) {
@@ -18441,7 +18445,8 @@ function tryRestoreInterruptedBridgeTurns(backgroundTasksCursor?: JsonlCursor): 
       entry.markTimeMs,
       entry.contentNormalized,
       entry.dispatchAttempt,
-      { restoredFromJournal: true, linkRefMode: entry.linkRefMode, inboxFingerprint: entry.inboxFingerprint },
+      { restoredFromJournal: true, linkRefMode: entry.linkRefMode, inboxFingerprint: entry.inboxFingerprint,
+        recoveredNativeInputUuid: entry.recoveredNativeInputUuid },
     );
   }
   bridgeOffset = drained.newOffset;

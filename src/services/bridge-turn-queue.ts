@@ -111,6 +111,8 @@ export interface BridgePendingTurn {
   /** Additional normalised exact-match targets (e.g. sanitized Claude input or
    *  catalog-appended submitted text) checked with strict whole-string equality. */
   extraExactContents?: readonly string[];
+  /** Verified record of a durable Claude input written before worker replacement. */
+  recoveredNativeInputUuid?: string;
   assistantUuids: string[];
   /** An authoritative transcript boundary closed this turn. Durable turns may
    * never settle from screen-idle alone; worker terminal emission requires
@@ -1432,6 +1434,7 @@ export class BridgeTurnQueue {
       linkRefMode?: 'observe' | 'enabled';
       inboxFingerprint?: string;
       extraExactContents?: readonly string[];
+      recoveredNativeInputUuid?: string;
     },
   ): string {
     this.queue.push({
@@ -1446,6 +1449,7 @@ export class BridgeTurnQueue {
       markTimeMs,
       ...(opts?.inboxFingerprint ? { inboxFingerprint: opts.inboxFingerprint } : {}),
       ...(opts?.restoredFromJournal ? { restoredFromJournal: true } : {}),
+      ...(opts?.recoveredNativeInputUuid ? { recoveredNativeInputUuid: opts.recoveredNativeInputUuid } : {}),
     });
     return turnId;
   }
@@ -1458,11 +1462,16 @@ export class BridgeTurnQueue {
     return true;
   }
 
+  private matchRecoveredClaudeInput(ev: TranscriptEvent): BridgePendingTurn | undefined {
+    if (!ev.uuid) return;
+    return this.queue.find(turn => !turn.started && turn.recoveredNativeInputUuid === ev.uuid);
+  }
+
   private matchInboxInput(ev: TranscriptEvent): BridgePendingTurn | undefined {
     const prompt = extractClaudeInboxPrompt(ev);
     if (!prompt) return undefined;
     const fingerprint = fingerprintPromptText(prompt);
-    return this.queue.find(turn => !turn.started && turn.inboxFingerprint === fingerprint);
+    return this.queue.find(turn => !turn.started && !turn.recoveredNativeInputUuid && turn.inboxFingerprint === fingerprint);
   }
 
   /** A proven inbox write can enter the native transcript ahead of a pending
@@ -1515,7 +1524,7 @@ export class BridgeTurnQueue {
   /** Current candidates plus conflict tombstones. Dropped turns never become
    * bindable heads, but their content still disambiguates later records. */
   private attributionMatchTurns(turns: readonly BridgePendingTurn[]): BridgePendingTurn[] {
-    const all = [...turns];
+    const all = turns.filter(turn => !turn.recoveredNativeInputUuid);
     for (const group of this.residueConflictGroups) {
       for (const turn of group.turns) if (!all.includes(turn)) all.push(turn);
     }
@@ -1921,8 +1930,8 @@ export class BridgeTurnQueue {
           }
           continue;
         }
-        const matchedInbox = this.matchInboxInput(ev);
-        if (!matchedInbox && !isMeaningfulUserEvent(ev)) {
+        const matchedInput = this.matchRecoveredClaudeInput(ev) ?? this.matchInboxInput(ev);
+        if (!matchedInput && !isMeaningfulUserEvent(ev)) {
           // Pure tool_result events are intra-turn tool output — never a
           // turn boundary, but the CoT observer wants them for the tool
           // timeline of the currently-collecting turn (or an armed pre-text
@@ -2065,12 +2074,12 @@ export class BridgeTurnQueue {
         this.clearPendingBackgroundWake(pendingWakeObserver);
         const excludedMark = fallback && !isCurrentManagedHttpUser(ev, fallback) ? fallback.mark : undefined;
         if (excludedMark) authorityExcluded?.add(ev);
-        if (!excludedMark && this.isBatchUserInput(ev, sourceJsonlPath, matchedInbox)
-          && this.handleAbsorbedInput(ev, sourceJsonlPath, pendingWakeObserver, matchedInbox, true)) {
+        if (!excludedMark && this.isBatchUserInput(ev, sourceJsonlPath, matchedInput)
+          && this.handleAbsorbedInput(ev, sourceJsonlPath, pendingWakeObserver, matchedInput, true)) {
           (authorityExcluded ??= new Set()).add(ev);
           continue;
         }
-        this.handleTurnStart(uuid, ev, sourceJsonlPath, excludedMark, internal?.directSubmitLive === true, matchedInbox);
+        this.handleTurnStart(uuid, ev, sourceJsonlPath, excludedMark, internal?.directSubmitLive === true, matchedInput);
       } else if (ev.type === 'attachment' && ev.attachment?.type === 'queued_command') {
         this.noteAbsorbedBackgroundNotice(ev);
         this.settleBackgroundTasksFromEvent(ev, false);
@@ -2083,7 +2092,9 @@ export class BridgeTurnQueue {
         // would skip queued_command events and the type-ahead'd turn's
         // assistant text would either be dropped or attributed to a
         // sibling turn.
-        const matchedInbox = this.matchInboxInput(ev);
+        const recoveredInput = this.matchRecoveredClaudeInput(ev);
+        const matchedInbox = recoveredInput?.inboxFingerprint ? recoveredInput : this.matchInboxInput(ev);
+        const matchedInput = recoveredInput ?? matchedInbox;
         if (matchedInbox || isMidTurnAbsorbedQueuedCommand(ev)) {
           // A human prompt folded into a Monitor wake turn means the model's
           // reply now answers the human too. Try binding a pending Lark mark
@@ -2093,7 +2104,7 @@ export class BridgeTurnQueue {
           // fail open by disarming the Monitor wake so its answer is delivered.
           const beforeHost = this.collecting;
           if (this.pendingBackgroundWake) this.pendingBackgroundWake.nonTerminalMonitor = false;
-          const matched = this.handleAbsorbedInput(ev, sourceJsonlPath, pendingWakeObserver, matchedInbox);
+          const matched = this.handleAbsorbedInput(ev, sourceJsonlPath, pendingWakeObserver, matchedInput);
           if (this.collecting === beforeHost) {
             this.disarmCollectingMonitorWake();
           }
@@ -2119,7 +2130,7 @@ export class BridgeTurnQueue {
           continue;
         }
         this.clearPendingBackgroundWake(pendingWakeObserver);
-        this.handleTurnStart(uuid, ev, sourceJsonlPath, undefined, internal?.directSubmitLive === true);
+        this.handleTurnStart(uuid, ev, sourceJsonlPath, undefined, internal?.directSubmitLive === true, matchedInput);
       } else if (isIntraTurnAttachmentEvent(ev)) {
         if (isClaudeStopHookStoppedContinuationEvent(ev)) {
           if (this.collecting && !this.collecting.closedByDurationMarker) {
@@ -3013,15 +3024,15 @@ export class BridgeTurnQueue {
   /** Claude can drain several queued user inputs before issuing one model
    * request. Only join exact managed inputs with native queue or inbox proof,
    * under the same unstarted conversation chain on this transcript. */
-  private isBatchUserInput(ev: TranscriptEvent, sourceJsonlPath?: string, matchedInbox?: BridgePendingTurn): boolean {
+  private isBatchUserInput(ev: TranscriptEvent, sourceJsonlPath?: string, matchedInput?: BridgePendingTurn): boolean {
     const host = this.collecting;
     if (!host?.exactContentMatch || host.isLocal || host.terminalObserved || host.closedByDurationMarker || host.hasAssistantActivity
       || !this.durationMarkerSeen || !sourceJsonlPath || host.sourceJsonlPath !== sourceJsonlPath
       || !this.matchesCollectingTurnLineage(ev)) return false;
     const live = this.liveStates.get(host);
     if (!live?.startUuid || live.apiRequestInFlight) return false;
-    if (matchedInbox && host.inboxFingerprint) return true;
-    const next = this.queue.find(turn => !turn.started);
+    if (matchedInput?.recoveredNativeInputUuid || (matchedInput && host.inboxFingerprint)) return true;
+    const next = this.queue.find(turn => !turn.started && !turn.recoveredNativeInputUuid);
     return host.cliQueueReleasedAtMs !== undefined && next?.cliQueueReleasedAtMs !== undefined;
   }
 
@@ -3037,15 +3048,15 @@ export class BridgeTurnQueue {
     ev: TranscriptEvent,
     sourceJsonlPath?: string,
     pendingWakeObserver?: PendingWakeCotObserver,
-    matchedInbox?: BridgePendingTurn,
+    matchedInput?: BridgePendingTurn,
     requireExact = false,
   ): boolean {
-    const next = matchedInbox ?? this.queue.find(t => !t.started);
+    const next = matchedInput ?? this.queue.find(t => !t.started && !t.recoveredNativeInputUuid);
     if (!next) return false;
     const atMs = eventTimeMs(ev) ?? Date.now();
     let fullContentMatch = true;
     let exactContentMatch = true;
-    if (matchedInbox) {
+    if (matchedInput) {
       this.moveBeforeUnstarted(next);
     } else {
       if (!next.contentFingerprint) return false;
@@ -3159,7 +3170,7 @@ export class BridgeTurnQueue {
     sourceJsonlPath?: string,
     excludedMark?: BridgePendingTurn,
     directSubmitLive = false,
-    matchedInbox?: BridgePendingTurn,
+    matchedInput?: BridgePendingTurn,
   ): void {
     this.pendingBackgroundWake = undefined;
     this.recentUnobservedTurn = null;
@@ -3198,13 +3209,13 @@ export class BridgeTurnQueue {
     }
     const tsParsed = ev.timestamp ? Date.parse(ev.timestamp) : NaN;
     const eventTimeMs = Number.isFinite(tsParsed) ? tsParsed : Date.now();
-    if (matchedInbox) this.moveBeforeUnstarted(matchedInbox);
-    const next = matchedInbox ?? this.queue.find(t => !t.started);
+    if (matchedInput) this.moveBeforeUnstarted(matchedInput);
+    const next = matchedInput ?? this.queue.find(t => !t.started && !t.recoveredNativeInputUuid);
     let consumedNext = false;
     let fullContentMatch = false;
     let exactContentMatch = false;
     if (next && next !== excludedMark) {
-      if (matchedInbox) {
+      if (matchedInput) {
         next.started = true;
         next.sourceJsonlPath ??= sourceJsonlPath;
         next.markTimeMs = eventTimeMs;
