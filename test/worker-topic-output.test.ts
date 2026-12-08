@@ -38,6 +38,7 @@ import { ProtectedResultStore } from '../src/services/protected-result-store.js'
 import { parseTrustedResultDelivery } from '../src/core/plugins/mcp/trusted-result-delivery.js';
 import { RecoveryOutcomeStore, recoveryStage } from '../src/services/recovery-outcomes.js';
 import { __testOnly_setRecoveryOutcomeStore } from '../src/core/recovery-outcome.js';
+import { recordTriggerFailureSuppression } from '../src/core/trigger-final-suppression.js';
 
 const APP = 'cli_worker_topic_output';
 const oldDataDir = config.session.dataDir;
@@ -101,6 +102,34 @@ async function waitFor(check: () => boolean): Promise<void> {
 }
 
 describe('worker final-output topic transport', () => {
+  it('routes a silent trigger’s absorbed answer to the human input’s frozen target exactly once', async () => {
+    const host = 'trg_internal';
+    const human = 'om_turn_old';
+    Object.assign(ds.session.turnReplyContexts![human], { requesterOpenId: 'ou_human', requesterIsBot: false });
+    recordTriggerFailureSuppression(ds, host);
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    __testOnly_setupWorkerHandlers(ds, worker, undefined, 1);
+    const final = { type: 'final_output', sessionId: ds.session.sessionId, turnId: host,
+      content: 'PRIVATE_TRIGGER_SUMMARY', lastUuid: 'host-uuid', absorbedTurnIds: [human] } as const;
+    const reply = { ...final, turnId: human, content: 'PUBLIC_FOLLOWUP_ANSWER', lastUuid: 'member-uuid',
+      absorbedTriggerHost: { turnId: host }, absorbedTurnIds: undefined };
+    worker.emit('message', final);
+    worker.emit('message', { ...reply, turnId: 'om_unbound', lastUuid: 'unbound' });
+    worker.emit('message', { ...reply, absorbedTriggerHost: { turnId: 'trg_loud' }, lastUuid: 'loud' });
+    worker.emit('message', reply);
+    await waitFor(() => mocks.reply.mock.calls.length > 0);
+    worker.emit('message', reply);
+    await waitFor(() => ds.lastBridgeEmittedUuid === `${ds.session.sessionId}:${reply.lastUuid}`);
+
+    expect(mocks.reply).toHaveBeenCalledOnce();
+    expect(mocks.reply.mock.calls[0]?.[0].path).toMatchObject({ message_id: 'om_source' });
+    expect(JSON.stringify(mocks.reply.mock.calls)).toContain('PUBLIC_FOLLOWUP_ANSWER');
+    expect(JSON.stringify(mocks.reply.mock.calls)).not.toContain('PRIVATE_TRIGGER_SUMMARY');
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
   it.each(['pending', 'unknown'] as const)('does not auto-receipt an explicitly mentioned silent turn after %s protected delivery', async status => {
     vi.useFakeTimers();
     try {
