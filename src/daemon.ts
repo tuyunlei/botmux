@@ -29927,7 +29927,13 @@ function recordDurablePrimaryInputCommit(
   if (appended.added) {
     ds.session.durablePrimaryInputCommits = appended.history;
   }
-  if (appended.added || ownerRecorded || recoveredFailureResolved) sessionStore.updateSession(ds.session);
+  if (appended.added || ownerRecorded || recoveredFailureResolved) {
+    try { sessionStore.updateSession(ds.session); }
+    catch (error) {
+      if (appended.added) ds.session.durablePrimaryInputCommits = previous;
+      throw error;
+    }
+  }
   const key = durablePrimaryInputCommitKey(ds.session.sessionId, receipt.turnId);
   const waiters = durablePrimaryInputCommitWaiters.get(key);
   if (!waiters) return;
@@ -39371,6 +39377,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           || !durablePrimaryRuntimeByApp.has(ds.larkAppId)) return;
       if (ds.session.workerGeneration !== context.workerGeneration) return;
       recordDurablePrimaryInputCommit(ds, receipt, context.workerGeneration);
+      if (receipt.durablePrimaryInbox && receipt.dispatchAttempt !== undefined
+        && (ds.initConfig?.cliId ?? ds.session.cliId) === 'claude-code' && ds.worker?.connected) {
+        ds.worker.send({ type: 'claude_steer_provider_commit_persisted', turnId: receipt.turnId,
+          dispatchAttempt: receipt.dispatchAttempt } satisfies DaemonToWorker);
+      }
       publishTurnLifecycle(ds, 'committed', receipt);
     },
     onRecoveredTurnAcknowledged(ds, receipt) {

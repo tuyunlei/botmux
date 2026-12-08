@@ -5136,6 +5136,15 @@ function notifyNativeTranscriptConsumedLarkTurn(
     };
     persistActiveClaudeNativeReceipt(exactAttempt);
   }
+  if (exactAttempt?.item.durablePrimaryInbox && exactAttempt.item.dispatchAttempt !== undefined
+    && typeof persistAndPublishDurableClaudeReceipt === 'function') {
+    persistAndPublishDurableClaudeReceipt(exactAttempt, {
+      nativeSessionId: resolvedSessionId,
+      nativeTurnId: turn.absorbedAtUuid ?? turn.userUuid,
+      ...absorbedHost,
+    });
+    return;
+  }
   if (absorbedHost) {
     acknowledgeNativeInputConsumed(
       turn.turnId,
@@ -37311,6 +37320,8 @@ type ManagedClaudeSteerReceipt = ManagedClaudeSteerAttempt & {
   activeDelivery?: ActiveClaudeSteerReceipt;
   activeDeliveryRecorded?: true;
   nativeReceiptAcknowledged?: true;
+  providerCommitPersisted?: true;
+  pendingNativeReceipt?: ManagedClaudeSteerAttempt['nativeReceipt'];
 };
 const claudeSteerReceipts: ManagedClaudeSteerReceipt[] = [];
 let claudeSteerJournal: string | undefined;
@@ -37432,7 +37443,7 @@ function restoreManagedClaudeSteerAttempts(cfg: Extract<DaemonToWorker, { type: 
       isolatedClaudeSteerAttempts.add(key);
       log(`Isolated unreadable Claude steer attempt key=${key}`);
     })) {
-      claudeSteerReceipts.push({ ...attempt, offset: attempt.startOffset, status: 'unseen' });
+      claudeSteerReceipts.push({ ...attempt, offset: attempt.startOffset, status: attempt.nativeReceipt ? 'consumed' : 'unseen' });
     }
   } catch (error) {
     claudeSteerJournalUnreadable = true;
@@ -37457,6 +37468,30 @@ function commitConsumedClaudeSteer(receipt: ManagedClaudeSteerReceipt): void {
   }
   if (item.queuedActivationToken) acknowledgeQueuedActivation(item);
   receipt.nativeReceiptAcknowledged = true;
+}
+
+function persistAndPublishDurableClaudeReceipt(receipt: ManagedClaudeSteerReceipt,
+  proof = receipt.pendingNativeReceipt): void {
+  if (receipt.nativeReceiptAcknowledged) return;
+  if (!receipt.nativeReceipt && proof) {
+    if (!claudeSteerJournal) return;
+    receipt.pendingNativeReceipt = proof;
+    try {
+      const { pendingNativeReceipt: _transient, ...attempt } = receipt;
+      persistClaudeSteerAttempt(claudeSteerJournal, { ...attempt, nativeReceipt: proof }, receipt);
+      receipt.nativeReceipt = proof;
+      receipt.pendingNativeReceipt = undefined;
+    } catch (error) {
+      log(`Holding Claude native commit until its proof can be saved: ${(error as Error).message}`);
+      return;
+    }
+  }
+  const saved = receipt.nativeReceipt;
+  if (!saved) return;
+  acknowledgeNativeInputConsumed(receipt.item.turnId, 'claude_transcript_user_record', saved.nativeSessionId,
+    saved.nativeTurnId, receipt.item.dispatchAttempt,
+    saved.hostTurnId ? { hostTurnId: saved.hostTurnId, hostDispatchAttempt: saved.hostDispatchAttempt } : undefined);
+  commitConsumedClaudeSteer(receipt);
 }
 
 function persistActiveClaudeNativeReceipt(attempt: ManagedClaudeSteerReceipt): void {
@@ -37544,7 +37579,13 @@ function refreshClaudeSteerReceipts(): boolean {
           && !pendingMessages.some(isThisInput)) replay.push(receipt);
         continue;
       }
-      if (receipt.status !== 'consumed' || !receipt.nativeReceiptAcknowledged) continue;
+      if (receipt.status !== 'consumed') continue;
+      if (!receipt.nativeReceiptAcknowledged && (receipt.nativeReceipt || receipt.pendingNativeReceipt)) {
+        persistAndPublishDurableClaudeReceipt(receipt);
+      }
+      if (!receipt.nativeReceiptAcknowledged) continue;
+      if (receipt.item.durablePrimaryInbox && receipt.item.dispatchAttempt !== undefined
+        && !receipt.providerCommitPersisted) continue;
       if (receipt.activeDelivery) persistActiveClaudeNativeReceipt(receipt);
       if (receipt.item.activeClaudeSteer && !receipt.activeDeliveryRecorded) continue;
       if (claudeSteerJournal) finishClaudeSteerAttempt(claudeSteerJournal, receipt);
@@ -40942,9 +40983,15 @@ function sendToPty(
   if (fatalWorkerErrorPending) return false;
   // The recovered journal owns the same logical delivery even if a durable
   // dispatcher retries it before the native provider-commit ACK comes back.
-  if (turnId && typeof claudeSteerReceipts !== 'undefined' && claudeSteerReceipts.some(receipt =>
+  const priorSteer = turnId && typeof claudeSteerReceipts !== 'undefined' ? claudeSteerReceipts.find(receipt =>
     receipt.item.turnId === turnId && (receipt.item.dispatchAttempt === opts.dispatchAttempt
-      || (receipt.item.durablePrimaryInbox && opts.durablePrimaryInbox)))) return true;
+      || (receipt.item.durablePrimaryInbox && opts.durablePrimaryInbox))) : undefined;
+  if (priorSteer) {
+    if (priorSteer.nativeReceiptAcknowledged && priorSteer.item.durablePrimaryInbox && !priorSteer.providerCommitPersisted) {
+      acknowledgeTurnInputCommitted(turnId, priorSteer.item.dispatchAttempt, true);
+    }
+    return true;
+  }
   rememberTurnLinkRefMode(turnId, opts.dispatchAttempt, opts.linkRefMode);
   // A followed cross-chat bot reply is a separate source-turn principal even
   // when another reply from the same peer bot currently owns the CLI. Keep it
@@ -61264,6 +61311,15 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'claude_steer_provider_commit_persisted': {
+      const receipt = claudeSteerReceipts.find(candidate => candidate.item.turnId === msg.turnId
+        && candidate.item.dispatchAttempt === msg.dispatchAttempt && candidate.item.durablePrimaryInbox);
+      if (receipt?.nativeReceiptAcknowledged) {
+        receipt.providerCommitPersisted = true;
+        refreshClaudeSteerReceipts();
+      }
+      break;
+    }
     case 'active_claude_steer_source_checked': {
       activeClaudeSourceChecks.get(msg.requestId)?.(msg.decision);
       break;
