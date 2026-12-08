@@ -5092,6 +5092,7 @@ function notifyNativeTranscriptConsumedLarkTurn(
     isScheduled?: boolean;
     absorbedIntoTurnId?: string;
     absorbedIntoDispatchAttempt?: number;
+    absorbedAtUuid?: string;
   },
   evidence: { fullContentMatch: boolean; sourceJsonlPath?: string },
 ): void {
@@ -5131,7 +5132,7 @@ function notifyNativeTranscriptConsumedLarkTurn(
       deliveryId: binding.deliveryId, expectedTurnId: binding.expectedTurnId, expectedAttempt: binding.expectedAttempt,
       actualTurnId: absorbedHost?.hostTurnId ?? turn.turnId,
       actualAttempt: absorbedHost?.hostDispatchAttempt ?? turn.dispatchAttempt,
-      nativeSessionId: resolvedSessionId, nativeAnchor: turn.userUuid,
+      nativeSessionId: resolvedSessionId, nativeAnchor: turn.absorbedAtUuid ?? turn.userUuid,
     };
     persistActiveClaudeNativeReceipt(exactAttempt);
   }
@@ -5140,7 +5141,7 @@ function notifyNativeTranscriptConsumedLarkTurn(
       turn.turnId,
       'claude_transcript_user_record',
       resolvedSessionId,
-      turn.userUuid,
+      turn.absorbedAtUuid ?? turn.userUuid,
       turn.dispatchAttempt,
       absorbedHost,
     );
@@ -5150,9 +5151,12 @@ function notifyNativeTranscriptConsumedLarkTurn(
     } else {
       acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId, turn.userUuid, turn.dispatchAttempt);
     }
-  } else {
+  } else if (turn.dispatchAttempt === undefined) {
     acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId);
+  } else {
+    acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId, undefined, turn.dispatchAttempt);
   }
+  if (exactAttempt && typeof commitConsumedClaudeSteer === 'function') commitConsumedClaudeSteer(exactAttempt);
 }
 
 /** Secondary paths are retired transcripts kept only to drain their existing
@@ -37306,6 +37310,7 @@ type ManagedClaudeSteerReceipt = ManagedClaudeSteerAttempt & {
   notifyAfterAccountCopy?: () => void;
   activeDelivery?: ActiveClaudeSteerReceipt;
   activeDeliveryRecorded?: true;
+  nativeReceiptAcknowledged?: true;
 };
 const claudeSteerReceipts: ManagedClaudeSteerReceipt[] = [];
 let claudeSteerJournal: string | undefined;
@@ -37440,10 +37445,18 @@ function settleClaudeSteerReceipt(receipt: ManagedClaudeSteerReceipt, nativeSess
   log(`CLI input receipt turn=${shortCorrelationId(receipt.item.turnId)} transport=${receipt.transport} status=consumed`);
   const item = receipt.item;
   recordStructuredInput(item.turnId, item.content, item.structuredSourceTurnIds, nativeSessionId);
+}
+
+/** Queue ownership and byte-level takeup alone do not choose a BotMux turn.
+ * Publish the provider commit after the bridge emitted its native receipt. */
+function commitConsumedClaudeSteer(receipt: ManagedClaudeSteerReceipt): void {
+  if (receipt.nativeReceiptAcknowledged) return;
+  const item = receipt.item;
   if (deferTurnInputCommitUntilSubmission(item.dispatchAttempt, item.durablePrimaryInbox)) {
-    acknowledgeTurnInputCommitted(item.turnId, item.dispatchAttempt);
+    acknowledgeTurnInputCommitted(item.turnId, item.dispatchAttempt, item.durablePrimaryInbox);
   }
   if (item.queuedActivationToken) acknowledgeQueuedActivation(item);
+  receipt.nativeReceiptAcknowledged = true;
 }
 
 function persistActiveClaudeNativeReceipt(attempt: ManagedClaudeSteerReceipt): void {
@@ -37531,7 +37544,7 @@ function refreshClaudeSteerReceipts(): boolean {
           && !pendingMessages.some(isThisInput)) replay.push(receipt);
         continue;
       }
-      if (receipt.status !== 'consumed') continue;
+      if (receipt.status !== 'consumed' || !receipt.nativeReceiptAcknowledged) continue;
       if (receipt.activeDelivery) persistActiveClaudeNativeReceipt(receipt);
       if (receipt.item.activeClaudeSteer && !receipt.activeDeliveryRecorded) continue;
       if (claudeSteerJournal) finishClaudeSteerAttempt(claudeSteerJournal, receipt);
@@ -37861,13 +37874,9 @@ async function flushPending(): Promise<void> {
   // flushPendingInjections 消费完 barrier 后由其 finally 的 re-kick 排空。
   if (shouldDeferUserFlush(pendingInjections)) return;
   if (bareShellLaunchBlocked) return;  // launch is held at a bare shell — don't type prompts into it
-  // Screen-idle is not a durable receipt. A permission/AskUser prompt can look
-  // idle while the logical delivery is unresolved, so no following IM or
-  // meeting turn may cross this boundary until an explicit terminal releases
-  // the active attempt.
-  if (!pendingInputMayFlush(durableTurnInFlight, pendingMessages[0])
-    && !(typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo()
-      && pendingMessages[0] && claudePromptMaySteer(pendingMessages[0]))) return;
+  const serialClaude = typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo();
+  // Keep non-Claude durable input ahead of every composer and dialog probe.
+  if (!serialClaude && !pendingInputMayFlush(durableTurnInFlight, pendingMessages[0])) return;
   // A no-native or locally-unregistered RPC delivery is deliberately
   // fail-closed: its exact execution state is unknown. Codex normally permits
   // type-ahead/steer, but admitting a successor here could merge it into the
@@ -38006,6 +38015,9 @@ async function flushPending(): Promise<void> {
   if (replayHead && !foregroundReady && !claudeSteerReady) return;
   const claudeSteerAdmits = (candidate: PendingCliInput | undefined): boolean =>
     claudeSteerReady && candidate === head && !!candidate && claudePromptMaySteer(candidate);
+  // Only native foreground evidence admits a Claude successor while its
+  // durable host is live. Schedule admission does not change that owner.
+  if (serialClaude && !claudeSteerAdmits(head) && !pendingInputMayFlush(durableTurnInFlight, head)) return;
   const { supportsTypeAhead: runtimeSupportsTypeAhead, allowBackToBackWrites } = runtimePtyInputPolicy();
   // Do not fold another message into a turn whose only start signal is a host
   // write. Real start evidence restores the adapter's ordinary type-ahead path.
@@ -40928,13 +40940,20 @@ function sendToPty(
   } = {},
 ): boolean {
   if (fatalWorkerErrorPending) return false;
+  // The recovered journal owns the same logical delivery even if a durable
+  // dispatcher retries it before the native provider-commit ACK comes back.
+  if (turnId && typeof claudeSteerReceipts !== 'undefined' && claudeSteerReceipts.some(receipt =>
+    receipt.item.turnId === turnId && (receipt.item.dispatchAttempt === opts.dispatchAttempt
+      || (receipt.item.durablePrimaryInbox && opts.durablePrimaryInbox)))) return true;
   rememberTurnLinkRefMode(turnId, opts.dispatchAttempt, opts.linkRefMode);
   // A followed cross-chat bot reply is a separate source-turn principal even
   // when another reply from the same peer bot currently owns the CLI. Keep it
   // on the terminal boundary instead of letting adapter type-ahead, queue
   // merging, or isolation-off envelope adoption splice tasks together.
+  const scheduledNeedsSerialTurn = turnId && parseScheduledTurnId(turnId)
+    && !(typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo());
   const queueAfterActiveTurn = inputForcesSerialTurn(
-    { ...opts, ...((turnId && parseScheduledTurnId(turnId)) ? { queueAfterActiveTurn: true as const } : {}) },
+    { ...opts, ...(scheduledNeedsSerialTurn ? { queueAfterActiveTurn: true as const } : {}) },
     activeTurnAuthority.snapshot()?.caller,
   );
   const next: PendingCliInput = {
@@ -57247,8 +57266,10 @@ function markReplyInputConsumed(
   dispatchAttempt?: number,
   absorbedHost?: { hostTurnId: string; hostDispatchAttempt?: number },
 ): void {
+  const exactClaudeAttempt = typeof lastInitConfig !== 'undefined' && lastInitConfig?.cliId === 'claude-code'
+    && !lastInitConfig.adoptMode;
   const queued = queuedTypeAheadTurns.find(turn =>
-    turn.turnId === turnId && (dispatchAttempt === undefined || turn.dispatchAttempt === dispatchAttempt));
+    turn.turnId === turnId && (turn.dispatchAttempt === dispatchAttempt || (!exactClaudeAttempt && dispatchAttempt === undefined)));
   if (!queued) return;
   const validHostId = absorbedHost?.hostTurnId
     && (typeof isValidMarkerIdentityTurnId !== 'function' || isValidMarkerIdentityTurnId(absorbedHost.hostTurnId))
@@ -57366,7 +57387,8 @@ function acknowledgeNativeInputConsumed(
   }
   // The CLI has the input in its own history: a crash no longer re-delivers
   // it to a resumed CLI (see InflightInputTracker.onTurnStarted).
-  inflightInputs.onTurnStarted(turnId);
+  if (proofKind === 'claude_transcript_user_record') inflightInputs.onTurnStarted(turnId, { dispatchAttempt });
+  else inflightInputs.onTurnStarted(turnId);
   send({
     type: 'native_input_consumed', turnId, proofKind,
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
