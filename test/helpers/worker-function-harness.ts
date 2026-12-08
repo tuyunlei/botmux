@@ -281,6 +281,8 @@ function transpiledWorkerFunction(name: string): string {
  */
 function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | symbol): unknown {
   if (key === 'antigravityQuietFooterTaskHolds') return (scope[key] ??= new WeakMap());
+  // Isolated function and IPC fixtures have no native Claude viewport.
+  if (key === 'claudeOwnerChooserHoldsInput') return () => false;
   // The recovery's own tests inject its real controller. Older isolated
   // function fixtures have no backend lifecycle and must not start one.
   if (key === 'requestMissingBackendRecovery') return (scope.requestMissingBackendRecovery ??= () => {});
@@ -528,9 +530,6 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // Input-focus guard is inert unless a fixture explicitly models a dialog or
     // draft. This keeps unrelated worker-function tests on their original path.
     if (key === 'sessionInputBlocksDeliveryNow') return () => false;
-    // TEMPORARY (fork-only): the Claude account-owner chooser hold is inert
-    // unless a fixture models it; its own suites drive the real worker.
-    if (key === 'claudeOwnerChooserHoldsInput') return () => false;
     if (key === 'noteOwnerChooserInputWrite') return () => {};
     if (key === 'claudeLimitEvidenceAfterMs') return 0;
     if (key === 'claudeQuotaBlocksAutomatic') return () => {
