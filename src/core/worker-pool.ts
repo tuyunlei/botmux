@@ -43050,7 +43050,9 @@ function forkAdoptWorkerUnmetered(
   initializeWorkerIpcBootstrap(worker);
   afterWorkerIpcBootstrap(worker, () => {
     if (ds.worker !== worker || ds.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
-    if (initMsg.prompt && typeof stageLarkRecallInput === 'function') stageLarkRecallInput(ds, initMsg.turnId);
+    if (initMsg.type === 'init' && initMsg.prompt && typeof stageLarkRecallInput === 'function') {
+      stageLarkRecallInput(ds, initMsg.turnId);
+    }
     opts?.onIpcDispatchAttempted?.();
     worker.send(initMsg);
   });
