@@ -1602,7 +1602,7 @@ import { admitScheduledInput } from './scheduled-input-admission.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from './scheduled-send.js';
 import { findScheduleRunTrigger } from '../services/schedule-run-log-store.js';
 import { triggerFailureStaysWithCaller, turnFailureAudience, type TurnFailureAudience } from './turn-failure-notice.js';
-import { inheritActiveTurnFinalSuppression, isTriggerFailureSuppressed, isTriggerFinalSuppressed, recordTriggerFailureSuppression } from './trigger-final-suppression.js';
+import { inheritActiveTurnFinalSuppression, isTriggerFailureSuppressed, isTriggerFinalSuppressed, isTriggerOutputSuppressed, recordTriggerFailureSuppression } from './trigger-final-suppression.js';
 import { writeDeferredTopicBinding } from './deferred-topic-binding.js';
 import {
   currentDeviceIsolationFreezeLease,
@@ -2366,6 +2366,7 @@ function explicitSendOnly(ds: DaemonSession): boolean {
 }
 
 function freezeOutputSink(ds: DaemonSession, msg: Extract<WorkerToDaemon, { type: 'final_output' }>): OutputSink {
+  if (isTriggerOutputSuppressed(ds, msg)) return { kind: 'suppressed', reason: 'admission_suppressed' };
   if (isSilentMessageListenerSession(ds.session)) return { kind: 'suppressed', reason: 'silent_message_listener' };
   const policyTurnId = finalOutputPolicyTurnId(msg);
   if (isDutyTurn(policyTurnId)) return { kind: 'http', mode: 'wait' };
@@ -2374,7 +2375,7 @@ function freezeOutputSink(ds: DaemonSession, msg: Extract<WorkerToDaemon, { type
   if (origin && origin.kind !== 'im') return origin;
   if (ds.session.vcMeetingReceiver || isMeetingDrivenTurn(ds, policyTurnId, msg.dispatchAttempt)) return { kind: 'managed' };
   const native = ds.session.codexAppDispatchLedger?.find(entry => entry.dispatchId === msg.codexAppSettlement?.dispatchId);
-  if (native?.deliverySink === 'suppressed' || msg.suppressDelivery || isTriggerFinalSuppressed(ds, policyTurnId)
+  if (native?.deliverySink === 'suppressed' || msg.suppressDelivery
     || isSilentScheduledTurn(ds, policyTurnId)) return { kind: 'suppressed', reason: 'admission_suppressed' };
   const doc = resolveDocCommentTarget(ds, policyTurnId);
   if (doc) return { kind: 'doc', context: { ...doc } };
@@ -2408,6 +2409,10 @@ function finalOutputHandoffHost(appId: string): FinalOutputHandoffHost {
       publishAttentionPatch(ds);
     },
     knownReceipt: record => {
+      const active = findActiveBySessionId(record.output.sessionId);
+      if (active?.larkAppId === appId && isTriggerOutputSuppressed(active, record.output)) {
+        return { suppressed: true, reason: 'admission_suppressed' };
+      }
       const final = new TurnSendLedger(config.session.dataDir).read({ larkAppId: appId, sessionId: record.output.sessionId, turnId: record.output.turnId })?.final;
       if (final) return { messageId: final.messageId, suppressed: true };
       if (record.state !== 'prepared') return undefined;
@@ -2496,7 +2501,7 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
   const journal = outputDeliveryJournal(dataDir, appId);
   const fileCopy = new Map(producer.readPending().map(snapshot => [snapshot.id, snapshot]));
   if (fileCopy.size === 0 && !journal.hasUnsettled(session.sessionId)) return;
-  const removeProducerCopy = (record: OutputDeliveryRecord): void => {
+  const removeProducerCopy = (record: Pick<OutputDeliveryRecord, 'id' | 'fingerprint'>): void => {
     const copy = fileCopy.get(record.id);
     if (!copy || copy.fingerprint !== record.fingerprint || !owns()) return;
     try { producer.remove(copy); }
@@ -2524,6 +2529,10 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
   for (const snapshot of fileCopy.values()) {
     const output = snapshot.output;
     if (output.sessionId !== session.sessionId || output.codexAppSettlement) continue;
+    if (isTriggerOutputSuppressed(ds, output)) {
+      removeProducerCopy(snapshot);
+      continue;
+    }
     const sink = journal.sink(session.sessionId, output.turnId);
     if (sink?.kind !== 'im' || !sink.answerRequired) continue;
     const recorded = journal.read(snapshot.id);
@@ -2549,6 +2558,7 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
     await coordinator.deliver(record, {
       owns,
       process: async (stored, control) => {
+        if (isTriggerOutputSuppressed(ds, stored.output)) return { status: 'suppressed' };
         if (control.record.sink.kind === 'im' && control.record.sink.recoverEmptyReply) {
           control = guardRecoveredImOutput(ds, control);
         }
@@ -2769,6 +2779,10 @@ function acceptFinalOutputOffer(ds: DaemonSession, offer: FinalOutputOffer): voi
   const snapshot = validateFinalOutputSnapshot(ds.larkAppId, offer);
   if (!finalOutputHandoffSupported(ds) || offer.version !== 1 || offer.token !== ds.initConfig?.finalOutputHandoff?.token
     || snapshot.output.sessionId !== ds.session.sessionId || ds.session.status !== 'active') throw new Error('final_output_handoff_not_authorized');
+  if (isTriggerOutputSuppressed(ds, snapshot.output)) {
+    ds.worker?.send({ type: 'final_output_accepted', intentId: snapshot.intentId, fingerprint: snapshot.fingerprint, token: offer.token } as DaemonToWorker);
+    return;
+  }
   const host = finalOutputHandoffHost(ds.larkAppId);
   const existing = host.store.read(snapshot.intentId);
   const origin = existing ?? host.store.readOrigin(ds.session.sessionId, snapshot.output.turnId);
@@ -28925,7 +28939,7 @@ function setupWorkerHandlers(
   const undeliveredFinalNotices = new Set<string>();
   const archivedUndeliveredFinals = new Map<string, import('../services/undelivered-reply-archive.js').ArchivedUndeliveredReply | null>();
   const reportUndeliveredFinal = (final: Extract<WorkerToDaemon, { type: 'final_output' }>, reason: string): void => {
-    if (ds.worker !== worker) return;
+    if (ds.worker !== worker || isTriggerOutputSuppressed(ds, final)) return;
     logger.warn(`[${t}] Final output from current worker not delivered turn=${final.turnId} reason=${reason}`);
     if (!final.content.trim()) return;
     if (managedFinalOutputSuppressed(final.turnId, final.dispatchAttempt) || managedAuxUiSuppressed(final.turnId, final.dispatchAttempt)) return;
@@ -29148,13 +29162,10 @@ function setupWorkerHandlers(
   const managedFinalOutputSuppressed = (
     turnId?: string,
     dispatchAttempt?: number,
-    terminalDiagnostic = false,
   ): boolean => {
     if (isSilentMessageListenerSession(ds.session)) return true;
     if (isSilentScheduledTurn(ds, turnId)) return true;
-    // Loud triggers suppress model replies, not a redacted runtime failure.
-    // Scheduled silence and managed/attempt ownership remain authoritative.
-    if (!terminalDiagnostic && isTriggerFinalSuppressed(ds, turnId)) return true;
+    if (isTriggerFailureSuppressed(ds, turnId)) return true;
     // Only a genuinely meeting-driven turn is subject to the durable meeting-send
     // policy; a plain user turn on this session posts through the ordinary path
     // (see isMeetingDrivenTurn).
@@ -30678,26 +30689,15 @@ function setupWorkerHandlers(
         if (shouldDropMismatchedFinalOutput(ds, msg, t)) { answerPersisted(false); return undefined; }
         if (shouldDropMismatchedHermesFinalOutput(ds, msg, t)) { answerPersisted(true); return undefined; }
         const policyTurnId = finalOutputPolicyTurnId(msg);
-        // `turnFailureNotice: owner|off` opts out of this diagnostic and keeps
-        // the trigger's failure with its caller.
-        const triggerFailureNotice = msg.turnFailed === true
-          && isTriggerFinalSuppressed(ds, policyTurnId)
-          && !triggerFailureStaysWithCaller(getBot(ds.larkAppId).config.turnFailureNotice)
-          ? msg.turnFailureNotice?.trim()
-          : undefined;
-        if (managedFinalOutputSuppressed(policyTurnId, msg.dispatchAttempt, Boolean(triggerFailureNotice))
-          || (triggerFailureNotice && managedAuxUiSuppressed(policyTurnId, msg.dispatchAttempt))) {
+        if (managedFinalOutputSuppressed(policyTurnId, msg.dispatchAttempt)) {
           logger.debug(`[${t}] final_output captured/discarded for silent turn ${msg.turnId.substring(0, 8)}`);
           answerPersisted(true);
           return { status: 'suppressed' };
         }
-        // Keep suppressed partial answers and machine receipts out of chat.
-        // Older workers lacking a separate diagnostic retain fail-closed silence.
-        const finalOutput = triggerFailureNotice ? { ...msg, content: triggerFailureNotice } : msg;
         // Late recovery can mint a synthetic turn ID. The original turn still
         // owns the IM filter, including when global V2 handoff is enabled.
         if (journal && msg.sessionId === ds.session.sessionId && policyTurnId !== msg.turnId
-          && isInternalBridgeFinal(journal.sink(msg.sessionId, policyTurnId), finalOutput)) {
+          && isInternalBridgeFinal(journal.sink(msg.sessionId, policyTurnId), msg)) {
           logger.warn(`[${t}] Ignored internal final text recovered for turn ${policyTurnId.substring(0, 8)}`);
           return { status: 'suppressed', owner: INTERNAL_BRIDGE_FINAL_REJECTION };
         }
@@ -30730,12 +30730,12 @@ function setupWorkerHandlers(
             ? outputDeliveryJournal(config.session.dataDir, ds.larkAppId) : undefined);
           const directSink = msg.sessionId === ds.session.sessionId
             ? directJournal?.sink(msg.sessionId, policyTurnId) : undefined;
-          if (directSink?.kind === 'im' && isInternalBridgeFinal(directSink, finalOutput)) {
+          if (directSink?.kind === 'im' && isInternalBridgeFinal(directSink, msg)) {
             // Direct/V1 delivery has no coordinator callback of its own. Leave
             // the same exact-attempt durable rejection that V2 terminals and
             // cold recovery use, rather than a receipt-less suppression that
             // would leave their required-reply display pending forever.
-            const snapshot = outputSnapshot(ds.larkAppId, finalOutput);
+            const snapshot = outputSnapshot(ds.larkAppId, msg);
             const record = directJournal!.accept(snapshot, directSink);
             if (record.state !== 'settled' && record.state !== 'rejected') {
               const owner = directJournal!.newOwner();
@@ -30749,11 +30749,11 @@ function setupWorkerHandlers(
           if (sessionController && ownsWorkerSession() && !isSessionTransferring(ds) && !sessionController.currentAuthority()) {
             reportUndeliveredFinal(msg, 'superseded_runtime');
           }
-          deliverFinalOutputWithShutdownDrain(ds, finalOutput, t, ownsLifecycleMutation, answerPersisted);
+          deliverFinalOutputWithShutdownDrain(ds, msg, t, ownsLifecycleMutation, answerPersisted);
           return undefined;
         }
         try {
-          const receipt = await deliverFinalOutputWithOutputControl(ds, finalOutput, t, outputControl,
+          const receipt = await deliverFinalOutputWithOutputControl(ds, msg, t, outputControl,
             outputControl.record.sink.kind === 'im' ? outputControl.record.sink.context.target : undefined);
           answerPersisted(receipt !== undefined);
           return receipt;
@@ -30798,6 +30798,7 @@ function setupWorkerHandlers(
     await coordinator.deliver(record, {
       owns: authority,
       process: async (record, control) => {
+        if (!record.output.codexAppSettlement && isTriggerOutputSuppressed(ds, record.output)) return { status: 'suppressed' };
         if (control.record.sink.kind === 'im' && control.record.sink.recoverEmptyReply) {
           control = guardRecoveredImOutput(ds, control);
         }
@@ -39157,6 +39158,23 @@ function setupWorkerHandlers(
     }
   };
   const handleWorkerMessage = async (msg: WorkerToDaemon): Promise<void> => {
+    // Suppression is set by the host at input admission. A replaced execution
+    // cannot make an intentionally internal output eligible for a group reply.
+    if (msg.type === 'absorbed_reply' && !msg.progress && isTriggerOutputSuppressed(ds, msg)) return;
+    if (msg.type === 'final_output' && !msg.codexAppSettlement && isTriggerOutputSuppressed(ds, msg)) {
+      if (ds.worker !== worker || (msg.sessionId !== undefined && msg.sessionId !== ds.session.sessionId)) return;
+      if (!msg.handoff) {
+        finalOutputPersistAck(worker, msg, ds)(true);
+        return;
+      }
+      if (msg.handoff.version !== 2 || msg.handoff.token !== ds.initConfig?.finalOutputHandoff?.token
+        || msg.sessionId !== ds.session.sessionId) return;
+      const snapshot = outputSnapshot(ds.larkAppId, msg);
+      if (msg.handoff.id === snapshot.id && msg.handoff.fingerprint === snapshot.fingerprint) {
+        worker.send({ type: 'final_output_settled', id: snapshot.id, fingerprint: snapshot.fingerprint, token: msg.handoff.token });
+      }
+      return;
+    }
     if (!sessionController || !contractWorker || msg.type === 'worker_ipc_ready') return handleLegacyWorkerMessage(msg);
     // Catalog maintenance precedes native spawn, so it cannot require an
     // executor binding. The private child channel, current worker generation,

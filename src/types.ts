@@ -1339,7 +1339,7 @@ export interface Session {
    *  A turn that re-sends that failed input reuses the card when it fails
    *  the same way (services/failed-turn-rewind.ts). */
   lastFailureCard?: { turnId: string; messageId: string; ownerOpenId?: string };
-  /** Exact external turns whose failures stay with their caller, including recovery after restart. */
+  /** Exact external turns whose automatic finals are internal. Retained across worker and daemon recovery. */
   suppressedTriggerFailureTurns?: Record<string, number>;
   /** A failed input that was cut from the transcript and re-sent (alone or
    *  ahead of a newer input) as `turnId`. While that turn keeps failing
