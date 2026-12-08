@@ -1,3 +1,4 @@
+import { LarkTurnRecall, recallRoute } from '../services/lark-turn-recall.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
 import { sessionDelegatedSlashCommands } from './remote-runner-slash.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
@@ -15,7 +16,7 @@ import { showDefaultModelPicker, showSessionModelPicker, authorizeSessionPinMode
 import { supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import { inspectAntigravityAccounts } from '../services/antigravity-accounts.js';
 import { cancelAntigravityRotationReplay, formatAntigravityStatusLine } from './antigravity-rotation.js';
-import { resetSessionCodexModelSelection, dshRuntimeForSession, updateLarkRecallRoute } from './worker-pool.js';
+import { resetSessionCodexModelSelection, dshRuntimeForSession } from './worker-pool.js';
 import { formatSlashGroupName, parseGroupCreationArgs, resolveGroupCreationAgents, resolveGroupDecorations, knownGroupBotMentions, knownGroupBotNames, shouldOpenGroupCreateCard, type GroupCreationArgs } from '../services/group-creation-options.js';
 import { recordCreatedGroup } from '../services/created-groups-store.js';
 import {
@@ -9260,7 +9261,8 @@ export async function startCodexAppThreadSession(
     }
     current.session.adoptedFrom = undefined;
     sessionStore.updateSession(current.session);
-    updateLarkRecallRoute(current);
+    new LarkTurnRecall(config.session.dataDir, current.larkAppId).updateRoute(current.session.sessionId,
+      recallRoute(current.chatId, current.scope, current.session.rootMessageId, current.session.projectRouteRevision));
     forkWorker(current, '', true);
     noteProjectAssociationChanged(current.session);
     return { status: 'switched' as const, anchor: sessionAnchorId(current) };
@@ -9382,7 +9384,8 @@ export async function startAdoptSession(
     current.session.projectImportSource = 'adopt';
     markProjectImportPending(current.session);
     sessionStore.updateSession(current.session);
-    updateLarkRecallRoute(current);
+    new LarkTurnRecall(config.session.dataDir, current.larkAppId).updateRoute(current.session.sessionId,
+      recallRoute(current.chatId, current.scope, current.session.rootMessageId, current.session.projectRouteRevision));
     const admission = forkAdoptWorker(current);
     if (admission !== 'accepted') {
       current.session.projectImportPending = false;

@@ -19923,7 +19923,7 @@ function larkRecipientRoute(ds: DaemonSession) {
   return recallRoute(ds.chatId, ds.scope, ds.session.rootMessageId, ds.session.projectRouteRevision);
 }
 
-export function updateLarkRecallRoute(ds: DaemonSession): void {
+function updateLarkRecallRoute(ds: DaemonSession): void {
   new LarkTurnRecall(config.session.dataDir, ds.larkAppId).updateRoute(ds.session.sessionId, larkRecipientRoute(ds));
 }
 
