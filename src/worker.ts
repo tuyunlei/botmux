@@ -4854,7 +4854,14 @@ function notifyNativeTranscriptConsumedLarkTurn(
     : claudeSteerReceipts.find(receipt => receipt.item.turnId === turn.turnId
       && receipt.item.dispatchAttempt === turn.dispatchAttempt);
   if (exactAttempt) {
-    if (exactAttempt.path !== evidence.sourceJsonlPath) return;
+    if (!evidence.sourceJsonlPath) return;
+    if (exactAttempt.path !== evidence.sourceJsonlPath
+      && exactAttempt.accountCopy?.path !== evidence.sourceJsonlPath) {
+      if (ownerChooserRunActive()) {
+        exactAttempt.notifyAfterAccountCopy = () => notifyNativeTranscriptConsumedLarkTurn(turn, evidence);
+      }
+      return;
+    }
     refreshClaudeSteerReceipt(exactAttempt);
     if (exactAttempt.status !== 'consumed') return;
   }
@@ -32863,6 +32870,9 @@ function startOwnerChooserRun(): void {
     && Date.now() - written.atMs <= OWNER_CHOOSER_QUEUED_INPUT_WINDOW_MS
     ? { content: written.content, writtenAtMs: written.atMs }
     : undefined;
+  const steerAttempt = writtenInput && claudeSteerReceipts.find(receipt => receipt.status !== 'consumed'
+    && receipt.path === bridgeJsonlPath && receipt.pid === bridgeCliPid
+    && receipt.fingerprint === fingerprintPromptText(sanitizeClaudeInput(writtenInput.content)));
   const preCliSessionId = inputDeliveryObservedCliSessionId ?? bridgeObservedCliSessionId
     ?? lastInitConfig?.cliSessionId ?? sessionId;
   const isCurrent = (): boolean => backend === be && cliSpawnGeneration === generation;
@@ -32874,8 +32884,12 @@ function startOwnerChooserRun(): void {
     currentCliSessionId: () => inputDeliveryObservedCliSessionId,
     peekCliSessionId: () => (bridgeCliPid && bridgeCliCwd
       ? resolveJsonlFromPid(bridgeCliPid, bridgeCliCwd, bridgeDataDir)?.cliSessionId : undefined),
-    transcriptHasInput: ownerChooserTranscriptHasInput,
-    composerHoldsInput: claudeComposerHoldsInput,
+    transcriptHasInput: (content, sinceMs) => steerAttempt
+      ? confirmClaudeSteerAfterAccountCopy(steerAttempt, sinceMs)
+      : ownerChooserTranscriptHasInput(content, sinceMs),
+    // The legacy prompt-chip check is only partial. An already attempted
+    // steer needs exact proof, including after Claude copies the conversation.
+    composerHoldsInput: (screen, content) => !steerAttempt && claudeComposerHoldsInput(screen, content),
     isCurrent,
     log,
     now: () => Date.now(),
@@ -39210,6 +39224,8 @@ let claudeForegroundBoundary = 0;
 type ManagedClaudeSteerReceipt = ManagedClaudeSteerAttempt & {
   offset: number;
   status: ClaudeInputReceipt;
+  accountCopy?: { path: string; file: string; offset: number };
+  notifyAfterAccountCopy?: () => void;
 };
 const claudeSteerReceipts: ManagedClaudeSteerReceipt[] = [];
 let claudeSteerJournal: string | undefined;
@@ -39228,6 +39244,41 @@ function restoreManagedClaudeSteerAttempts(cfg: Extract<DaemonToWorker, { type: 
   }
 }
 
+function settleClaudeSteerReceipt(receipt: ManagedClaudeSteerReceipt, nativeSessionId: string): void {
+  receipt.status = 'consumed';
+  log(`CLI input receipt turn=${shortCorrelationId(receipt.item.turnId)} transport=${receipt.transport} status=consumed`);
+  const item = receipt.item;
+  recordStructuredInput(item.turnId, item.content, item.structuredSourceTurnIds, nativeSessionId);
+  if (deferTurnInputCommitUntilSubmission(item.dispatchAttempt, item.durablePrimaryInbox)) {
+    acknowledgeTurnInputCommitted(item.turnId, item.dispatchAttempt);
+  }
+  if (item.queuedActivationToken) acknowledgeQueuedActivation(item);
+}
+
+/** The chooser calls this only after Copy → Continue and publication of a
+ * different native session. Only the same live Claude process can move the
+ * receipt, and records copied from before the dialog are excluded. */
+function confirmClaudeSteerAfterAccountCopy(receipt: ManagedClaudeSteerReceipt, sinceMs: number): boolean {
+  if (receipt.status === 'consumed') return true;
+  const runtime = claudeForegroundRuntime();
+  if (!runtime || runtime.nativeId === receipt.nativeSessionId
+    || runtime.pid !== receipt.pid || runtime.birth !== receipt.processStart) return false;
+  const before = statSafe(runtime.path);
+  if (!before) return false;
+  const identity = `${before.dev}:${before.ino}`;
+  const copy = receipt.accountCopy ??= { path: runtime.path, file: identity, offset: 0 };
+  if (copy.path !== runtime.path || copy.file !== identity || before.size < copy.offset) return false;
+  const delta = drainTranscript(runtime.path, copy.offset);
+  const after = statSafe(runtime.path);
+  if (!after || before.dev !== after.dev || before.ino !== after.ino || after.size < delta.newOffset) return false;
+  copy.offset = delta.newOffset;
+  const copiedEvents = delta.events.filter(event => event.timestamp && Date.parse(event.timestamp) >= sinceMs);
+  if (observeClaudeInputReceipt('unseen', receipt.fingerprint, receipt.transport, copiedEvents) !== 'consumed') return false;
+  settleClaudeSteerReceipt(receipt, runtime.nativeId);
+  receipt.notifyAfterAccountCopy?.();
+  return true;
+}
+
 function refreshClaudeSteerReceipt(receipt: ManagedClaudeSteerReceipt): void {
   if (receipt.status === 'consumed') return;
   const stat = statSafe(receipt.path);
@@ -39236,16 +39287,9 @@ function refreshClaudeSteerReceipt(receipt: ManagedClaudeSteerReceipt): void {
   const after = statSafe(receipt.path);
   if (!after || after.dev !== stat.dev || after.ino !== stat.ino || after.size < delta.newOffset) return;
   receipt.offset = delta.newOffset;
-  receipt.status = observeClaudeInputReceipt(receipt.status, receipt.fingerprint, receipt.transport, delta.events);
-  if (receipt.status === 'consumed') {
-    log(`CLI input receipt turn=${shortCorrelationId(receipt.item.turnId)} transport=${receipt.transport} status=consumed`);
-    const item = receipt.item;
-    recordStructuredInput(item.turnId, item.content, item.structuredSourceTurnIds, receipt.nativeSessionId);
-    if (deferTurnInputCommitUntilSubmission(item.dispatchAttempt, item.durablePrimaryInbox)) {
-      acknowledgeTurnInputCommitted(item.turnId, item.dispatchAttempt);
-    }
-    if (item.queuedActivationToken) acknowledgeQueuedActivation(item);
-  }
+  const status = observeClaudeInputReceipt(receipt.status, receipt.fingerprint, receipt.transport, delta.events);
+  if (status === 'consumed') settleClaudeSteerReceipt(receipt, receipt.nativeSessionId);
+  else receipt.status = status;
 }
 
 function refreshClaudeSteerReceipts(): boolean {
