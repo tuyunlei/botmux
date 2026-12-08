@@ -23,6 +23,13 @@ const roots: string[] = [];
 const dir = () => { const root = mkdtempSync(join(tmpdir(), 'schedule-send-')); roots.push(root); return root; };
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
+it('skips independent delivery accounting after a scheduled run was natively absorbed', () => {
+  const path = dir();
+  const folded = { ...session, scheduledRun: { ...session.scheduledRun!, absorbedIntoTurnId: 'om_foreground' } };
+  expect(settleScheduledSend(path, folded, turnId)).toEqual({ state: 'ignored' });
+  expect(settleScheduledSend(path, session, turnId)).toEqual({ state: 'silent' });
+});
+
 describe('scheduled feedback policy', () => {
   it('omits requester feedback only for a verified ownerless scheduled turn', () => {
     const policy = { audience: 'requester' as const };

@@ -99,7 +99,13 @@ function readAnswer(value: unknown, request: TurnInputRequestV1, provider: Provi
         || section.resourceHandles.length > 32 || !section.resourceHandles.every(id => allowedResources.has(id))))) {
       throw new Error('plugin_turn_input_invalid_section');
     }
-    return { label: section.label, text: section.text, messageIds: section.messageIds, resourceHandles: section.resourceHandles };
+    const feishuSources = provider.id === 'group-router-events' && Array.isArray(section.feishuSourceMessageIds)
+      && section.feishuSourceMessageIds.length <= 32
+      && section.feishuSourceMessageIds.every(id => typeof id === 'string' && /^om_[a-zA-Z0-9_-]{1,124}$/.test(id))
+      ? section.feishuSourceMessageIds : undefined;
+    return { label: section.label, text: section.text, messageIds: section.messageIds, resourceHandles: section.resourceHandles,
+      feishuSourceMessageIds: feishuSources, feishuRecall: !!feishuSources?.length && section.feishuRecall === true };
+
   }) : [];
   const externalize = provider.externalize ? (body.externalize as unknown[] ?? [])
     .filter((id): id is string => typeof id === 'string' && segmentIds.has(id)) : [];
@@ -132,14 +138,17 @@ function renderSections(
         const resource = request.resources!.find(candidate => candidate.handle === handle)!;
         return `<resource_ref message_id="${escapeXmlAttr(resource.messageId)}" type="${escapeXmlAttr(resource.type)}"/>`;
       }).join('');
-      add(`<section provider="${plugin}" label="${escapeXmlAttr(section.label)}"${sources}>${text}${resources}</section>`);
+      const provenance = section.feishuSourceMessageIds?.length
+        ? ` feishu_sources="${section.feishuSourceMessageIds.join(' ')}"` : '';
+      const recall = section.feishuRecall ? ' feishu_recall="true"' : '';
+      add(`<section provider="${plugin}" label="${escapeXmlAttr(section.label)}"${sources}${provenance}${recall}>${text}${resources}</section>`);
     }
   });
   return result === opening && !clipped ? '' : result + (clipped ? budgetMarker : '') + closing;
 }
 
 /** A turn segment the host may move to a file, with its exact inline text. */
-export interface TurnInputSegmentText { id: string; kind: TurnInputSegmentKind; text: string }
+export interface TurnInputSegmentText { id: string; kind: TurnInputSegmentKind; text: string; feishuSourceMessageIds?: string[] }
 
 /** Ask the granted plugins and build the result. Never throws for a plugin
  * fault: an unavailable provider is marked in the context block. */
@@ -172,7 +181,8 @@ export async function collectTurnInput(
     const replacements = segments.filter(segment => chosen.has(segment.id)).flatMap(segment => {
       try {
         const file = writeTurnInputFile(dataDir, turn, segment.id, segment.text);
-        return [{ original: segment.text, replacement: renderTurnInputFileReference(segment.kind, file) }];
+        return [{ original: segment.text, replacement: renderTurnInputFileReference(segment.kind, file),
+          ...(segment.feishuSourceMessageIds ? { feishuSourceMessageIds: segment.feishuSourceMessageIds } : {}) }];
       } catch {
         // The text stays inline: still correct, only slower to type.
         return [];
@@ -191,6 +201,7 @@ const pending = new Map<string, Promise<string>>();
 export async function turnInputForTurn(
   dataDir: string, bot: HookBot, turn: TurnHookIdentity, request: TurnInputRequestV1,
   segments: readonly TurnInputSegmentText[],
+  beforeFreeze?: (input: TurnInputResult) => TurnInputResult,
 ): Promise<string> {
   if (!validTurnHookIdentity(turn)) return JSON.stringify({ context: '', replacements: [] });
   const frozen = readTurnHook(dataDir, turn, 'input');
@@ -212,7 +223,7 @@ export async function turnInputForTurn(
         })) : undefined,
       }, usable);
     } catch { value = { context: TURN_INPUT_UNAVAILABLE, replacements: [] }; }
-    return freezeTurnHook(dataDir, turn, 'input', JSON.stringify(value));
+    return freezeTurnHook(dataDir, turn, 'input', JSON.stringify(beforeFreeze?.(value) ?? value));
   })().finally(() => pending.delete(key));
   pending.set(key, work);
   return work;

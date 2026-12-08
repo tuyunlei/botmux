@@ -22,10 +22,10 @@ import { captureAttachedCodexAppProcessIdentity, codexAppEngineHasExited, verify
 import { parseCodexAppEngineIdentityClaim, verifyCodexAppEngineIdentity } from '../src/services/codex-app-engine-identity.js';
 import { readProcessStartIdentity } from '../src/core/session-marker.js';
 import { applyTrustedCodexAppStateMarker, CodexAppReadyAuthority, CodexAppTurnLiveness } from '../src/utils/codex-app-turn-liveness.js';
-import { encodeRunnerInput } from '../src/adapters/cli/runner-input.js';
+import { encodeRunnerInput, RUNNER_INPUT_DISCARD, RUNNER_INPUT_DISCARD_PROBE, writeRunnerInput } from '../src/adapters/cli/runner-input.js';
 import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
 import { captureTitleBootstrap } from '../src/core/session-title.js';
-import { CODEX_APP_ACTIVE_WRITER_EXIT_CODE } from '../src/services/codex-app-runner-protocol.js';
+import { CODEX_APP_ACTIVE_WRITER_EXIT_CODE, CODEX_APP_SANDBOX_RECALL_WARNING } from '../src/services/codex-app-runner-protocol.js';
 import { parseAskBody, registerAskForResponse } from '../src/core/ask-api.js';
 import { _resetForTest as resetAskBroker, setCardDispatcher, setCanTalkChecker, submitAsk, submitCustomReply } from '../src/core/ask-broker.js';
 import { deliverCodexAsyncAnswer, codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable } from '../src/services/codex-async-user-input.js';
@@ -57,6 +57,7 @@ import {
 } from '../src/utils/codex-app-control.js';
 import type { CodexAppTurnInput } from '../src/types.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
+import { LarkTurnRecall } from '../src/services/lark-turn-recall.js';
 
 const RUNNER_PATH = resolve('src/codex-app-runner.ts');
 const FAKE_SERVER_FIXTURE = resolve('test/fixtures/fake-codex-app-server.mjs');
@@ -1638,6 +1639,156 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       const acceptedB = await control.publish('accept');
       await waitFor(harness, () => acceptedB.authCount >= 1);
       expect(readRequests(logPath).filter(request => request.method === 'initialize')).toHaveLength(1);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('discards an abandoned complete frame and delivers a long input followed by queued successors', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-discard-test-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const appId = 'cli_runner_recall_fixture';
+    const ledger = new LarkTurnRecall(dir, appId);
+    const target = 'codex-app:' + control.bootstrap.identity.generation;
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'success', control.bootstrap.path,
+      { env: { SESSION_DATA_DIR: dir, BOTMUX_LARK_APP_ID: appId } });
+    try {
+      await waitFor(harness, () => control.states.some(state => state.acceptingInput === true && state.discardableInput === true));
+      const keyLog: string[] = [];
+      const send = (text: string) => { harness.child.stdin.write(text); return true; };
+      const keyed = {
+        write: send,
+        sendText: send,
+        sendSpecialKeys(key: string) {
+          keyLog.push(key);
+          if (key === 'C-x') return send(RUNNER_INPUT_DISCARD);
+          if (key === 'Enter') return send('\r');
+          throw new Error('unexpected terminal key ' + key);
+        },
+      };
+      send(CONTROL_PREFIX + encodeRunnerInput('abandoned withdrawn text', undefined, 'old_turn'));
+      const probe = '9'.repeat(32);
+      send(RUNNER_INPUT_DISCARD + RUNNER_INPUT_DISCARD_PROBE + probe + RUNNER_INPUT_DISCARD);
+      await waitFor(harness, () => control.markers.some(marker => marker.kind === 'input_discarded'
+        && marker.payload.probe === probe && marker.payload.idle === true));
+      const payloads = ['这是正常的长消息 '.repeat(730), 'next while the first turn runs', 'third input'];
+      for (const [index, content] of payloads.entries()) {
+        const turnId = 'new_' + index;
+        const id = String(index).repeat(32);
+        ledger.stage({ chatId: 'oc_fixture', messageId: 'om_' + turnId, sessionId: SESSION_ID, turnId });
+        ledger.beginAttempt(SESSION_ID, turnId, id, target, []);
+        const result = await writeRunnerInput(keyed, CONTROL_PREFIX, content, undefined, turnId,
+          undefined, undefined, undefined, { gate: {
+            attemptId: id, turnId, beforeWrite() {}, submit: write => write(),
+          } });
+        expect(result.submitted).toBe(true);
+      }
+      await waitFor(harness, () => control.finals.length === payloads.length);
+      const starts = readRequests(logPath).filter(request => request.method === 'turn/start');
+      expect(starts.map(request => request.params.input[0].text)).toEqual(payloads);
+      expect(control.finals.map(final => final.turnId)).toEqual(['new_0', 'new_1', 'new_2']);
+      expect(control.markers.filter(marker => marker.kind === 'input_receipt').map(marker => marker.payload)).toEqual(
+        payloads.map((_, index) => ({ turnId: 'new_' + index, attemptId: String(index).repeat(32) })),
+      );
+      expect(control.markers.filter(marker => marker.kind === 'input_admitted')).toHaveLength(3);
+      expect(keyLog).toEqual(['C-x', 'Enter', 'C-x', 'Enter', 'C-x', 'Enter']);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['crash', 'withdraw', 'accept'] as const)('settles the Goal-queued input only at native admission (%s)', async scenario => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-admission-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    const releaseGoal = join(dir, 'release-goal');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const appId = 'cli_goal_recall';
+    const ledger = new LarkTurnRecall(dir, appId);
+    const source = { chatId: 'oc_goal', messageId: 'om_original', sessionId: SESSION_ID, turnId: 'om_original' };
+    ledger.stage(source);
+    const recallNotice = scenario === 'withdraw' ? undefined : (() => {
+      ledger.recordSubmission(SESSION_ID, source.turnId);
+      ledger.recall(source.chatId, source.messageId);
+      return ledger.pendingNotices([SESSION_ID])[0]!;
+    })();
+    const turnId = recallNotice?.id ?? source.turnId;
+    const attemptId = 'a'.repeat(32);
+    ledger.beginAttempt(SESSION_ID, turnId, attemptId, 'codex-app:' + control.bootstrap.identity.generation,
+      [], recallNotice ? [recallNotice.id] : []);
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'goal-autocomplete', control.bootstrap.path,
+      { env: { SESSION_DATA_DIR: dir, BOTMUX_LARK_APP_ID: appId, FAKE_CODEX_GOAL_FINISH_GATE: releaseGoal } });
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      harness.child.stdin.write(CONTROL_PREFIX + encodeRunnerInput('open a Goal', undefined, 'om_open') + '\r');
+      await waitFor(harness, () => control.states.some(state => state.busy && state.tracksTurn === false));
+      harness.child.stdin.write(CONTROL_PREFIX + encodeRunnerInput(
+        'pending native input', undefined, turnId, false, undefined, undefined, attemptId, turnId,
+      ) + '\r');
+      await waitFor(harness, () => control.markers.some(marker => marker.kind === 'input_receipt'));
+      expect(ledger.getAttempt(SESSION_ID, turnId)?.phase).toBe('draft');
+      expect(ledger.hasConfirmedSubmission(SESSION_ID, turnId)).toBe(false);
+      const starts = () => readRequests(logPath).filter(request => request.method === 'turn/start');
+      expect(starts()).toHaveLength(1);
+      if (scenario === 'crash') {
+        await stopChild(harness.child);
+        const recovered = new LarkTurnRecall(dir, appId);
+        expect(recovered.getAttempt(SESSION_ID, turnId)?.phase).toBe('draft');
+        expect(recovered.pendingNotices([SESSION_ID]).map(notice => notice.id)).toEqual([turnId]);
+      } else {
+        if (scenario === 'withdraw') ledger.recall(source.chatId, source.messageId);
+        writeFileSync(releaseGoal, '');
+        await waitFor(harness, () => control.markers.some(marker => marker.kind === (
+          scenario === 'withdraw' ? 'input_vetoed' : 'input_admitted')));
+        expect(starts()).toHaveLength(scenario === 'withdraw' ? 1 : 2);
+        expect(ledger.hasConfirmedSubmission(SESSION_ID, turnId)).toBe(scenario === 'accept');
+        if (scenario === 'withdraw') expect(harness.stdout).not.toContain('pending native input');
+        if (scenario === 'accept') expect(ledger.pendingNotices([SESSION_ID])).toEqual([]);
+      }
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('publishes the sandbox handoff-only warning and runs without access to the host recall ledger', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-sandbox-recall-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'success', control.bootstrap.path, {
+      env: { SESSION_DATA_DIR: '', BOTMUX_LARK_APP_ID: 'cli_sandbox' },
+      extraArgs: ['--recall-pre-handoff-only'],
+    });
+    try {
+      await waitFor(harness, () => control.states.some(state => state.recallNativeAdmission === false
+        && state.recallAdmissionWarning === CODEX_APP_SANDBOX_RECALL_WARNING && state.acceptingInput === true));
+      expect(harness.stdout).toContain(CODEX_APP_SANDBOX_RECALL_WARNING);
+      const turnId = 'om_sandbox';
+      const attemptId = 'a'.repeat(32);
+      harness.child.stdin.write(CONTROL_PREFIX + encodeRunnerInput(
+        'passed pre-handoff check', undefined, turnId, false, undefined, undefined, attemptId, turnId,
+      ) + '\r');
+      await waitFor(harness, () => control.finals.length === 1);
+      expect(readRequests(logPath).filter(request => request.method === 'turn/start')).toHaveLength(1);
+      expect(control.markers.find(marker => marker.kind === 'input_admitted')?.payload)
+        .toMatchObject({ turnId, attemptId, nativeTurnId: expect.any(String) });
     } finally {
       await stopChild(harness.child);
       await control.close();

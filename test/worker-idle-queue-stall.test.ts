@@ -17,6 +17,7 @@ import { runAdoptQueuedWriteSequence } from '../src/services/adopt-input-sequenc
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { CodexRunnerFreshnessInputQueue } from '../src/services/codex-runner-freshness.js';
 import { loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
+import { isDutyTurn } from '../src/utils/duty-turn.js';
 
 function harness(cliId = 'codex') {
   const caller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
@@ -81,29 +82,47 @@ function harness(cliId = 'codex') {
 }
 
 describe('managed Claude foreground FIFO', () => {
-  it('admits ordinary IM ahead of the end of a live independent Claude turn', async () => {
+  it('admits every prompt source while the native foreground is open', () => {
     const h = harness('claude-code');
-    const head = { turnId: 'om_followup', content: 'clarification' };
-    h.pendingMessages = [head];
-    h.isPromptReady = false;
-    Object.assign(h, {
-      currentBotmuxTurnId: 'old-attribution',
-      currentTurnHasFinalEvidence: () => false,
-      usesClaudeForegroundFifo: () => true,
-      isClaudeOrdinaryImPrompt: loadWorkerFunction('isClaudeOrdinaryImPrompt', {}),
-      claudeForegroundBoundary: 0,
-      claudeForegroundParkedDraft: undefined,
-      promptReadyEdges: 0,
-      backgroundTaskTracker: { backgroundWait: () => 0, hasQueuedTaskWake: () => false },
+    const active = h.activeTurnAuthority.snapshot();
+    const state = {
+      activeTurnAuthority: h.activeTurnAuthority,
+      currentBotmuxTurnId: active.turnId,
+      lastInitConfig: { claudeSteer: true },
+      backgroundTaskTracker: { hasOpenForegroundTurn: () => true },
+      isDutyTurn,
+      privateTurnBlocksSuccessor: () => false,
       directRpcTurnBlocksTypeAhead: () => false,
       programStatusBlockedHoldsTypeAhead: () => false,
-      freshnessInputQueue: { takeNormal: vi.fn(() => undefined) },
+      currentTurnHasFinalEvidence: () => false,
+    };
+    const maySteer = loadWorkerFunction('claudePromptMaySteer', state);
+    for (const turnId of ['om_human', 'trg_proposal_test', 'schedule:test', 'om_bot', 'trg_programmatic']) {
+      expect(maySteer({ turnId, content: 'follow up', queueAfterActiveTurn: true })).toBe(true);
+    }
+    expect(maySteer({ turnId: 'om_admin', content: '/rename' })).toBe(false);
+    expect(maySteer({ turnId: 'trg_duty_history_private', content: 'private guidance' })).toBe(false);
+    state.currentBotmuxTurnId = 'trg_duty_history_private';
+    expect(maySteer({ turnId: 'om_followup', content: 'follow up' })).toBe(false);
+    state.currentBotmuxTurnId = active.turnId;
+    state.lastInitConfig.claudeSteer = false;
+    expect(maySteer({ turnId: 'om_followup', content: 'follow up' })).toBe(false);
+  });
+
+  it('does not treat the previous Claude process queue as an accepted write on resume', () => {
+    const receipt = { status: 'held', nativeSessionId: 'native', pid: 42, processStart: 'start-A' };
+    const runtime = { nativeId: 'native', pid: 42, birth: 'start-A' };
+    const refresh = loadWorkerFunction('refreshClaudeSteerReceipts', {
+      claudeSteerReceipts: [receipt],
+      refreshClaudeSteerReceipt: () => {},
+      claudeForegroundRuntime: () => runtime,
     });
-    await h.flushPending();
-    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
-    const isOrdinary = h.isClaudeOrdinaryImPrompt;
-    expect(isOrdinary({ ...head, trustedCaller: { senderType: 'bot' } })).toBe(false);
-    expect(isOrdinary({ ...head, turnId: 'trg_proposal_test' })).toBe(false);
+    expect(refresh()).toBe(true);
+    runtime.birth = 'start-B';
+    expect(refresh()).toBe(false);
+    runtime.birth = 'start-A';
+    runtime.nativeId = 'rotated';
+    expect(refresh()).toBe(false);
   });
 
   it.each(['trg_proposal_test', 'schedule:test'])('waits for foreground evidence, then selects a %s head ahead of a human IM', async turnId => {
@@ -116,12 +135,15 @@ describe('managed Claude foreground FIFO', () => {
     Object.assign(h, {
       usesClaudeForegroundFifo: () => true,
       claudeForegroundBoundary: 0,
+      claudePromptMaySteer: () => false,
+      refreshClaudeSteerReceipts: () => true,
+      claudeSteerReceipts: [],
       claudeForegroundParkedDraft: undefined,
       promptReadyEdges: 0,
       claudeForegroundRuntime: () => ({ nativeId: 'same-native-session' }),
       claudeForegroundHold: vi.fn<() => string | undefined>(() => 'composer-not-open'),
       shortCorrelationId: (id: string) => id,
-      backgroundTaskTracker: { backgroundWait: () => 1, hasQueuedTaskWake: () => false },
+      backgroundTaskTracker: { canStartForegroundTurn: () => true, hasQueuedTaskWake: () => false },
       requestScheduledWriteAdmission: vi.fn(async () => 'allow'),
       coalescePendingScheduledInputs: () => undefined,
       scheduledAdmissionWasLiteralInvalidated: () => false,
@@ -153,7 +175,10 @@ describe('managed Claude foreground FIFO', () => {
       claudeForegroundBoundary: 0,
       claudeForegroundParkedDraft: undefined,
       promptReadyEdges: 0,
-      backgroundTaskTracker: { backgroundWait: () => 0, hasQueuedTaskWake: () => false },
+      claudePromptMaySteer: (item: { turnId?: string }) => item.turnId === scheduled.turnId,
+      claudeForegroundRuntime: () => ({ nativeId: 'same-native-session' }),
+      claudeForegroundHold: () => undefined,
+      backgroundTaskTracker: { canStartForegroundTurn: () => false, hasQueuedTaskWake: () => false },
       parseScheduledTurnId: (turnId: string) => turnId === scheduled.turnId ? { taskId: 'task' } : undefined,
       automaticScheduledInputTask: () => undefined,
       requestScheduledWriteAdmission: vi.fn(async () => 'allow'),

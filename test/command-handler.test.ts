@@ -861,6 +861,7 @@ import { registerGroupAutoTitle, scheduleGroupAutoTitle } from '../src/services/
 import { recordCreatedGroup } from '../src/services/created-groups-store.js';
 import { getAllBots, getBot, loadBotConfigs, findOncallChat, effectiveDefaultWorkingDir, type ChatReplyMode } from '../src/bot-registry.js';
 import { getChatReplyModeState, resolveRegularGroupMode } from '../src/services/chat-reply-mode-store.js';
+import { LarkTurnRecall, recallRoute } from '../src/services/lark-turn-recall.js';
 import { config } from '../src/config.js';
 import { t } from '../src/i18n/index.js';
 import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
@@ -996,6 +997,27 @@ function makeDaemonSession(overrides: Partial<DaemonSession> = {}): DaemonSessio
  *  binding file): `/login` keeps the legacy per-person device-code flow. */
 function makeLegacyLarkSession(overrides: Partial<DaemonSession> = {}): DaemonSession {
   return makeDaemonSession({ worker: { killed: false } as unknown as DaemonSession['worker'], ...overrides });
+}
+
+async function stageRecallBeforeAdopt(ds: DaemonSession) {
+  const fs = await vi.importActual<typeof import('node:fs')>('node:fs');
+  const work = fs.mkdtempSync(join(process.env.BOTMUX_TEST_SCRATCH ?? tmpdir(), 'botmux-adopt-recall-'));
+  const previous = config.session.dataDir;
+  config.session.dataDir = work;
+  onTestFinished(() => {
+    config.session.dataDir = previous;
+    fs.rmSync(work, { recursive: true, force: true });
+  });
+  fs.mkdirSync(join(work, 'lark-turn-recall'));
+  const store = new LarkTurnRecall(work, ds.larkAppId);
+  const source = { chatId: ds.chatId, sessionId: ds.session.sessionId, turnId: 'original', messageId: 'om_before_adopt',
+    route: recallRoute(ds.chatId, ds.scope, ds.session.rootMessageId, ds.session.projectRouteRevision) };
+  store.stage(source);
+  store.recordSubmission(source.sessionId, source.turnId);
+  store.recall(source.chatId, source.messageId);
+  const [notice] = store.pendingNotices([ds.session.sessionId]);
+  expect(store.canConsume(ds.session.sessionId, notice.id)).toBe(true);
+  return () => expect(store.canConsume(ds.session.sessionId, notice.id)).toBe(false);
 }
 
 function makeLarkMessage(content: string, overrides: Partial<LarkMessage> = {}): LarkMessage {
@@ -10039,6 +10061,14 @@ describe('handleCommand', () => {
   // ─── /adopt ─────────────────────────────────────────────────────────────
 
   describe('/adopt', () => {
+    beforeEach(async () => {
+      const fs = await vi.importActual<typeof import('node:fs')>('node:fs');
+      const previous = vi.mocked(existsSync).getMockImplementation() ?? (() => true);
+      vi.mocked(existsSync).mockImplementation(path => typeof path === 'string' && path.includes('/lark-turn-recall/')
+        ? fs.existsSync(path) : previous(path));
+      onTestFinished(() => vi.mocked(existsSync).mockImplementation(previous));
+    });
+
     function mockQoderLiveBot(overrides: { readIsolation?: boolean; assistantMode?: boolean; wrapperCli?: string } = {}): void {
       const previous = vi.mocked(getBot).getMockImplementation();
       vi.mocked(getBot).mockImplementation(((id?: string) => {
@@ -11149,9 +11179,11 @@ describe('handleCommand', () => {
     it('does not announce a successful association or retain an import notification after adopt admission is rejected', async () => {
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
+      const expectOldNoticeQuarantined = await stageRecallBeforeAdopt(ds);
       const association = vi.fn();
       setProjectAssociationConsumer(association);
       vi.mocked(forkAdoptWorker).mockImplementationOnce(current => {
+        expectOldNoticeQuarantined();
         // Model an import eligible for notification before the final worker
         // admission rejects it; the caller must clear that pending marker.
         current.session.projectImportPending = true;
@@ -11684,6 +11716,11 @@ describe('handleCommand', () => {
         session: makeSession({ cliId: 'codex-app' as any }),
       });
       const deps = makeDeps(ds);
+      const expectOldNoticeQuarantined = await stageRecallBeforeAdopt(ds);
+      vi.mocked(forkWorker).mockImplementationOnce(() => {
+        expectOldNoticeQuarantined();
+        return true;
+      });
 
       await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt 019e-thread'), deps, CODEX_APP_ID);
 

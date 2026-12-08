@@ -493,6 +493,17 @@ describe('writeInput: multiline, tmux mode', () => {
     expect(pty.sendSpecialKeys).toHaveBeenLastCalledWith('Enter');
   });
 
+  it('Claude exact native receipts use a single paste without soft-newline characters', async () => {
+    const adapter = createClaudeCodeAdapter('/bin/claude');
+    const pty = makeTmuxPty();
+    const prepared = vi.fn(async () => true);
+    await adapter.writeInput(pty, MULTILINE, { claudeWorkerVerifiesSubmit: true, beforeClaudeEnter: prepared });
+    expect(pty.write).toHaveBeenCalledWith(`\x1b[200~${MULTILINE}\x1b[201~`);
+    expect(pty.sendText).not.toHaveBeenCalled();
+    expect(pty.sendSpecialKeys.mock.calls).toEqual([['Enter']]);
+    expect(prepared).toHaveBeenCalledOnce();
+  });
+
   it('claude-code: respects custom chat keybindings where Enter is newline and Meta+Enter submits', async () => {
     const adapter = createClaudeCodeAdapter('/bin/claude');
     writeClaudeKeybindings({

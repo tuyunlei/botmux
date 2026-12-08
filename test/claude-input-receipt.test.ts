@@ -1,0 +1,75 @@
+import { appendFileSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { claudeSteerJournalDirectory, finishClaudeSteerAttempt, observeClaudeInputReceipt,
+  persistClaudeSteerAttempt, readClaudeSteerAttempts, type ManagedClaudeSteerAttempt } from '../src/services/claude-input-receipt.js';
+import { drainTranscript, fingerprintPromptText, type TranscriptEvent } from '../src/services/claude-transcript.js';
+
+const prompt = 'Use the latest clarification.';
+const fingerprint = fingerprintPromptText(prompt);
+
+function fold(text: string, peer = false): TranscriptEvent {
+  return {
+    type: 'attachment',
+    attachment: {
+      type: 'queued_command', prompt: text,
+      ...(peer ? { origin: { kind: 'peer' }, isMeta: true } : {}),
+    },
+    renderedRole: 'system',
+  } as TranscriptEvent;
+}
+
+describe('Claude input receipts', () => {
+  it('separates native queue acceptance from model consumption', () => {
+    const held = observeClaudeInputReceipt('unseen', fingerprint, 'terminal', [
+      { type: 'queue-operation', operation: 'enqueue', content: prompt },
+      { type: 'queue-operation', operation: 'remove', content: prompt },
+    ] as TranscriptEvent[]);
+    expect(held).toBe('held');
+    expect(observeClaudeInputReceipt(held, fingerprint, 'terminal', [fold(prompt)])).toBe('consumed');
+  });
+
+  it('does not promote unrelated, partial or peer events to terminal consumption', () => {
+    expect(observeClaudeInputReceipt('unseen', fingerprint, 'terminal', [
+      fold(prompt + ' Extra text.'), fold(prompt, true),
+    ])).toBe('unseen');
+    expect(observeClaudeInputReceipt('unseen', fingerprint, 'inbox', [fold(prompt)])).toBe('unseen');
+    expect(observeClaudeInputReceipt('unseen', fingerprint, 'inbox', [fold(prompt, true)])).toBe('consumed');
+  });
+});
+
+describe('pending Claude steer journal', () => {
+  it('retains the exact same write across restart and reconciles late transcript consumption', () => {
+    const home = mkdtempSync(join(tmpdir(), 'claude-steer-journal-'));
+    try {
+      const nativeSessionId = '11111111-2222-4333-8444-555555555555';
+      const path = join(home, nativeSessionId + '.jsonl');
+      writeFileSync(path, JSON.stringify(fold(prompt)) + '\n');
+      const stat = statSync(path);
+      const attempt: ManagedClaudeSteerAttempt = {
+        attemptId: 'a'.repeat(32), item: { turnId: 'om_fixture', content: prompt }, path, nativeSessionId, startOffset: stat.size,
+        file: `${stat.dev}:${stat.ino}`, fingerprint, transport: 'inbox',
+        pid: 42, processStart: 'fixture-process-start',
+      };
+      const journal = claudeSteerJournalDirectory(home, 'cli_test', 'session_1');
+      persistClaudeSteerAttempt(journal, attempt);
+      expect(readClaudeSteerAttempts(journal)).toEqual([attempt]);
+      expect(() => persistClaudeSteerAttempt(journal, attempt)).toThrow('already exists');
+      const [restored] = readClaudeSteerAttempts(journal);
+      expect(drainTranscript(path, restored!.startOffset).events).toEqual([]);
+      appendFileSync(path, JSON.stringify(fold(prompt, true)) + '\n');
+      const delta = drainTranscript(path, restored!.startOffset);
+      expect(observeClaudeInputReceipt('unseen', fingerprint, 'inbox', delta.events)).toBe('consumed');
+      finishClaudeSteerAttempt(journal, restored!);
+      expect(readClaudeSteerAttempts(journal)).toEqual([]);
+      const nextAttempt = { ...attempt, attemptId: 'b'.repeat(32) };
+      persistClaudeSteerAttempt(journal, nextAttempt);
+      finishClaudeSteerAttempt(journal, attempt);
+      expect(readClaudeSteerAttempts(journal)).toEqual([nextAttempt]);
+      expect(readClaudeSteerAttempts(claudeSteerJournalDirectory(home, 'cli_other', 'session_1'))).toEqual([]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { RUNNER_INPUT_DISCARD, RUNNER_INPUT_DISCARD_PROBE } from './adapters/cli/runner-input.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { Buffer } from 'node:buffer';
 import { createConnection, type Socket } from 'node:net';
@@ -15,7 +16,7 @@ import {
   type CodexVersion,
 } from './adapters/cli/codex-app-turn.js';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
-import { CODEX_APP_ACTIVE_WRITER_EXIT_CODE } from './services/codex-app-runner-protocol.js';
+import { CODEX_APP_ACTIVE_WRITER_EXIT_CODE, CODEX_APP_SANDBOX_RECALL_WARNING } from './services/codex-app-runner-protocol.js';
 import { codexAppTurnFailureCode } from './services/codex-app-failure.js';
 import { captureCodexAppProcessIdentity, type CodexAppProcessIdentity } from './services/codex-app-process-attestation.js';
 import {
@@ -65,10 +66,12 @@ import { titleBootstrapDigest } from './core/session-title-digest.js';
 import { isDutyTurn } from './utils/duty-turn.js';
 import { normalizeCodexAppTitlePrefix } from './utils/codex-app-title-prefix.js';
 import { readProcessStartIdentity } from './utils/process-identity.js';
+import { LarkTurnRecall } from './services/lark-turn-recall.js';
 
 type JsonObject = Record<string, any>;
 
 interface Args {
+  recallPreHandoffOnly?: true;
   sessionId: string;
   codexBin: string;
   cwd: string;
@@ -187,6 +190,7 @@ interface Dispatch {
 
 interface QueuedInput {
   content: string;
+  recallAttempt?: { turnId: string; attemptId: string };
   codexAppInput?: CodexAppTurnInput;
   /** Immutable botmux/Lark turn identity for reply routing. Sourced from the
    * runner input's top-level `replyTurnId`, falling back to the structured
@@ -301,6 +305,7 @@ function parseArgs(argv: string[]): Args {
     else if (key === '--cwd' && val !== undefined) { out.cwd = val; i++; }
     else if (key === '--thread-id' && val !== undefined) { out.threadId = val; i++; }
     else if (key === '--strict-resume') out.strictResume = true;
+    else if (key === '--recall-pre-handoff-only') out.recallPreHandoffOnly = true;
     else if (key === '--bot-name' && val !== undefined) { out.botName = val; i++; }
     else if (key === '--group-join-prompt' && val !== undefined) { out.groupJoinPrompt = val; i++; }
     else if (key === '--group-join-title-digest' && val !== undefined) { out.groupJoinTitleDigest = val; i++; }
@@ -923,6 +928,9 @@ function emitRunnerState(
     // signed state. The worker uses this field as a runtime type-ahead gate;
     // authentication alone never releases a prompt.
     acceptingInput: runnerReady,
+    discardableInput: true,
+    recallNativeAdmission: !args.recallPreHandoffOnly,
+    ...(args.recallPreHandoffOnly ? { recallAdmissionWarning: CODEX_APP_SANDBOX_RECALL_WARNING } : {}),
     ...(runnerReady && threadId ? { sideQuestionThreadId: threadId } : {}),
     ...(busy && tracksTurn && activeReplyTurnId ? { activeReplyTurnId } : {}),
     ...(client?.processIdentity ? { processIdentity: client.processIdentity } : {}),
@@ -1552,6 +1560,9 @@ function handleNotification(msg: JsonObject, replayedAfterResponse = false): voi
       // canonical fences (contradiction). Same id opens the group + kicks.
       if (exact.length === 1) {
         if (!proveCanonicalExact(turn, startedId, 'exact_started')) return;
+        if (turn.requestKind === 'start') {
+          settleRecallAdmissions(turn.accepted?.map(dispatch => dispatch.input) ?? [], startedId);
+        }
         if (!turn.nativeTurnId) turn.nativeTurnId = startedId;
         if (turn.phase === undefined || turn.phase === 'starting') turn.phase = 'open';
       }
@@ -2383,6 +2394,57 @@ function guidanceLegacyInput(input: QueuedInput): string {
   return [text, ...paths].join('\n');
 }
 
+class RecallAdmissionVeto extends Error {}
+
+function runnerRecallStore(): LarkTurnRecall {
+  const dataDir = process.env.SESSION_DATA_DIR;
+  const appId = process.env.BOTMUX_LARK_APP_ID;
+  if (!dataDir || !appId) throw new Error('Codex App recall ledger is unavailable');
+  return new LarkTurnRecall(dataDir, appId);
+}
+
+function requestWithRecallAdmission<T>(inputs: readonly QueuedInput[], request: () => Promise<T>): Promise<T> {
+  if (args.recallPreHandoffOnly) return request();
+  const attempts = inputs.flatMap(input => input.recallAttempt ? [{
+    ...input.recallAttempt, target: 'codex-app:' + args.controlGeneration,
+  }] : []);
+  if (!attempts.length) return request();
+  const store = runnerRecallStore();
+  // Persist the potentially irreversible phase before writing the RPC. A
+  // crash in the runner queue leaves the attempt in draft instead.
+  for (const { attemptId } of attempts) store.markAttemptSubmitting(attemptId);
+  return store.submitBatchAtBoundary(args.sessionId, attempts, () => {
+    throw new RecallAdmissionVeto();
+  }, request);
+}
+
+function settleRecallAdmissions(inputs: readonly QueuedInput[], nativeTurnId?: string): void {
+  for (const { recallAttempt } of inputs) {
+    if (!recallAttempt) continue;
+    if (args.recallPreHandoffOnly) {
+      if (nativeTurnId) emitMarker('input_admitted', { ...recallAttempt, nativeTurnId });
+      continue;
+    }
+    const store = runnerRecallStore();
+    const attempt = store.getAttempt(args.sessionId, recallAttempt.turnId);
+    if (attempt?.id !== recallAttempt.attemptId || attempt.target !== 'codex-app:' + args.controlGeneration) continue;
+    if (nativeTurnId) {
+      store.resolveAttempt(args.sessionId, attempt.id, 'submitted', nativeTurnId);
+      emitMarker('input_admitted', { ...recallAttempt, nativeTurnId });
+    } else {
+      store.markAttemptDraft(attempt.id);
+      emitMarker('input_vetoed', recallAttempt);
+    }
+  }
+}
+
+function resetRecallAdmissions(inputs: readonly QueuedInput[]): void {
+  if (args.recallPreHandoffOnly) return;
+  for (const { recallAttempt } of inputs) {
+    if (recallAttempt) runnerRecallStore().markAttemptDraft(recallAttempt.attemptId);
+  }
+}
+
 async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   const turn = activeTurn;
   if (!turn) return false;
@@ -2441,17 +2503,25 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   let result: any;
   try {
     const { input, clientUserMessageId, additionalContext } = built.params;
-    result = await client.request('turn/steer', {
+    result = await requestWithRecallAdmission(batch ?? [head], () => client.request('turn/steer', {
       threadId: threadId!,
       input,
       expectedTurnId,
       ...(clientUserMessageId ? { clientUserMessageId } : {}),
       ...(additionalContext ? { additionalContext } : {}),
-    });
+    }));
   } catch (err) {
     turn.steerInFlight = undefined;
     steerAdmitting = false;
+    if (err instanceof RecallAdmissionVeto) {
+      turn.dutyGuided = previouslyGuided;
+      const vetoed = (batch ?? [head]).filter(input => input.recallAttempt);
+      for (const input of vetoed) queue.splice(queue.indexOf(input), 1);
+      settleRecallAdmissions(vetoed.reverse());
+      return false;
+    }
     if (isDefiniteRpcRejection(err)) {
+      resetRecallAdmissions(batch ?? [head]);
       turn.dutyGuided = previouslyGuided;
       if (tailId && batch) approvedFallback = batch;
       // Definite rejection (nit: full controller rejection vocabulary, incl.
@@ -2506,6 +2576,7 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
     if (!turn.completed) { turn.completed = true; turn.resolveDone(); }
     return false;
   }
+  settleRecallAdmissions(batch ?? [head], expectedTurnId);
   if (batch) {
     queue.splice(0, batch.length);
     for (const input of batch.slice(0, -1)) {
@@ -2665,22 +2736,24 @@ async function runTurn(message: QueuedInput): Promise<void> {
   for (const path of built.skippedImages) {
     writeLine(`[codex-app] skipped unreadable local image: ${path}`);
   }
-  writeLine();
-  writeLine('[user]');
-  writeLine(built.structured && message.codexAppInput ? message.codexAppInput.text : message.content);
-  writeLine();
-
-  const requestBuiltTurn = (candidate: typeof built): Promise<any> => {
-    if (!expectedSteerTurnId) return client.request('turn/start', candidate.params);
-    const { threadId, input, clientUserMessageId, additionalContext } = candidate.params;
-    return client.request('turn/steer', {
-      threadId,
-      input,
-      expectedTurnId: expectedSteerTurnId,
-      ...(clientUserMessageId ? { clientUserMessageId } : {}),
-      ...(additionalContext ? { additionalContext } : {}),
+  let echoedInput = false;
+  const requestBuiltTurn = (candidate: typeof built): Promise<any> => requestWithRecallAdmission(
+    turn.accepted!.map(dispatch => dispatch.input), () => {
+      const { threadId, input, clientUserMessageId, additionalContext } = candidate.params;
+      const request = expectedSteerTurnId ? client.request('turn/steer', {
+        threadId, input, expectedTurnId: expectedSteerTurnId,
+        ...(clientUserMessageId ? { clientUserMessageId } : {}),
+        ...(additionalContext ? { additionalContext } : {}),
+      }) : client.request('turn/start', candidate.params);
+      if (!echoedInput) {
+        echoedInput = true;
+        writeLine();
+        writeLine('[user]');
+        writeLine(candidate.structured && message.codexAppInput ? message.codexAppInput.text : message.content);
+        writeLine();
+      }
+      return request;
     });
-  };
 
   let result: any;
   let capabilityRetried = false;
@@ -2690,6 +2763,13 @@ async function runTurn(message: QueuedInput): Promise<void> {
       result = await requestBuiltTurn(built);
       break;
     } catch (err) {
+      if (err instanceof RecallAdmissionVeto) {
+        const attempted = turn.accepted!.map(dispatch => dispatch.input);
+        queue.unshift(...attempted.filter(input => !input.recallAttempt));
+        settleRecallAdmissions(attempted.reverse());
+        activeTurn = null;
+        return;
+      }
       if (expectedSteerTurnId
           && !inactiveSteerFallback
           && nativeActiveTurnId === undefined
@@ -2699,6 +2779,7 @@ async function runTurn(message: QueuedInput): Promise<void> {
         // Starting the same client-id input is safe; timeout/transport/generic
         // errors never enter this branch.
         inactiveSteerFallback = true;
+        resetRecallAdmissions(turn.accepted!.map(dispatch => dispatch.input));
         expectedSteerTurnId = undefined;
         turn.requestKind = 'start';
         turn.nativeTurnId = undefined;
@@ -2749,12 +2830,14 @@ async function runTurn(message: QueuedInput): Promise<void> {
           if (!turn.completed) { turn.completed = true; turn.resolveDone(); }
           return;
         }
+        resetRecallAdmissions(turn.accepted!.map(dispatch => dispatch.input));
         throw err;
       }
       // The app-server explicitly rejected the experimental field before a turn
       // started. Disable structured input for this runner lifetime and retry the
       // preserved legacy prompt exactly once.
       capabilityRetried = true;
+      resetRecallAdmissions(turn.accepted!.map(dispatch => dispatch.input));
       cleanInputUnsupported = true;
       writeLine('[codex-app] clean input unsupported by app-server; retrying this turn with the legacy prompt');
       built = buildCodexAppTurnStartParams({
@@ -2768,6 +2851,11 @@ async function runTurn(message: QueuedInput): Promise<void> {
     }
   }
   const responseNativeId = result.turn?.id ?? result.turnId ?? turn.nativeTurnId;
+  if (expectedSteerTurnId && result.turnId !== expectedSteerTurnId) {
+    fenceUnknown('turn/steer', 'protocol', turn);
+    if (!turn.completed) { turn.completed = true; turn.resolveDone(); }
+    return;
+  }
   // B1/R4-B2 late start response: if an exact proof (turn/started OR completed)
   // already bound a canonical id, the start response MUST match it — a divergent
   // id is a protocol anomaly whose true turn is unknown → fence, never bind a
@@ -2782,6 +2870,9 @@ async function runTurn(message: QueuedInput): Promise<void> {
     return;
   }
   turn.nativeTurnId = responseNativeId;
+  if (typeof responseNativeId === 'string' && responseNativeId) {
+    settleRecallAdmissions(turn.accepted!.map(dispatch => dispatch.input), responseNativeId);
+  }
   turn.requestAccepted = true;
   turn.startResponsePending = false;
   if (responseNativeId) queueThreadTitle(tid, turn.accepted);
@@ -3063,13 +3154,19 @@ function enqueueLine(line: string): void {
         // `true` for an eligible human input or correlated answer. Any other value is
         // treated as absent → forced serial, never a silent steer authorization.
         const codexAppSteerable = decoded.codexAppSteerable === true;
+        const recallAttempt = typeof decoded.inputAttemptId === 'string' && /^[a-f0-9]{32}$/.test(decoded.inputAttemptId)
+          && typeof decoded.inputAttemptTurnId === 'string' && decoded.inputAttemptTurnId
+          ? { turnId: decoded.inputAttemptTurnId, attemptId: decoded.inputAttemptId } : undefined;
+        if (decoded.inputAttemptId !== undefined && !recallAttempt) throw new Error('invalid recall attempt identity');
         queue.push({
           content: decoded.content,
           codexAppInput,
           ...(replyTurnId ? { replyTurnId } : {}),
           ...(codexAppSteerable ? { codexAppSteerable: true } : {}),
+          recallAttempt,
           receivedAtMs: Date.now(),
         });
+        if (recallAttempt) emitMarker('input_receipt', recallAttempt);
         // If a steerable group is active, opportunistically steer this head into
         // it (pre-final). Otherwise fall through to the serial drain, which
         // starts it as its own turn once the runner is idle. drainQueue's
@@ -3093,6 +3190,17 @@ function handleInput(data: Buffer): void {
   for (const ch of text) {
     if (ch === '\u0003') {
       process.exit(130);
+    } else if (ch === RUNNER_INPUT_DISCARD) {
+      // A recovery probe straddles two discard bytes on the same stdin
+      // stream. Its signed receipt follows any earlier Enter/page receipt.
+      const probe = inputBuffer.startsWith(RUNNER_INPUT_DISCARD_PROBE)
+        ? inputBuffer.slice(RUNNER_INPUT_DISCARD_PROBE.length) : '';
+      inputBuffer = '';
+      if (/^[a-f0-9]{32}$/.test(probe)) {
+        const idle = !processing && !activeTurn && queue.length === 0 && nativeActiveTurnId === undefined;
+        emitMarker('input_discarded', { probe, idle });
+        emitRunnerState();
+      }
     } else if (ch === '\r' || ch === '\n') {
       const line = inputBuffer;
       inputBuffer = '';
@@ -3138,6 +3246,7 @@ async function main(): Promise<void> {
   await initializeAppServer(startupDeadlineAtMs);
   await ensureThread(startupDeadlineAtMs);
   writeLine('Codex App connected.');
+  if (args.recallPreHandoffOnly) writeLine(CODEX_APP_SANDBOX_RECALL_WARNING);
   runnerReady = true;
   // Initial readiness is signed too; never rely on terminal rendering as the
   // only path that releases the worker's first-prompt gate.

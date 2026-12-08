@@ -74,7 +74,7 @@ export interface StartupCommandComposerClassification {
  * characters known to be rendering noise are stripped; backslashes and other
  * command characters are kept so distinct arguments cannot collide.
  */
-function normalizeCommandText(text: string): string {
+export function normalizeCommandText(text: string): string {
   return text
     .replace(CLAUDE_STRIPPED_INVISIBLE_RE, '')
     .replace(/\s+/g, ' ')
@@ -104,21 +104,24 @@ export function claudeComposerHoldsExactCommand(
   screenText: string,
   cmd: string,
 ): { matched: boolean; singleLine: boolean } {
+  const composer = readClaudeFramedComposer(screenText);
   const target = normalizeCommandText(cmd);
-  if (!target) return { matched: false, singleLine: false };
+  if (!target || !composer || composer.text !== target) return { matched: false, singleLine: false };
+  return { matched: true, singleLine: composer.singleLine };
+}
+
+export function readClaudeFramedComposer(screenText: string): { text: string; singleLine: boolean } | undefined {
   const stripped = stripAnsiScreenText(screenText);
   const box = lastInputBox(stripped);
-  if (!box) return { matched: false, singleLine: false };
+  if (!box) return;
   const lines = stripped.split('\n');
   const inner = lines.slice(box.top + 1, box.bottom);
   const firstNonBlank = inner.findIndex(line => line.trim() !== '');
-  if (firstNonBlank < 0) return { matched: false, singleLine: false };
+  if (firstNonBlank < 0) return;
   const strippedLines = inner.map((line, idx) =>
     idx === firstNonBlank ? line.replace(/^\s*❯/, '') : line,
   );
-  const body = normalizeCommandText(strippedLines.join('\n'));
-  if (body !== target) return { matched: false, singleLine: false };
-  return { matched: true, singleLine: inner.length === 1 };
+  return { text: normalizeCommandText(strippedLines.join('\n')), singleLine: inner.length === 1 };
 }
 
 /**
@@ -133,6 +136,8 @@ export function verifyClaudeStartupComposerClean(input: {
   screenCells?: readonly ScreenRow[];
   rawScreenText?: string;
   allowOwnedDraft?: boolean;
+  requireDraft?: boolean;
+  allowBusy?: boolean;
   readyPattern: RegExp | undefined;
   busyPattern: RegExp | undefined;
   cliId?: string;
@@ -146,14 +151,18 @@ export function verifyClaudeStartupComposerClean(input: {
   if (claudeActionPrompt(text, { footerAnywhere: true })) return false;
   if (screenHasUnresolvedPermissionQuestion(text)) return false;
   if (screenShowsSelectorFooter(text)) return false;
-  if (input.busyPattern && input.busyPattern.test(busyProbeRegion(text, input.cliId))) return false;
-  if (!screenShowsFramedPrompt(text, input.readyPattern)) return false;
+  if (!input.allowBusy && input.busyPattern && input.busyPattern.test(busyProbeRegion(text, input.cliId))) return false;
+  const draftBox = input.requireDraft ? lastInputBox(text) : undefined;
+  if (input.requireDraft ? !draftBox : !screenShowsFramedPrompt(text, input.readyPattern)) return false;
   if (input.screenCells && input.screenCells.length > 0) {
-    const promptRow = lastPromptRowIndex(input.screenCells, input.readyPattern);
+    const searchRows = draftBox ? input.screenCells.slice(draftBox.top + 1, draftBox.bottom) : input.screenCells;
+    const promptRow = lastPromptRowIndex(searchRows, input.readyPattern);
     if (promptRow < 0) return false;
-    return input.allowOwnedDraft === true
-      || composerContent(input.screenCells[promptRow], input.readyPattern) !== 'draft';
+    const hasDraft = composerContent(searchRows[promptRow], input.readyPattern) === 'draft';
+    if (input.requireDraft) return hasDraft;
+    return input.allowOwnedDraft === true || !hasDraft;
   }
+  if (input.requireDraft) return false;
   const lines = text.split('\n');
   const pattern = singleMatch(input.readyPattern);
   for (let i = lines.length - 1; i >= 0; i--) {

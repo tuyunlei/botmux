@@ -202,6 +202,23 @@ describe('IdleDetector.releaseStaleStartupProgramStatus', () => {
 });
 
 describe('claudeComposerHoldsExactCommand & classifyStartupCommandComposer', () => {
+  it('requires painted input before entering a managed Claude draft', () => {
+    const lines = ['Claude', RULE, '❯ ', RULE, '  ⏵⏵ bypass permissions · esc to interrupt'];
+    const options = { readyPattern: CLAUDE_READY, busyPattern: CLAUDE_BUSY, cliId: 'claude-code',
+      allowBusy: true, requireDraft: true };
+    expect(verifyClaudeStartupComposerClean({ ...options, screenCells: rowsFromLines(lines) })).toBe(false);
+    const painted = [...lines];
+    painted[2] = '❯ queued follow-up';
+    expect(verifyClaudeStartupComposerClean({
+      ...options, screenCells: rowsFromLines(painted, { dimRow: 2, dimFromCol: 2 }),
+    })).toBe(false);
+    expect(verifyClaudeStartupComposerClean({ ...options, screenCells: rowsFromLines(painted) })).toBe(true);
+    const multiLine = ['Claude', RULE, '❯ <message_location message_id="om_fixture" />',
+      '  <sender type="user" />', '  <user_message>Follow-up</user_message>', RULE, lines.at(-1)!];
+    expect(verifyClaudeStartupComposerClean({ ...options, screenCells: rowsFromLines(multiLine) })).toBe(true);
+    expect(verifyClaudeStartupComposerClean({ ...options, screenCells: rowsFromLines(multiLine.filter(line => line !== RULE)) })).toBe(false);
+  });
+
   it('matches exact startup command on plain rules, titled top rules, and paste-burst trailing newlines', () => {
     const plain = `Claude\n${RULE}\n❯ /effort xhigh\n${RULE}\n  ⏵⏵ bypass permissions on`;
     expect(claudeComposerHoldsExactCommand(plain, '/effort xhigh')).toEqual({ matched: true, singleLine: true });

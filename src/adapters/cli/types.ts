@@ -117,6 +117,14 @@ export interface WriteInputContext {
   beforeSubmit?: () => boolean | void;
   /** Claude foreground admission, rechecked after paste and before Enter. */
   beforeClaudeEnter?: () => Promise<boolean>;
+  /** The worker owns verification against the exact input on its transcript. */
+  claudeWorkerVerifiesSubmit?: boolean;
+  /** Called after paste at the first irreversible Claude submit key. */
+  beforeClaudeFirstEnter?: () => void;
+  submitClaudeInput?: (submit: () => boolean) => boolean;
+  protectedClaudePaste?: true;
+  codexAppDiscardableInput?: true;
+  runnerInputGate?: import('./runner-input.js').RunnerInputGate;
   onInputPrepared?: (content: string) => void;
   /** Transport acknowledged both paste and submit key; not a native receipt. */
   onPasteAcknowledged?: () => void;
