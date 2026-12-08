@@ -149,11 +149,13 @@ export function verifyClaudeStartupComposerClean(input: {
   if (screenHasUnresolvedPermissionQuestion(text)) return false;
   if (screenShowsSelectorFooter(text)) return false;
   if (!input.allowBusy && input.busyPattern && input.busyPattern.test(busyProbeRegion(text, input.cliId))) return false;
-  if (!screenShowsFramedPrompt(text, input.readyPattern)) return false;
+  const draftBox = input.requireDraft ? lastInputBox(text) : undefined;
+  if (input.requireDraft ? !draftBox : !screenShowsFramedPrompt(text, input.readyPattern)) return false;
   if (input.screenCells && input.screenCells.length > 0) {
-    const promptRow = lastPromptRowIndex(input.screenCells, input.readyPattern);
+    const searchRows = draftBox ? input.screenCells.slice(draftBox.top + 1, draftBox.bottom) : input.screenCells;
+    const promptRow = lastPromptRowIndex(searchRows, input.readyPattern);
     if (promptRow < 0) return false;
-    const hasDraft = composerContent(input.screenCells[promptRow], input.readyPattern) === 'draft';
+    const hasDraft = composerContent(searchRows[promptRow], input.readyPattern) === 'draft';
     if (input.requireDraft) return hasDraft;
     return input.allowOwnedDraft === true || !hasDraft;
   }
