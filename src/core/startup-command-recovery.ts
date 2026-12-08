@@ -74,7 +74,7 @@ export interface StartupCommandComposerClassification {
  * characters known to be rendering noise are stripped; backslashes and other
  * command characters are kept so distinct arguments cannot collide.
  */
-function normalizeCommandText(text: string): string {
+export function normalizeCommandText(text: string): string {
   return text
     .replace(CLAUDE_STRIPPED_INVISIBLE_RE, '')
     .replace(/\s+/g, ' ')
@@ -104,21 +104,24 @@ export function claudeComposerHoldsExactCommand(
   screenText: string,
   cmd: string,
 ): { matched: boolean; singleLine: boolean } {
+  const composer = readClaudeFramedComposer(screenText);
   const target = normalizeCommandText(cmd);
-  if (!target) return { matched: false, singleLine: false };
+  if (!target || !composer || composer.text !== target) return { matched: false, singleLine: false };
+  return { matched: true, singleLine: composer.singleLine };
+}
+
+export function readClaudeFramedComposer(screenText: string): { text: string; singleLine: boolean } | undefined {
   const stripped = stripAnsiScreenText(screenText);
   const box = lastInputBox(stripped);
-  if (!box) return { matched: false, singleLine: false };
+  if (!box) return;
   const lines = stripped.split('\n');
   const inner = lines.slice(box.top + 1, box.bottom);
   const firstNonBlank = inner.findIndex(line => line.trim() !== '');
-  if (firstNonBlank < 0) return { matched: false, singleLine: false };
+  if (firstNonBlank < 0) return;
   const strippedLines = inner.map((line, idx) =>
     idx === firstNonBlank ? line.replace(/^\s*❯/, '') : line,
   );
-  const body = normalizeCommandText(strippedLines.join('\n'));
-  if (body !== target) return { matched: false, singleLine: false };
-  return { matched: true, singleLine: inner.length === 1 };
+  return { text: normalizeCommandText(strippedLines.join('\n')), singleLine: inner.length === 1 };
 }
 
 /**
