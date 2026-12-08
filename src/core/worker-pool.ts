@@ -1602,7 +1602,7 @@ import { admitScheduledInput } from './scheduled-input-admission.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from './scheduled-send.js';
 import { findScheduleRunTrigger } from '../services/schedule-run-log-store.js';
 import { triggerFailureStaysWithCaller, turnFailureAudience, type TurnFailureAudience } from './turn-failure-notice.js';
-import { inheritActiveTurnFinalSuppression, isTriggerFailureSuppressed, isTriggerFinalSuppressed, isTriggerOutputSuppressed, recordTriggerFailureSuppression } from './trigger-final-suppression.js';
+import { allowsAbsorbedTriggerReply, inheritActiveTurnFinalSuppression, isTriggerFailureSuppressed, isTriggerFinalSuppressed, isTriggerOutputSuppressed, recordTriggerFailureSuppression } from './trigger-final-suppression.js';
 import { writeDeferredTopicBinding } from './deferred-topic-binding.js';
 import {
   currentDeviceIsolationFreezeLease,
@@ -39161,7 +39161,8 @@ function setupWorkerHandlers(
     // Suppression is set by the host at input admission. A replaced execution
     // cannot make an intentionally internal output eligible for a group reply.
     if (msg.type === 'absorbed_reply' && !msg.progress && isTriggerOutputSuppressed(ds, msg)) return;
-    if (msg.type === 'final_output' && !msg.codexAppSettlement && isTriggerOutputSuppressed(ds, msg)) {
+    if (msg.type === 'final_output' && !msg.codexAppSettlement
+      && (isTriggerOutputSuppressed(ds, msg) || (msg.absorbedTriggerHost && !allowsAbsorbedTriggerReply(ds, msg)))) {
       if (ds.worker !== worker || (msg.sessionId !== undefined && msg.sessionId !== ds.session.sessionId)) return;
       if (!msg.handoff) {
         finalOutputPersistAck(worker, msg, ds)(true);
