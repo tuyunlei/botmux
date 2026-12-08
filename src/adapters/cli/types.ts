@@ -117,6 +117,8 @@ export interface WriteInputContext {
   beforeSubmit?: () => boolean | void;
   /** Claude foreground admission, rechecked after paste and before Enter. */
   beforeClaudeEnter?: () => Promise<boolean>;
+  /** The worker owns verification against the exact input on its transcript. */
+  claudeWorkerVerifiesSubmit?: boolean;
   onInputPrepared?: (content: string) => void;
   /** Transport acknowledged both paste and submit key; not a native receipt. */
   onPasteAcknowledged?: () => void;

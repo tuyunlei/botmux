@@ -81,29 +81,22 @@ function harness(cliId = 'codex') {
 }
 
 describe('managed Claude foreground FIFO', () => {
-  it('admits ordinary IM ahead of the end of a live independent Claude turn', async () => {
+  it('admits every prompt source while the native foreground is open', () => {
     const h = harness('claude-code');
-    const head = { turnId: 'om_followup', content: 'clarification' };
-    h.pendingMessages = [head];
-    h.isPromptReady = false;
-    Object.assign(h, {
-      currentBotmuxTurnId: 'old-attribution',
-      currentTurnHasFinalEvidence: () => false,
-      usesClaudeForegroundFifo: () => true,
-      isClaudeOrdinaryImPrompt: loadWorkerFunction('isClaudeOrdinaryImPrompt', {}),
-      claudeForegroundBoundary: 0,
-      claudeForegroundParkedDraft: undefined,
-      promptReadyEdges: 0,
-      backgroundTaskTracker: { backgroundWait: () => 0, hasQueuedTaskWake: () => false },
-      directRpcTurnBlocksTypeAhead: () => false,
-      programStatusBlockedHoldsTypeAhead: () => false,
-      freshnessInputQueue: { takeNormal: vi.fn(() => undefined) },
-    });
-    await h.flushPending();
-    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
-    const isOrdinary = h.isClaudeOrdinaryImPrompt;
-    expect(isOrdinary({ ...head, trustedCaller: { senderType: 'bot' } })).toBe(false);
-    expect(isOrdinary({ ...head, turnId: 'trg_proposal_test' })).toBe(false);
+    const active = h.activeTurnAuthority.snapshot();
+    const state = {
+      activeTurnAuthority: h.activeTurnAuthority,
+      currentBotmuxTurnId: active.turnId,
+      lastInitConfig: { claudeSteer: true },
+      backgroundTaskTracker: { hasOpenForegroundTurn: () => true },
+    };
+    const maySteer = loadWorkerFunction('claudePromptMaySteer', state);
+    for (const turnId of ['om_human', 'trg_proposal_test', 'schedule:test', 'om_bot', 'trg_programmatic']) {
+      expect(maySteer({ turnId, content: 'follow up', queueAfterActiveTurn: true })).toBe(true);
+    }
+    expect(maySteer({ turnId: 'om_admin', content: '/rename' })).toBe(false);
+    state.lastInitConfig.claudeSteer = false;
+    expect(maySteer({ turnId: 'om_followup', content: 'follow up' })).toBe(false);
   });
 
   it.each(['trg_proposal_test', 'schedule:test'])('waits for foreground evidence, then selects a %s head ahead of a human IM', async turnId => {
@@ -116,6 +109,9 @@ describe('managed Claude foreground FIFO', () => {
     Object.assign(h, {
       usesClaudeForegroundFifo: () => true,
       claudeForegroundBoundary: 0,
+      claudePromptMaySteer: () => false,
+      refreshClaudeSteerReceipts: () => true,
+      claudeSteerReceipts: [],
       claudeForegroundParkedDraft: undefined,
       promptReadyEdges: 0,
       claudeForegroundRuntime: () => ({ nativeId: 'same-native-session' }),
