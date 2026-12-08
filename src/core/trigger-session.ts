@@ -1,3 +1,5 @@
+import { formatAgentTime } from '../utils/agent-time.js';
+import { agentTimeZone } from '../services/agent-time-zone.js';
 import { matchesOpeningTemplate, type ConnectorAgent } from './agent-template-selector.js';
 import { parseBotSteerDirective } from './bot-steer-directive.js';
 import { isHistoryInput } from '../utils/duty-steering.js';
@@ -306,9 +308,9 @@ export function buildZeroInjectionTriggerPrompt(req: Pick<TriggerRequest, 'instr
   return [req.instruction, data].filter(Boolean).join('\n\n') || JSON.stringify(payload ?? {});
 }
 
-export function buildUntrustedEventPrompt(req: TriggerRequest, triggerId: string): string {
+export function buildUntrustedEventPrompt(req: TriggerRequest, triggerId: string, timeZone?: string): string {
   const applicationContext = buildExternalEventApplicationContext(req);
-  const eventData = buildExternalEventDataContext(req, triggerId);
+  const eventData = buildExternalEventDataContext(req, triggerId, timeZone);
   return applicationContext ? `${applicationContext}\n\n${eventData}` : eventData;
 }
 
@@ -320,7 +322,7 @@ function withoutRenderedKey(options: Record<string, unknown>, key: string): Reco
 /** Data-only part of an external trigger. This is the only portion passed as
  * untrusted structured context; trusted connector instructions remain solely
  * in application context instead of being duplicated at user priority. */
-export function buildExternalEventDataContext(req: TriggerRequest, triggerId: string): string {
+export function buildExternalEventDataContext(req: TriggerRequest, triggerId: string, timeZone?: string): string {
   // vc_meeting 注入是高频增量（一场会几十次 turn），走精简渲染：rawText 移出
   // JSON 作为纯文本行（免掉 \n 转义膨胀，LLM 也更好读），其余 body 紧凑序列化。
   // 其他 connector 保持原有 pretty-print 行为不变。
@@ -340,10 +342,25 @@ export function buildExternalEventDataContext(req: TriggerRequest, triggerId: st
   // the request hash either), meaningless to the model and different every turn.
   const nativeGatewayTurn = isNativeGatewayCoreProcess() && req.source.type !== 'headless';
   const optionsForRender = nativeGatewayTurn ? withoutRenderedKey(renderedOptions, 'turnIdempotencyKey') : renderedOptions;
+  // Convert BotMux's own meeting schema timestamps. Generic webhook and
+  // plugin payloads retain their application-defined schema.
+  const meetingTimeFields: Record<string, string> = {
+    startTimeMs: 'startTime', occurredFromMs: 'occurredFrom', occurredToMs: 'occurredTo',
+  };
+  const hostMeetingPayload = compact && ['botmux.vc-meeting.qa.v1', 'botmux.vc-meeting-delivery.v1'].includes(req.envelope.format);
+  const payload = hostMeetingPayload && req.envelope.payload !== undefined
+    ? JSON.parse(JSON.stringify(req.envelope.payload, (_key, value: unknown) => {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+        return Object.fromEntries(Object.entries(value).map(([key, field]) =>
+          Object.hasOwn(meetingTimeFields, key)
+            ? [meetingTimeFields[key], typeof field === 'number' ? formatAgentTime(field, timeZone) : undefined]
+            : [key, field]));
+      }))
+    : req.envelope.payload;
   const body = {
     triggerId,
-    source: req.source,
-    envelope: compact ? envelopeRest : req.envelope,
+    source: { ...req.source, receivedAt: formatAgentTime(req.source.receivedAt, timeZone) },
+    envelope: compact ? { ...envelopeRest, payload } : req.envelope,
     options: optionsForRender,
   };
   const lines: string[] = [];
@@ -413,13 +430,14 @@ export function buildExternalEventDataContext(req: TriggerRequest, triggerId: st
 export function buildExternalEventCodexAppContexts(
   req: TriggerRequest,
   triggerId: string,
+  timeZone?: string,
 ): { application: string; message: string } {
   if (isTrustedPayloadRequest(req)) {
-    return { application: buildUntrustedEventPrompt(req, triggerId), message: '' };
+    return { application: buildUntrustedEventPrompt(req, triggerId, timeZone), message: '' };
   }
   return {
     application: buildExternalEventApplicationContext(req),
-    message: buildExternalEventDataContext(req, triggerId),
+    message: buildExternalEventDataContext(req, triggerId, timeZone),
   };
 }
 
@@ -1541,13 +1559,14 @@ async function dispatchSessionTurn(
   const privateHistoryContext = privateHistory
     ? '<botmux_http_response_mode>' + privateHistoryDeliveryContext(triggerId) + correctionContext + '</botmux_http_response_mode>'
     : '';
+  const timeZone = agentTimeZone(larkAppId);
   const promptForSession = (target?: DaemonSession) => {
     if (privateHistoryContext) return privateHistoryContext + '\n\n' + operatorInstruction;
     if (hostInstructionOnly) return operatorInstruction!;
     if (!deps.verifiedUserWebhook && zeroPromptInjectionForBot(larkAppId, undefined, target && sessionPromptInjection(target))) {
       return buildZeroInjectionTriggerPrompt(eventRequest);
     }
-    return buildUntrustedEventPrompt(eventRequest, triggerId);
+    return buildUntrustedEventPrompt(eventRequest, triggerId, timeZone);
   };
   const prompt = promptForSession();
   const topicMessage = buildExternalEventTopicMessage(req, larkAppId);
@@ -1557,7 +1576,7 @@ async function dispatchSessionTurn(
   const {
     application: codexAppApplicationContext,
     message: codexAppMessageContext,
-  } = hostInstructionOnly ? { application: privateHistoryContext, message: '' } : buildExternalEventCodexAppContexts(eventRequest, triggerId);
+  } = hostInstructionOnly ? { application: privateHistoryContext, message: '' } : buildExternalEventCodexAppContexts(eventRequest, triggerId, timeZone);
   const promptPreview = prompt.length > 4000 ? prompt.slice(0, 4000) + '\n...[truncated]' : prompt;
 
   // ── Idempotency (fresh async virtual only — validator guarantees the shape) ──

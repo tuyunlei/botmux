@@ -15,6 +15,7 @@ const deps = () => ({
 describe('history read views', () => {
   it('keeps the default full text and resource keys', async () => {
     const result = await readHistoryMessages('app', [message('om_text', 'text', { text: 'complete '.repeat(100) }), message('om_img', 'image', { image_key: 'img_key' })], parseHistoryReadOptions([]), false, deps());
+    expect(result.messages[0]?.createTime).toMatch(/T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}$/);
     expect(result.messages[0]).toMatchObject({ messageId: 'om_text', content: 'complete '.repeat(100).trim() });
     expect(result.messages[1]).toMatchObject({ resources: [{ type: 'image', key: 'img_key' }] });
   });

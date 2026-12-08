@@ -35,7 +35,7 @@ vi.mock('../src/bot-registry.js', () => ({
   // logger / client import graph. Bun's mock is the whole module.
   getLoadedConfigPath: () => undefined,
   loadBotConfigs: () => [],
-  getBot: () => undefined,
+  getBot: () => ({ config: { env: { TZ: 'Asia/Kathmandu' } } }),
   getAllBots: () => [],
   getBotClient: () => undefined,
   getOwnerOpenId: () => undefined,
@@ -98,6 +98,8 @@ describe('regular-group /summary window (faithful stopper)', () => {
     ];
     const prompt = await run();
     expect(prompt).toContain('window="since-last-summary"');
+    expect(prompt).toContain('previous_summary_time="1970-01-05T06:30:00+05:30"');
+    expect(prompt).toContain('[1970-01-05T08:30:00+05:30]');
     expect(prompt).toContain('本轮新增讨论');
     expect(prompt).not.toContain('上一轮已总结过的内容');
   });

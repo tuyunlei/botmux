@@ -1,3 +1,4 @@
+import { agentTimeZone } from './services/agent-time-zone.js';
 import { installCredentialRecovery } from './core/credential-recovery.js';
 import { computeCodexAppSteerable } from './utils/codex-app-steerable.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from './utils/duty-turn.js';
@@ -58,7 +59,7 @@ import { lookupChatAcrossBots } from './core/decision-board/chat-lookup.js';
 import { createBoardChatProbes, sameOwnerAs } from './services/board-chat-probes.js';
 import { resolveDashboardOrigin } from './core/workbench-link.js';
 import { getAttachmentsDir } from './core/attachment-path.js';
-import { scheduleTimeZone } from './utils/timezone.js';
+import { hostLocalTimeZone, scheduleTimeZone } from './utils/timezone.js';
 import { authorizeVcMeetingSummaryShare } from './services/vc-meeting-send-policy.js';
 import { autoQuoteFor } from './services/send-policy.js';
 import { globalVcMeetingAgentConfigLive } from './global-config.js';
@@ -3136,7 +3137,6 @@ const VC_MEETING_ENDED_TOMBSTONE_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_VC_MEETING_INVITE_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_VC_MEETING_STABILIZE_MS = 5_000;
 const DEFAULT_VC_MEETING_FLUSH_INTERVAL_MS = 30_000;
-const DEFAULT_VC_MEETING_TIME_ZONE = 'Asia/Shanghai';
 const DEFAULT_VC_MEETING_CONSUMER_SELECTION_TIMEOUT_MS = 20_000;
 // Effectively no char-accumulation gate: with minBatchItems=1 a single
 // finalized transcript segment already qualifies, and the operator explicitly
@@ -3333,6 +3333,8 @@ function vcMeetingActivationContextFromCard(data: CardActionData): VcMeetingActi
 function vcMeetingSessionFlushIntervalMs(session: VcMeetingDaemonSession, cfg: VcMeetingAgentConfig): number {
   return session.syncIntervalMs ?? cfg.flushIntervalMs ?? DEFAULT_VC_MEETING_FLUSH_INTERVAL_MS;
 }
+
+const DEFAULT_VC_MEETING_TIME_ZONE = 'Asia/Shanghai';
 
 function vcMeetingDisplayTimeZone(cfg: VcMeetingAgentConfig): string {
   return cfg.timeZone ?? DEFAULT_VC_MEETING_TIME_ZONE;
@@ -21124,7 +21126,8 @@ function freezeFreshVcMeetingDelivery(
       .map(entry => entry.sentenceId),
   );
   const renderContext = {
-    timeZone: vcMeetingDisplayTimeZone(cfg),
+    timeZone: cfg.timeZone ?? agentTimeZone(session.larkAppId) ?? hostLocalTimeZone(),
+    timeFormat: 'iso8601' as const,
     authorizedActorIds: vcMeetingDeliveryAuthorizedActorIds(session, cfg),
   };
   const eligibleFeeds = session.consumerPendingItems
