@@ -117,6 +117,8 @@ export interface WriteInputContext {
   beforeSubmit?: () => boolean | void;
   /** Claude foreground admission, rechecked after paste and before Enter. */
   beforeClaudeEnter?: () => Promise<boolean>;
+  /** Called after paste at the first irreversible Claude submit key. */
+  beforeClaudeFirstEnter?: () => void;
   onInputPrepared?: (content: string) => void;
   /** Transport acknowledged both paste and submit key; not a native receipt. */
   onPasteAcknowledged?: () => void;

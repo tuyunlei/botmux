@@ -1573,6 +1573,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       if (context?.beforeClaudeEnter && !await context.beforeClaudeEnter()) {
         return { ...buildResult(false), submissionDisposition: 'dirty_unknown' };
       }
+      context?.beforeClaudeFirstEnter?.();
       if (!sendSubmit()) {
         return unconfirmed();
       }

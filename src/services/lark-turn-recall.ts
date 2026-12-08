@@ -15,7 +15,7 @@ export function larkRecallSource(
   chatId: string,
   sourceMessageId: string | undefined,
 ): { chatId: string; messageId: string } | undefined {
-  if (!/^(oc_)[a-zA-Z0-9_-]{1,252}$/.test(chatId)
+  if (!/^oc_[a-zA-Z0-9_-]{1,252}$/.test(chatId)
       || !sourceMessageId || !/^om_[a-zA-Z0-9_-]{1,252}$/.test(sourceMessageId)) return;
   return { chatId, messageId: sourceMessageId };
 }
@@ -43,7 +43,7 @@ export class LarkTurnRecall {
         );
         CREATE TABLE IF NOT EXISTS inputs (
           sessionId TEXT NOT NULL, turnId TEXT NOT NULL, chatId TEXT NOT NULL, messageId TEXT NOT NULL,
-          state TEXT NOT NULL DEFAULT 'pending', notified INTEGER NOT NULL DEFAULT 0,
+          state TEXT NOT NULL DEFAULT 'pending', noticeOutcome TEXT,
           PRIMARY KEY (sessionId, turnId, chatId, messageId)
         );
         CREATE INDEX IF NOT EXISTS recall_input_message ON inputs(chatId, messageId);
@@ -101,15 +101,15 @@ export class LarkTurnRecall {
     return this.access(false, db => db.prepare(`
       SELECT i.chatId, i.messageId, i.sessionId, MIN(i.turnId) AS turnId
       FROM inputs AS i JOIN recalls USING (chatId,messageId)
-      WHERE i.state='submitted' AND i.notified=0
+      WHERE i.state='submitted' AND i.noticeOutcome IS NULL
         AND i.sessionId IN (SELECT value FROM json_each(?))
       GROUP BY i.chatId,i.messageId,i.sessionId ORDER BY MIN(i.rowid) LIMIT 64
     `).all(JSON.stringify(sessionIds)) as unknown as RecallNotice[]) ?? [];
   }
 
-  noteNotified({ chatId, messageId, sessionId }: RecallNotice): void {
-    this.access(true, db => db.prepare(`UPDATE inputs SET notified=1
-      WHERE chatId=? AND messageId=? AND sessionId=?`).run(chatId, messageId, sessionId));
+  settleNotice({ chatId, messageId, sessionId }: RecallNotice, outcome: 'accepted' | 'uncertain'): void {
+    this.access(true, db => db.prepare(`UPDATE inputs SET noticeOutcome=?
+      WHERE chatId=? AND messageId=? AND sessionId=? AND noticeOutcome IS NULL`).run(outcome, chatId, messageId, sessionId));
   }
 
   submittedRecalls(chatId: string): string[] {
