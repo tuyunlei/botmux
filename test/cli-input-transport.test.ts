@@ -45,6 +45,31 @@ describe('CLI input transport', () => {
     expect(await submitCliInput(transport, 'prompt', 'hello', () => true, terminal, receipt)).toBe('terminal');
   });
 
+  it.skipIf(process.platform === 'win32')('leaves the socket untouched when the foreground admission is revoked at connect', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-in-'));
+    const address = join(dir, 's');
+    const received: Buffer[] = [];
+    const server = createServer(socket => socket.on('data', chunk => received.push(chunk)));
+    const terminal = vi.fn(async () => 'terminal');
+    const receipt = vi.fn(async () => 'receipt');
+    const revoked = new Error('Claude foreground changed');
+    try {
+      server.listen(address);
+      await once(server, 'listening');
+      const transport = createClaudeInboxTransport('launch');
+      transport.register({ nonce: 'launch', nativeSessionId: id, address });
+      await expect(submitCliInput(transport, 'prompt', 'fixture', () => true, terminal, receipt, () => {
+        throw revoked;
+      })).rejects.toBe(revoked);
+      expect(terminal).not.toHaveBeenCalled();
+      expect(receipt).not.toHaveBeenCalled();
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+    expect(received).toEqual([]);
+  });
+
   it.skipIf(process.platform === 'win32')('writes a single addressed JSON frame with an image path', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'bmx-in-'));
     const address = join(dir, 's');
