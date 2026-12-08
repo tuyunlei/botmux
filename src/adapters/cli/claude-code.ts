@@ -1988,6 +1988,8 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // for soft newlines above never reach this callback.
       context?.onPasteAcknowledged?.();
 
+      if (context?.claudeWorkerVerifiesSubmit) return buildResult(true);
+
       // Without a JSONL path we can't verify — trust the fixed delay and return.
       // Still surface any sessionId we observed via the pid resolver so the
       // worker can persist it even on this unverified path.

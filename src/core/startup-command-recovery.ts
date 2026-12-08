@@ -133,6 +133,7 @@ export function verifyClaudeStartupComposerClean(input: {
   screenCells?: readonly ScreenRow[];
   rawScreenText?: string;
   allowOwnedDraft?: boolean;
+  allowBusy?: boolean;
   readyPattern: RegExp | undefined;
   busyPattern: RegExp | undefined;
   cliId?: string;
@@ -146,7 +147,7 @@ export function verifyClaudeStartupComposerClean(input: {
   if (claudeActionPrompt(text, { footerAnywhere: true })) return false;
   if (screenHasUnresolvedPermissionQuestion(text)) return false;
   if (screenShowsSelectorFooter(text)) return false;
-  if (input.busyPattern && input.busyPattern.test(busyProbeRegion(text, input.cliId))) return false;
+  if (!input.allowBusy && input.busyPattern && input.busyPattern.test(busyProbeRegion(text, input.cliId))) return false;
   if (!screenShowsFramedPrompt(text, input.readyPattern)) return false;
   if (input.screenCells && input.screenCells.length > 0) {
     const promptRow = lastPromptRowIndex(input.screenCells, input.readyPattern);
