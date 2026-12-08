@@ -39473,11 +39473,6 @@ async function flushPending(): Promise<void> {
   // flushPendingInjections 消费完 barrier 后由其 finally 的 re-kick 排空。
   if (shouldDeferUserFlush(pendingInjections)) return;
   if (bareShellLaunchBlocked) return;  // launch is held at a bare shell — don't type prompts into it
-  // Screen-idle is not a durable receipt. A permission/AskUser prompt can look
-  // idle while the logical delivery is unresolved, so no following IM or
-  // meeting turn may cross this boundary until an explicit terminal releases
-  // the active attempt.
-  if (!pendingInputMayFlush(durableTurnInFlight, pendingMessages[0])) return;
   // A no-native or locally-unregistered RPC delivery is deliberately
   // fail-closed: its exact execution state is unknown. Codex normally permits
   // type-ahead/steer, but admitting a successor here could merge it into the
@@ -39661,17 +39656,20 @@ async function flushPending(): Promise<void> {
       supersedeBackgroundAuthorityHold('superseded_by_message');
     }
   }
-  const canTypeAhead = (candidate: PendingCliInput | undefined): boolean =>
-    pendingInputAllowsTypeAhead(
-      effectiveSupportsTypeAhead,
-      durableTurnInFlight,
-      candidate,
-      directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
-    ) && !activeTurnBlocks(candidate ?? {});
-  const claudeImTypeAhead = serialClaude && !passiveForeground && !isPromptReady
-    && !!currentBotmuxTurnId && activeTurnAuthority.snapshot()?.started === true
-    && isClaudeOrdinaryImPrompt(head) && canTypeAhead(head) && !currentTurnHasFinalEvidence();
-  const typeAheadAllowed = claudeImTypeAhead || !serialClaude && (pendingInputAllowsTypeAhead(
+  const canClaudeTypeAhead = (candidate: PendingCliInput | undefined): boolean =>
+    serialClaude && !foregroundReady && !isPromptReady && effectiveSupportsTypeAhead
+    && !!candidate?.turnId && !candidate.content.trimStart().startsWith('/')
+    && !!currentBotmuxTurnId && currentBotmuxTurnId !== candidate.turnId
+    && activeTurnAuthority.snapshot()?.started === true
+    && !privateTurnBlocksSuccessor(candidate.turnId) && !isDutyTurn(candidate.turnId)
+    && !isDutyTurn(currentBotmuxTurnId)
+    && !(typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isIdleWaiting())
+    && !directRpcTurnBlocksTypeAhead() && !programStatusBlockedHoldsTypeAhead()
+    && !currentTurnHasFinalEvidence();
+  const claudeTypeAhead = canClaudeTypeAhead(head);
+  // Only a live Claude steer can share a durable attempt before its terminal.
+  if (!claudeTypeAhead && !pendingInputMayFlush(durableTurnInFlight, head)) return;
+  const typeAheadAllowed = claudeTypeAhead || !serialClaude && (pendingInputAllowsTypeAhead(
     effectiveSupportsTypeAhead,
     durableTurnInFlight,
     pendingMessages[0],
@@ -39700,7 +39698,7 @@ async function flushPending(): Promise<void> {
   }
   if (!isPromptReady && pendingMessages.length === 0) return;
   if (serialClaude && !rawInputReady && !supportedSessionRenameReady
-    && activeTurnAuthority.snapshot()?.started && !claudeImTypeAhead && !(head && canSupersedeIdleHoldFor(head))) {
+    && activeTurnAuthority.snapshot()?.started && !claudeTypeAhead && !(head && canSupersedeIdleHoldFor(head))) {
     log(`Holding CLI input head=${headTurnId} reason=foreground-turn-active`);
     return;
   }
@@ -40000,7 +39998,7 @@ async function flushPending(): Promise<void> {
       && !webTerminalInputWireDirty()) {
       if (serialClaude && (itemsWrittenInThisFlush > 0
         || (!promptReadyAtFlushStart
-          && ((!foregroundReady && !claudeImTypeAhead) || pendingMessages[0] !== head)))) break;
+          && ((!foregroundReady && !claudeTypeAhead) || pendingMessages[0] !== head)))) break;
       if (guardTraexFirstAdmission && webTerminalInputGeneration !== firstAdmissionWebInputGeneration) {
         holdFirstAdmissionAfterWebInput();
         break;
@@ -40032,6 +40030,7 @@ async function flushPending(): Promise<void> {
         if (pendingMessages.length === 0) break;
       }
       if (activeTurnBlocks(pendingMessages[0]!)
+        && !(claudeTypeAhead && pendingMessages[0] === head)
         && !(serialClaude && canSupersedeIdleHoldFor(pendingMessages[0]!))
         && !isDeferredIdleHoldScheduledHead(pendingMessages[0], promptReadyAtFlushStart && itemsWrittenInThisFlush === 0)) {
         if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isIdleWaiting()) {
@@ -40044,7 +40043,8 @@ async function flushPending(): Promise<void> {
       // must never be written while the CLI is busy or as item #2+ of a batch,
       // even when activeTurnAuthority is empty.
       if ((!promptReadyAtFlushStart || itemsWrittenInThisFlush > 0)
-        && !foregroundReady && !pendingInputAllowsTypeAhead(
+        && !foregroundReady && !(claudeTypeAhead && pendingMessages[0] === head)
+        && !pendingInputAllowsTypeAhead(
           effectiveSupportsTypeAhead,
           durableTurnInFlight,
           pendingMessages[0],
@@ -40542,9 +40542,7 @@ async function flushPending(): Promise<void> {
             && !!currentBotmuxTurnId
             && q.absorbedIntoTurnId === currentBotmuxTurnId
             && q.absorbedIntoDispatchAttempt === currentBotmuxDispatchAttempt));
-        // Ordinary IM uses the existing Claude type-ahead attribution. Every
-        // other source still starts at the independent foreground boundary.
-        const isTypeAhead = (!serialClaude || claudeImTypeAhead && item === head) && !!currentBotmuxTurnId
+        const isTypeAhead = (!serialClaude || claudeTypeAhead && item === head) && !!currentBotmuxTurnId
           && !currentTurnFinalDelivered
           && !!item.turnId
           && item.turnId !== currentBotmuxTurnId
@@ -40705,7 +40703,7 @@ async function flushPending(): Promise<void> {
         // submission mutex. If an older ZMX recovery debt rejects capture,
         // this input is known not to have started and must not leave a latch
         // whose attribution still points at the previous turn.
-        if (durableWrite) durableTurnInFlight = true;
+        if (durableWrite && !isTypeAhead) durableTurnInFlight = true;
         // Track only after the backend accepts this logical transaction. If an
         // older ZMX recovery debt rejects capture, this item never became
         // in-flight and must not participate in restart replay. RPC mode is
@@ -42303,8 +42301,7 @@ async function flushPending(): Promise<void> {
       || (serialClaude && (
         claudeForegroundBoundary !== foregroundBoundaryAtEntry
         || (isPromptReady && foregroundReadyEdgesAtEntry !== promptReadyEdges)
-        || (itemsWrittenInThisFlush > 0 && isClaudeOrdinaryImPrompt(pendingMessages[0])
-          && canTypeAhead(pendingMessages[0]) && activeTurnAuthority.snapshot()?.started === true)
+        || (itemsWrittenInThisFlush > 0 && canClaudeTypeAhead(pendingMessages[0]))
         || (itemsDroppedInThisFlush > 0 && (foregroundReady || isPromptReady))
       )))) {
       queueMicrotask(() => { void flushPending(); });
@@ -61333,7 +61330,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // Cross-principal turns are rejected at this worker boundary. The daemon
       // normally isolates them before worker IPC; this closes races/restarts so
       // another human can never steer the active turn directly.
-      const messageActiveTurnBlocked = activeTurnBlocks({
+      const managedClaudePrompt = typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo()
+        && !msg.content.trimStart().startsWith('/');
+      const messageActiveTurnBlocked = !managedClaudePrompt && activeTurnBlocks({
         turnId: msg.turnId,
         dispatchAttempt: msg.dispatchAttempt,
         trustedCaller: msg.trustedCaller,
@@ -61391,7 +61390,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // Adopt handlers are async and serialized below, so their renderer/usage
       // turn begins inside writeAdoptMessage. Non-adopt keeps the immediate
       // baseline while the message waits for normal flush scheduling.
-      if (!lastInitConfig?.adoptMode && !effectiveQueueAfterActiveTurn) {
+      if (!lastInitConfig?.adoptMode && !effectiveQueueAfterActiveTurn && !managedClaudePrompt) {
         renderer?.markNewTurn();
         // PTY/tmux CLIs call `usageLimitTracker.beginTurn()` inside `prepareNormalWrite`
         // at the actual CLI write moment (avoiding premature wipe of Turn 1's active
