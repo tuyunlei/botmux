@@ -40867,6 +40867,10 @@ function setupWorkerHandlers(
       || msg.type === 'traex_model_load_abort'
       || msg.type === 'admit_scheduled_input'
       || msg.type === 'turn_input_request') return handleLegacyWorkerMessage(msg);
+    // The pre-write source lookup only returns a scoped validity decision to
+    // the current worker. The handler checks generation and session again,
+    // including after the lookup, so a runtime rotation cannot strand the ACK.
+    if (msg.type === 'check_active_claude_steer_source') return handleLegacyWorkerMessage(msg);
     // V1 recovery authenticates its frozen offer/token in the existing host
     // store. It cannot acquire executor control from a new worker envelope.
     if (msg.type === 'final_output_offer') return handleLegacyWorkerMessage(msg);
