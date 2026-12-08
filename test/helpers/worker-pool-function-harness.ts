@@ -158,6 +158,7 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   // setupWorkerHandlers registration, so a fresh empty map makes the optional
   // reset a no-op instead of a ReferenceError.
   parkedWorkerStartupNoticeReset: () => new WeakMap<object, any>(),
+  workerTurnInputs: () => new WeakMap(),
 };
 
 export function resolvePoolDependency(scope: Record<string, any>, key: string | symbol): unknown {
@@ -442,7 +443,7 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
     'requiredReplyCotHoldKey', 'settleRequiredReplyBackground', 'settleRequiredReplyCotMessage', 'finalOutputPolicyTurnId',
     'failRequiredReplyCotHolds', 'clearWorkerRuntimeProvenance', 'clearDedupReconcileRetryTimer',
     'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard', 'replacementStartReadiness',
-    'canSafelyReplaceIdleWorker', 'isWorkerReadyForSuspend',
+    'canSafelyReplaceIdleWorker', 'isWorkerReadyForSuspend', 'cancelWorkerTurnInputs', 'supersedeWorkerRecall',
     'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter',
     'publishExecutionCapacityProjection',
     // PR #4884: the cli_session_id / worker-reset / fresh-spawn clauses call this
