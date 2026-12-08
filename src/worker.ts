@@ -37230,10 +37230,15 @@ function traexPersistentReattachSteeringFence(item?: PendingCliInput):
   return physical ? { ...physical, item } : undefined;
 }
 
-/** Managed Claude prompts, regardless of origin, start whole foreground turns. */
+/** Managed Claude starts independent turns at the native foreground boundary. */
 function usesClaudeForegroundFifo(): boolean {
   return lastInitConfig?.cliId === 'claude-code' && !lastInitConfig.adoptMode
     && !!backend && !backend.submitTurn && !isRemoteBackendType(effectiveBackendType);
+}
+
+function isClaudeOrdinaryImPrompt(item: PendingCliInput | undefined): boolean {
+  return !!item?.turnId?.startsWith('om_') && item.trustedCaller?.senderType !== 'bot'
+    && !item.foreignBotInput && !item.noReplay && !item.content.trimStart().startsWith('/');
 }
 
 let claudeForegroundBoundary = 0;
@@ -37693,7 +37698,17 @@ async function flushPending(): Promise<void> {
       supersedeBackgroundAuthorityHold('superseded_by_message');
     }
   }
-  const typeAheadAllowed = !serialClaude && (pendingInputAllowsTypeAhead(
+  const canTypeAhead = (candidate: PendingCliInput | undefined): boolean =>
+    pendingInputAllowsTypeAhead(
+      effectiveSupportsTypeAhead,
+      durableTurnInFlight,
+      candidate,
+      directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
+    ) && !activeTurnBlocks(candidate ?? {});
+  const claudeImTypeAhead = serialClaude && !passiveForeground && !isPromptReady
+    && !!currentBotmuxTurnId && activeTurnAuthority.snapshot()?.started === true
+    && isClaudeOrdinaryImPrompt(head) && canTypeAhead(head) && !currentTurnHasFinalEvidence();
+  const typeAheadAllowed = claudeImTypeAhead || !serialClaude && (pendingInputAllowsTypeAhead(
     effectiveSupportsTypeAhead,
     durableTurnInFlight,
     pendingMessages[0],
@@ -37722,7 +37737,7 @@ async function flushPending(): Promise<void> {
   }
   if (!isPromptReady && pendingMessages.length === 0) return;
   if (serialClaude && !rawInputReady && !supportedSessionRenameReady
-    && activeTurnAuthority.snapshot()?.started && !(head && canSupersedeIdleHoldFor(head))) {
+    && activeTurnAuthority.snapshot()?.started && !claudeImTypeAhead && !(head && canSupersedeIdleHoldFor(head))) {
     log(`Holding CLI input head=${headTurnId} reason=foreground-turn-active`);
     return;
   }
@@ -38017,7 +38032,8 @@ async function flushPending(): Promise<void> {
     while (pendingMessages.length > 0 && backend && cliAdapter && !holdDrainForPreferredReset
       && !webTerminalInputWireDirty()) {
       if (serialClaude && (itemsWrittenInThisFlush > 0
-        || (!promptReadyAtFlushStart && (!foregroundReady || pendingMessages[0] !== head)))) break;
+        || (!promptReadyAtFlushStart
+          && ((!foregroundReady && !claudeImTypeAhead) || pendingMessages[0] !== head)))) break;
       if (guardTraexFirstAdmission && webTerminalInputGeneration !== firstAdmissionWebInputGeneration) {
         holdFirstAdmissionAfterWebInput();
         break;
@@ -38524,8 +38540,9 @@ async function flushPending(): Promise<void> {
             && !!currentBotmuxTurnId
             && q.absorbedIntoTurnId === currentBotmuxTurnId
             && q.absorbedIntoDispatchAttempt === currentBotmuxDispatchAttempt));
-        // Managed Claude admits a single independent foreground item.
-        const isTypeAhead = !serialClaude && !!currentBotmuxTurnId
+        // Ordinary IM uses the existing Claude type-ahead attribution. Every
+        // other source still starts at the independent foreground boundary.
+        const isTypeAhead = (!serialClaude || claudeImTypeAhead && item === head) && !!currentBotmuxTurnId
           && !currentTurnFinalDelivered
           && !!item.turnId
           && item.turnId !== currentBotmuxTurnId
@@ -40174,6 +40191,8 @@ async function flushPending(): Promise<void> {
       || (serialClaude && (
         claudeForegroundBoundary !== foregroundBoundaryAtEntry
         || (isPromptReady && foregroundReadyEdgesAtEntry !== promptReadyEdges)
+        || (itemsWrittenInThisFlush > 0 && isClaudeOrdinaryImPrompt(pendingMessages[0])
+          && canTypeAhead(pendingMessages[0]) && activeTurnAuthority.snapshot()?.started === true)
         || (itemsDroppedInThisFlush > 0 && (foregroundReady || isPromptReady))
       )))) {
       queueMicrotask(() => { void flushPending(); });
@@ -40440,7 +40459,10 @@ function sendToPty(
   const reattachSteerReady = lastSpawnPersistentReattach && lastInitConfig?.cliId === 'traex'
     && traexPersistentReattachSteeringFence(next) !== undefined;
   const serialClaude = typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo();
-  const shouldMergeQueued = !serialClaude && !traexAutoModelRuntimeEligible()
+  const sameBatchCanMerge = serialClaude
+    ? isClaudeOrdinaryImPrompt(next) && isClaudeOrdinaryImPrompt(pendingMessages.at(-1))
+    : cliAdapter.mergeQueuedInput === true;
+  const shouldMergeQueued = sameBatchCanMerge && !traexAutoModelRuntimeEligible()
     && opts.dispatchAttempt === undefined && !durableTurnInFlight
     && !isFlushing && !shouldWriteNow({
     isPromptReady,
@@ -40450,7 +40472,7 @@ function sendToPty(
     startupComplete: reattachSteerReady || idleDetector?.isStartupComplete(),
     holdForRunnerReload: shouldHoldCodexRunnerInput(codexRunnerFreshness),
     holdForPiSubmitReady: piSubmitReadyGate.shouldHold(),
-  }) && cliAdapter.mergeQueuedInput === true;
+  });
   const mergedQueued = shouldMergeQueued && mergeQueuedCliInput(pendingMessages, next);
   if (mergedQueued) {
     log(`Merged queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}" — ${cliName()} ${awaitingFirstPrompt ? 'still booting' : 'is busy'}`);
