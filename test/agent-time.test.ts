@@ -11,6 +11,7 @@ describe('formatAgentTime', () => {
     const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
     expect(formatAgentTime(1796734231098)).toBe(formatAgentTime(1796734231098, local));
     expect(formatAgentTime(1796734231098, 'invalid/zone')).toBe(formatAgentTime(1796734231098, local));
+    expect(formatAgentTime(null)).toBeUndefined();
     expect(formatAgentTime('')).toBeUndefined();
     expect(formatAgentTime('invalid')).toBeUndefined();
   });

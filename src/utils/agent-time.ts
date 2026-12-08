@@ -20,8 +20,8 @@ function formatter(timeZone: string | undefined): Intl.DateTimeFormat {
   }
 }
 
-export function formatAgentTime(value: number | string | undefined, timeZone?: string): string | undefined {
-  if (value === undefined || (typeof value === 'string' && !value.trim())) return undefined;
+export function formatAgentTime(value: number | string | null | undefined, timeZone?: string): string | undefined {
+  if (value == null || (typeof value === 'string' && !value.trim())) return undefined;
   const numeric = Number(value);
   const millis = Number.isFinite(numeric) ? numeric
     : typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value) ? Date.parse(value) : NaN;
