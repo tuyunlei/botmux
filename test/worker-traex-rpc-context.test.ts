@@ -474,6 +474,13 @@ function engageHarness(opts: {
   // on genuine missing dependencies.
   base.validatedLaunchEnv = loadWorkerFunction('validatedLaunchEnv', scope);
   base.prepareIsolatedCodexRpcHome = loadWorkerFunction('prepareIsolatedCodexRpcHome', scope);
+  base.commitWorkerLarkInput = () => [];
+  base.opaqueFeishuInputScope = () => undefined;
+  base.workerLarkRecall = () => undefined;
+  base.workerRecallPlaceholders = () => [];
+  base.mayWriteWorkerRecall = () => true;
+  base.redactWorkerGroupHistory = (text: string) => text;
+  base.finishWorkerRecallWrite = () => {};
   const engage = loadWorkerFunction<(cfg: any) => Promise<string>>('engageCodexRpc', scope);
   const cfg: any = {
     type: 'init', cliId: 'traex', sessionId: 'sid', larkAppId: 'app', chatId: 'oc', rootMessageId: 'om_root',

@@ -80,6 +80,9 @@ import { sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { entryCreationKey } from './thread-delivery-key.js';
 import { headlessChatId, isHeadlessId, newHeadlessId, saveHeadlessSession, updateHeadlessSession } from '../services/headless-session-store.js';
 
+import { LarkTurnRecall, larkRecallSource, matchesRecallRoute, recallRoute, type RecallNotice } from '../services/lark-turn-recall.js';
+import { renderFeishuInputFragments, type FeishuInputFragment } from '../services/feishu-input-fragments.js';
+
 export interface TriggerSessionDeps {
   larkAppId: string;
   activeSessions: Map<string, DaemonSession>;
@@ -89,6 +92,10 @@ export interface TriggerSessionDeps {
    *  from outside (core/turn-origin isExternallySubmittedTriggerSource).
    *  Internal relays calling triggerSessionTurn directly never set it. */
   externalRequest?: boolean;
+  /** Host-owned, quiet notice for this exact registered session. It does not
+   * select a destination through Feishu or publish a reply there. */
+  localSessionNotice?: DaemonSession;
+  recallNotice?: RecallNotice;
   /** Set by the signed webhook's dedicated host IPC route. */
   verifiedUserWebhook?: boolean;
   /** Trusted connector scope; checked against the resolved session chat. */
@@ -115,6 +122,7 @@ export interface TriggerSessionInternalOptions {
   operatorAttachments?: LarkAttachment[];
   operatorCorrection?: true;
   delegatedMessage?: { messageId: string; replyRootId?: string; quoteOnly: boolean };
+  feishuInputFragments?: readonly FeishuInputFragment[];
   /** A session whose opening is still starting (worker not forked yet) takes
    *  this turn into its opening FIFO instead of refusing it as not runnable.
    *  For callers that do not retry a refusal (plugin proposals). */
@@ -1395,6 +1403,14 @@ async function dispatchSessionTurn(
       });
       changed = true;
     }
+    if (delegated && internal?.feishuInputFragments) {
+      const route = recallRoute(target.chatId, target.scope, target.session.rootMessageId, target.session.projectRouteRevision);
+      new LarkTurnRecall(config.session.dataDir, target.larkAppId).stageMany(internal.feishuInputFragments.flatMap(fragment => {
+        const source = larkRecallSource(target.chatId, fragment.messageId ?? undefined);
+        return source ? [{ ...source, route, sessionId: target.session.sessionId, turnId: triggerId,
+          context: source.messageId !== delegated.messageId }] : [];
+      }));
+    }
     armTriggerStreamingCard(target, req, triggerId, getBot(target.larkAppId).config.apiOnly);
     if (req.presentation?.thinking === 'hidden' && !target.session.hiddenThinkingTurns?.includes(triggerId)) {
       target.session.hiddenThinkingTurns = [...(target.session.hiddenThinkingTurns ?? []), triggerId].slice(-256);
@@ -1453,7 +1469,7 @@ async function dispatchSessionTurn(
   // arming there would starve the HTTP caller until its timeout. The generic
   // /api/trigger endpoint accepts caller-supplied options without the webhook
   // route's filtering, so the guard belongs here rather than upstream.
-  const suppressLoudFinal = (!stableTurnId || internal?.atMostOnce === true)
+  const suppressLoudFinal = (!stableTurnId || internal?.atMostOnce === true || !!deps.recallNotice)
     && !req.options?.waitForFinalOutput
     && !req.options?.asyncReturnSessionId
     && req.options?.suppressFinalOutput === true;
@@ -1569,13 +1585,17 @@ async function dispatchSessionTurn(
   const privateHistoryContext = privateHistory
     ? '<botmux_http_response_mode>' + privateHistoryDeliveryContext(triggerId) + correctionContext + '</botmux_http_response_mode>'
     : '';
+  const feishuInput = internal?.feishuInputFragments && renderFeishuInputFragments(internal.feishuInputFragments);
+  const eventWithoutFragmentText = feishuInput ? {
+    ...eventRequest, envelope: { ...eventRequest.envelope, payload: undefined, rawText: undefined },
+  } : eventRequest;
   const promptForSession = (target?: DaemonSession) => {
     if (privateHistoryContext) return privateHistoryContext + '\n\n' + operatorInstruction;
     if (hostInstructionOnly) return operatorInstruction!;
     if (!deps.verifiedUserWebhook && zeroPromptInjectionForBot(larkAppId, undefined, target && sessionPromptInjection(target))) {
-      return buildZeroInjectionTriggerPrompt(eventRequest);
+      return feishuInput ?? buildZeroInjectionTriggerPrompt(eventRequest);
     }
-    return buildUntrustedEventPrompt(eventRequest, triggerId);
+    return [buildUntrustedEventPrompt(eventWithoutFragmentText, triggerId), feishuInput].filter(Boolean).join('\n\n');
   };
   const prompt = promptForSession();
   const topicMessage = buildExternalEventTopicMessage(req, larkAppId);
@@ -1585,7 +1605,11 @@ async function dispatchSessionTurn(
   const {
     application: codexAppApplicationContext,
     message: codexAppMessageContext,
-  } = hostInstructionOnly ? { application: privateHistoryContext, message: '' } : buildExternalEventCodexAppContexts(eventRequest, triggerId);
+  } = feishuInput ? isTrustedPayloadRequest(eventRequest)
+    ? { application: prompt, message: '' }
+    : { application: buildExternalEventApplicationContext(eventRequest),
+        message: buildExternalEventDataContext(eventWithoutFragmentText, triggerId) + '\n\n' + feishuInput }
+    : hostInstructionOnly ? { application: privateHistoryContext, message: '' } : buildExternalEventCodexAppContexts(eventRequest, triggerId);
   const promptPreview = prompt.length > 4000 ? prompt.slice(0, 4000) + '\n...[truncated]' : prompt;
 
   // ── Idempotency (fresh async virtual only — validator guarantees the shape) ──
@@ -1847,6 +1871,18 @@ async function dispatchSessionTurn(
   if (req.target.sessionId && !ds) {
     return { ok: false, errorCode: 'session_not_found', error: `active session not found: ${req.target.sessionId}` };
   }
+  const noticeRouteIsCurrent = (target: DaemonSession) => !deps.recallNotice
+    || (deps.recallNotice.sessionId === target.session.sessionId
+      && matchesRecallRoute(deps.recallNotice.route,
+        recallRoute(target.chatId, target.scope, target.session.rootMessageId, target.session.projectRouteRevision)));
+  const localNotice = deps.localSessionNotice !== undefined;
+  if (localNotice && (deps.externalRequest || !ds || ds !== deps.localSessionNotice
+      || ds.larkAppId !== larkAppId || ds.session.status !== 'active' || !noticeRouteIsCurrent(ds)
+      || rootMessageId || req.target.chatId || ownerActor || runAs !== undefined
+      || req.presentation?.topicMessage !== null || req.presentation.thinking !== 'hidden'
+      || req.options?.suppressFinalOutput !== true)) {
+    return { ok: false, errorCode: 'session_not_found', error: 'local notice requires the exact active session' };
+  }
 
   // A trusted payload executes as instructions, so it must stay inside the
   // connector's scope. The edge enforces fixed chatId / allowChats on chatId,
@@ -1902,7 +1938,7 @@ async function dispatchSessionTurn(
   const requestedHeadlessId = req.source.type === 'headless' && chatId.startsWith('headless_')
     ? chatId.slice('headless_'.length)
     : undefined;
-  if (!httpVirtual) {
+  if (!httpVirtual && !localNotice) {
     const inChat = await groupsStore.botInChat(larkAppId, chatId);
     if (inChat !== true) {
       return inChat === false
@@ -2048,7 +2084,8 @@ async function dispatchSessionTurn(
       const targetKey = activeSessionKey(target);
       const stillRegistered = deps.activeSessions.get(targetKey) === target
         || [...deps.activeSessions.values()].includes(target);
-      if (!stillRegistered || target.session.status !== 'active' || (owner && target.larkAppId !== larkAppId)) {
+      if (!stillRegistered || target.session.status !== 'active' || !noticeRouteIsCurrent(target)
+          || ((owner || localNotice) && target.larkAppId !== larkAppId)) {
         return {
           ok: false,
           triggerId,

@@ -1406,7 +1406,7 @@ describe('replyDelivery=transcript envelope', () => {
     expect(doubao).not.toContain('botmux send');
   });
 
-  it('transcript + claude-code 续轮：不再重复注入格式/位置/提醒，非 solo 保留壳与 sender', () => {
+  it('transcript + Claude 续轮保留逐条身份和消息正文，省略格式与提醒', () => {
     mockBotConfig.replyDelivery = 'transcript';
     const out = buildFollowUpContent('继续', 'sess-t1', {
       ...base,
@@ -1418,14 +1418,14 @@ describe('replyDelivery=transcript envelope', () => {
     expect(out).not.toContain('<botmux_reminder>');
     expect(out).not.toContain('<botmux_formatting>');
     expect(out).not.toContain('<session_id>');
-    expect(out).not.toContain('<message_location');
+    expect(out).toContain('<message_location message_id="om_same_chat"');
     expect(out).toContain('<user_message>\n继续\n</user_message>');
     expect(out).toContain('<sender ');
     expect(out).toContain('<attachments');
     expect(out).toContain('<mentions>');
   });
 
-  it('transcript + solo 续轮：裸文本 + [附件]/[@提及] 行，自 @ 被剥、无任何内部 XML 壳', () => {
+  it('transcript + solo 续轮保留逐条身份和附件行，自 @ 从正文剥除', () => {
     mockBotConfig.replyDelivery = 'transcript';
     const out = buildFollowUpContent('@Bot 帮我看下', 'sess-t2', {
       ...base,
@@ -1438,12 +1438,12 @@ describe('replyDelivery=transcript envelope', () => {
     });
     expect(out).not.toContain('<botmux_reminder>');
     expect(out).not.toContain('<botmux_formatting>');
-    expect(out).not.toContain('<message_location');
+    expect(out).toContain('<message_location message_id="om_same_solo"');
     expect(out).not.toContain('<user_message>');
-    expect(out).not.toContain('<sender');
+    expect(out).toContain('<sender type="user" open_id="ou_owner"');
     expect(out).not.toContain('<attachments');
-    expect(out).not.toContain('<mentions>');
-    expect(out.startsWith('帮我看下')).toBe(true);
+    expect(out).toContain('<mentions>');
+    expect(out).toContain('\n\n帮我看下');
     expect(out).toContain('[附件]\n- x.jpg (/tmp/x.jpg)');
     expect(out).toContain('[@提及]\n- @Alice');
     expect(out).not.toContain('- @Bot');
