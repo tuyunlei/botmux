@@ -2907,9 +2907,7 @@ type DaemonToWorkerBase =
   /** Durable shared-thread cleanup succeeded; the worker may drop its snapshot. */
   | { type: 'shared_thread_attached_ack'; threadId: string; cliGeneration?: number }
   | { type: 'scheduled_input_admitted'; requestId: string; decision: import('./core/scheduled-input-admission.js').ScheduledInputAdmission }
-  | { type: 'active_claude_steer'; requestId: string; request: import('./core/active-claude-steer.js').ActiveClaudeSteerRequest }
   | { type: 'claude_steer_provider_commit_persisted'; turnId: string; dispatchAttempt: number }
-  | { type: 'active_claude_steer_source_checked'; requestId: string; decision: 'valid' | 'withdrawn' | 'closed' | 'source-unverified' }
   | { type: 'deployment_continuation_cancelled'; requestId: string; ok: boolean }
   | { type: 'codex_cli_effort'; requestId: string; effort: string; deadline: number }
   | { type: 'codex_cli_effort_cancel'; requestId: string }
@@ -2984,7 +2982,7 @@ type DaemonToWorkerBase =
   /** Retire only this worker/observer during a routing transfer. Persistent
    * backends and Riff keep their owned CLI/task alive for the replacement
   * worker to reattach; PTY keeps its historical cold-resume behavior. */
-  | { type: 'detach_for_transfer'; requestId: string }
+  | { type: 'detach_for_transfer'; requestId: string; preserveRecallInput?: true }
   | { type: 'suspend' }
   /** The CLI's UserPromptSubmit hook ran. `fingerprint`/`prefix` are the raw
    *  identity of the prompt as the hook received it; `keyCandidates` optionally
@@ -3342,8 +3340,6 @@ export type WorkerToDaemonBase =
   | { type: 'traex_model_load_abort'; requestId: string }
   | import('./services/final-output-handoff.js').FinalOutputOffer
   | { type: 'admit_scheduled_input'; requestId: string; turnId: string }
-  | { type: 'active_claude_steer_result'; requestId: string; route?: import('./core/active-claude-steer.js').ActiveClaudeSteerRoute; result?: import('./core/active-claude-steer.js').ActiveClaudeSteerResult }
-  | { type: 'check_active_claude_steer_source'; requestId: string; source: import('./core/active-claude-steer.js').ActiveClaudeSteerSource }
   | { type: 'cancel_deployment_continuation'; requestId: string }
   | { type: 'protected_mcp_secret_channel_request'; requestId: string; capabilityId: string }
   | ({ type: 'codex_app_effort_result'; requestId: string } & CodexAppEffortResult)
@@ -3536,7 +3532,8 @@ export type WorkerToDaemonBase =
   /** Transfer-only completion fence. Emitted after the old worker has detached
    * its backend observer and disarmed sandbox teardown, immediately before it
    * exits. The daemon also waits for that child exit before forking replacement. */
-  | { type: 'transfer_detached'; requestId: string }
+  | { type: 'transfer_detached'; requestId: string; refused?: true }
+  | { type: 'claude_recall_rebind'; turnId: string; attemptId: string }
   /** Trusted worker observation used only by the host activation transaction.
    * PID markers are child-writable diagnostics and are never security proof. */
   | {
@@ -4067,6 +4064,7 @@ export type WorkerToDaemonBase =
       sessionId: string;
       requestId: string;
       operation: 'submit' | 'cancel' | 'retry';
+      reason?: 'lark_message_recalled';
       entries: Array<Pick<CodexAppDispatchLedgerEntry, 'dispatchId' | 'turnId' | 'dispatchAttempt'>>;
     }
   | { type: 'codex_app_generation_active'; sessionId: string; generation: string; fresh: boolean }

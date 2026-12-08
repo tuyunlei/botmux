@@ -54,10 +54,15 @@ export interface TurnInputRequestV1 {
   scope: 'chat' | 'thread';
   rootMessageId?: string;
   turnId: string;
+  sessionId?: string;
+  routeRevision?: number;
+  recipientTopicId?: string;
   dispatchAttempt?: number;
   /** The speaker's message, cut to 2,048 characters. */
   query: string;
   sourceMessageIds: string[];
+  /** A dedicated host event tells the original recipient about these recalls. */
+  hostRecallMessageIds?: string[];
   /** Messages the turn already carries as group history. */
   nativeMessageIds: string[];
   resources?: Array<{ handle: string; messageId: string; type: string }>;
@@ -76,6 +81,8 @@ export interface TurnInputSectionV1 {
   label: string;
   text: string;
   messageIds?: string[];
+  feishuSourceMessageIds?: string[];
+  feishuRecall?: boolean;
   resourceHandles?: string[];
 }
 
@@ -90,7 +97,7 @@ export interface TurnInputResponseV1 {
  * and exact, once-only text replacements for externalized segments. */
 export interface TurnInputResult {
   context: string;
-  replacements: Array<{ original: string; replacement: string }>;
+  replacements: Array<{ original: string; replacement: string; feishuSourceMessageIds?: string[] }>;
 }
 
 export const EMPTY_TURN_INPUT: TurnInputResult = { context: '', replacements: [] };
@@ -147,4 +154,84 @@ export function applyTurnInput(text: string, input: TurnInputResult): string {
   }
   if (!input.context || out.startsWith(input.context + '\n\n')) return out;
   return `${input.context}\n\n${out}`;
+}
+
+/** The history renderer escapes content, so only complete host-owned elements
+ * can match this projection. Both input formats use the same projection. */
+export function retainGroupHistory(text: string, isRecalled: (messageId: string) => boolean, omitUnknown = false): string {
+  return text.replace(/(<shared_group_context\b[^>]*>)([\s\S]*?)(<\/shared_group_context>)/g,
+    (_group, opening: string, body: string, closing: string) => {
+      const children = /<message\b([^>]*)>[\s\S]*?<\/message>|<policy>[^<]*<\/policy>|<gap\b[^>]*\/>|\s+/g;
+      const retain = (part: string, attrs?: string) => {
+        if (attrs === undefined) return part;
+        const id = /\bmessage_id="([^"]+)"/.exec(attrs)?.[1];
+        return (id ? isRecalled(id) : omitUnknown) ? '' : part;
+      };
+      return opening + (omitUnknown ? [...body.matchAll(children)].map(part => retain(part[0], part[1])).join('')
+        : body.replace(children, retain)) + closing;
+    });
+}
+
+/** Rendered text is XML-escaped before it is frozen. Source attributes are
+ * host-validated identifiers, so only complete section records are removed. */
+export function redactRecalledTurnInput(
+  input: TurnInputResult, isRecalled: (messageId: string) => boolean, hasRecalls: () => boolean,
+  invalidateFile?: (reference: string) => void,
+): TurnInputResult {
+  const legacyReactionSources = (text: string): string[] | undefined => {
+    const lines = text.split('\n');
+    const ids = lines.map(line => /^(om_[a-zA-Z0-9_-]+): .+ on .+'s 「.*」$/.exec(line)?.[1]);
+    return ids.every((id): id is string => id !== undefined) ? ids : undefined;
+  };
+  const omitLegacy = (body: string) => {
+    const sources = legacyReactionSources(body);
+    return sources ? sources.some(isRecalled) : hasRecalls();
+  };
+  const wrapper = /^(<plugin_context\b[^>]*>)([\s\S]*)(<\/plugin_context>)$/.exec(input.context);
+  const sections = /<section\b([^>]*)>([\s\S]*?)<\/section>|<omitted\b[^>]*\/>/g;
+  const context = wrapper
+    ? wrapper[1] + (hasRecalls()
+      ? [...wrapper[2]!.matchAll(sections)].map(section => section[0]).join('')
+      : wrapper[2]!).replace(sections, (section, attrs: string | undefined, body: string) => {
+        if (attrs === undefined) return section;
+        const sources = /\bfeishu_sources="([^"]+)"/.exec(attrs)?.[1] ?? /\bsources="([^"]+)"/.exec(attrs)?.[1];
+        if (/\bfeishu_recall="true"/.test(attrs)) return '';
+        if (sources) {
+          const legacyQuote = /provider="group-router-events"/.test(attrs) && /\(replying to /.test(body);
+          return sources.split(' ').some(isRecalled) || (legacyQuote && hasRecalls()) ? '' : section;
+        }
+        if (!/provider="group-router-events"/.test(attrs)) return section;
+        return omitLegacy(body) ? '' : section;
+      }) + wrapper[3]
+    : input.context && input.context !== TURN_INPUT_UNAVAILABLE && omitLegacy(input.context) ? '' : input.context;
+  const replacements = input.replacements.map(entry => {
+    const known = entry.feishuSourceMessageIds;
+    const history = entry.original.startsWith('<shared_group_context');
+    if (history && (hasRecalls() || known?.some(isRecalled))) {
+      const retained = retainGroupHistory(entry.original, isRecalled, hasRecalls());
+      if (retained !== entry.original) {
+        invalidateFile?.(entry.replacement);
+        return { ...entry, replacement: retained };
+      }
+      if (known?.some(isRecalled) || !known) {
+        invalidateFile?.(entry.replacement);
+        return { ...entry, replacement: '<omitted reason="feishu_recall"/>' };
+      }
+    } else if (known?.some(isRecalled)) {
+      invalidateFile?.(entry.replacement);
+      return { ...entry, replacement: '<omitted reason="feishu_recall"/>' };
+    }
+    return entry;
+  });
+  return { context, replacements };
+}
+
+export function turnInputFeishuSources(input: TurnInputResult): { sources: string[]; recalls: string[] } {
+  const recalls = new Set<string>();
+  const sources = new Set(input.replacements.flatMap(entry => entry.feishuSourceMessageIds ?? []));
+  for (const [, attrs] of input.context.matchAll(/<section\b([^>]*)>/g)) {
+    const target = /\bfeishu_recall="true"/.test(attrs!) ? recalls : sources;
+    for (const id of /\bfeishu_sources="([^"]+)"/.exec(attrs!)?.[1]?.split(' ') ?? []) target.add(id);
+  }
+  return { sources: [...sources], recalls: [...recalls] };
 }

@@ -27,7 +27,8 @@ export interface InputTransport {
   supports(kind: InputKind): boolean;
   register(endpoint: InputTransportRegistration, expectedIdentity?: string): string | undefined;
   /** 'untouched' is the only result that permits terminal fallback. */
-  write(prompt: string, isCurrent: () => boolean, onWriteAttempt?: () => void): Promise<'written' | 'unknown' | 'untouched'>;
+  write(prompt: string, isCurrent: () => boolean, onWriteAttempt?: () => void,
+    submitAtBoundary?: (write: () => void) => void): Promise<'written' | 'unknown' | 'untouched'>;
 }
 
 export type InputTransportFactory = (nonce: string) => InputTransport;
@@ -49,9 +50,10 @@ export async function submitCliInput<T>(
   terminal: () => Promise<T>,
   awaitReceipt: (result: 'written' | 'unknown') => Promise<T>,
   onWriteAttempt?: () => void,
+  submitAtBoundary?: (write: () => void) => void,
 ): Promise<T> {
   if (transport?.supports(kind)) {
-    const result = await transport.write(prompt, isCurrent, onWriteAttempt);
+    const result = await transport.write(prompt, isCurrent, onWriteAttempt, submitAtBoundary);
     if (result !== 'untouched') return awaitReceipt(result);
   }
   if (!isCurrent()) throw new Error('CLI changed before input submission');
