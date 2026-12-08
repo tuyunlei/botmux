@@ -2,13 +2,14 @@ import { CURRENT_EXECUTION_SCHEMA, isCurrentExecutionDocument, type CurrentExecu
 import { resolveTurnOrigin } from './turn-origin.js';
 import { attestCurrentExecutionLoopbackPeer, type CurrentTurnPeerAttestationInput } from './current-actor-attestation.js';
 import type { CliExecutionInfo } from './cli-execution-mode.js';
+import { frozenReplyContextForTurn } from './reply-target.js';
 import type { DaemonSession } from './types.js';
 
 /** Synchronous, read-only snapshot. Caller/permission, business success and
  * durable input acceptance are deliberately not implied by an execution proof. */
 export function resolveDaemonCurrentExecution(
   input: CurrentTurnPeerAttestationInput,
-  options: { includeOrigin?: boolean; includeCli?: boolean;
+  options: { includeOrigin?: boolean; includeCli?: boolean; includeReplyOrigin?: boolean;
     cliExecution?: (session: DaemonSession) => CliExecutionInfo } = {},
 ): CurrentExecutionDocument | null {
   const proof = attestCurrentExecutionLoopbackPeer(input);
@@ -16,6 +17,7 @@ export function resolveDaemonCurrentExecution(
   const identityTurnId = proof.ds.managedTurnOrigin?.identityTurnId;
   // Origin of the proven turn, from the daemon's own records only.
   const origin = options.includeOrigin ? resolveTurnOrigin(proof.ds, proof.turnId) : undefined;
+  const replyTarget = options.includeReplyOrigin ? frozenReplyContextForTurn(proof.ds, proof.turnId).target : undefined;
   const document = {
     schema: CURRENT_EXECUTION_SCHEMA, status: 'verified' as const,
     larkAppId: proof.ds.larkAppId, sessionId: input.sessionId, chatId: proof.ds.chatId,
@@ -23,6 +25,7 @@ export function resolveDaemonCurrentExecution(
     ...(proof.dispatchAttempt !== undefined ? { dispatchAttempt: proof.dispatchAttempt } : {}),
     ...(identityTurnId ? { identityTurnId } : {}),
     ...(origin ?? {}),
+    ...(replyTarget ? { replyRootMessageId: replyTarget.mode === 'thread' ? replyTarget.rootMessageId : null } : {}),
     ...(options.includeCli ? { cliExecution: options.cliExecution?.(proof.ds)
       ?? { mode: 'unknown' as const, nativeAuthorized: false } } : {}),
   };

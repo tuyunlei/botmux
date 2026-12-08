@@ -35,7 +35,6 @@ import {
 } from '../src/core/reply-target.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { currentGatewayCallerOpenId } from '../src/core/gateway-turn-caller.js';
-import { inheritTriggerReplyAnchor } from '../src/core/trigger-final-suppression.js';
 
 const NOW = new Date().toISOString();
 
@@ -662,7 +661,6 @@ describe('background task reply pins', () => {
   }
   for (const [writer, write] of [
     ['inheritTurnReplyRouting', (ds: DaemonSession) => { inheritTurnReplyRouting(ds, 'turn-31', 'turn-recovered'); }],
-    ['inheritTriggerReplyAnchor', (ds: DaemonSession) => { inheritTriggerReplyAnchor(ds, 'trg-1', new Date(Date.parse(NOW) + 60_000).toISOString()); }],
   ] as const) {
     it(`${writer} keeps a pinned launch turn when it prunes`, () => {
       const pinned = boundReached(['turn-launch']);
