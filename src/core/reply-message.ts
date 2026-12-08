@@ -120,6 +120,7 @@ export interface InboundMessageLocation {
   messageId?: string;
   /** Botmux's dispatch anchor, when distinct from the original message ID. */
   dispatchTurnId?: string;
+  chatId?: string;
   rootMessageId?: string;
   /** When the message arrived from a cross-chat followed thread in another group. */
   crossChatOrigin?: {
@@ -221,11 +222,12 @@ export function renderInboundMessageLocation(location: InboundMessageLocation | 
   // placement follows the location's topic root alone, for same-chat and
   // cross-chat turns alike.
   const rootId = location.rootMessageId;
+  const chatId = cross ? cross.followedChatId : location.chatId;
   const attrs = (location.messageId ? ` message_id="${escape(location.messageId)}"` : '')
     + (location.messageId && location.dispatchTurnId && location.dispatchTurnId !== location.messageId
       ? ` dispatch_turn_id="${escape(location.dispatchTurnId)}"` : '')
     + ` placement="${rootId ? 'thread' : 'chat'}"`
-    + (cross ? ` chat_id="${escape(cross.followedChatId)}"` : '')
+    + (chatId ? ` chat_id="${escape(chatId)}"` : '')
     + (rootId ? ` root_message_id="${escape(rootId)}"` : '')
     + (cross ? ` default_reply_chat_id="${escape(cross.sourceChatId)}"` : '');
   const tag = `<message_location${attrs} />`;

@@ -3777,8 +3777,9 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(admission).toMatchObject({ turnId: replyAnchorMessageId ?? messageId });
     const root = scope === 'thread' ? ` root_message_id="${messageId}"` : '';
     const dispatch = replyAnchorMessageId ? ` dispatch_turn_id="${replyAnchorMessageId}"` : '';
-    const location = `<message_location message_id="${messageId}"${dispatch} placement="${scope}"${root} />`;
-    expect(opening.content.split('<user_message>')[0].match(/<message_location[^>]+>/)?.[0]).toBe(location);
+    const chat = cliId === 'claude-code' ? ` chat_id="${CHAT}"` : '';
+    const location = `<message_location message_id="${messageId}"${dispatch} placement="${scope}"${chat}${root} />`;
+    expect(opening.content.split('<user_message>')[0].match(/<message_location[^>]+>/g)).toEqual([location]);
     if (cliId === 'codex-app') {
       expect(opening.codexAppInput?.text).toBe('第一条问题');
       expect(opening.codexAppInput?.additionalContext?.botmux_messageLocation).toEqual({
