@@ -10,7 +10,7 @@ import {
   PI_TURN_BOUNDARY_CUSTOM_TYPE,
 } from '../src/adapters/cli/pi-turn-boundary-extension.js';
 import { STRUCTURED_SUBMIT_START_GRACE_MS } from '../src/services/codex-bridge-queue.js';
-import { readTurnHook } from '../src/core/plugins/turn-input/store.js';
+import { freezeTurnHook, readTurnHook } from '../src/core/plugins/turn-input/store.js';
 import { parseTurnInputResult } from '../src/core/plugins/turn-input/contract.js';
 
 // Real worker, fake `pi`, hand-written session JSONL, in the shape of the live
@@ -139,9 +139,12 @@ setInterval(() => {}, 1000);
       messages.push(msg);
       if (msg.type !== 'turn_input_request') return;
       contexts.push({ turnId: msg.turnId, writeBytes: msg.transport.writeBytes });
-      child!.send({ type: 'turn_input_result', requestId: msg.requestId, result: JSON.stringify({
-        context: msg.turnId === 'om_second' ? projectedContext : '', replacements: [],
-      }) } satisfies DaemonToWorker);
+      // Since fork.72 the daemon runtime freezes the turn's input before it
+      // answers (src/core/plugins/turn-input/runtime.ts); this fake does too.
+      const result = freezeTurnHook(dataDir, {
+        appId: 'app_test', sessionId: 'sid-pi-queued', turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+      }, 'input', JSON.stringify({ context: msg.turnId === 'om_second' ? projectedContext : '', replacements: [] }));
+      child!.send({ type: 'turn_input_result', requestId: msg.requestId, result } satisfies DaemonToWorker);
     });
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
