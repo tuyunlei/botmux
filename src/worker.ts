@@ -353,6 +353,7 @@ import {
 } from './utils/pending-input-queue.js';
 import { parseScheduledTurnId } from './core/scheduled-turn-provenance.js';
 import { recordSessionTurnInput, updateSessionTurnNativeAnchor } from './services/session-turns.js';
+import { LarkTurnRecall, recalledLarkInput } from './services/lark-turn-recall.js';
 import { remoteWorkerShutdownInputBlocker } from './core/remote-worker-shutdown-readiness.js';
 import { remoteRunnerPassthroughReplyKey } from './core/remote-runner-passthrough.js';
 import { detachIdleRemoteRunnerForTransfer } from './core/transfer-runner-detach.js';
@@ -2498,7 +2499,9 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       const turnInput = cfg.pluginTurnContext && cfg.turnId
         ? await prepareWorkerTurnInput(cfg, cfg.turnId, cfg.dispatchAttempt, initialPrompt) : undefined;
       assertRpcEngagementCurrent();
-      const firstTurnPrompt = turnInput ? applyTurnInput(initialPrompt, turnInput) : initialPrompt;
+      const recalled = commitWorkerLarkInput(cfg, cfg.turnId);
+      const firstTurnPrompt = recalled.length ? recalledLarkInput(recalled)
+        : turnInput ? applyTurnInput(initialPrompt, turnInput) : initialPrompt;
       const firstIdentity: CodexRpcTurnIdentity = {
         turnId: cfg.turnId ?? `codex-rpc-${randomBytes(8).toString('hex')}`,
         ...(cfg.dispatchAttempt !== undefined
@@ -28481,6 +28484,8 @@ async function writeAdoptMessage(
   let adoptWritePrepared = false;
   const prepareAdoptWrite = (): void => {
     if (adoptWritePrepared) return;
+    const recalled = commitWorkerLarkInput(lastInitConfig, turnId);
+    if (recalled.length) content = recalledLarkInput(recalled);
     // A refused schedule must not acquire credentials, quota or active-turn ownership.
     if (isScheduledWrite) beginAdoptTurn();
     adoptWritePrepared = true;
@@ -38405,16 +38410,19 @@ async function flushPending(): Promise<void> {
       };
       // The turn-input result rewrites the text actually written (and its
       // logical record) the same way, so prompt matching sees what was typed.
-      const turnInputText = turnInput ? applyTurnInput(item.content, turnInput) : item.content;
+      const recallStore = typeof workerLarkRecall === 'function' ? workerLarkRecall(lastInitConfig, item.turnId) : undefined;
+      const withdrawn = recallStore?.recalledInput(sessionId!, item.turnId!) ?? [];
+      const withdrawal = withdrawn.length ? recalledLarkInput(withdrawn) : undefined;
+      const turnInputText = withdrawal ?? (turnInput ? applyTurnInput(item.content, turnInput) : item.content);
       // Like the host's other write-edge additions, the rewrite moves this
       // turn's prompt-hook sidecar to the new text, or inlines it when it cannot.
-      const turnInputMsg = turnInputText !== item.content && typeof sessionId === 'string' && sessionId && item.turnId
+      const turnInputMsg = !withdrawal && turnInputText !== item.content && typeof sessionId === 'string' && sessionId && item.turnId
         ? rekeyPromptContextWithFallback({
             sessionId, turnId: item.turnId, previousPtyText: item.content, nextPtyText: turnInputText,
           }).content
         : turnInputText;
-      const logicalMsg = item.logicalContent && turnInput
-        ? applyTurnInput(item.logicalContent, turnInput) : item.logicalContent ?? turnInputMsg;
+      const logicalMsg = withdrawal ?? (item.logicalContent && turnInput
+        ? applyTurnInput(item.logicalContent, turnInput) : item.logicalContent ?? turnInputMsg);
       // The raw Cursor PTY can rewrite soft newlines and share the same
       // prompt prefix across messages. Give each managed write its own
       // transcript marker, leaving zero-injection and native commands alone.
@@ -38429,7 +38437,8 @@ async function flushPending(): Promise<void> {
       });
       const cursorInputMarker = cursorWrite.marker;
       const msg = cursorWrite.content;
-      const pluginStructuredInput = turnInput ? applyTurnInputToStructured(item.codexAppInput, turnInput) : item.codexAppInput;
+      const pluginStructuredInput = withdrawal && item.codexAppInput ? { text: withdrawal }
+        : turnInput ? applyTurnInputToStructured(item.codexAppInput, turnInput) : item.codexAppInput;
       let submittedText = pluginStructuredInput?.text ?? msg;
       let turnSeq = usageLimitTracker.currentTurn();
       let bridgeTurnId: string | undefined;
@@ -38457,6 +38466,13 @@ async function flushPending(): Promise<void> {
       // Remote-runner, RPC and Codex App runner input bypass the composer.
       const typedIntoComposer = !writeBackend.submitTurn && !writeRpcEngine
         && !(item.codexAppInput && writeAdapter.writeStructuredInput);
+      let recallVetoed = false;
+      const commitRecallSource = (): void => {
+        if (!withdrawal && recallStore?.commitInput(sessionId!, item.turnId!).length) {
+          recallVetoed = true;
+          throw new SubmissionWriteError('Lark message recalled before native submission', undefined, false);
+        }
+      };
       const prepareNormalWrite = (): void => {
         if (normalWritePrepared) return;
         // A backend submission mutex may await after dequeue. Capture again
@@ -38469,6 +38485,7 @@ async function flushPending(): Promise<void> {
           webWireWriteRefused = true;
           throw new SubmissionWriteError('Web terminal wire is dirty before the native write', 'web_terminal_input_wire_dirty', false);
         }
+        if (!writeRpcEngine && (writeAdapter.id !== 'claude-code' || !typedIntoComposer)) commitRecallSource();
         normalWritePrepared = true;
         if (cliSubmissionInFlight?.item === item) cliSubmissionInFlight.scheduledWritePending = undefined;
         if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
@@ -38923,6 +38940,7 @@ async function flushPending(): Promise<void> {
               `Steering active Remote Runner turn with input `
               + `${item.turnId.substring(0, 12)} (${msg.length} chars)`,
             );
+            commitRecallSource();
             result = await writeBackend.submitTurn({
               sessionOrigin: workerSessionEventScope?.origin(item.turnId, item.dispatchAttempt),
               content: msg,
@@ -39032,6 +39050,7 @@ async function flushPending(): Promise<void> {
               }
               rpcTurnGeneration!.steerNativeTurnId = activeNativeTurnId;
               rpcSteering = true;
+              commitRecallSource();
               rpcNativeTurnId = (await writeRpcEngine.steerTurn(
                 rpcContext?.content ?? msg, rpcTurnIdentity!, activeNativeTurnId,
                 { onDispatch: prepareNormalWrite },
@@ -39041,6 +39060,7 @@ async function flushPending(): Promise<void> {
             // Commit attribution/durable ownership only once the frame is on
             // the socket: a not_sent rejection (dead socket, concurrent start)
             // then leaves nothing to undo and the retained head retries cleanly.
+            commitRecallSource();
             rpcNativeTurnId = (await writeRpcEngine.sendTurn(
               rpcContext?.content ?? msg,
               rpcTurnIdentity!,
@@ -39189,6 +39209,7 @@ async function flushPending(): Promise<void> {
                     const deadline = Date.now() + 30_000;
                     while (ownsForegroundRuntime() && Date.now() < deadline) {
                       if (foregroundAvailable(true)) {
+                        commitRecallSource();
                         beginCliWriteCycle();
                         prepareNormalWrite();
                         log(`Submitting CLI input turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType}`);
@@ -39199,9 +39220,14 @@ async function flushPending(): Promise<void> {
                     foregroundEnterVetoed = true;
                     return false;
                   },
-                } : serialClaude ? {
-                  beforeSubmit: () => log(`Submitting CLI input turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType}`),
-                } : {}),
+                } : {
+                  ...(serialClaude ? {
+                    beforeSubmit: () => log(`Submitting CLI input turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType}`),
+                  } : {}),
+                  ...(writeAdapter.id === 'claude-code' && recallStore && !withdrawal ? {
+                    beforeClaudeEnter: async () => { commitRecallSource(); return true; },
+                  } : {}),
+                }),
                 ...(writeAdapter.writeInputDefersPreparation === true ? { beforeSubmit: () => {
                   // The adapter's asynchronous precheck may outlive its CLI
                   // generation. Refuse before committing ANY global turn state
@@ -39279,6 +39305,7 @@ async function flushPending(): Promise<void> {
                 () => {
                   // Record proof before Claude can read the frame. An untouched
                   // socket fallback must never arm peer attribution or disable replay.
+                  commitRecallSource();
                   if (foregroundReady) {
                     requireForegroundBeforeWrite();
                     beginCliWriteCycle();
@@ -39358,6 +39385,19 @@ async function flushPending(): Promise<void> {
           scheduleBusyPatternIdleProbe(`${cliName()} post-submit`);
         }
       } catch (err: any) {
+        if (recallVetoed && writeContinuationIsCurrent()) {
+          if (rpcTurnIdentity && rpcTurnGeneration) clearAwaitingRpcActivation(rpcTurnIdentity, rpcTurnGeneration);
+          if (writeAdapter.id === 'claude-code' && cliSubmissionInFlight?.composerOwned) {
+            // Claude has a draft, but Enter was vetoed. Keep the draft isolated
+            // until its normal readiness guard sees an empty composer.
+            claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
+            if (item.turnId) emitTurnTerminal(item.turnId, 'cancelled', 'lark_message_recalled', item.dispatchAttempt);
+            break;
+          }
+          if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
+          keepPromptReadyAfterHold();
+          continue;
+        }
         if (foregroundRevokedBeforeWrite && writeContinuationIsCurrent()) {
           if (isScheduledWrite && cliSubmissionInFlight?.scheduledWriteCancelled) {
             discardUnwrittenScheduledInput(item);
@@ -45713,7 +45753,8 @@ async function spawnCliBody(
     env?: Record<string, string>;
   } | undefined;
   const hasDurableInitialPrompt = cfg.dispatchAttempt !== undefined || !!cfg.queuedActivationToken;
-  const hookArgvPrompt = cfg.pluginTurnContext && cliAdapter.passesInitialPromptViaArgs
+  const recallTrackedOpening = typeof workerLarkRecall === 'function' && !!workerLarkRecall(cfg, cfg.turnId);
+  const hookArgvPrompt = !recallTrackedOpening && cfg.pluginTurnContext && cliAdapter.passesInitialPromptViaArgs
     && !cfg.adoptMode && !willReattachPersistent && !(effectiveResume && cliAdapter.initialPromptArgsIgnoredOnResume)
     && !spawnHasStartupWork(cfg.startupCommands, cfg.initialNativeRename)
     && traexAutoModelController?.config.trigger !== 'quota' && !shouldDeferScheduledInitialPrompt(cfg)
@@ -45730,7 +45771,7 @@ async function spawnCliBody(
     if (closeRequested || generation !== cliSpawnGeneration) throw new CliSpawnSupersededError();
     cfg.prompt = applyTurnInput(hookArgvPrompt, turnInput);
   }
-  if (shouldPrepareInitialPromptArg({
+  if (!recallTrackedOpening && shouldPrepareInitialPromptArg({
     hasPrompt: !!cfg.prompt,
     willReattachPersistent,
     adoptMode: cfg.adoptMode === true,
@@ -45781,7 +45822,7 @@ async function spawnCliBody(
   const openingPromptForArgLimit = cursorOpeningMarker && cfg.prompt
     ? appendCursorInputMarker(cfg.prompt, cursorOpeningMarker)
     : cfg.prompt;
-  const deferInitialPrompt = deferForContextBytes || shouldDeferScheduledInitialPrompt(cfg) || traexAutoModelController?.config.trigger === 'quota' || shouldDeferInitialPromptForStartup({
+  const deferInitialPrompt = recallTrackedOpening || deferForContextBytes || shouldDeferScheduledInitialPrompt(cfg) || traexAutoModelController?.config.trigger === 'quota' || shouldDeferInitialPromptForStartup({
     hasStartupCommands: spawnHasStartupWork(cfg.startupCommands, cfg.initialNativeRename),
     adoptMode: cfg.adoptMode === true,
     passesInitialPromptViaArgs: cliAdapter.passesInitialPromptViaArgs === true,
@@ -56509,6 +56550,16 @@ function frozenImReplyTurn(turnId: string): boolean {
 }
 
 const pendingTurnInput = new Map<string, (result: string) => void>();
+
+function workerLarkRecall(cfg: typeof lastInitConfig, turnId?: string): LarkTurnRecall | undefined {
+  if (!cfg?.larkAppId || !sessionId || !turnId) return;
+  const store = new LarkTurnRecall(config.session.dataDir, cfg.larkAppId);
+  if (store.hasInput(sessionId, turnId)) return store;
+}
+
+function commitWorkerLarkInput(cfg: typeof lastInitConfig, turnId?: string): string[] {
+  return workerLarkRecall(cfg, turnId)?.commitInput(sessionId!, turnId!) ?? [];
+}
 
 /** Whether a host-owned file under the data directory is readable by this
  * session's CLI: a local, unsandboxed process without read isolation. */

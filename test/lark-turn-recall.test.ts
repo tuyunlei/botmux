@@ -1,0 +1,71 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { LarkTurnRecall, larkRecallNoticeRequest, larkRecallSource, recalledLarkInput } from '../src/services/lark-turn-recall.js';
+
+describe('Lark recall at turn submission', () => {
+  let dir: string;
+  let daemon: LarkTurnRecall;
+  let worker: LarkTurnRecall;
+  const source = { chatId: 'oc_test', messageId: 'om_source' };
+  const native = { ...source, sessionId: 'native-session', turnId: 'om_source' };
+  const delegated = { ...source, sessionId: 'other-topic-session', turnId: 'trg_proposal_a' };
+  const sessions = [native.sessionId, delegated.sessionId, 'different-session'];
+
+  beforeEach(() => {
+    const scratch = process.env.BOTMUX_TEST_SCRATCH ?? tmpdir();
+    mkdirSync(scratch, { recursive: true });
+    dir = mkdtempSync(join(scratch, 'lark-turn-recall-'));
+    daemon = new LarkTurnRecall(dir, 'cli_test');
+    worker = new LarkTurnRecall(dir, 'cli_test');
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('uses one tombstone for native and delegated input, even when staging happens after recall', () => {
+    daemon.stage(native);
+    daemon.recall(source.chatId, source.messageId);
+    daemon.stage(delegated);
+    const before = worker.commitInput(native.sessionId, native.turnId);
+    expect(before).toEqual([source.messageId]);
+    expect(worker.commitInput(delegated.sessionId, delegated.turnId)).toEqual(before);
+    expect(recalledLarkInput(before)).toContain(source.messageId);
+    expect(daemon.pendingNotices(sessions)).toEqual([]);
+  });
+
+  it('retains a post-submission notice for the actual receiving session across duplicate recall and reopen', () => {
+    daemon.stage(native);
+    daemon.stage(delegated);
+    expect(worker.commitInput(delegated.sessionId, delegated.turnId)).toEqual([]);
+    daemon.recall(source.chatId, source.messageId);
+    const restarted = new LarkTurnRecall(dir, 'cli_test');
+    restarted.recall(source.chatId, source.messageId);
+    expect(restarted.pendingNotices(sessions)).toEqual([delegated]);
+    expect(restarted.pendingNotices([native.sessionId])).toEqual([]);
+    expect(restarted.submittedRecalls(source.chatId)).toEqual([source.messageId]);
+    expect(larkRecallNoticeRequest(delegated)).toMatchObject({
+      target: { sessionId: delegated.sessionId },
+      envelope: { payload: { event: 'message_recalled', messageId: source.messageId } },
+      presentation: { topicMessage: null, thinking: 'hidden' },
+      options: { suppressFinalOutput: true },
+    });
+    expect(larkRecallNoticeRequest(delegated).options?.turnIdempotencyKey)
+      .toBe(larkRecallNoticeRequest({ ...delegated, turnId: 'retry' }).options?.turnIdempotencyKey);
+    restarted.noteNotified(delegated);
+    expect(restarted.pendingNotices(sessions)).toEqual([]);
+    expect(worker.commitInput(delegated.sessionId, delegated.turnId)).toEqual([source.messageId]);
+  });
+
+  it('isolates app and chat and leaves non-Lark schedule/bridge input eligible', () => {
+    daemon.stage(native);
+    new LarkTurnRecall(dir, 'cli_other').recall(source.chatId, source.messageId);
+    daemon.recall('oc_other', source.messageId);
+    expect(worker.commitInput(native.sessionId, native.turnId)).toEqual([]);
+    daemon.recall(source.chatId, source.messageId);
+    for (const turn of ['sched_test:run', 'trg_bridge']) {
+      expect(larkRecallSource(source.chatId, turn)).toBeUndefined();
+      expect(worker.commitInput(native.sessionId, turn)).toEqual([]);
+    }
+    expect(daemon.pendingNotices(sessions)).toEqual([native]);
+  });
+});

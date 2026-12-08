@@ -15,6 +15,7 @@ import { feishuProposalAction } from './core/plugins/events/feishu-actions.js';
 import { reactionProposalTarget } from './core/plugins/events/proposals.js';
 import { proposalTurnId, startDeliveryPlan } from './core/plugins/events/proposal-contract.js';
 import { publishTurnLifecycle } from './core/plugins/events/lifecycle.js';
+import { LarkTurnRecall, larkRecallNoticeRequest } from './services/lark-turn-recall.js';
 import { acceptHostEventRequest, claimEventJournal, HOST_EVENT_ROUTE } from './core/plugins/events/publisher.js';
 import { installPluginLarkReads } from './core/plugins/lark/install.js';
 import { withSeenMessages } from './im/lark/transport/hooks.js';
@@ -13347,6 +13348,27 @@ export function __testOnly_setScheduleAuthorityStore(store: ScheduleAuthoritySto
 }
 
 const sendFailureNoticeTurns = new SendFailureNoticeTurns();
+
+const drainingLarkRecalls = new Set<string>();
+
+async function deliverLarkRecallNotices(appId: string): Promise<void> {
+  if (!sessionsRestored || drainingLarkRecalls.has(appId)) return;
+  drainingLarkRecalls.add(appId);
+  try {
+    const store = new LarkTurnRecall(config.session.dataDir, appId);
+    const sessions = [...activeSessions.values()].filter(ds => ds.larkAppId === appId && ds.session.status === 'active');
+    for (const notice of store.pendingNotices(sessions.map(ds => ds.session.sessionId))) {
+      const target = findActiveBySessionId(notice.sessionId);
+      if (!target || target.larkAppId !== appId || target.session.status !== 'active') continue;
+      const result = await triggerSessionTurn(larkRecallNoticeRequest(notice), { larkAppId: appId, activeSessions });
+      if (result.ok && result.action !== 'ignored') store.noteNotified(notice);
+    }
+  } catch (error) {
+    logger.warn(`[lark-recall] ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    drainingLarkRecalls.delete(appId);
+  }
+}
 
 const explicitAskContinuation = createExplicitAskContinuation({
   dir: join(config.session.dataDir, 'explicit-ask-receipts'),
@@ -40707,6 +40729,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     setInputCaptureRuntime(cfg.larkAppId, inputCapture);
     inputCapture.start();
     const botEventHandlers: EventHandlers = {
+      observeMessageRecall: (chatId, messageId) => {
+        new LarkTurnRecall(config.session.dataDir, cfg.larkAppId).recall(chatId, messageId);
+        void deliverLarkRecallNotices(cfg.larkAppId);
+      },
       pluginProposals: {
         ready: () => sessionsRestored,
         hasReactionTarget: event => !!reactionProposalTarget(event, cfg.larkAppId, activeSessions),
@@ -41433,6 +41459,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       const askRecoveryTimer = setInterval(() => { void explicitAskContinuation.sweep(); }, 5000);
       askRecoveryTimer.unref();
       void explicitAskContinuation.sweep();
+      if (!cfg.apiOnly) {
+        const recallRecoveryTimer = setInterval(() => { void deliverLarkRecallNotices(cfg.larkAppId); }, 5000);
+        recallRecoveryTimer.unref();
+        void deliverLarkRecallNotices(cfg.larkAppId);
+      }
     },
     driveRestoredXpiGroup: groupId => { void driveNextXpiSharedCwdTurn(groupId); },
     driveRestoredPrincipalLane: ds => { driveNextPrincipalLaneTurn(ds); },
