@@ -96,6 +96,11 @@ describe('topic CLI', () => {
     expect((await command(['search','needle','--format','text'])).out).toContain(expected);
     expect((await command(['show','om_message','--format','text'])).out).toContain(expected);
     expect(JSON.parse((await command(['search','needle'])).out).results[0].hits.items[0].time).toBe(1000);
+    vi.stubEnv('BOTMUX_SESSION_ID', 'agent-session');
+    const secondWithOffset = /T[0-9]{2}:[0-9]{2}:01[+-][0-9]{2}:[0-9]{2}$/;
+    expect(JSON.parse((await command(['search','needle'])).out).results[0].hits.items[0].time).toMatch(secondWithOffset);
+    expect(JSON.parse((await command(['show','om_message'])).out).documents[0].time_ms).toMatch(secondWithOffset);
+    expect(JSON.parse((await command(['show','om_message'])).out).topic.lastActiveAt).toMatch(/T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}$/);
   });
   it('keeps the existing inode on rebuild, replaces recognizable corruption and refuses foreign databases', async () => {
     seed(); await command(['reindex']);
