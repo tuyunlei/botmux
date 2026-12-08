@@ -585,6 +585,7 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       const noteCliInputWritten = () => {};
       // TEMPORARY (fork-only): Claude account-owner chooser bookkeeping.
       const noteOwnerChooserInputWrite = () => {};
+      const claudeOwnerChooserHoldsInput = () => false;
       const ordinaryImTurnDedupe = { commit: () => {} };
       let normalWritePrepared = false, item, durableWrite = false, durableTurnInFlight = false;
       let typeAheadWriteId;

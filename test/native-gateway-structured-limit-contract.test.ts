@@ -16,7 +16,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { projectCoreOnlyProgress, rememberCoreOnlyLimit } from '../src/core/core-only-progress.js';
-import { apiErrorMessageText, isTranscriptRateLimitEvent, type TranscriptEvent } from '../src/services/claude-transcript.js';
+import { apiErrorMessageText, classifyClaudeTerminalEvent, eventTimeMs, isTranscriptRateLimitEvent, type TranscriptEvent } from '../src/services/claude-transcript.js';
 import { drainCodexRollout, isCodexRateLimitEvent, type CodexBridgeEvent } from '../src/services/codex-transcript.js';
 import { structuredCodexLimitState, structuredRateLimitState, isTransientRateLimit } from '../src/utils/cli-usage-limit.js';
 
@@ -76,6 +76,45 @@ describe('a structured limit the worker emits is a limit of the turn on the core
 
     emit([rateLimited]);
 
+    expect(sent).toHaveLength(1);
+    expect(progressAfterCoreReceives(sent[0])?.limit).toMatchObject({ kind: 'rate' });
+  });
+
+  it('drops copied and late old Claude refusals but allows a fresh refusal after recovery', () => {
+    const sent: unknown[] = [];
+    const scope = {
+      ...emitterScope(sent),
+      claudeLimitEvidenceAfterMs: Date.parse('2026-12-04T02:00:00Z'),
+      claudeLimitRecoveryRevision: 0,
+      claudeLimitRetiredNativeId: 'current',
+      cliRestartInProgress: false,
+      bridgeJsonlPath: '/test/current.jsonl',
+      sessionIdFromJsonlPath: () => 'current',
+      isTranscriptRateLimitEvent,
+      classifyClaudeTerminalEvent,
+      eventTimeMs,
+      apiErrorMessageText,
+      structuredRateLimitState,
+    };
+    const emit = loadWorkerFunction<(events: readonly TranscriptEvent[]) => void>('maybeEmitStructuredRateLimit', scope);
+    const refusal: TranscriptEvent = {
+      type: 'assistant', uuid: 'refusal', sessionId: 'current', isApiErrorMessage: true, error: 'rate_limit',
+      timestamp: '2026-12-04T02:00:02Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'API Error: 429 rate_limit_error' }] },
+    };
+    emit([{ ...refusal, uuid: 'still-bound-to-old-login' }]);
+    expect(sent).toHaveLength(0);
+    emit([{
+      type: 'assistant', sessionId: 'current', timestamp: '2026-12-04T02:00:03Z',
+      message: { role: 'assistant', model: 'claude-test', stop_reason: 'end_turn', content: 'a real answer' },
+    }]);
+    emit([
+      refusal,
+      { ...refusal, uuid: 'old-login', sessionId: 'original', timestamp: '2026-12-04T02:00:04Z' },
+    ]);
+    expect(sent).toHaveLength(0);
+
+    emit([{ ...refusal, uuid: 'new-login', timestamp: '2026-12-04T02:00:05Z' }]);
     expect(sent).toHaveLength(1);
     expect(progressAfterCoreReceives(sent[0])?.limit).toMatchObject({ kind: 'rate' });
   });

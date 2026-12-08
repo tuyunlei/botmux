@@ -3493,7 +3493,7 @@ export type WorkerToDaemonBase =
       /** Authoritative Claude viewport observation, never inferred from cropped card text. */
       claudeBillingPromptActive?: boolean;
       /** Worker 已从完整权威视口确认正常输入框，不能由裁剪后的卡片文本推断。 */
-      usageLimitRecovery?: 'antigravity-ready-composer';
+      usageLimitRecovery?: 'antigravity-ready-composer' | 'claude-login-changed';
       /** The worker reattached an already-running persistent CLI rather than
        *  spawning a new one. Lets the daemon preserve that CLI's in-flight
        *  prompt-cache keep-alive attribution across worker replacement. */
@@ -3604,7 +3604,7 @@ export type WorkerToDaemonBase =
       afterObserved?: boolean }
 
   | { type: 'screenshot_uploaded'; imageKey: string; status: ScreenStatus; usageLimit?: CliUsageLimitState; expiredAntigravityQuota?: CliUsageLimitState; antigravityQuotaCursor?: import('./services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor; turnId?: string; dispatchAttempt?: number;
-      usageLimitRecovery?: 'antigravity-ready-composer';
+      usageLimitRecovery?: 'antigravity-ready-composer' | 'claude-login-changed';
       /** Same live-CLI reattach evidence as screen_update. */
       persistentReattach?: true;
       /** capture_identity revision this frame was captured under (bound before

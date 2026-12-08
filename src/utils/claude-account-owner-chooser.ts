@@ -64,10 +64,7 @@ export type ClaudeOwnerScreen =
     copyTo: string;
     focused: ClaudeOwnerConfirmOption | null;
   }
-  | {
-    kind: 'copied';
-    copiedTo: string;
-  }
+  | { kind: 'rate_limit_menu' }
   /** One of the screens above, but not in a shape this module can act on. */
   | { kind: 'unrecognised'; reason: string };
 
@@ -84,9 +81,6 @@ const CHOOSER_GUARD_RE = new RegExp(LEAD + String.raw`Not answered yet\b`);
 const CONFIRM_TITLE_RE = new RegExp(LEAD + String.raw`Copy this session to (\S+)\?[ \t]*$`);
 const CONFIRM_OPTION_RE = new RegExp(LEAD + FOCUS + String.raw`(Continue|Go Back)[ \t]*$`);
 const CONFIRM_FOOTER_RE = new RegExp(LEAD + String.raw`Enter to confirm · Esc to cancel[ \t]*$`);
-const COPIED_START_RE = new RegExp(LEAD + String.raw`(?:⏺[ \t]*)?Copied to \S`);
-/** The copied line with its wrapping undone (one space between words). */
-const COPIED_TEXT_RE = /^(?:⏺ ?)?Copied to (\S+)\. The original stays with \S.*\.$/;
 /** A line that offers a choice: a focus marker in front of text. */
 const FOCUS_ROW_RE = new RegExp(LEAD + String.raw`[❯›>][ \t]*\S`);
 const COMPOSER_RULE_RE = /─{8,}/;
@@ -165,29 +159,14 @@ function parseConfirm(body: string[], copyTo: string): ClaudeOwnerScreen {
   return { kind: 'confirm', copyTo, focused };
 }
 
-/** The last copied line, which Claude wraps over the next line or two in a
- *  narrow pane (12-04 replay: "Copied to X." / "The original stays with Y.").
- *  Only directly following non-blank rows continue it; a `Copied to` row that
- *  does not complete the sentence is skipped for an earlier one. */
-function copiedLine(lines: string[]): { copiedTo: string; end: number } | null {
-  for (let at = lines.length - 1; at >= 0; at--) {
-    if (!COPIED_START_RE.test(lines[at])) continue;
-    let text = '';
-    for (let end = at; end < Math.min(lines.length, at + 3) && (end === at || lines[end].trim()); end++) {
-      text = `${text} ${lines[end].replace(/^[ \t│┃]*/, '')}`.replace(/\s+/g, ' ').trim();
-      const m = COPIED_TEXT_RE.exec(text);
-      if (m) return { copiedTo: m[1], end };
-    }
-  }
-  return null;
+/** Read the current modal from a full viewport, excluding composer history. */
+export function hasClaudeOwnerComposer(rawScreen: string): boolean {
+  const lines = screenLines(rawScreen);
+  const bottom = lastIndexMatching(lines, COMPOSER_RULE_RE);
+  const top = lastIndexMatching(lines.slice(0, bottom), COMPOSER_RULE_RE);
+  return top >= 0 && lines.slice(top + 1, bottom).some(line => COMPOSER_PROMPT_RE.test(line));
 }
 
-/**
- * Recognise the account-owner chooser, its copy confirmation, or the line
- * Claude prints once the copy is made, on an authoritative screen (ANSI
- * allowed). Returns null for every other screen — including one where the
- * dialog only appears in history above a composer.
- */
 export function parseClaudeOwnerScreen(rawScreen: string): ClaudeOwnerScreen | null {
   const lines = screenLines(rawScreen);
   if (!lines.length) return null;
@@ -203,14 +182,14 @@ export function parseClaudeOwnerScreen(rawScreen: string): ClaudeOwnerScreen | n
       return parseChooser(body);
     }
   }
-  const copied = copiedLine(lines);
-  if (copied) {
-    const below = lines.slice(copied.end + 1);
-    // Only once the dialog is gone and Claude drew its composer again.
-    if (below.some(line => COMPOSER_RULE_RE.test(line)) && below.some(line => COMPOSER_PROMPT_RE.test(line))
-      && lastIndexMatching(below, CHOOSER_TITLE_RE) < 0 && lastIndexMatching(below, CONFIRM_TITLE_RE) < 0) {
-      return { kind: 'copied', copiedTo: copied.copiedTo };
-    }
+  // Match the live option block at the bottom, below the last composer rule.
+  // The command and weekly-limit banner can both survive in scrollback.
+  const menu = lines.slice(Math.max(tailStart, lastIndexMatching(lines, COMPOSER_RULE_RE) + 1));
+  if (menu.some(line => /^[ ┃│]*What do you want to do\?$/.test(line))
+    && menu.some(line => /^[ ┃│❯›>]*1\. Stop and wait for limit to reset$/.test(line))
+    && menu.some(line => /^[ ┃│❯›>]*2\. Wait here, then continue automatically at .+$/.test(line))
+    && menu.some(line => /^[ ┃│]*[❯›>] +[1-9]\. /.test(line))) {
+    return { kind: 'rate_limit_menu' };
   }
   return null;
 }
@@ -219,17 +198,15 @@ export function parseClaudeOwnerScreen(rawScreen: string): ClaudeOwnerScreen | n
  *  chooser or its confirmation? Whitespace may be cursor moves in a chunk. */
 export function mayShowClaudeOwnerChooser(text: string): boolean {
   if (!text) return false;
-  if (!text.includes('another') && !text.includes('Copy') && !text.includes('Copied')) return false;
   const plain = stripAnsiScreenText(text).replace(/\s+/g, '');
   return plain.includes('Thissessionbelongstoanotheraccount')
     || plain.includes('Copythissessionto')
-    || plain.includes('Copiedto');
+    || plain.includes('Stopandwaitforlimittoreset');
 }
 
 export type ClaudeOwnerChooserAction =
   | { kind: 'press'; key: 'down' | 'up' | 'enter'; reason: string }
   | { kind: 'wait'; reason: string }
-  | { kind: 'done'; copiedTo: string }
   | { kind: 'fail'; reason: string };
 
 export interface ClaudeOwnerChooserProgress {
@@ -237,8 +214,6 @@ export interface ClaudeOwnerChooserProgress {
   account?: string;
   /** Screen parsed on the previous read (Enter needs the same focus twice). */
   previous?: ClaudeOwnerScreen | null;
-  /** Whether the confirmation screen has been reached in this run. */
-  confirmSeen?: boolean;
   /** Whether Enter was pressed on Continue in this run. */
   continuePressed?: boolean;
 }
@@ -264,11 +239,7 @@ export function planClaudeOwnerChooserStep(
   }
   if (screen.kind === 'unrecognised') return { kind: 'wait', reason: screen.reason };
   const account = progress.account;
-  if (screen.kind === 'copied') {
-    if (!progress.continuePressed) return { kind: 'fail', reason: 'copied line without this run pressing Continue' };
-    if (account && screen.copiedTo !== account) return { kind: 'fail', reason: 'copied to another account than the one offered' };
-    return { kind: 'done', copiedTo: screen.copiedTo };
-  }
+  if (screen.kind === 'rate_limit_menu') return { kind: 'wait', reason: 'rate-limit menu on screen' };
   if (account && screen.copyTo !== account) return { kind: 'fail', reason: 'the dialog now names another account' };
   if (screen.kind === 'chooser') {
     if (progress.continuePressed) return { kind: 'fail', reason: 'chooser came back after Continue' };

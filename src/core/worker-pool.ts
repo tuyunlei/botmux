@@ -7202,7 +7202,7 @@ function resolveUsageAwareScreenStatus(
     expiredAntigravityQuota?: CliUsageLimitState;
     antigravityQuotaCursor?: AntigravityQuotaRecoveryCursor;
     content?: string;
-    usageLimitRecovery?: 'antigravity-ready-composer';
+    usageLimitRecovery?: 'antigravity-ready-composer' | 'claude-login-changed';
     turnId?: string;
     dispatchAttempt?: number;
     directSubmit?: boolean;
@@ -7236,7 +7236,10 @@ function resolveUsageAwareScreenStatus(
       || Boolean(content && isAntigravityWorkingScreen(content)));
     const composerRecovered = frame.usageLimitRecovery === 'antigravity-ready-composer'
       && sessionCliId(ds, getBot(ds.larkAppId).config) === 'antigravity';
-    if (expiredSameEpisode || isExpiredNativeAntigravityQuota(previous, nowMs) || workRecovered || composerRecovered) {
+    const claudeLoginRecovered = frame.usageLimitRecovery === 'claude-login-changed'
+      && sessionCliId(ds, getBot(ds.larkAppId).config) === 'claude-code';
+    if (expiredSameEpisode || isExpiredNativeAntigravityQuota(previous, nowMs)
+      || workRecovered || composerRecovered || claudeLoginRecovered) {
       try {
         clearUsageLimitState(ds, { clearUnclaimedProvisionalFailedTurn: composerRecovered });
       } catch (error) {
@@ -29374,7 +29377,7 @@ function setupWorkerHandlers(
     expiredAntigravityQuota?: CliUsageLimitState;
     antigravityQuotaCursor?: AntigravityQuotaRecoveryCursor;
     content?: string;
-    usageLimitRecovery?: 'antigravity-ready-composer';
+    usageLimitRecovery?: 'antigravity-ready-composer' | 'claude-login-changed';
     turnId?: string;
     dispatchAttempt?: number;
     directSubmit?: boolean;

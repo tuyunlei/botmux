@@ -532,6 +532,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // unless a fixture models it; its own suites drive the real worker.
     if (key === 'claudeOwnerChooserHoldsInput') return () => false;
     if (key === 'noteOwnerChooserInputWrite') return () => {};
+    if (key === 'claudeLimitEvidenceAfterMs') return 0;
     if (key === 'ownerChooserRunActive') return () => false;
     if (key === 'ownerChooserEligible') return () => false;
     if (key === 'recordStructuredInput') return () => {};

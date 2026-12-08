@@ -116,7 +116,7 @@ import {
   SESSION_READY_SIGNAL_NONCE_ENV,
   type LocalSessionReadyChannel,
 } from './utils/session-ready-local-signal.js';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import {
   evaluateCredentialOnlyIsolationGate,
   credentialIsolationRequired,
@@ -224,7 +224,7 @@ import { applySessionTempEnv, ensureSessionTempDir } from './core/session-temp.j
 // Central no-transport predicate. Aliased because a local `const larkTransportEnabled`
 // (the role-library gate) already binds that name in one function scope.
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
-import { drainTranscript, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, jsonlContainsFingerprint, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
+import { drainTranscript, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, classifyClaudeTerminalEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, jsonlContainsFingerprint, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
 import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
 import { updateClaudeStateFile } from './core/claude-folder-trust.js';
 import { localTurnFailureNotice } from './services/local-turn-failure.js';
@@ -315,7 +315,7 @@ import {
 import { aidenCodexResumeNeedsRedraw, CodexUpdateDialogGuard, codexUpdateDialogSafeKeys } from './utils/codex-update-dialog.js';
 import { CodexModelMigrationDialogGuard, codexModelMigrationSafeKeys, isCodexModelMigrationScreen } from './utils/codex-model-migration-dialog.js';
 import { ClaudeSwitchConfirmGuard, claudeSwitchKindForCommand, type ClaudeSwitchKind } from './utils/claude-switch-confirm.js';
-import { mayShowClaudeOwnerChooser, parseClaudeOwnerScreen } from './utils/claude-account-owner-chooser.js';
+import { hasClaudeOwnerComposer, mayShowClaudeOwnerChooser, parseClaudeOwnerScreen } from './utils/claude-account-owner-chooser.js';
 import { ClaudeOwnerChooserDriver } from './services/claude-account-owner-driver.js';
 import { applyCodexEffortMenu, hasEmptyCodexComposer, parseCodexEffortMenu } from './utils/codex-effort-menu.js';
 import { detectCodexChoiceModal } from './utils/codex-choice-modal.js';
@@ -6980,7 +6980,6 @@ function handleSessionReadySignal(msg: { source?: string; requestId?: string }):
   // the signal. Hermes keeps its authoritative ready-command behavior.
   log(`SessionStart ready signal received (source=${msg.source ?? '?'})`);
   // TEMPORARY (fork-only): evidence for the account-owner chooser's timeout notice.
-  if (msg.source === 'fork' && ownerChooserRunActive()) ownerChooserDriver!.noteForkSessionStart();
   sessionStartSignalAtMs ??= Date.now();
   const waitForPostHookPrompt = shouldWaitForPostSessionStartPromptEvidence({
     isClaudeFamily: !!cliAdapter?.claudeDataDir,
@@ -14222,6 +14221,31 @@ const usageLimitTracker = createUsageLimitTracker<RuntimeScreenStatus>({
   isOutputActive: isOutputActivelyProgressing,
 });
 
+// Floor for the current local Claude transcript generation. A copied JSONL can
+// carry the old login's refusals even though each line is new to this reader.
+let claudeLimitEvidenceAfterMs = 0;
+let claudeLimitRetiredNativeId: string | undefined;
+let claudeLimitRecoveryRevision = 0;
+let claudeLoginRecoveryGeneration: number | undefined;
+
+function invalidateClaudeUsageLimitEvidence(retiredNativeId?: string): void {
+  claudeLimitRetiredNativeId = retiredNativeId;
+  claudeLimitEvidenceAfterMs = Date.now();
+  claudeLimitRecoveryRevision += 1;
+  usageLimitTracker.beginTurn(currentUsageLimitSnapshot());
+  usageLimitTracker.noteTurnCompleted();
+}
+
+function publishClaudeLoginRecovery(content: string): void {
+  if (claudeLoginRecoveryGeneration !== cliSpawnGeneration) return;
+  claudeLoginRecoveryGeneration = undefined;
+  send({
+    type: 'screen_update', content, status: projectedRuntimeScreenStatus(),
+    usageLimitRecovery: 'claude-login-changed',
+    turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt,
+  });
+}
+
 const antigravityQuotaState = createAntigravityQuotaStateMachine();
 let antigravityNativeQuotaLog: AntigravityNativeQuotaLog | undefined;
 let activeTransientRateLimit: { scope: string; state: CliUsageLimitState } | undefined;
@@ -20464,9 +20488,31 @@ function maybeFailWorkflowOnGoalAbort(events: readonly TranscriptEvent[]): void 
  *  Claude bridge; Codex has its own structured 429 via
  *  maybeEmitCodexStructuredRateLimit on the codexBridgeQueue path). */
 function maybeEmitStructuredRateLimit(events: readonly TranscriptEvent[]): void {
+  const fenced = claudeLimitEvidenceAfterMs > 0;
+  const nativeId = fenced && bridgeJsonlPath ? sessionIdFromJsonlPath(bridgeJsonlPath) : undefined;
+  if (fenced && cliRestartInProgress) return;
+  if (fenced) {
+    // Ascertain recovery before inspecting rejections in the same drain. An
+    // older record appended after a completed model response remains older.
+    for (const ev of events) {
+      if (!ev.isSidechain && (!ev.sessionId || ev.sessionId === nativeId)
+        && ev.message?.model && ev.message.model !== '<synthetic>'
+        && classifyClaudeTerminalEvent(ev)?.status === 'completed') {
+        const recoveredAt = eventTimeMs(ev) ?? 0;
+        if (recoveredAt > claudeLimitEvidenceAfterMs) {
+          claudeLimitEvidenceAfterMs = recoveredAt;
+          if (nativeId === claudeLimitRetiredNativeId) claudeLimitRetiredNativeId = undefined;
+          claudeLimitRecoveryRevision += 1;
+        }
+      }
+    }
+  }
   for (const ev of events) {
     if (!ev.uuid || emittedRateLimitUuids.has(ev.uuid)) continue;
     if (!isTranscriptRateLimitEvent(ev)) continue;
+    if (fenced && (ev.isSidechain || (nativeId && nativeId === claudeLimitRetiredNativeId)
+      || (ev.sessionId && ev.sessionId !== nativeId)
+      || (eventTimeMs(ev) ?? 0) <= claudeLimitEvidenceAfterMs)) continue;
     emittedRateLimitUuids.add(ev.uuid);
     // Prefer a clock parsed from the record's own text ("... resets 10:40pm");
     // fall back to the shared bucketed cooldown when it carries none. Relative
@@ -29254,12 +29300,14 @@ async function captureAndUpload(): Promise<void> {
   const capturedAttempt = currentBotmuxDispatchAttempt;
   const capturedDisplayGeneration = screenshotDisplayGeneration;
   const capturedInputGeneration = webTerminalInputGeneration;
+  const capturedClaudeLimitRecovery = typeof claudeLimitRecoveryRevision === 'number' ? claudeLimitRecoveryRevision : 0;
   const frameIsStale = (): boolean => displayMode !== 'screenshot'
     || capturedRevision !== captureRevision
     || capturedDisplayGeneration !== screenshotDisplayGeneration
     || capturedTurnId !== currentBotmuxTurnId
     || capturedAttempt !== currentBotmuxDispatchAttempt
-    || capturedInputGeneration !== webTerminalInputGeneration;
+    || capturedInputGeneration !== webTerminalInputGeneration
+    || (typeof claudeLimitRecoveryRevision === 'number' && capturedClaudeLimitRecovery !== claudeLimitRecoveryRevision);
   // Dedup is bound to the full identity (capture revision, display generation,
   // direct Web Terminal input generation, and semantic usage-limit state): the
   // same pixels under a new turn, direct input, proof/episode update, or expiry
@@ -30292,6 +30340,7 @@ async function flushPendingInjections(): Promise<void> {
       // cross-process), unlike pendingMessages which killCli preserves.
       if (cliRestartInProgress) return;
       if (webTerminalInputWireDirty()) return;
+      if (claudeOwnerChooserHoldsInput('Injection flush')) return;
       const item = pendingInjections.shift()!;
       const cmd = item.command;
       if (item.kind !== 'keepalive'
@@ -30315,10 +30364,15 @@ async function flushPendingInjections(): Promise<void> {
       const isOperatorInjection = item.kind !== 'keepalive';
       let heldToken: number | undefined;
       let literalWriteStarted = false;
+      let heldByClaudeDialog = false;
       try {
         // Serially：与 startupCommands / raw_input / native-rename 共用同一条
         // 字面命令行写入互斥链（text → beat → Enter 窗口不被拼接）。
         await sendRawCommandLineWithRecoveryFence(backend, cmd, () => {
+          if (claudeOwnerChooserHoldsInput('Injection write')) {
+            heldByClaudeDialog = true;
+            throw new SubmissionWriteError('Claude input dialog', undefined, false);
+          }
           if (webTerminalInputWireDirty()) throw new SubmissionWriteError(
             'Web terminal wire is dirty before injection', 'web_terminal_input_wire_dirty', false,
           );
@@ -30358,7 +30412,7 @@ async function flushPendingInjections(): Promise<void> {
         log(`Injected command: ${cmd}`);
       } catch (e: any) {
         const provenUnwritten = e instanceof SubmissionWriteError && !e.submissionStarted;
-        if (provenUnwritten && webTerminalInputWireDirty()) {
+        if (provenUnwritten && (heldByClaudeDialog || webTerminalInputWireDirty())) {
           pendingInjections.unshift(item);
           restoreSuspendedHeldWrite(heldToken);
           return;
@@ -31292,10 +31346,51 @@ let ownerChooserRunGeneration = -1;
 let ownerChooserFailedGeneration = -1;
 let ownerChooserCheckTimer: ReturnType<typeof setTimeout> | null = null;
 let ownerChooserHoldLogged = false;
+let ownerChooserLoginProbe: (() => Promise<string | undefined>) | undefined;
+let ownerChooserLastLogin: string | undefined;
+let ownerChooserCurrentLogin: string | undefined;
+let ownerChooserLoginProbePending = false;
+let ownerChooserEscGeneration = -1;
+
 /** Last turn input written to Claude: the message a running session queued when the chooser opened. */
 let ownerChooserLastWrite: { content: string; atMs: number; generation: number } | undefined;
 /** A write this recent before the chooser is the input that opened it. */
 const OWNER_CHOOSER_QUEUED_INPUT_WINDOW_MS = 60_000;
+
+function initOwnerChooserLogin(bin: string, cwd: string, env: NodeJS.ProcessEnv, generation: number): void {
+  const probe = () => new Promise<string | undefined>(resolve => {
+    execFile(bin, ['auth', 'status', '--json'], { cwd, env, timeout: 3_000, maxBuffer: 8192 }, (err, out) => {
+      if (err) { resolve(undefined); return; }
+      try {
+        const status = JSON.parse(out);
+        resolve(status.loggedIn === true && status.authMethod === 'claude.ai'
+          && status.apiProvider === 'firstParty' && typeof status.email === 'string'
+          ? status.email.toLowerCase() : undefined);
+      } catch { resolve(undefined); }
+    });
+  });
+  ownerChooserLoginProbe = probe;
+  ownerChooserLastLogin = ownerChooserCurrentLogin = undefined;
+  ownerChooserLoginProbePending = true;
+  void probe().then(login => {
+    if (generation !== cliSpawnGeneration) return;
+    ownerChooserLoginProbePending = false;
+    ownerChooserLastLogin = ownerChooserCurrentLogin = login;
+  });
+}
+
+function refreshOwnerChooserLogin(onLogin?: (login: string) => void): void {
+  if (!ownerChooserLoginProbe || ownerChooserLoginProbePending) return;
+  const generation = cliSpawnGeneration;
+  ownerChooserLoginProbePending = true;
+  ownerChooserCurrentLogin = undefined;
+  void ownerChooserLoginProbe().then(login => {
+    if (generation !== cliSpawnGeneration) return;
+    ownerChooserLoginProbePending = false;
+    ownerChooserCurrentLogin = login;
+    if (login) onLogin?.(login);
+  });
+}
 
 function ownerChooserEligible(): boolean {
   return !!backend && lastInitConfig?.cliId === 'claude-code' && !lastInitConfig.adoptMode
@@ -31311,30 +31406,58 @@ function ownerChooserRunActive(): boolean {
   return !!ownerChooserDriver?.isRunning() && ownerChooserRunGeneration === cliSpawnGeneration;
 }
 
-/** Whether Claude's account-owner dialog owns the input right now; starts a run
- *  when the chooser is on the authoritative screen. `cheap` first consults the
- *  in-process rendered snapshot so an ordinary flush costs no capture. */
-function claudeOwnerChooserHoldsInput(source: string, cheap = true): boolean {
-  if (!ownerChooserEligible()) return false;
+/** Protect queued input with the authoritative viewport, never scrollback. */
+function claudeOwnerChooserHoldsInput(source: string): boolean {
+  if (!ownerChooserEligible() || cliRestartInProgress) return false;
   if (ownerChooserRunActive()) return true;
-  // A chunk that may show the dialog has a check pending: read now instead.
-  if (cheap && !ownerChooserCheckTimer
-    && !mayShowClaudeOwnerChooser(renderer?.rawSnapshot() || lastAnalyzerSnapshot || '')) return false;
+  const target = backend!;
   let raw = '';
-  try { raw = captureBackendScreen(backend!); } catch { return false; }
+  try { raw = captureBackendScreen(target); } catch { return true; }
+  if (!raw.trim()) return true;
   const screen = parseClaudeOwnerScreen(raw);
-  if (!screen || screen.kind === 'copied') {
-    ownerChooserHoldLogged = false;
+  if (!screen) {
+    if (hasClaudeOwnerComposer(raw)) publishClaudeLoginRecovery(raw);
+    if (ownerChooserHoldLogged) {
+      ownerChooserHoldLogged = false;
+      queueMicrotask(() => { void flushPending(); void flushPendingInjections(); });
+    }
     return false;
   }
   if (!ownerChooserHoldLogged) {
     ownerChooserHoldLogged = true;
-    log(`${source}: Claude's account-owner dialog is on screen (${screen.kind}); holding input`);
+    log(`${source}: Claude's input dialog is on screen (${screen.kind}); holding input`);
+  }
+  if (screen.kind === 'rate_limit_menu') {
+    const generation = cliSpawnGeneration;
+    const webInput = webTerminalInputGeneration;
+    const interrupt = cliInterruptGeneration;
+    if (ownerChooserEscGeneration !== generation && ownerChooserLastLogin
+      && pendingMessages.some(item => item.turnId && !parseScheduledTurnId(item.turnId))) {
+      refreshOwnerChooserLogin(login => {
+        if (backend !== target || generation !== cliSpawnGeneration || cliRestartInProgress
+          || webInput !== webTerminalInputGeneration || interrupt !== cliInterruptGeneration
+          || ownerChooserEscGeneration === generation || login === ownerChooserLastLogin
+          || !ownerChooserEligible()) return;
+        let current = '';
+        try { current = captureBackendScreen(target); } catch { return; }
+        if (parseClaudeOwnerScreen(current)?.kind !== 'rate_limit_menu') return;
+        ownerChooserEscGeneration = generation;
+        if (sendTermActionOnce(target, 'esc') !== false) {
+          ownerChooserLastLogin = login;
+          // Until the chooser rebinds, this transcript still belongs to the
+          // prior login even if a refusal is timestamped after Esc.
+          invalidateClaudeUsageLimitEvidence(bridgeJsonlPath ? sessionIdFromJsonlPath(bridgeJsonlPath) : undefined);
+          claudeLoginRecoveryGeneration = generation;
+        }
+        scheduleOwnerChooserCheck();
+      });
+    }
+    return true;
   }
   // A failed run leaves the dialog to a person (notice already sent); a
   // confirmation BotMux did not open is someone in the Web terminal.
   if (ownerChooserFailedGeneration === cliSpawnGeneration || screen.kind === 'confirm') return true;
-  startOwnerChooserRun();
+  startOwnerChooserRun(screen.kind === 'chooser' ? screen.loggedInAs : undefined);
   return true;
 }
 
@@ -31342,7 +31465,7 @@ function scheduleOwnerChooserCheck(): void {
   if (ownerChooserCheckTimer) return;
   ownerChooserCheckTimer = setTimeout(() => {
     ownerChooserCheckTimer = null;
-    claudeOwnerChooserHoldsInput('Screen', false);
+    claudeOwnerChooserHoldsInput('Screen');
   }, 300);
   ownerChooserCheckTimer.unref?.();
 }
@@ -31355,7 +31478,7 @@ function ownerChooserTranscriptHasInput(content: string, sinceMs: number): boole
     && jsonlContainsFingerprint(path, fingerprint, { includeQueueOperations: true, minEventTimestampMs: sinceMs });
 }
 
-function startOwnerChooserRun(): void {
+function startOwnerChooserRun(nativeChooserLogin?: string): void {
   const be = backend;
   if (!be) return;
   const generation = cliSpawnGeneration;
@@ -31364,17 +31487,25 @@ function startOwnerChooserRun(): void {
     && Date.now() - written.atMs <= OWNER_CHOOSER_QUEUED_INPUT_WINDOW_MS
     ? { content: written.content, writtenAtMs: written.atMs }
     : undefined;
-  const preCliSessionId = inputDeliveryObservedCliSessionId ?? bridgeObservedCliSessionId
+  const readPidSessionId = (): string | undefined => bridgeCliPid && bridgeCliCwd
+    ? resolveJsonlFromPid(bridgeCliPid, bridgeCliCwd, bridgeDataDir)?.cliSessionId : undefined;
+  const preCliSessionId = readPidSessionId() ?? inputDeliveryObservedCliSessionId ?? bridgeObservedCliSessionId
     ?? lastInitConfig?.cliSessionId ?? sessionId;
-  const isCurrent = (): boolean => backend === be && cliSpawnGeneration === generation;
+  const webInput = webTerminalInputGeneration;
+  const interrupt = cliInterruptGeneration;
+  const isCurrent = (): boolean => backend === be && cliSpawnGeneration === generation
+    && webTerminalInputGeneration === webInput && cliInterruptGeneration === interrupt && !cliRestartInProgress;
   ownerChooserDriver = new ClaudeOwnerChooserDriver({
     captureScreen: () => captureBackendScreen(be),
     pressKey: key => isCurrent() && sendTermActionOnce(be, key) !== false,
     pressSubmit: () => isCurrent() && !!cliAdapter?.pressComposerSubmit?.(adapterInputHandle(be)),
     refreshCliSessionId: () => { maybeFollowSessionRotationViaPid(); },
-    currentCliSessionId: () => inputDeliveryObservedCliSessionId,
-    peekCliSessionId: () => (bridgeCliPid && bridgeCliCwd
-      ? resolveJsonlFromPid(bridgeCliPid, bridgeCliCwd, bridgeDataDir)?.cliSessionId : undefined),
+    // A restricted launch cannot run a sibling auth probe in the CLI's
+    // credential domain. Its PID-owned chooser identifies the Copy target.
+    // Only the independent probe can authorize Esc or clear a quota episode.
+    currentLogin: () => ownerChooserLoginProbe ? ownerChooserCurrentLogin : nativeChooserLogin,
+    refreshLogin: () => refreshOwnerChooserLogin(),
+    peekCliSessionId: readPidSessionId,
     transcriptHasInput: ownerChooserTranscriptHasInput,
     composerHoldsInput: claudeComposerHoldsInput,
     isCurrent,
@@ -31387,15 +31518,24 @@ function startOwnerChooserRun(): void {
     },
   });
   ownerChooserRunGeneration = generation;
-  ownerChooserDriver.start({ preCliSessionId, ...(writtenInput ? { writtenInput } : {}) }, outcome => {
+  ownerChooserDriver.start({ preCliSessionId, writtenInput }, outcome => {
     ownerChooserHoldLogged = false;
     if (outcome.status === 'aborted') {
+      if (backend === be && generation === cliSpawnGeneration && webInput !== webTerminalInputGeneration) {
+        ownerChooserFailedGeneration = generation;
+      }
       log(`Claude account-owner chooser: run ended (${outcome.reason})`);
     } else if (outcome.status === 'copied') {
+      if (ownerChooserLastLogin && ownerChooserCurrentLogin && ownerChooserLastLogin !== ownerChooserCurrentLogin) {
+        invalidateClaudeUsageLimitEvidence();
+        claudeLoginRecoveryGeneration = generation;
+      }
+      ownerChooserLastLogin = ownerChooserCurrentLogin;
+      publishClaudeLoginRecovery(currentUsageLimitSnapshot());
       log(`Claude account-owner chooser: done; now CLI session ${outcome.cliSessionId}, input=${outcome.input}`);
     } else {
       if (isCurrent()) ownerChooserFailedGeneration = generation;
-      if (!outcome.quiet) send({
+      send({
         type: 'user_notify',
         turnId: pendingMessages[0]?.turnId ?? currentBotmuxTurnId,
         message: t(outcome.copied ? 'worker.claude_account_owner_after_copy_failed' : 'worker.claude_account_owner_failed', {
@@ -31407,7 +31547,7 @@ function startOwnerChooserRun(): void {
     // Input held behind the dialog is delivered by the next flush; the prompt
     // may already count as ready, so no new ready edge would come.
     if (isCurrent()) {
-      const timer = setTimeout(() => { if (isCurrent()) void flushPending(); }, 500);
+      const timer = setTimeout(() => { if (isCurrent()) { void flushPending(); void flushPendingInjections(); } }, 500);
       timer.unref?.();
     }
   });
@@ -38283,6 +38423,7 @@ async function flushPending(): Promise<void> {
           && !(serialClaude && canSupersedeIdleHoldFor(catalogAdmissionHead)))
           || hookReviewHoldsQueuedWrite()) break;
       }
+      if (claudeOwnerChooserHoldsInput('Flush')) break;
       const item = freshnessInputQueue.takeNormal();
       if (!item) break;
       // A follow-up turn must never be written onto a degraded model while the
@@ -38480,7 +38621,12 @@ async function flushPending(): Promise<void> {
       // Remote-runner, RPC and Codex App runner input bypass the composer.
       const typedIntoComposer = !writeBackend.submitTurn && !writeRpcEngine
         && !(item.codexAppInput && writeAdapter.writeStructuredInput);
+      let heldByClaudeDialog = false;
       const prepareNormalWrite = (): void => {
+        if (claudeOwnerChooserHoldsInput('PTY write')) {
+          heldByClaudeDialog = true;
+          throw new SubmissionWriteError('Claude input dialog', undefined, false);
+        }
         if (normalWritePrepared) return;
         // A backend submission mutex may await after dequeue. Capture again
         // at the literal write edge, before rotating capture or turn authority.
@@ -39136,6 +39282,9 @@ async function flushPending(): Promise<void> {
           recoveryFailureReason = transaction.recoveryFailureReason;
         } else {
           submissionBackend = writeBackend;
+          const transport = cliInputTransport?.generation === writeGeneration
+            ? cliInputTransport.transport : undefined;
+          const guardClaudeTerminal = writeAdapter.id === 'claude-code' && !transport && ownerChooserEligible();
           const nativeGuard: SubmitGuard | undefined = lastInitConfig?.cliId === 'traex'
             ? traexQuestionSubmitGuard(item)
             : lastInitConfig?.cliId === 'doubao' ? {
@@ -39144,6 +39293,14 @@ async function flushPending(): Promise<void> {
                 && cliInterruptGeneration === writeInterruptGeneration
                 && webTerminalInputGeneration === writeWebInputGeneration
                 && !webTerminalInputWireDirty(),
+              blocked: async () => undefined,
+              maxWaitMs: 0,
+              pollMs: 0,
+            } : guardClaudeTerminal ? {
+              current: () => writeContinuationIsCurrent()
+                && cliInterruptGeneration === writeInterruptGeneration
+                && webTerminalInputGeneration === writeWebInputGeneration
+                && !(heldByClaudeDialog = claudeOwnerChooserHoldsInput('PTY write')),
               blocked: async () => undefined,
               maxWaitMs: 0,
               pollMs: 0,
@@ -39174,8 +39331,6 @@ async function flushPending(): Promise<void> {
             && !durableWrite && !isScheduledWrite && codexBridgeActive
             && writeBackend instanceof TmuxPipeBackend;
           let acknowledgePreStartPaste: (() => void) | undefined;
-          const transport = cliInputTransport?.generation === writeGeneration
-            ? cliInputTransport.transport : undefined;
           const transaction = await runAmbiguousSubmissionTransaction(
             writeBackend,
             () => runScheduledCliInputWrite(item, scheduledWriteIsCurrent,
@@ -39192,7 +39347,7 @@ async function flushPending(): Promise<void> {
                 // ownership check: the adapter's own precheck can still await,
                 // and a veto there cannot undo the capture identity, started
                 // active turn or written marks preparation commits.
-                if (!deferredQueueOwned && !foregroundReady) prepareNormalWrite();
+                if (!deferredQueueOwned && !foregroundReady && !guardClaudeTerminal) prepareNormalWrite();
               } : () => {},
               () => {
               const terminal = async () => {
@@ -39210,7 +39365,7 @@ async function flushPending(): Promise<void> {
                     // sending the single Enter, without pasting again.
                     const deadline = Date.now() + 30_000;
                     while (ownsForegroundRuntime() && Date.now() < deadline) {
-                      if (foregroundAvailable(true)) {
+                      if (foregroundAvailable(true) && (!guardClaudeTerminal || submitGuard?.current())) {
                         beginCliWriteCycle();
                         prepareNormalWrite();
                         log(`Submitting CLI input turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType}`);
@@ -39221,8 +39376,11 @@ async function flushPending(): Promise<void> {
                     foregroundEnterVetoed = true;
                     return false;
                   },
-                } : serialClaude ? {
-                  beforeSubmit: () => log(`Submitting CLI input turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType}`),
+                } : serialClaude || guardClaudeTerminal ? {
+                  beforeSubmit: () => {
+                    if (guardClaudeTerminal) prepareNormalWrite();
+                    if (serialClaude) log(`Submitting CLI input turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType}`);
+                  },
                 } : {}),
                 ...(writeAdapter.writeInputDefersPreparation === true ? { beforeSubmit: () => {
                   // The adapter's asynchronous precheck may outlive its CLI
@@ -39313,13 +39471,20 @@ async function flushPending(): Promise<void> {
               ).finally(() => { clearTimeout(timeout); inputTransportReceipt = undefined; });
               }, recordScheduledHold),
             settleVerifiableSubmissionForJournal,
-            (foregroundReady || isScheduledWrite || writeAdapter.writeInputDefersPreparation === true || reattachSteerFence)
+            (foregroundReady || guardClaudeTerminal || isScheduledWrite || writeAdapter.writeInputDefersPreparation === true || reattachSteerFence)
               ? undefined : prepareNormalWrite,
           ).finally(() => { traexQuestionDraftWaiting = false; });
           // beforeSubmit held it: settle exactly like a held write edge.
           if (lateScheduledHold) throw new Error(`scheduled_input_${lateScheduledHold}`);
           result = transaction.result;
           recoveryFailureReason = transaction.recoveryFailureReason;
+        }
+        if (heldByClaudeDialog && !normalWritePrepared && result?.submissionDisposition === 'untouched'
+          && writeContinuationIsCurrent()) {
+          if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
+          requeueUnsubmittedQueuedActivation(item);
+          keepPromptReadyAfterHold();
+          break;
         }
         if (retiredBeforeSubmit && writeContinuationIsCurrent()) {
           // Expiry/interrupt/continuation discard removed this exact item while
@@ -39407,6 +39572,12 @@ async function flushPending(): Promise<void> {
           }
           keepPromptReadyAfterHold();
           if (lateScheduledHold === 'reject' || (retired && writeContinuationIsCurrent())) continue;
+          break;
+        }
+        if (heldByClaudeDialog && !normalWritePrepared && writeContinuationIsCurrent()) {
+          if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
+          requeueUnsubmittedQueuedActivation(item);
+          keepPromptReadyAfterHold();
           break;
         }
         if (reattachSteerWriteRefused && !normalWritePrepared && writeContinuationIsCurrent()) {
@@ -42624,6 +42795,9 @@ async function spawnCliBody(
   if (proxyError) throw new Error(proxyError + FROZEN_NETWORK_POLICY_HINT);
   const spawnGeneration = ++cliSpawnGeneration;
   cursorSpawnDiscovery = undefined;
+  if (cfg.cliId === 'claude-code' && !cfg.adoptMode && !isRemoteBackendType(cfg.backendType)) {
+    invalidateClaudeUsageLimitEvidence();
+  }
   bytedcliColdSandboxGeneration = undefined;
   localProtectedMcpContainmentActiveCapabilityIds = [];
   const spawnStartedAtMs = Date.now();
@@ -49105,6 +49279,14 @@ async function spawnCliBody(
       // can exec anything, then let the caller treat this as a normal abort.
       await localTraexSpawnAbandon?.();
       throw new CliSpawnSupersededError();
+    }
+    ownerChooserLoginProbe = undefined;
+    ownerChooserLastLogin = ownerChooserCurrentLogin = undefined;
+    if (cfg.cliId === 'claude-code' && !cfg.adoptMode && !willReattachPersistent && !cfg.wrapperCli
+      && !sandboxRequested && !credentialBoundaryActive && ['pty', 'tmux', 'hc'].includes(effectiveBackendType)) {
+      const env = { ...spawnEnvPlan.childEnv, ...spawnEnvPlan.injectEnv };
+      for (const key of spawnEnvPlan.unsetEnv ?? []) delete env[key];
+      initOwnerChooserLogin(spawnCliBin, spawnCwd, env, spawnGeneration);
     }
     let spawnedAntigravityAccountReport: { accountId: string } | undefined;
     let antigravitySpawnStoreOptions: AntigravityAccountStoreOptions | undefined;
@@ -59417,6 +59599,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             ...(msg.turnCallerOpenId ? { turnCallerOpenId: msg.turnCallerOpenId } : {}),
           });
           if (inputCommitted) {
+            if (lastInitConfig?.cliId === 'claude-code' && !cliRestartInProgress) claudeOwnerChooserHoldsInput('Message admitted');
             // Only an actually admitted successor revokes a held repair. A
             // duplicate, backpressure/cross-principal refusal, or an input that
             // could not be queued leaves the original continuation eligible.
