@@ -82,6 +82,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { writeRoleReplyPrivately, writeRolePrivateReplyNotice } from '../src/core/role-resolver.js';
+import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { activeSessionKey, sessionKey } from '../src/core/types.js';
 import { __testOnly_sessionReply as sessionReply, __testOnly_activeSessions as activeSessions } from '../src/daemon.js';
 import { MessageWithdrawnError } from '../src/im/lark/client.js';
@@ -152,6 +153,33 @@ describe('sessionReply chat-scope chokepoint — shared fold-back anchoring', ()
     mocks.topicQueues.clear();
     activeSessions.clear();
     registerBot({ larkAppId: APP, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: ['ou_o'] });
+  });
+
+  it.each([
+    { turnId: 'trg_followup', root: undefined },
+    { turnId: 'trg_followup', root: 'om_shared_origin' },
+    { turnId: 'schedule:task:no-seed', root: undefined },
+    { turnId: 'schedule:task:seeded', root: 'om_schedule_seed' },
+  ])('uses the $turnId turn origin $root for daemon cards, notices and finals', async ({ turnId, root }) => {
+    const ds = seedSharedSession();
+    beginReplyTargetTurn(ds, 'om_old_topic', 'om_old_message');
+    if (root || turnId.startsWith('trg_')) {
+      beginReplyTargetTurn(ds, root, turnId, NOW, { synthetic: true, recordOnly: true });
+    }
+    beginReplyTargetTurn(ds, 'om_later_topic', 'om_later_message');
+    const options = { sourceSessionId: ds.session.sessionId };
+    await sessionReply(CHAT, 'card', 'interactive', APP, turnId, options);
+    await sessionReply(CHAT, 'notice', 'text', APP, turnId, options);
+    await sessionReply(CHAT, 'final', 'text', APP, turnId, options);
+    if (root) {
+      expect(mocks.replyMessage.mock.calls.map(call => call[1])).toEqual([root, root, root]);
+      expect(mocks.sendMessage).not.toHaveBeenCalled();
+    } else {
+      expect(mocks.sendMessage.mock.calls.map(call => call[1])).toEqual([CHAT, CHAT, CHAT]);
+      expect(mocks.replyMessage).not.toHaveBeenCalled();
+    }
+    await sessionReply(CHAT, 'human reply', 'text', APP, 'om_old_message', options);
+    expect(mocks.replyMessage.mock.lastCall?.[1]).toBe('om_old_topic');
   });
 
   it.each([

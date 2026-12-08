@@ -1,5 +1,4 @@
 import type { DaemonSession } from './types.js';
-import { pruneReplyTargets, replyTargetPinnedTurnIds } from './reply-target.js';
 
 // Turn-exact suppression of the daemon-rendered final_output for loud external
 // triggers whose owner opted into "no trailing final notice" (connector
@@ -11,54 +10,6 @@ import { pruneReplyTargets, replyTargetPinnedTurnIds } from './reply-target.js';
 // age/size when new suppressions are armed.
 const SUPPRESS_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_SUPPRESSED_TURNS_PER_SESSION = 256;
-
-/** Bound on the per-turn reply-target map — reuses reply-target.ts's shared
- *  pruneReplyTargets so eviction updates the SAME prune watermark the
- *  --mention-back ambiguity gate reads (a synthetic trigger folding in must not
- *  silently prune a participant-bearing sibling without raising the watermark). */
-
-/**
- * Give a synthetic trigger turn the session's CURRENT fold-back anchor.
- *
- * `turnId` here is a daemon-minted `trg_<uuid>`, not an accepted Lark message
- * id, but the daemon's chat-scope send chokepoint (daemon.ts sessionReply →
- * `resolveSessionReplyTarget(ds, fallbackTurnId(ds, turnId))`) treats ANY
- * explicit turnId as "this caller knows its own turn" and therefore skips the
- * fallback to `currentReplyTarget`. Without an entry of its own, a loud trigger
- * that folds into a `shared`-mode chat-scope session would resolve to
- * `mode:'plain'` and post this turn's streaming card / notices at the group top
- * level instead of inside the shared topic — the exact leak reply-target.ts
- * documents (and e619250d already fixed once) for turn-less daemon sends.
- *
- * Inheriting the anchor keeps the suppression key turn-exact while making the
- * routing answer identical to what the same turn got before it carried an id.
- * No anchor (flat chat session, or a thread-scope session that never uses this
- * map) → nothing registered, so behavior is unchanged.
- */
-export function inheritTriggerReplyAnchor(
-  ds: DaemonSession,
-  turnId: string,
-  nowIso = new Date().toISOString(),
-): boolean {
-  if (ds.scope !== 'chat') return false;
-  const anchor = ds.currentReplyTarget ?? ds.session.currentReplyTarget;
-  if (!anchor?.rootMessageId) return false;
-  const targets = { ...(ds.session.replyTargets ?? {}) };
-  if (targets[turnId]) return false;
-  targets[turnId] = {
-    rootMessageId: anchor.rootMessageId,
-    updatedAt: nowIso,
-    ...(anchor.quoteOnly ? { quoteOnly: true } : {}),
-    ...(anchor.substitute ? { substitute: true } : {}),
-  };
-  ds.session.replyTargetsPrunedThrough = pruneReplyTargets(
-    targets,
-    ds.session.replyTargetsPrunedThrough,
-    replyTargetPinnedTurnIds(ds),
-  );
-  ds.session.replyTargets = targets;
-  return true;
-}
 
 function pruneTriggerFinalSuppression(ds: DaemonSession, now: number): void {
   const turns = ds.suppressedTriggerFinalTurns;
