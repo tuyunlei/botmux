@@ -77,6 +77,27 @@ describe('Lark recall at turn submission', () => {
     expect(daemon.pendingNotices(sessions)).toMatchObject([{ ...native, disposition: 'notice' }]);
   });
 
+  it('records native queue admission for a merged member without consuming its write attempt', () => {
+    const member = { ...native, turnId: 'om_second', messageId: 'om_second' };
+    daemon.stageMany([native, member]);
+    worker.beginAttempt(native.sessionId, native.turnId, 'queued-attempt', 'claude', [], [], undefined, [member.turnId]);
+    worker.markAttemptSubmitting('queued-attempt');
+    daemon.recall(member.chatId, member.messageId);
+    expect(daemon.pendingNotices(sessions)).toEqual([]);
+    worker.recordNativeQueueAdmission(native.sessionId, 'queued-attempt');
+    expect(worker.hasConfirmedSubmission(native.sessionId, native.turnId)).toBe(false);
+    expect(worker.getAttempt(native.sessionId, native.turnId)?.id).toBe('queued-attempt');
+    expect(daemon.pendingNotices(sessions)).toMatchObject([{ ...member, disposition: 'notice' }]);
+
+    worker.resolveAttempt(native.sessionId, 'queued-attempt', 'untouched');
+    expect(daemon.pendingNotices(sessions)).toMatchObject([{ ...member, disposition: 'notice' }]);
+    expect(worker.checkInput(native.sessionId, native.turnId)).toEqual([]);
+    expect(worker.checkInput(member.sessionId, member.turnId)).toEqual([member.messageId]);
+    daemon.recall(native.chatId, native.messageId);
+    expect(daemon.pendingNotices(sessions).sort((a, b) => a.messageId.localeCompare(b.messageId)))
+      .toMatchObject([{ ...member, disposition: 'notice' }, { ...native, disposition: 'notice' }]);
+  });
+
   it('replaces a queued delegated turn in the actual worker drain before calling its adapter', async () => {
     const { scope, flush } = workerSubmitHarness();
     const input = { ...delegated, sessionId: scope.sessionId, turnId: scope.pendingMessages[0].turnId };

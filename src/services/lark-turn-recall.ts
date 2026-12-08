@@ -164,17 +164,19 @@ export class LarkTurnRecall {
       FROM inputs i JOIN recall_input_routes r USING(sessionId,turnId,chatId,messageId)
       JOIN recalls USING(chatId,messageId)
       WHERE i.chatId=? AND i.messageId=?
-        AND NOT EXISTS (SELECT 1 FROM recall_write_attempts a
-          WHERE a.sessionId=i.sessionId AND a.turnId=i.turnId
-            AND i.messageId NOT IN (SELECT value FROM json_each(a.omitted)))
-      ORDER BY (i.state = 'submitted') DESC, (i.state = 'unknown') DESC, i.rowid`
+        AND (i.state IN ('queued', 'submitted') OR NOT EXISTS (SELECT 1 FROM recall_write_attempts a
+          WHERE a.sessionId=i.sessionId
+            AND (a.turnId=i.turnId OR i.turnId IN (SELECT value FROM json_each(a.omitted, '$.turns')))
+            AND i.messageId NOT IN (SELECT value FROM json_each(CASE json_type(a.omitted)
+              WHEN 'array' THEN a.omitted ELSE json_extract(a.omitted, '$.omitted') END))))
+      ORDER BY (i.state IN ('queued', 'submitted')) DESC, (i.state = 'unknown') DESC, i.rowid`
     ).all(chatId, messageId) as Array<{ sessionId: string; turnId: string; route: string; state: string }>;
     const insert = db.prepare('INSERT OR IGNORE INTO recall_dispositions (id,chatId,messageId,sessionId,turnId,route,disposition,createdAt) VALUES (?,?,?,?,?,?,?,?)');
     for (const input of recipients) {
       const id = 'lark-recall-' + createHash('sha256')
         .update(JSON.stringify([this.appId, chatId, messageId, input.sessionId, input.route])).digest('hex');
       insert.run(id, chatId, messageId, input.sessionId, input.turnId, input.route,
-        input.state === 'submitted' ? 'notice' : input.state === 'unknown' ? 'unknown' : 'placeholder', Date.now());
+        input.state === 'submitted' || input.state === 'queued' ? 'notice' : input.state === 'unknown' ? 'unknown' : 'placeholder', Date.now());
     }
   }
 
@@ -278,6 +280,21 @@ export class LarkTurnRecall {
     this.access(true, db => db.prepare('UPDATE recall_write_attempts SET phase=? WHERE id=?').run(phase, id));
   }
 
+  /** A native enqueue makes a Feishu recall a notice. Keep the write attempt
+   * and its pending notices until native consumption or process-exit recovery. */
+  recordNativeQueueAdmission(sessionId: string, attemptId: string): void {
+    if (!existsSync(this.file)) return;
+    this.transaction(db => {
+      const attempt = db.prepare(`SELECT turnId,included FROM recall_write_attempts WHERE sessionId=? AND id=?`)
+        .get(sessionId, attemptId) as { turnId: string; included: string } | undefined;
+      if (!attempt) return;
+      const included = JSON.parse(attempt.included) as { chatId: string; messageId: string; turnId?: string }[];
+      for (const source of included) {
+        this.recordSubmissionInTransaction(db, sessionId, source.turnId ?? attempt.turnId, [source], 'queued');
+      }
+    });
+  }
+
   /** Keep the last local read and the synchronous irreversible write in one
    * SQLite serialization window. The durable attempt already exists if the
    * process dies while the write result is still unknown. */
@@ -371,10 +388,12 @@ export class LarkTurnRecall {
 
   private recordSubmissionInTransaction(
     db: DatabaseSyncLike, sessionId: string, turnId: string, included: readonly { chatId: string; messageId: string }[],
+    state: 'queued' | 'submitted' = 'submitted',
   ) {
-    const record = db.prepare(`UPDATE inputs SET state='submitted' WHERE sessionId=? AND turnId=? AND chatId=? AND messageId=?`);
+    const record = db.prepare(`UPDATE inputs SET state=? WHERE sessionId=? AND turnId=? AND chatId=? AND messageId=?
+      AND state!='submitted'`);
     for (const { chatId, messageId } of included) {
-      record.run(sessionId, turnId, chatId, messageId);
+      record.run(state, sessionId, turnId, chatId, messageId);
       db.prepare(`UPDATE recall_dispositions SET disposition='notice'
         WHERE sessionId=? AND chatId=? AND messageId=? AND disposition='placeholder'
         AND id NOT IN (SELECT id FROM recall_consumption)
@@ -471,7 +490,7 @@ export function larkRecallNoticeRequest(notice: RecallNotice): TriggerRequest {
       + (notice.disposition === 'placeholder' ? recalledLarkInput([notice.messageId])
         : notice.disposition === 'unknown'
           ? 'Feishu withdrew this message. If it reached this conversation, stop work requested only by it. Do not repeat its content or send an acknowledgement.'
-          : 'Feishu withdrew a message included in your earlier input. Stop work requested only by that message. Do not repeat its content or send an acknowledgement.'),
+          : 'Feishu withdrew this message. Do not quote it or act on it. Stop work requested only by it and send no acknowledgement.'),
     presentation: { topicMessage: null, thinking: 'hidden' },
     options: { suppressFinalOutput: true },
   };
