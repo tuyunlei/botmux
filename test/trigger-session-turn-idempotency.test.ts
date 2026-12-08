@@ -733,8 +733,7 @@ describe('exact trigger presentation keeps the persisted reply destination', () 
       const input = live ? mockSendWorkerInput.mock.calls[0][2] : mockForkWorker.mock.calls[0][2];
       const turnId = typeof input === 'string' ? input : input?.turnId;
       expect(turnId).toBe(result.triggerId);
-      const expected = presentation === 'plain' ? { mode: 'plain', chatId: ds.chatId }
-        : { mode: 'thread', rootMessageId: 'om_shared' };
+      const expected = { mode: 'plain', chatId: ds.chatId };
       expect(resolveSessionReplyTarget(ds, turnId)).toEqual(expected);
       // Reopen SQLite to prove the standalone sender sees the same exact-turn anchor.
       nativeStore.init(APP);

@@ -241,6 +241,7 @@ import {
   CURRENT_EXECUTION_ROUTE,
   CURRENT_EXECUTION_GIT_WEBHOOK_FIELD,
   CURRENT_EXECUTION_CLI_FIELD,
+  CURRENT_EXECUTION_REPLY_ORIGIN_FIELD,
   CURRENT_EXECUTION_ORIGIN_FIELD,
   CURRENT_EXECUTION_SCHEMA,
   CURRENT_EXECUTION_IDENTITY_ROUTE,
@@ -2118,7 +2119,8 @@ ipcRoute('POST', CURRENT_EXECUTION_ROUTE, async (req, res) => {
   if (!peer.ok || peer.current?.() === false) return jsonRes(res, 403, blocked);
   const document = resolveDaemonCurrentExecution(
     { sessionId, peer: peer.peer, findSession: findActiveBySessionId },
-    { includeOrigin, includeCli: Array.isArray(fields) && fields.includes(CURRENT_EXECUTION_CLI_FIELD),
+    { includeOrigin, includeReplyOrigin: Array.isArray(fields) && fields.includes(CURRENT_EXECUTION_REPLY_ORIGIN_FIELD),
+      includeCli: Array.isArray(fields) && fields.includes(CURRENT_EXECUTION_CLI_FIELD),
       cliExecution: ds => sessionCliExecutionInfo(ds, getBot(ds.larkAppId).config,
         getDashboardAdminOpenIds(ds.larkAppId)) },
   );

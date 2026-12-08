@@ -19,6 +19,7 @@ export const CURRENT_EXECUTION_TRIGGER_SOURCES = ['webhook', 'ui', 'workflow', '
  *  the key and answers without them; a CLI that predates them never asks, and
  *  so keeps receiving exactly the fields its strict key check accepts. */
 export const CURRENT_EXECUTION_ORIGIN_FIELD = 'origin' as const;
+export const CURRENT_EXECUTION_REPLY_ORIGIN_FIELD = 'reply-origin' as const;
 export const CURRENT_EXECUTION_CLI_FIELD = 'cli' as const;
 export const CURRENT_EXECUTION_GIT_WEBHOOK_FIELD = 'git-webhook' as const;
 
@@ -30,6 +31,7 @@ export interface CurrentExecutionDocument {
   chatId: string;
   turnId: string;
   workerGeneration: number;
+  replyRootMessageId?: string | null;
   dispatchAttempt?: number;
   identityTurnId?: string;
   /** Present when the caller asked for it and the daemon supports it. */
@@ -53,6 +55,7 @@ export function isCurrentExecutionDocument(value: unknown): value is CurrentExec
   return d.schema === CURRENT_EXECUTION_SCHEMA && d.status === 'verified'
     && ['larkAppId', 'sessionId', 'chatId', 'turnId'].every(key => identifier(d[key]))
     && positive(d.workerGeneration)
+    && (d.replyRootMessageId == null || (typeof d.replyRootMessageId === 'string' && /^om_[A-Za-z0-9_-]+$/.test(d.replyRootMessageId)))
     && (d.dispatchAttempt === undefined || positive(d.dispatchAttempt))
     && (d.identityTurnId === undefined || identifier(d.identityTurnId))
     && (d.origin === undefined
@@ -67,11 +70,11 @@ export function isCurrentExecutionDocument(value: unknown): value is CurrentExec
     && (d.cliExecution === undefined || isCliExecutionInfo(d.cliExecution))
     && Object.keys(d).every(key => ['schema', 'status', 'larkAppId', 'sessionId', 'chatId',
       'turnId', 'workerGeneration', 'dispatchAttempt', 'identityTurnId',
-      'origin', 'scheduleTaskId', 'triggerSource', 'cliExecution'].includes(key));
+      'origin', 'scheduleTaskId', 'triggerSource', 'cliExecution', 'replyRootMessageId'].includes(key));
 }
 
 export function parseCurrentExecutionArgs(args: string[]): boolean {
-  return (args.length === 2 || args.length === 3 && args[2] === '--cli')
+  return (args.length === 2 || args.length === 3 && ['--cli', '--reply-origin'].includes(args[2]))
     && args[0] === 'current' && args[1] === '--json';
 }
 
@@ -83,6 +86,7 @@ export async function resolveCurrentExecution(options: {
   larkAppId: string;
   fetchImpl?: typeof fetch;
   includeCli?: boolean;
+  includeReplyOrigin?: boolean;
 }): Promise<CurrentExecutionDocument> {
   if (!Number.isSafeInteger(options.ipcPort) || options.ipcPort <= 0 || options.ipcPort > 65535
     || !identifier(options.sessionId) || !identifier(options.larkAppId)) {
@@ -92,6 +96,7 @@ export async function resolveCurrentExecution(options: {
     `http://127.0.0.1:${options.ipcPort}${CURRENT_EXECUTION_ROUTE}`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ sessionId: options.sessionId, fields: [CURRENT_EXECUTION_ORIGIN_FIELD,
+        ...(options.includeReplyOrigin ? [CURRENT_EXECUTION_REPLY_ORIGIN_FIELD] : []),
         ...(options.includeCli ? [CURRENT_EXECUTION_CLI_FIELD] : [])] }),
       redirect: 'error', signal: AbortSignal.timeout(5000),
     },

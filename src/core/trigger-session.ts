@@ -55,7 +55,7 @@ import {
   withActiveSessionKeyLock,
   type ForkWorkerOptions,
 } from './worker-pool.js';
-import { armTriggerFinalSuppression, disarmTriggerFinalSuppression, inheritTriggerReplyAnchor, recordTriggerFailureSuppression } from './trigger-final-suppression.js';
+import { armTriggerFinalSuppression, disarmTriggerFinalSuppression, recordTriggerFailureSuppression } from './trigger-final-suppression.js';
 import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
 import { currentDeviceIsolationFreezeLease } from './device-isolation-activation.js';
 import * as messageQueue from '../services/message-queue.js';
@@ -1370,17 +1370,15 @@ async function dispatchSessionTurn(
   const steerRequested = req.options?.steer === true;
   const prepareTriggerPresentation = (target: DaemonSession, exactTurn: boolean): void => {
     const delegated = exactTurn ? internal?.delegatedMessage : undefined;
-    if (delegated && !target.session.turnReplyContexts?.[triggerId]) {
-      beginReplyTargetTurn(target, delegated.replyRootId, triggerId, undefined, {
-        recordOnly: true, quoteOnly: delegated.quoteOnly, sourceMessageId: delegated.messageId,
-        inThread: !delegated.quoteOnly,
+    let changed = false;
+    if (exactTurn && !target.session.turnReplyContexts?.[triggerId]) {
+      beginReplyTargetTurn(target, delegated?.replyRootId, triggerId, undefined, {
+        synthetic: true, recordOnly: true, quoteOnly: delegated?.quoteOnly, sourceMessageId: delegated?.messageId,
+        ...(delegated ? { inThread: !delegated.quoteOnly } : {}),
       });
-      sessionStore.updateSession(target.session);
+      changed = true;
     }
     armTriggerStreamingCard(target, req, triggerId, getBot(target.larkAppId).config.apiOnly);
-    // Standalone senders read this anchor from disk. Final-output suppression
-    // is independent: wait/async and presentation-only turns need routing too.
-    let changed = exactTurn && !delegated && inheritTriggerReplyAnchor(target, triggerId);
     if (req.presentation?.thinking === 'hidden' && !target.session.hiddenThinkingTurns?.includes(triggerId)) {
       target.session.hiddenThinkingTurns = [...(target.session.hiddenThinkingTurns ?? []), triggerId].slice(-256);
       changed = true;
@@ -1397,9 +1395,7 @@ async function dispatchSessionTurn(
         : { ...content, codexAppSteerable: true };
   const prepareStableDispatch = (target: DaemonSession, willFork: boolean): number | undefined => {
     internal?.validateBeforeDispatch?.();
-    // Every accepted external input owns its generated turn, including quiet
-    // report follow-ups on an already-running worker. Keep its reply anchor
-    // independent of presentation and final-output suppression options.
+    // Freeze each admitted turn before the worker can send or produce output.
     prepareTriggerPresentation(target, !ownerActor);
     if (!stableTurnId || !internal?.beforeDispatch) return undefined;
     const currentWorkerGeneration = Math.max(
@@ -1816,7 +1812,7 @@ async function dispatchSessionTurn(
     }
   }
 
-  const rootMessageId = typeof req.target.rootMessageId === 'string' ? req.target.rootMessageId.trim() : '';
+  const rootMessageId = !ownerActor && typeof req.target.rootMessageId === 'string' ? req.target.rootMessageId.trim() : '';
   let ds = req.target.sessionId ? activeBySessionId(deps.activeSessions, req.target.sessionId) : undefined;
   if (req.target.sessionId && !ds) {
     return { ok: false, errorCode: 'session_not_found', error: `active session not found: ${req.target.sessionId}` };
@@ -1837,13 +1833,19 @@ async function dispatchSessionTurn(
   }
 
   let chatId = ownerActor || (runAs !== undefined && req.target.sessionId) ? ds?.chatId : req.target.chatId ?? ds?.chatId;
-  if (rootMessageId && !req.target.sessionId) {
+  if (rootMessageId) {
+    if (ds && (ds.chatId !== chatId || ds.larkAppId !== larkAppId
+      || (ds.scope === 'thread' && ds.session.rootMessageId !== rootMessageId))) {
+      return { ok: false, errorCode: 'chat_not_allowed', error: 'rootMessageId does not match the target session route' };
+    }
     const rootTarget = await validateRootMessageTarget(larkAppId, chatId, rootMessageId);
     if (!rootTarget.ok) {
       return { ok: false, errorCode: rootTarget.errorCode, error: rootTarget.error };
     }
     chatId = rootTarget.chatId;
-    if (!internal?.messageListenerRun) ds = deps.activeSessions.get(sessionKey(rootMessageId, larkAppId));
+    if (!req.target.sessionId && !internal?.messageListenerRun) {
+      ds = deps.activeSessions.get(sessionKey(rootMessageId, larkAppId));
+    }
   }
 
   if (!chatId) {
@@ -2063,13 +2065,13 @@ async function dispatchSessionTurn(
     }
 
     const workerIsLive = !!target.worker && !target.worker.killed;
-    const replyAnchor = target.currentReplyTarget ?? target.session.currentReplyTarget;
+    const replyRoot = sharedTopicRootId ?? (rootMessageId || undefined);
     const ownerRoot = owner
-      ? (sharedTopicRootId ?? (target.scope === 'thread' ? target.session.rootMessageId : replyAnchor?.rootMessageId))
+      ? (replyRoot ?? (target.scope === 'thread' ? target.session.rootMessageId : undefined))
       : undefined;
     let content: ReturnType<typeof buildExistingSessionContent>;
     try {
-      if (!owner) stageTriggerReadModel(target, req, triggerId, undefined, sharedTopicRootId);
+      if (!owner) stageTriggerReadModel(target, req, triggerId, undefined, replyRoot);
       content = buildExistingSessionContent(
         target, prompt, larkAppId, chatId, codexAppText, codexAppApplicationContext,
         owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot, internal?.operatorAttachments,
@@ -2114,16 +2116,15 @@ async function dispatchSessionTurn(
         beginReplyTargetTurn(target, ownerRoot, triggerId, undefined, {
           senderOpenId: owner.openId,
           participants: [{ openId: owner.openId, name: owner.name, isBot: false }],
-          quoteOnly: sharedTopicRootId ? undefined : (target.scope === 'chat' ? replyAnchor?.quoteOnly : undefined),
           synthetic: true,
           ...(sharedTopicRootId ? { registerSharedTopic: true as const } : {}),
         });
         sessionStore.updateSession(target.session);
         stageTriggerReadModel(target, req, triggerId, owner, ownerRoot);
-      } else if (sharedTopicRootId) {
-        beginReplyTargetTurn(target, sharedTopicRootId, triggerId, undefined, {
+      } else if (replyRoot && target.scope === 'chat') {
+        beginReplyTargetTurn(target, replyRoot, triggerId, undefined, {
           synthetic: true,
-          registerSharedTopic: true,
+          ...(sharedTopicRootId ? { registerSharedTopic: true as const } : {}),
         });
         sessionStore.updateSession(target.session);
       }
@@ -2973,8 +2974,8 @@ async function dispatchSessionTurn(
         sessionStore.updateSession(session);
         stageTriggerReadModel(newDs, req, triggerId, undefined, sharedTopicRootId);
       }
-      if (loudTurnId || sharedTopicRootId) newDs.pendingTurnId = loudTurnId ?? triggerId;
-      prepareTriggerPresentation(newDs, !!loudTurnId);
+      newDs.pendingTurnId = triggerId;
+      prepareTriggerPresentation(newDs, true);
       armLoudFinalSuppression(newDs);
       const { runAutoWorktreeCommit } = await import('../im/lark/card-handler.js');
       const notifyTarget = scope === 'thread' ? anchor : sharedTopicRootId;
@@ -3389,6 +3390,7 @@ async function dispatchSessionTurn(
       releaseInitialReservation();
     }
     else {
+      prepareTriggerPresentation(newDs, true);
       forkWorker(newDs, promptInput, triggerId);
       releaseInitialReservation();
     }
@@ -3429,13 +3431,7 @@ export async function triggerSessionTurn(
       return withLarkTurnIdempotency(req, deps.larkAppId, (triggerId, beforeDispatch) =>
         triggerSessionTurnAdmitted({ ...req, options }, deps, {
           stableTurnId: triggerId, atMostOnce: true,
-          beforeDispatch: () => {
-            beforeDispatch();
-            const target = activeBySessionId(deps.activeSessions, req.target.sessionId!);
-            if (!req.actor && target && inheritTriggerReplyAnchor(target, triggerId)) {
-              sessionStore.updateSession(target.session);
-            }
-          },
+          beforeDispatch,
         }));
     },
   );

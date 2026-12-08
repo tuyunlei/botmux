@@ -151,7 +151,7 @@ import { parseBotConfigsFromText, registerBot, __testOnly_resetBotRegistry, Lark
 import { sessionKey } from '../src/core/types.js';
 import { entryCreationKey } from '../src/core/thread-delivery-key.js';
 import { admitQueuedActivationTail, withActiveSessionKeyLock, __testOnly_sessionAgentConfig } from '../src/core/worker-pool.js';
-import { frozenReplyContextForTurn, resolveSessionReplyTarget } from '../src/core/reply-target.js';
+import { beginReplyTargetTurn, frozenReplyContextForTurn, pickTurnReplyTarget, resolveSendTarget, resolveSessionReplyTarget } from '../src/core/reply-target.js';
 import { hasPendingTriggerStreamingCard } from '../src/core/trigger-streaming-card.js';
 import { isTriggerFinalSuppressed } from '../src/core/trigger-final-suppression.js';
 import { authorizeReportSessionRelayRequest } from '../src/core/report-session-relay.js';
@@ -2125,17 +2125,40 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(ds.suppressedTriggerFinalTurns?.size ?? 0).toBe(0);
   });
 
-  it('preserves the shared topic anchor for a default external trigger with its own turn id', async () => {
+  it.each([
+    { title: 'unanchored trigger posts at top level', rootMessageId: undefined, expected: { mode: 'plain', chatId: CHAT } },
+    { title: 'explicit shared fold-back origin stays in its topic', rootMessageId: ROOT, expected: { mode: 'thread', rootMessageId: ROOT } },
+  ])('$title for daemon and CLI delivery', async ({ rootMessageId, expected }) => {
     const send = vi.fn();
-    const ds = existingDs({ scope: 'chat', worker: { killed: false, send } as any,
-      currentReplyTarget: { turnId: 'om_previous', rootMessageId: ROOT } });
+    const ds = existingDs({ scope: 'chat', worker: { killed: false, send } as any });
     ds.session.scope = 'chat';
     ds.session.rootMessageId = CHAT;
-    const result = await triggerSessionTurn(request({ sessionId: ds.session.sessionId }), {
+    beginReplyTargetTurn(ds, ROOT, 'om_previous');
+    const result = await triggerSessionTurn(request({ sessionId: ds.session.sessionId, rootMessageId }), {
       larkAppId: APP, activeSessions: new Map([[sessionKey(CHAT, APP), ds]]),
     });
+    expect(result.ok).toBe(true);
     expect(send.mock.calls[0][0].turnId).toBe(result.triggerId);
-    expect(resolveSessionReplyTarget(ds, result.triggerId)).toMatchObject({ mode: 'thread', rootMessageId: ROOT });
+    expect(ds.currentReplyTarget?.turnId).toBe('om_previous');
+    beginReplyTargetTurn(ds, 'om_later_topic', 'om_later_message');
+    expect(frozenReplyContextForTurn(ds, result.triggerId).target).toEqual(expected);
+    expect(resolveSessionReplyTarget(ds, result.triggerId)).toEqual(expected);
+    const reply = pickTurnReplyTarget(ds.session, result.triggerId);
+    expect(resolveSendTarget({ topLevel: false, chatScope: true, chatId: CHAT, rootMessageId: CHAT,
+      currentTurnId: result.triggerId, replyTargetTurnId: reply?.turnId,
+      replyTargetRootId: reply?.rootMessageId, replyTargetQuoteOnly: reply?.quoteOnly })).toEqual(expected);
+    expect(resolveSessionReplyTarget(ds, 'om_previous')).toEqual({ mode: 'thread', rootMessageId: ROOT });
+  });
+
+  it('rejects a cross-chat explicit origin before dispatch', async () => {
+    const send = vi.fn();
+    const ds = existingDs({ scope: 'chat', worker: { killed: false, send } as any });
+    mockGetMessageChatId.mockResolvedValue('oc_other');
+    const result = await triggerSessionTurn(request({ sessionId: ds.session.sessionId, rootMessageId: ROOT }), {
+      larkAppId: APP, activeSessions: new Map([[sessionKey(CHAT, APP), ds]]),
+    });
+    expect(result).toMatchObject({ ok: false, errorCode: 'chat_not_allowed' });
+    expect(send).not.toHaveBeenCalled();
   });
 
   describe('trusted webhook payload (payloadTrusted)', () => {
@@ -2994,25 +3017,5 @@ describe('triggerSessionTurn suppressFinalOutput (loud connector opt-in)', () =>
     expect(ds.suppressedTriggerFinalTurns).toBeUndefined();
   });
 
-  it('P2: a chat-scope session with a fold-back anchor grants the trigger turn that same anchor', async () => {
-    const anchor = { rootMessageId: 'om_shared_topic', turnId: 'om_human', updatedAt: 'x' };
-    const ds = existingDs({
-      scope: 'chat',
-      worker: { killed: false, send: vi.fn() } as any,
-      currentReplyTarget: anchor as any,
-    });
-    ds.session.scope = 'chat';
-    ds.session.currentReplyTarget = anchor as any;
-    ds.session.replyTargets = { om_human: { rootMessageId: 'om_shared_topic', updatedAt: 'x' } };
-    const activeSessions = new Map<string, DaemonSession>([[sessionKey(ROOT, APP), ds]]);
 
-    await triggerSessionTurn(loudReq(), { larkAppId: APP, activeSessions });
-
-    const turnId = armedTurnId(ds);
-    // The synthetic trigger turn inherited the shared-topic anchor, so its
-    // daemon-side sends (streaming card etc.) thread into the topic instead of
-    // leaking to the group top level.
-    expect(ds.session.replyTargets![turnId]).toMatchObject({ rootMessageId: 'om_shared_topic' });
-    expect(resolveSessionReplyTarget(ds, turnId)).toEqual({ mode: 'thread', rootMessageId: 'om_shared_topic' });
-  });
 });
