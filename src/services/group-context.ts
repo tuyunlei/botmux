@@ -105,7 +105,7 @@ export function withReobservedRevisions(
  * frozen fragments of sources covered in the meantime. */
 export function renderLocalConversation(
   request: GroupContextTurnRequest,
-  settings: { maxContextChars: number },
+  settings: { maxContextChars: number; timeZone?: string },
   deps: Pick<GroupContextPreparationDeps, 'readLocal' | 'deliveredSeqs'>,
   gaps: Set<string> = new Set(),
 ): LocalConversationRender {
@@ -164,6 +164,7 @@ export function renderLocalConversation(
   const unseen = [...latest.values()].filter(message => !covered.has(message.seq));
   const rendered = buildGroupContextBlock(messages, {
     maxContextChars: settings.maxContextChars,
+    timeZone: settings.timeZone,
     currentMessageId: request.turnId,
     query: request.query,
     rootId: request.rootId,
@@ -181,7 +182,7 @@ export function renderLocalConversation(
 }
 
 export interface GroupContextPreparationDeps {
-  settings: (appId: string, chatId: string) => { enabled: boolean; maxContextChars: number };
+  settings: (appId: string, chatId: string) => { enabled: boolean; maxContextChars: number; timeZone?: string };
   readPrepared: (appId: string, chatId: string, turnId: string, epoch?: string) => PreparedConversationContext | undefined;
   writePrepared: (value: PreparedConversationContext) => PreparedConversationContext;
   backfill: (request: GroupContextTurnRequest, signal: AbortSignal) => Promise<{
