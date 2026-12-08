@@ -20,7 +20,9 @@ it('admits one bound active delivery and rejects an ended or withdrawn origin be
   const pendingMessages: PendingCliInput[] = [];
   const scope = {
     matchesActiveClaudeScope: () => true, closeRequested: false, sessionId: input.sessionId,
-    activeClaudeRoute: vi.fn(() => 'active'), activeClaudeSourceWithdrawn: vi.fn(() => false),
+    activeClaudeRoute: vi.fn((_scope: unknown, turnId: string, attempt?: number) =>
+      turnId === input.expectedTurnId && attempt === input.expectedAttempt ? 'active' : 'ended'),
+    activeClaudeSourceWithdrawn: vi.fn(() => false),
     emittedTurnTerminals: { statusOf: () => undefined },
     claudeSteerJournal: 'unused', claudeSteerReceipts: [], cliSubmissionInFlight: undefined,
     readActiveClaudeDelivery: () => undefined, refusedActiveClaudeDeliveries: new Map(),
@@ -38,6 +40,9 @@ it('admits one bound active delivery and rejects an ended or withdrawn origin be
   expect(admit(input)).toEqual({ status: 'accepted' });
   expect(admit(input)).toEqual({ status: 'accepted' });
   expect(admit({ ...input, expectedAttempt: 3 })).toEqual({ status: 'rejected', reason: 'delivery-conflict' });
+  expect(admit({ ...input, expectedTurnId: 'om_other_host' })).toEqual({ status: 'rejected', reason: 'delivery-conflict' });
+  expect(admit({ ...input, deliveryId: 'd'.repeat(64), expectedTurnId: 'om_other_host' }))
+    .toEqual({ status: 'not-active', reason: 'not-active' });
   expect(pendingMessages).toHaveLength(1);
   scope.activeClaudeRoute.mockReturnValue('ended');
   expect(admit({ ...input, deliveryId: 'b'.repeat(64) })).toEqual({ status: 'not-active', reason: 'not-active' });
