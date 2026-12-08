@@ -9404,7 +9404,7 @@ function captureStreamingCardReplyTarget(
   ds: DaemonSession,
   turnId?: string,
 ): { turnId: string | undefined; replyTargetKey: string; target: FrozenSessionReplyTarget } {
-  const effectiveTurnId = fallbackTurnId(ds, turnId);
+  const effectiveTurnId = fallbackTurnId(ds, turnId ?? (sessionHasLiveTurn(ds) ? ds.currentTurnId : undefined));
   const replyContext = frozenReplyContextForTurn(ds, effectiveTurnId);
   return {
     turnId: effectiveTurnId,
@@ -35589,9 +35589,8 @@ function setupWorkerHandlers(
     ds.hermesBridgeSourceSessionIds = undefined;
   }
   const deferredScheduleIdleTurnIds = new Set<string>();
-  // Worker messages without a turn of their own (first streaming card, crash
-  // notices) anchor to the session's current reply-target turn so a shared
-  // fold-back topic keeps them in-thread instead of leaking top-level.
+  // Older worker frames can omit their turn ID. Prefer the live execution
+  // before falling back to the legacy route for session-level notices.
   const scopedReplyTo = (
     displayAnchor: string,
     larkAppId: string,
@@ -35604,7 +35603,7 @@ function setupWorkerHandlers(
     content,
     msgType,
     larkAppId,
-    fallbackTurnId(ds, turnId),
+    fallbackTurnId(ds, turnId ?? (sessionHasLiveTurn(ds) ? ds.currentTurnId : undefined)),
     { ...opts, sourceSessionId: ds.session.sessionId },
   );
   const scopedReply = (
