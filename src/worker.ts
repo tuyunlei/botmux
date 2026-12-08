@@ -18348,22 +18348,44 @@ function tryRestoreInterruptedBridgeTurns(backgroundTasksCursor?: JsonlCursor): 
   const journalPath = bridgeTurnJournalFilePath();
   if (!journalPath || !bridgeJsonlPath) return false;
   const entries = readBridgeTurnJournal(journalPath).filter(entry => !entry.pendingFinal);
-  if (entries.length === 0) return false;
-  const restorable = selectRestorableBridgeTurns(entries, {
+  const restorableReplies = selectRestorableBridgeTurns(entries, {
     currentJsonlPath: bridgeJsonlPath,
     liveCliStartedAtMs: bridgeLiveCliStartedAtMs,
   });
   if (bridgeLiveCliStartedAtMs !== undefined) {
-    const predatesLiveCli = selectRestorableBridgeTurns(entries, { currentJsonlPath: bridgeJsonlPath }).length - restorable.length;
+    const predatesLiveCli = selectRestorableBridgeTurns(entries, { currentJsonlPath: bridgeJsonlPath }).length - restorableReplies.length;
     if (predatesLiveCli > 0) {
       log(`Bridge recovery dropped ${predatesLiveCli} journal entr(ies) marked before the re-attached CLI started (an earlier CLI generation's turns)`);
     }
   }
-  if (restorable.length !== entries.length) {
+  if (restorableReplies.length !== entries.length) {
     // Entries for rotated-away files or beyond the age cap can never restore —
     // drop them now so they don't linger across future generations.
-    try { writeBridgeTurnJournal(journalPath, restorable); } catch { /* best-effort */ }
+    try { writeBridgeTurnJournal(journalPath, restorableReplies); } catch { /* best-effort */ }
   }
+  // The steer journal, rather than the ordinary bridge journal, owns durable
+  // input. A worker can exit after Claude writes takeup but before that worker
+  // attributes it. Rebuild its exact bridge mark only from proven takeup so
+  // restart can attribute the host and recover the receipt without re-submitting.
+  const restorableSteers: BridgeTurnJournalEntry[] = [];
+  for (const attempt of typeof claudeSteerReceipts === 'undefined' ? [] : claudeSteerReceipts) {
+    const item = attempt.item;
+    if (!item.turnId || item.dispatchAttempt === undefined || !item.durablePrimaryInbox || attempt.nativeReceipt
+      || attempt.armedAt === undefined || attempt.replayReady || attempt.path !== bridgeJsonlPath
+      || inspectRetiredClaudeSteer(attempt) !== 'consumed') continue;
+    restorableSteers.push({
+      turnId: item.turnId,
+      dispatchAttempt: item.dispatchAttempt,
+      linkRefMode: item.linkRefMode,
+      markTimeMs: attempt.armedAt,
+      fingerprint: makeFingerprint(item.content),
+      contentNormalized: normaliseForFingerprint(item.content),
+      jsonlPath: attempt.path,
+      offsetAtMark: attempt.startOffset,
+      ...(attempt.transport === 'inbox' ? { inboxFingerprint: attempt.fingerprint } : {}),
+    });
+  }
+  const restorable = [...restorableReplies, ...restorableSteers].sort((a, b) => a.markTimeMs - b.markTimeMs);
   if (restorable.length === 0) return false;
   let transcriptSize = backgroundTasksCursor?.newOffset ?? Number.NaN;
   if (backgroundTasksCursor === undefined) {
