@@ -3,6 +3,7 @@ import type { CodexAppTurnInput } from '../types.js';
 import { isCodexAppTurnInput } from '../adapters/cli/codex-app-turn.js';
 
 export const CODEX_APP_INPUT_PREFIX = '::botmux-codex-app:';
+export const CODEX_APP_SANDBOX_RECALL_WARNING = '撤回保护在原生 admission 处未覆盖';
 
 export interface CodexAppRunnerInput {
   type: 'message';
