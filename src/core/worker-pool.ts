@@ -23637,12 +23637,16 @@ function sendWorkerInputUnmetered(
   } = {},
   executionCapacityReceipt?: ExecutionCapacityReceipt,
 ): boolean {
-  // The durable notice ID owns one queued activation or Codex App dispatch.
-  // Coalesce before another offer mutates caller, reply or queue bookkeeping.
-  if (typeof isRecallTurnId === 'function' && isRecallTurnId(turnId)
-    && (ds.session.queuedActivationTurnId === turnId
+  // Coalesce before mutating caller, reply or queue bookkeeping. A sweep
+  // can pass its pending check and then yield while the prior worker consumes
+  // and settles the same notice, so read the consumption receipt here too.
+  if (typeof isRecallTurnId === 'function' && isRecallTurnId(turnId)) {
+    if (ds.session.queuedActivationTurnId === turnId
       || ds.session.queuedActivationTail?.some(entry => entry.turnId === turnId)
-      || ds.session.codexAppDispatchLedger?.some(entry => entry.turnId === turnId))) return true;
+      || ds.session.codexAppDispatchLedger?.some(entry => entry.turnId === turnId)) return true;
+    const store = new LarkTurnRecall(config.session.dataDir, ds.larkAppId);
+    if (!store.canConsume(ds.session.sessionId, turnId)) return true;
+  }
   cancelDeploymentContinuation(ds.session, previous => sessionStore.updateDeploymentContinuation(ds.session, previous));
   if (feedbackMaintenanceActive(config.session.dataDir)) return false;
   const remoteRetirementPhase = remoteRetirementAdmissionPhase(ds);

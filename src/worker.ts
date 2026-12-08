@@ -59676,10 +59676,21 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     case 'message': {
       if (typeof isRecallTurnId === 'function' && isRecallTurnId(msg.turnId)) {
         const recall = workerLarkRecall(lastInitConfig, msg.turnId);
-        if (!recall || !mayWriteWorkerRecall(recall, msg.turnId, [])
-          || pendingMessages.some(item => item.turnId === msg.turnId)
-          || pendingAdoptMessages.some(item => item.turnId === msg.turnId)
-          || cliSubmissionInFlight?.item.turnId === msg.turnId) break;
+        const queued = pendingMessages.find(item => item.turnId === msg.turnId)
+          ?? pendingAdoptMessages.find(item => item.turnId === msg.turnId)
+          ?? (cliSubmissionInFlight?.item.turnId === msg.turnId ? cliSubmissionInFlight.item : undefined);
+        if (queued && queued.codexAppDispatchId === msg.codexAppDispatchId) break;
+        if (queued || !recall || !mayWriteWorkerRecall(recall, msg.turnId, [])) {
+          if (msg.codexAppDispatchId) {
+            const cancelled = await requestCodexAppDispatchTransition('cancel', [{
+              dispatchId: msg.codexAppDispatchId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+            }], 'lark_message_recalled');
+            if (!cancelled) failCodexAppControlGeneration('Could not settle a duplicate recall dispatch');
+          } else if (!queued && msg.queuedActivationToken) {
+            acknowledgeQueuedActivationToken(msg.queuedActivationToken);
+          }
+          break;
+        }
       }
       if (fatalWorkerErrorPending) {
         // Preserve prior admission facts: a retry of an already accepted
