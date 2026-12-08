@@ -1947,7 +1947,7 @@ function splitImageRowSegments(input: string, imageMode = 'fit_horizontal'): Bod
       buf.push(line);
       continue;
     }
-    // Only promote standalone images for an explicit size override. Keep the
+    // Only promote standalone images when a sized mode is selected. Keep the
     // legacy Markdown output, inline prose, code blocks, and image grids intact.
     if (!fenceChar && imageMode !== 'fit_horizontal') {
       const single = line.match(/^ {0,3}!\[([^\]]*)\]\(([^)\s]+)\)\s*$/);
@@ -1976,11 +1976,11 @@ function splitImageRowSegments(input: string, imageMode = 'fit_horizontal'): Bod
  * via `--images` and referenced by `![alt](img:N)` placeholders (`N` is the
  * 0-based --images index):
  *
- *   - `![](img:3)`    — single index → full-width inline image.
+ *   - `![](img:3)`    — single index → image at the placeholder.
  *   - `![](img:0,1)`  — 2+ comma-separated indices → one row of images side by
  *                       side. Row width = group size: `img:0,1` two per row,
  *                       `img:0,1,2` three per row. Each placeholder is one row.
- *   - any image not named by a placeholder is appended full-width at the end.
+ *   - any image not named by a placeholder is appended on its own line.
  *
  * Placeholders are resolved to plain `![](img_key)` markdown (grouped ones onto
  * a single line) and handed to {@link buildCardBodyElements}, whose image-row
@@ -2024,8 +2024,7 @@ export function buildImageCardElements(
     return `![${alt}](${key})`;
   });
 
-  // Trailing: images never referenced by any placeholder → single full-width,
-  // each on its own line (stacked, legacy behaviour).
+  // Append each unreferenced image on its own line.
   const trailing = imageKeys.map((k, i) => (used.has(i) ? '' : `![](${k})`)).filter(Boolean).join('\n\n');
   if (trailing) resolved = resolved ? `${resolved}\n\n${trailing}` : trailing;
 

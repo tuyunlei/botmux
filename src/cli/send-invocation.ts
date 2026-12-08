@@ -1,3 +1,4 @@
+import { isSendImageMode } from '../im/lark/image-mode.js';
 import { isAttentionRecipient } from '../core/plugins/events/host-events.js';
 import { statSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -332,7 +333,7 @@ export function validateClientSendInvocation(
     return { ok: false, message: 'botmux send: --needs-attention 不支持 --slash。' };
   }
   const imageMode = invocation.flags['--image-mode']?.[0];
-  if (imageMode !== undefined && !['fit_horizontal', 'medium', 'small', 'tiny'].includes(imageMode)) {
+  if (imageMode !== undefined && !isSendImageMode(imageMode)) {
     return { ok: false, message: 'botmux send: --image-mode 仅支持 fit_horizontal|medium|small|tiny。' };
   }
   const responseKind = invocation.flags['--response-kind']?.[0];
