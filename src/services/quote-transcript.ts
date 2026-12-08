@@ -1,3 +1,4 @@
+import { formatAgentTime } from '../utils/agent-time.js';
 /**
  * Renders a picked 话题 into the prompt text `/quote` injects into the session.
  *
@@ -120,7 +121,7 @@ export function renderQuoteTranscript(
   topicTitle: string,
   followUp?: string,
   fetchCapped: boolean = false,
-  larkAppId?: string,
+  timeZone?: string, larkAppId?: string,
 ): RenderedQuoteTranscript {
   const total = rawMessages.length;
   const dropped = Math.max(0, total - QUOTE_TRANSCRIPT_MAX_MESSAGES);
@@ -139,7 +140,8 @@ export function renderQuoteTranscript(
     const body = clampBody(parsed.content.trim());
     if (!body) continue;
     // Both halves escaped: a display name is as constructible as a body.
-    lines.push(`${xmlEscape(speakerOf(parsed))}: ${xmlEscape(body)}`);
+    const time = formatAgentTime(parsed.createTime, timeZone);
+    lines.push(`${time ? `[${time}] ` : ''}${xmlEscape(speakerOf(parsed))}: ${xmlEscape(body)}`);
   }
 
   const safeTitle = sanitizeTitle(topicTitle);

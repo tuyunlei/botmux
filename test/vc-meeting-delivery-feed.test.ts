@@ -53,6 +53,12 @@ function seal(entries: ReturnType<typeof buildVcMeetingDeliveryEntries>) {
 }
 
 describe('vc meeting canonical feed items', () => {
+  it('renders new meeting batches with an offset while preserving older frozen labels', () => {
+    const timeZone = 'Asia/Kathmandu';
+    expect(renderVcMeetingDeliveryItem(chat, { timeZone, timeFormat: 'iso8601' })).toContain('2026-07-11T06:47:04+05:45');
+    expect(renderVcMeetingDeliveryItem(chat, { timeZone })).toContain('[聊天 06:47:04]');
+  });
+
   it('excludes polling/push transport fields from semantic content hash', () => {
     const push = transcript(1);
     const polling = { ...push, source: 'polling', eventId: 'another_transport_id' } as NormalizedVcMeetingItem;

@@ -1,3 +1,4 @@
+import { formatAgentTime } from '../utils/agent-time.js';
 import { createHash } from 'node:crypto';
 import type {
   NormalizedVcMeetingItem,
@@ -29,6 +30,8 @@ export interface VcMeetingCanonicalFeedItem {
 
 export interface VcMeetingDeliveryRenderContext {
   timeZone: string;
+  /** Missing on older frozen deliveries, whose hashes require their original time labels. */
+  timeFormat?: 'iso8601';
   /** Stable identities allowed to issue instructions in meeting content. */
   authorizedActorIds?: readonly string[];
 }
@@ -179,7 +182,9 @@ export function renderVcMeetingDeliveryItem(
   const timeMs = item.type === 'transcript_received'
     ? item.endTimeMs ?? item.startTimeMs ?? item.occurredAtMs
     : item.occurredAtMs;
-  const time = formatVcMeetingDeliveryTime(timeMs, context.timeZone);
+  const time = context.timeFormat === 'iso8601'
+    ? formatAgentTime(timeMs, context.timeZone)
+    : formatVcMeetingDeliveryTime(timeMs, context.timeZone);
   const prefix = (label: string) => time ? `[${label} ${time}]` : `[${label}]`;
   switch (item.type) {
     case 'transcript_received': {
