@@ -2509,11 +2509,14 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       const placeholders = typeof workerRecallPlaceholders === 'function' ? workerRecallPlaceholders(openingRecall, cfg.turnId) : [];
       const placeholderIds = placeholders.map(notice => notice.id);
       if ((recalled.length && !placeholderIds.length)
+        || (openingRecall && cfg.turnId && !openingRecall.routeIsCurrent(cfg.sessionId, cfg.turnId))
         || (typeof mayWriteWorkerRecall === 'function' && !mayWriteWorkerRecall(openingRecall, cfg.turnId, placeholderIds))) {
         return 'not-engaged';
       }
+      const openingTurnInput = openingRecall && turnInput ? redactWorkerTurnInput(cfg, turnInput) : turnInput;
+      const initialWithContext = openingTurnInput ? applyTurnInput(initialPrompt, openingTurnInput) : initialPrompt;
       const firstTurnPrompt = placeholders.length ? recalledLarkInput(placeholders.map(notice => notice.messageId))
-        : redactGroupHistory(turnInput ? applyTurnInput(initialPrompt, redactWorkerTurnInput(cfg, turnInput)) : initialPrompt, contextRecalls);
+        : contextRecalls.length ? redactWorkerGroupHistory(initialWithContext, contextRecalls) : initialWithContext;
       const firstIdentity: CodexRpcTurnIdentity = {
         turnId: cfg.turnId ?? `codex-rpc-${randomBytes(8).toString('hex')}`,
         ...(cfg.dispatchAttempt !== undefined
