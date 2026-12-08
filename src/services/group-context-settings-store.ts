@@ -49,6 +49,10 @@ export function isGroupContextHistoryMode(settings: Pick<GroupContextSettings, '
   return !isGroupContextProgressMode(settings);
 }
 
+function unconfiguredGroupSettings(enabled = config.groupContextDefaultEnabled): GroupContextSettings {
+  return { ...DEFAULT_GROUP_CONTEXT_SETTINGS, enabled };
+}
+
 export interface GroupContextSettingsRegistry {
   schemaVersion: 1;
   configs: Record<string, GroupContextSettings>;
@@ -56,7 +60,8 @@ export interface GroupContextSettingsRegistry {
 
 interface GroupContextSettingsReadSnapshot {
   path: string;
-  read: () => GroupContextSettingsRegistry;
+  /** Undefined while no valid settings snapshot is available. */
+  read: () => GroupContextSettingsRegistry | undefined;
   /** Receives the registry a same-process write just committed. */
   publish?: (registry: GroupContextSettingsRegistry) => void;
 }
@@ -172,9 +177,11 @@ export function getGroupContextSettings(
   if (!GROUP_CHAT_ID_PATTERN.test(chatId)) return { ...DEFAULT_GROUP_CONTEXT_SETTINGS };
   try {
     const path = groupContextSettingsStorePath(dataDir);
-    const configs = (registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path)).configs;
+    const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    if (!registry) return { ...DEFAULT_GROUP_CONTEXT_SETTINGS };
+    const { configs } = registry;
     const settings = Object.hasOwn(configs, chatId) ? configs[chatId] : undefined;
-    return { ...(settings ?? DEFAULT_GROUP_CONTEXT_SETTINGS) };
+    return settings ? { ...settings } : unconfiguredGroupSettings();
   } catch (error) {
     logger.warn(
       `[group-context-settings] failed to load settings; sharing disabled: ${error instanceof Error ? error.message : String(error)}`,
@@ -229,7 +236,7 @@ export async function setGroupContextSettings(
       let result!: GroupContextSettings;
       await withFileLock(path, async () => {
         const registry = readRegistry(path);
-        const previous = registry.configs[chatId] ?? DEFAULT_GROUP_CONTEXT_SETTINGS;
+        const previous = registry.configs[chatId] ?? unconfiguredGroupSettings(patch.enabled);
         result = { ...previous, ...patch };
         // Mint a new progress generation when the group is turned off or the
         // effective mode changes (legacy missing-mode reads as history).
