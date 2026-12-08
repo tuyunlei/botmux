@@ -1431,6 +1431,25 @@ describe('scheduled admission at the real worker drain', () => {
     expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual([turnId]);
   });
 
+  it('lets only the granted Claude recovery prompt pass the quota-held scheduled head', () => {
+    const h = ready();
+    h.usesClaudeForegroundFifo = () => true;
+    h.claudeQuotaState = { active: { id: 'limit' } };
+    h.claudeQuotaBlocksAutomatic = () => true;
+    const human = { turnId: 'om_human', content: 'recover', trustedCaller: {
+      requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const,
+    } };
+    h.pendingMessages.push(human);
+    const promote = loadWorkerFunction<() => boolean>('promotePendingHumanInterruption', h);
+    expect(promote()).toBe(false);
+    h.ownerChooserPermit = { id: 'grant', used: false };
+    h.claudeQuotaCanWrite = () => false;
+    expect(promote()).toBe(false);
+    h.claudeQuotaCanWrite = (item: typeof human) => item === human;
+    expect(promote()).toBe(true);
+    expect(h.pendingMessages.map(item => item.turnId)).toEqual(['om_human', turnId]);
+  });
+
   it('STOP clears the associated automatic backlog while ordinary, manual and other-task inputs stay usable', async () => {
     const h = ready(); h.currentBotmuxTurnId = turnId;
     const manual = { ...scheduled(), turnId: 'schedule:a1b2c3d4:aaaaaaaa-1234-1234-1234-123456789abc',

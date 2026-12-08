@@ -37519,7 +37519,8 @@ function claudeForegroundHold(allowOwnedDraft = false): string | undefined {
 
 /** Reorder only an authorized interactive steer, never settle its host turn. */
 function promotePendingHumanInterruption(): boolean {
-  if (typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo()) return false;
+  const serialClaude = typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo();
+  if (serialClaude && (!claudeQuotaState?.active || !ownerChooserPermit || ownerChooserPermit.used)) return false;
   if (!backend || !cliAdapter || cliRestartInProgress || currentInputDeliveryQuarantine()) return false;
   if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isWakeActive()) return false;
   const runtimeSupportsTypeAhead = runtimePtyInputPolicy().supportsTypeAhead;
@@ -37543,8 +37544,9 @@ function promotePendingHumanInterruption(): boolean {
     // not type-ahead. It applies equally to adopt and idle remote backends; their
     // busy-transport exclusions must not suppress an in-memory reorder.
     return promoteInteractiveInputPastQuotaSchedules(queue, input =>
-      !activeTurnAuthority.blocks(turnAuthorityIdentity(input)));
+      (!serialClaude || claudeQuotaCanWrite(input)) && !activeTurnAuthority.blocks(turnAuthorityIdentity(input)));
   }
+  if (serialClaude) return false;
   const startupBooting = typeof awaitingFirstPrompt === 'boolean'
     && awaitingFirstPrompt && !idleDetector?.isStartupComplete?.();
   const pendingHead = pendingMessages[0];
@@ -37874,7 +37876,7 @@ async function flushPending(): Promise<void> {
     log(`Holding CLI input head=${headTurnId} reason=background-wake`);
     return;
   }
-  if (!serialClaude) promotePendingHumanInterruption();
+  promotePendingHumanInterruption();
   const effectiveSupportsTypeAhead = typeof shouldAllowTypeAheadOnReattach === 'function'
     ? shouldAllowTypeAheadOnReattach(
         typeof reattachOpenTurnGate === 'boolean' && reattachOpenTurnGate && !isCodexAppCliId(lastInitConfig?.cliId),
