@@ -52,6 +52,32 @@ it('admits one bound active delivery and rejects an ended or withdrawn origin be
   expect(scope.sendToPty).toHaveBeenCalledOnce();
 });
 
+it('commits a managed durable steer only after its exact native consumption event', () => {
+  const turnId = 'om_durable';
+  const path = join('/fixture', nativeSessionId + '.jsonl');
+  const sendNative = vi.fn();
+  const commit = vi.fn();
+  const attempt = { item: { turnId, content: 'durable follow-up', dispatchAttempt: 7, durablePrimaryInbox: true }, status: 'held', path };
+  const scope = {
+    cliAdapter: { claudeDataDir: '/fixture' }, lastInitConfig: { adoptMode: false },
+    basename, claudeSteerReceipts: [attempt], refreshClaudeSteerReceipt: vi.fn(),
+    acknowledgeNativeInputConsumed: sendNative, acknowledgeTurnInputCommitted: commit,
+    deferTurnInputCommitUntilSubmission: () => true,
+  };
+  Object.assign(scope, { commitConsumedClaudeSteer: loadWorkerFunction('commitConsumedClaudeSteer', scope) });
+  const notify = loadWorkerFunction('notifyNativeTranscriptConsumedLarkTurn', scope);
+  const turn = { turnId, dispatchAttempt: 7, userUuid: 'native-user' };
+  const evidence = { fullContentMatch: true, sourceJsonlPath: path };
+  notify(turn, evidence);
+  expect(commit).not.toHaveBeenCalled();
+  expect(sendNative).not.toHaveBeenCalled();
+  attempt.status = 'consumed';
+  notify(turn, evidence);
+  expect(sendNative).toHaveBeenCalledExactlyOnceWith(turnId, 'claude_transcript_user_record', nativeSessionId, 'native-user', 7);
+  expect(commit).toHaveBeenCalledExactlyOnceWith(turnId, 7, true);
+  expect(sendNative.mock.invocationCallOrder[0]).toBeLessThan(commit.mock.invocationCallOrder[0]!);
+});
+
 it.each([true, false])('retains the first native placement across duplicate callbacks and lookup (absorbed=%s)', absorbed => {
   const directory = mkdtempSync(join(tmpdir(), 'botmux-active-claude-steer-'));
   try {
