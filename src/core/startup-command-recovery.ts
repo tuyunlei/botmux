@@ -133,6 +133,7 @@ export function verifyClaudeStartupComposerClean(input: {
   screenCells?: readonly ScreenRow[];
   rawScreenText?: string;
   allowOwnedDraft?: boolean;
+  requireDraft?: boolean;
   allowBusy?: boolean;
   readyPattern: RegExp | undefined;
   busyPattern: RegExp | undefined;
@@ -152,9 +153,11 @@ export function verifyClaudeStartupComposerClean(input: {
   if (input.screenCells && input.screenCells.length > 0) {
     const promptRow = lastPromptRowIndex(input.screenCells, input.readyPattern);
     if (promptRow < 0) return false;
-    return input.allowOwnedDraft === true
-      || composerContent(input.screenCells[promptRow], input.readyPattern) !== 'draft';
+    const hasDraft = composerContent(input.screenCells[promptRow], input.readyPattern) === 'draft';
+    if (input.requireDraft) return hasDraft;
+    return input.allowOwnedDraft === true || !hasDraft;
   }
+  if (input.requireDraft) return false;
   const lines = text.split('\n');
   const pattern = singleMatch(input.readyPattern);
   for (let i = lines.length - 1; i >= 0; i--) {
