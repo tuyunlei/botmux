@@ -202,6 +202,7 @@ import { withFileLock, withFileLockSync, FileLockTimeoutError } from './utils/fi
 import { scheduleTimeZone } from './utils/timezone.js';
 import { expandHomePath, invalidWorkingDirs } from './utils/working-dir.js';
 import { firstPositional, unknownFlags } from './cli/arg-utils.js';
+import { DEFAULT_SEND_IMAGE_MODE, SEND_IMAGE_MODES } from './im/lark/image-mode.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
 import { SHARED_ROUTE, authoritativeSharedFailures, invalidSharedTreeQuery, originSnapshotFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchStage, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
@@ -9707,70 +9708,74 @@ async function cmdTermLink(rest: string[]): Promise<void> {
  * `positionals()` 当 flag 滤掉 ⟹ 零位置参数 ⟹ 落进 `readStdin()`，于是
  * 「打印帮助」变成「等 stdin」——stdin 是未关闭的 socket 时永久挂起。
  */
-const SEND_HELP_BODY = [
-  '  send [content]                       发消息到当前话题（支持 stdin / --content-file；多行或含反引号/$ 正文请用 <<\'EOF\' 或 --content-file，勿放双引号内）',
-  '       --help, -h                      打印本帮助并退出',
-  '       --images <path>                 内联图片（可重复）',
-  '       --image-mode <mode>             独立单图：fit_horizontal（默认）|medium|small|tiny',
-  '                                      medium/small/tiny 等比占宽 1/2、1/3、1/4，完整显示不裁剪',
-  '       --files <path>                  附件（可重复）。只发一个文件且不 @ 人时可以不写正文；',
-  '                                      多个附件或带 @ 时需要正文（位置参数 / --content-file / stdin）',
-  '       --videos <path>                 视频预览 MP4（可重复，需配套 --video-covers）',
-  '       --video-covers <path>           视频封面图片（可重复，按顺序对应 --videos）',
-  '       --card-file <path>              直接发送飞书/Lark interactive 卡片 JSON',
-  '       --card-json <json>              直接发送飞书/Lark interactive 卡片 JSON 字符串',
-  '       --diff <path>                   把 unified diff 文件格式化为逐文件折叠红绿预览；正文作为摘要',
-  '       --dry-run                       不发送：把正文按卡片渲染后输出 JSON 与告警，用于发送前自查',
-  '                                      （只渲染正文；不上传图片/附件、不解析 @、不加页脚）',
-  '    图表：正文里的 ```vega-lite 代码块会渲染成飞书原生图表（柱/条/折线/面积/散点/饼）。',
-  '      只接受 data.values 内联数据（≤500 行）；url/transform/expr/params 等会被拒绝。',
-  '      不支持的写法降级为一行说明 + 原始数据表，并在 stderr 给出原因。',
-  '       --plugin-card-action <plugin-id>',
-  '                                       显式允许该已启用插件声明的 callback action',
-  '       --layout result|progress|risk|blocked|handoff',
-  '                                       可选回复卡卡头薄壳；只在关键结果/进度/风险/阻塞/交接节点显式使用',
-  '       --needs-attention <open_id>   声明此消息需要该收件人知悉或答复',
-  '       --response-kind progress|final|auxiliary  可选；未声明按 progress/非 final，只有 final 挂反馈与页脚签名',
-  '       --schedule-remove-self          scheduled turn 的 final 成功投递后删除当前任务',
-  '       --completion-proposal-file <path>  仅限标准 final；附一个 requester-only 的二选一可选后续动作',
-  '       --expected-link <url>           要求最终渲染正文原样包含该 URL（可重复）；缺失时在任何外部副作用前拒发',
-  '       --as independent|suggestion     对方任务正在跑时声明处理方式：另开任务 / 留给当前任务',
-  '       --mention <id:name>             @提及（可重复）。id 默认是 open_id；bot 配置开启',
-  '                                       allowArbitraryMention 后也可传完整邮箱/手机号/union_id，',
-  '                                       自动解析并校验其为目标群成员，否则拒发',
-  '       --mention-back                  @回本轮触发消息的发送者（open_id 自动取自会话）',
-  '       --no-mention                    明确声明本条不@任何人',
-  '       --no-auto-mention               保留正文的 @名字 原文；显式点名仍正常通知',
-  '       --quote <message_id>            引用指定消息（在话题内须选该话题的消息）',
-  '       --reply-to <message_id>         按当前会话已接收消息的位置回复（不改变 final 轮次）',
-  '       --no-quote                      禁止隐式引用，保留当前话题落点',
-  '       --format auto|text|post|card    消息类型；默认跟随本群 sendFormat（缺省 card）。auto 按正文选：',
-  '                                      纯文字/@/裸链接→普通消息，粗体/列表/代码/引用→富文本，表格/标题→卡片',
-  '       --voice "<口语文字>"            合成语音气泡发出（需先 botmux voice 配置 TTS）',
-  '       --top-level                     发顶层消息（不回复进当前话题）',
-  '       --chat-id <oc_xxx>              指定目标群（默认当前话题所在群）',
-  '       --into <om_xxx>                 指定回复进目标群的话题根消息（root_id）',
-  '       --follow-thread-at              跨群默认开启；同群发新顶层/其他话题时显式传此项，追踪其话题内 @本bot 回复回源会话',
-  '       --no-follow-thread              关闭本次发送话题内的 @本bot 回复追踪回源会话',
-  '       --session-id <id>               发到另一个会话所在的群或话题（不引用本轮消息）',
-  '       --attention[=kind]              举手：发消息的同时把本会话标进 dashboard',
-  '                                       「需要你」列并通知你——撞到只有你能解的硬阻碍',
-  '                                       （授权/拍板/缺权限）无法继续时用。消息正文即看板',
-  '                                       原因。kind=authz|decision|blocked(默认)|help。',
-  '                                       仅限回复当前会话，不能与 --top-level/--chat-id/--into',
-  '                                       /--voice 混用；用户回复后自动撤下。',
-  '       --urgent[=app|sms|phone]        加急本轮触发者，须与 --mention-back 同用。',
-  '                                       默认 app（应用内）；sms/phone 会消耗租户额度。',
-  '                                       主消息已发出后加急失败不会重发消息。',
-  '       --anyway                        跳过「@ 到活跃子 bot」护栏强发（见下）',
-  '    @ 硬门：每条回复须三选一 --mention/--mention-back/--no-mention，否则报错不发。',
-  '    按内容价值选：有实质结论要对方看/确认/决策→--mention-back(或--mention点名)；',
-  '    纯记录/低优先级进度/简短确认→--no-mention；没信息量的"收到"不如不发。',
-  '    Bot→Bot 默认进入 Queue：对方正在跑一轮时，消息等这一轮结束再输入，不插进去。',
-  '    要让它进入对方正在跑的这一轮，把 @steer 写成正文首个语义行（可跟在收件人 @',
-  '    之后，同一行或下一行都行）。接收端会消费该指令，不交给模型。',
-  '    （可设 BOTMUX_REQUIRE_MENTION_DECISION=false 关闭硬门）',
-].join('\n');
+function sendHelpBody(): string {
+  let defaultMode = DEFAULT_SEND_IMAGE_MODE;
+  try { defaultMode = config.sendImageMode; } catch { /* Help remains available with invalid config. */ }
+  return [
+    '  send [content]                       发消息到当前话题（支持 stdin / --content-file；多行或含反引号/$ 正文请用 <<\'EOF\' 或 --content-file，勿放双引号内）',
+    '       --help, -h                      打印本帮助并退出',
+    '       --images <path>                 内联图片（可重复）',
+    `       --image-mode <mode>             独立单图：${SEND_IMAGE_MODES.join('|')}（默认：${defaultMode}）`,
+    '                                      medium/small/tiny 等比占宽 1/2、1/3、1/4，完整显示不裁剪',
+    '       --files <path>                  附件（可重复）。只发一个文件且不 @ 人时可以不写正文；',
+    '                                      多个附件或带 @ 时需要正文（位置参数 / --content-file / stdin）',
+    '       --videos <path>                 视频预览 MP4（可重复，需配套 --video-covers）',
+    '       --video-covers <path>           视频封面图片（可重复，按顺序对应 --videos）',
+    '       --card-file <path>              直接发送飞书/Lark interactive 卡片 JSON',
+    '       --card-json <json>              直接发送飞书/Lark interactive 卡片 JSON 字符串',
+    '       --diff <path>                   把 unified diff 文件格式化为逐文件折叠红绿预览；正文作为摘要',
+    '       --dry-run                       不发送：把正文按卡片渲染后输出 JSON 与告警，用于发送前自查',
+    '                                      （只渲染正文；不上传图片/附件、不解析 @、不加页脚）',
+    '    图表：正文里的 ```vega-lite 代码块会渲染成飞书原生图表（柱/条/折线/面积/散点/饼）。',
+    '      只接受 data.values 内联数据（≤500 行）；url/transform/expr/params 等会被拒绝。',
+    '      不支持的写法降级为一行说明 + 原始数据表，并在 stderr 给出原因。',
+    '       --plugin-card-action <plugin-id>',
+    '                                       显式允许该已启用插件声明的 callback action',
+    '       --layout result|progress|risk|blocked|handoff',
+    '                                       可选回复卡卡头薄壳；只在关键结果/进度/风险/阻塞/交接节点显式使用',
+    '       --needs-attention <open_id>   声明此消息需要该收件人知悉或答复',
+    '       --response-kind progress|final|auxiliary  可选；未声明按 progress/非 final，只有 final 挂反馈与页脚签名',
+    '       --schedule-remove-self          scheduled turn 的 final 成功投递后删除当前任务',
+    '       --completion-proposal-file <path>  仅限标准 final；附一个 requester-only 的二选一可选后续动作',
+    '       --expected-link <url>           要求最终渲染正文原样包含该 URL（可重复）；缺失时在任何外部副作用前拒发',
+    '       --as independent|suggestion     对方任务正在跑时声明处理方式：另开任务 / 留给当前任务',
+    '       --mention <id:name>             @提及（可重复）。id 默认是 open_id；bot 配置开启',
+    '                                       allowArbitraryMention 后也可传完整邮箱/手机号/union_id，',
+    '                                       自动解析并校验其为目标群成员，否则拒发',
+    '       --mention-back                  @回本轮触发消息的发送者（open_id 自动取自会话）',
+    '       --no-mention                    明确声明本条不@任何人',
+    '       --no-auto-mention               保留正文的 @名字 原文；显式点名仍正常通知',
+    '       --quote <message_id>            引用指定消息（在话题内须选该话题的消息）',
+    '       --reply-to <message_id>         按当前会话已接收消息的位置回复（不改变 final 轮次）',
+    '       --no-quote                      禁止隐式引用，保留当前话题落点',
+    '       --format auto|text|post|card    消息类型；默认跟随本群 sendFormat（缺省 card）。auto 按正文选：',
+    '                                      纯文字/@/裸链接→普通消息，粗体/列表/代码/引用→富文本，表格/标题→卡片',
+    '       --voice "<口语文字>"            合成语音气泡发出（需先 botmux voice 配置 TTS）',
+    '       --top-level                     发顶层消息（不回复进当前话题）',
+    '       --chat-id <oc_xxx>              指定目标群（默认当前话题所在群）',
+    '       --into <om_xxx>                 指定回复进目标群的话题根消息（root_id）',
+    '       --follow-thread-at              跨群默认开启；同群发新顶层/其他话题时显式传此项，追踪其话题内 @本bot 回复回源会话',
+    '       --no-follow-thread              关闭本次发送话题内的 @本bot 回复追踪回源会话',
+    '       --session-id <id>               发到另一个会话所在的群或话题（不引用本轮消息）',
+    '       --attention[=kind]              举手：发消息的同时把本会话标进 dashboard',
+    '                                       「需要你」列并通知你——撞到只有你能解的硬阻碍',
+    '                                       （授权/拍板/缺权限）无法继续时用。消息正文即看板',
+    '                                       原因。kind=authz|decision|blocked(默认)|help。',
+    '                                       仅限回复当前会话，不能与 --top-level/--chat-id/--into',
+    '                                       /--voice 混用；用户回复后自动撤下。',
+    '       --urgent[=app|sms|phone]        加急本轮触发者，须与 --mention-back 同用。',
+    '                                       默认 app（应用内）；sms/phone 会消耗租户额度。',
+    '                                       主消息已发出后加急失败不会重发消息。',
+    '       --anyway                        跳过「@ 到活跃子 bot」护栏强发（见下）',
+    '    @ 硬门：每条回复须三选一 --mention/--mention-back/--no-mention，否则报错不发。',
+    '    按内容价值选：有实质结论要对方看/确认/决策→--mention-back(或--mention点名)；',
+    '    纯记录/低优先级进度/简短确认→--no-mention；没信息量的"收到"不如不发。',
+    '    Bot→Bot 默认进入 Queue：对方正在跑一轮时，消息等这一轮结束再输入，不插进去。',
+    '    要让它进入对方正在跑的这一轮，把 @steer 写成正文首个语义行（可跟在收件人 @',
+    '    之后，同一行或下一行都行）。接收端会消费该指令，不交给模型。',
+    '    （可设 BOTMUX_REQUIRE_MENTION_DECISION=false 关闭硬门）',
+  ].join('\n');
+}
 
 /**
  * `botmux ask` 的帮助正文（单一来源），全局 `botmux --help` 与 `botmux ask --help` 共用。
@@ -9948,7 +9953,7 @@ ${SCHEDULE_HELP_BODY}
   chat rename <新群名称>               修改当前会话所在群的名称
   manager set|clear|status             设置、取消或查看当前群负责人（会话内使用）
        --proactive                    标记为 AI 主动改名（应用 10 分钟防抖）
-${SEND_HELP_BODY}
+${sendHelpBody()}
   ${previewCardUsage}
   card patch --message-id <om_xxx> (--card-file <path> | --card-json <json>)
                        原地更新之前用 send --card-file/--card-json 发出的自定义卡片
@@ -12347,7 +12352,7 @@ async function relaySend(
     ? { kind: 'plan' as const, plan: preflightPlan }
     : await preflightSendInvocation(rest);
   if (resolved.kind === 'help') {
-    console.log(SEND_HELP_BODY);
+    console.log(sendHelpBody());
     return;
   }
   if (resolved.kind === 'error') {
@@ -13250,7 +13255,7 @@ async function sendDryRun(rest: string[], preflightPlan?: ClientSendPlan): Promi
     ? { kind: 'plan' as const, plan: preflightPlan }
     : await preflightSendInvocation(rest);
   if (resolved.kind === 'help') {
-    console.log(SEND_HELP_BODY);
+    console.log(sendHelpBody());
     return;
   }
   if (resolved.kind === 'error') {
@@ -13296,7 +13301,7 @@ async function sendDryRun(rest: string[], preflightPlan?: ClientSendPlan): Promi
     ? 'disabled'
     : configuredLinkMode === 'lexical' ? 'lexical' : 'filesystem';
   const rendered = diffInput ? buildSendDiffCard(diffInput, content) : undefined;
-  const card = rendered?.card ?? createReplyCard(buildCardBodyElements(content, process.cwd(), localHomeLinkMode, undefined, diagnostics));
+  const card = rendered?.card ?? createReplyCard(buildCardBodyElements(content, process.cwd(), localHomeLinkMode, plan.invocation.flags['--image-mode']?.[0] ?? config.sendImageMode, diagnostics));
   // Same sizing as a real send: Feishu request body incl. envelope.
   const budget = fitChartsToCardBudget(card, { reserveBytes: CARD_LATE_CHROME_RESERVE_BYTES, diagnostics });
   reportCardRenderDiagnostics(diagnostics);
@@ -13354,7 +13359,7 @@ async function cmdSend(
 ): Promise<void> {
   const resolved = preflight ?? await preflightSendInvocation(rest, preview);
   if (resolved.kind === 'help') {
-    console.log(SEND_HELP_BODY);
+    console.log(sendHelpBody());
     return;
   }
   if (resolved.kind === 'error') {
@@ -13846,12 +13851,11 @@ async function cmdSend(
     console.error(`botmux send: --format ${requestedSendFormat} 不能与 --card-file/--card-json/--diff 同用`);
     process.exit(2);
   }
-  const imageMode = argValue(rest, '--image-mode') ?? 'fit_horizontal';
-  if (flagPresentButValueMissing(rest, '--image-mode')
-    || !['fit_horizontal', 'medium', 'small', 'tiny'].includes(imageMode)) {
-    console.error('botmux send: --image-mode 仅支持 fit_horizontal|medium|small|tiny');
-    process.exit(2);
-  }
+  const explicitImageMode = sendPlan.invocation.flags['--image-mode']?.[0];
+  // Explicit text/post delivery cannot carry card columns.
+  const imageMode = explicitImageMode ?? (requestedSendFormat === 'text' || requestedSendFormat === 'post'
+    ? DEFAULT_SEND_IMAGE_MODE
+    : config.sendImageMode);
   const { images, files, videos, videoCovers } = sendPlan.attachments;
   const diffError = diffUsageError({
     requested: diff.requested,
@@ -15408,7 +15412,9 @@ async function cmdSend(
       voice: asVoice,
       slash: isSlashSend,
       layout: replyLayout,
-      imageMode,
+      imageMode: explicitImageMode ?? (durableImageIdentities.length > 0 || content.includes('![')
+        ? imageMode
+        : DEFAULT_SEND_IMAGE_MODE),
       customCard,
       completionProposal: completionProposalVisible,
       as: asChoice,
@@ -18066,10 +18072,8 @@ async function cmdSend(
       // Non-inlined human mentions remain consolidated on the footer `发送给：`
       // line below. See orderedFooterRecipients.
 
-      // Resolve image placeholders into card elements. A single-index
-      // `![alt](img:N)` inlines a full-width image; a grouped `![](img:0,1[,2…])`
-      // renders one row of images side by side (2/row, 3/row …); any image not
-      // referenced by a placeholder is appended full-width at the end.
+      // Grouped placeholders become image rows. Unreferenced uploads are
+      // appended on their own lines and sized like other standalone images.
       // A normal sandbox relay supplies content already normalized inside its
       // own namespace and disables host probing. An incomplete/manual relay
       // falls back to probe-free lexical repair; direct sends use filesystem
@@ -18205,7 +18209,9 @@ async function cmdSend(
       const footerPolicy = resolveReplyFooterPolicy(renderSnapshot.footerPreferences);
       const cardOnlyChrome = [
         replyLayout ? 'layout' : '',
-        imageKeys.length > 0 && imageMode !== 'fit_horizontal' ? 'image_mode' : '',
+        (imageMode !== DEFAULT_SEND_IMAGE_MODE
+          && (elements.some(element => element.tag === 'column_set' && element.horizontal_spacing === '0px')
+            || (explicitImageMode !== undefined && imageKeys.length > 0))) ? 'image_mode' : '',
         vcMeetingManagedSendOrigin ? 'meeting_output' : '',
         effectiveResponseKind === 'final' && feedbackPolicy ? 'feedback' : '',
         effectiveResponseKind === 'final' && completionProposalRecord ? 'completion_proposal' : '',
@@ -25171,7 +25177,7 @@ let sendPreflight: SendPreflight | undefined;
 if (command === 'send') {
   sendPreflight = await preflightSendInvocation(process.argv.slice(3));
   if (sendPreflight.kind === 'help') {
-    console.log(SEND_HELP_BODY);
+    console.log(sendHelpBody());
     process.exit(0);
   }
   if (sendPreflight.kind === 'error') {
