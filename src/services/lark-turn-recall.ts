@@ -36,7 +36,7 @@ export interface RecallInput {
 export interface RecallNotice extends RecallInput {
   id: string;
   route: RecallRoute;
-  disposition: 'placeholder' | 'notice';
+  disposition: 'placeholder' | 'notice' | 'unknown';
 }
 
 export function larkRecallSource(
@@ -52,6 +52,7 @@ export function larkRecallSource(
  * a reply destination is an identity. A message can reach several sessions. */
 export class LarkTurnRecall {
   private readonly file: string;
+  private noticeCursor = 0;
 
   constructor(private readonly dataDir: string, private readonly appId: string) {
     this.file = join(dataDir, 'lark-turn-recall', createHash('sha256').update(appId).digest('hex') + '.sqlite');
@@ -86,6 +87,11 @@ export class LarkTurnRecall {
           UNIQUE (chatId, messageId, sessionId, route)
         );
         CREATE TABLE IF NOT EXISTS recall_consumption (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS recall_write_attempts (
+          sessionId TEXT NOT NULL, turnId TEXT NOT NULL, id TEXT NOT NULL UNIQUE,
+          target TEXT NOT NULL, omitted TEXT NOT NULL, included TEXT NOT NULL, consumeIds TEXT NOT NULL, phase TEXT NOT NULL,
+          PRIMARY KEY (sessionId, turnId)
+        );
       `);
       return run(db);
     } finally { db.close(); }
@@ -145,14 +151,17 @@ export class LarkTurnRecall {
       FROM inputs i JOIN recall_input_routes r USING(sessionId,turnId,chatId,messageId)
       JOIN recalls USING(chatId,messageId)
       WHERE i.chatId=? AND i.messageId=?
-      ORDER BY (i.state = 'submitted') DESC, i.rowid`
+        AND NOT EXISTS (SELECT 1 FROM recall_write_attempts a
+          WHERE a.sessionId=i.sessionId AND a.turnId=i.turnId
+            AND i.messageId NOT IN (SELECT value FROM json_each(a.omitted)))
+      ORDER BY (i.state = 'submitted') DESC, (i.state = 'unknown') DESC, i.rowid`
     ).all(chatId, messageId) as Array<{ sessionId: string; turnId: string; route: string; state: string }>;
     const insert = db.prepare('INSERT OR IGNORE INTO recall_dispositions (id,chatId,messageId,sessionId,turnId,route,disposition,createdAt) VALUES (?,?,?,?,?,?,?,?)');
     for (const input of recipients) {
       const id = 'lark-recall-' + createHash('sha256')
         .update(JSON.stringify([this.appId, chatId, messageId, input.sessionId, input.route])).digest('hex');
       insert.run(id, chatId, messageId, input.sessionId, input.turnId, input.route,
-        input.state === 'submitted' ? 'notice' : 'placeholder', Date.now());
+        input.state === 'submitted' ? 'notice' : input.state === 'unknown' ? 'unknown' : 'placeholder', Date.now());
     }
   }
 
@@ -193,27 +202,150 @@ export class LarkTurnRecall {
       'SELECT 1 FROM inputs WHERE sessionId=? AND turnId=? LIMIT 1').get(sessionId, turnId)) ?? false;
   }
 
-  /** At the transport handoff, classify against the tombstone in one write
-   * transaction. A pre-handoff probe never creates an exposure receipt. */
-  commitInput(sessionId: string, turnId: string, ignoredContext: readonly string[] = []): string[] {
-    if (!this.hasInput(sessionId, turnId)) return [];
-    return this.transaction(db => {
-      const blocked = this.blocked(db, sessionId, turnId, ignoredContext);
-      if (!blocked.length) db.prepare(`UPDATE inputs SET state='submitted'
-        WHERE sessionId=? AND turnId=? AND state='pending'
-          AND NOT EXISTS (SELECT 1 FROM recalls r WHERE r.chatId=inputs.chatId AND r.messageId=inputs.messageId)`)
-        .run(sessionId, turnId);
-      return blocked;
+  beginAttempt(sessionId: string, turnId: string, id: string, target: string, omitted: readonly string[], consumeIds: readonly string[] = []): void {
+    this.transaction(db => {
+      const included = this.includedSources(db, sessionId, turnId, omitted);
+      db.prepare(`INSERT INTO recall_write_attempts VALUES (?,?,?,?,?,?,?,'draft')`)
+        .run(sessionId, turnId, id, target, JSON.stringify(omitted), JSON.stringify(included), JSON.stringify(consumeIds));
     });
   }
 
-  private unread(predicate: string, ...params: string[]): RecallNotice[] {
+  getAttempt(sessionId: string, turnId: string): { id: string; target: string; phase: string } | undefined {
+    // Open writable so a previous-version file gets the attempt table before
+    // a restored worker tries to reconcile its first record.
+    if (!existsSync(this.file)) return;
+    return this.access(true, db => db.prepare(`SELECT id,target,phase FROM recall_write_attempts WHERE sessionId=? AND turnId=?`)
+      .get(sessionId, turnId) as { id: string; target: string; phase: string } | undefined);
+  }
+
+  attempts(sessionId: string): { id: string; turnId: string; target: string; phase: string }[] {
+    if (!existsSync(this.file)) return [];
+    return this.access(true, db => db.prepare(`SELECT id,turnId,target,phase FROM recall_write_attempts WHERE sessionId=?`)
+      .all(sessionId) as { id: string; turnId: string; target: string; phase: string }[]) ?? [];
+  }
+
+  hasConfirmedSubmission(sessionId: string, turnId: string): boolean {
+    return this.access(false, db => !!db.prepare(`SELECT 1 FROM inputs WHERE sessionId=? AND turnId=? AND state='submitted'
+      UNION ALL SELECT 1 FROM recall_consumption WHERE id=? LIMIT 1`).get(sessionId, turnId, turnId)) ?? false;
+  }
+
+  hasUnknownSubmission(sessionId: string, turnId: string): boolean {
+    return this.access(false, db => !!db.prepare(`SELECT 1 FROM inputs
+      WHERE sessionId=? AND turnId=? AND state='unknown' LIMIT 1`).get(sessionId, turnId)) ?? false;
+  }
+
+  markAttemptSubmitting(id: string): void {
+    this.setAttemptPhase(id, 'submitting');
+  }
+
+  markAttemptDraft(id: string): void {
+    this.setAttemptPhase(id, 'draft');
+  }
+
+  private setAttemptPhase(id: string, phase: 'draft' | 'submitting'): void {
+    this.access(true, db => db.prepare('UPDATE recall_write_attempts SET phase=? WHERE id=?').run(phase, id));
+  }
+
+  /** Keep the last local read and the synchronous irreversible write in one
+   * SQLite serialization window. The durable attempt already exists if the
+   * process dies while the write result is still unknown. */
+  submitAtBoundary(
+    sessionId: string, turnId: string, attemptId: string, onVeto: () => never,
+    write: () => void | boolean,
+  ): void | boolean {
+    return this.transaction(db => {
+      const attempt = db.prepare('SELECT omitted,consumeIds FROM recall_write_attempts WHERE sessionId=? AND turnId=? AND id=?')
+        .get(sessionId, turnId, attemptId) as { omitted: string; consumeIds: string } | undefined;
+      if (!attempt || !this.routeIsCurrentInTransaction(db, sessionId, turnId)) return onVeto();
+      const omitted = JSON.parse(attempt.omitted) as string[];
+      if (this.blocked(db, sessionId, turnId).some(id => !omitted.includes(id))
+        || db.prepare(`SELECT 1 FROM json_each(?) id WHERE NOT EXISTS (
+          SELECT 1 FROM recall_dispositions d JOIN recall_current_routes r USING(sessionId)
+            LEFT JOIN recall_consumption c ON c.id=d.id
+            WHERE d.id=id.value AND d.sessionId=? AND d.route=r.route AND c.id IS NULL) LIMIT 1`)
+          .get(attempt.consumeIds, sessionId)) return onVeto();
+      return write();
+    });
+  }
+
+  resolveAttempt(sessionId: string, id: string, outcome: 'submitted' | 'untouched' | 'unknown'): void {
+    this.transaction(db => {
+      const attempt = db.prepare(`SELECT turnId,included,consumeIds FROM recall_write_attempts WHERE sessionId=? AND id=?`)
+        .get(sessionId, id) as { turnId: string; included: string; consumeIds: string } | undefined;
+      if (!attempt) return;
+      db.prepare('DELETE FROM recall_write_attempts WHERE id=?').run(id);
+      if (outcome === 'submitted') {
+        this.recordSubmissionInTransaction(db, sessionId, attempt.turnId, JSON.parse(attempt.included));
+        db.prepare(`INSERT OR IGNORE INTO recall_consumption SELECT id FROM recall_dispositions
+          WHERE sessionId=? AND id IN (SELECT value FROM json_each(?))`).run(sessionId, attempt.consumeIds);
+      } else {
+        if (outcome === 'unknown') {
+          const setUnknown = db.prepare(`UPDATE inputs SET state='unknown'
+            WHERE sessionId=? AND turnId=? AND chatId=? AND messageId=? AND state='pending'`);
+          for (const source of JSON.parse(attempt.included) as { chatId: string; messageId: string }[]) {
+            setUnknown.run(sessionId, attempt.turnId, source.chatId, source.messageId);
+          }
+        }
+        const sources = db.prepare('SELECT chatId,messageId FROM inputs WHERE sessionId=? AND turnId=?')
+          .all(sessionId, attempt.turnId) as { chatId: string; messageId: string }[];
+        for (const { chatId, messageId } of sources) this.classify(db, chatId, messageId);
+      }
+    });
+  }
+
+  /** Compare against the snapshot used to render the actual deliverable. */
+  checkInput(sessionId: string, turnId: string, redactedContext: readonly string[] = []): string[] {
+    return this.access(false, db => this.blocked(db, sessionId, turnId, redactedContext)) ?? [];
+  }
+
+  /** Record observed native submission of the sources included in the write.
+   * A tombstone arriving after the physical write still classifies as a notice. */
+  recordSubmission(sessionId: string, turnId: string, omitted: readonly string[] = []): void {
+    if (!this.hasInput(sessionId, turnId)) return;
+    this.transaction(db => this.recordSubmissionInTransaction(db, sessionId, turnId,
+      this.includedSources(db, sessionId, turnId, omitted)));
+  }
+
+  private includedSources(db: DatabaseSyncLike, sessionId: string, turnId: string, omitted: readonly string[]) {
+    return db.prepare(`SELECT chatId,messageId FROM inputs WHERE sessionId=? AND turnId=?
+      AND messageId NOT IN (SELECT value FROM json_each(?))`).all(sessionId, turnId, JSON.stringify(omitted)) as {
+        chatId: string; messageId: string;
+      }[];
+  }
+
+  private recordSubmissionInTransaction(
+    db: DatabaseSyncLike, sessionId: string, turnId: string, included: readonly { chatId: string; messageId: string }[],
+  ) {
+    const record = db.prepare(`UPDATE inputs SET state='submitted' WHERE sessionId=? AND turnId=? AND chatId=? AND messageId=?`);
+    for (const { chatId, messageId } of included) {
+      record.run(sessionId, turnId, chatId, messageId);
+      db.prepare(`UPDATE recall_dispositions SET disposition='notice'
+        WHERE sessionId=? AND chatId=? AND messageId=? AND disposition='placeholder'
+        AND id NOT IN (SELECT id FROM recall_consumption)
+        AND EXISTS (SELECT 1 FROM recall_input_routes r WHERE r.sessionId=? AND r.turnId=?
+          AND r.chatId=? AND r.messageId=? AND r.route=recall_dispositions.route)`)
+        .run(sessionId, chatId, messageId, sessionId, turnId, chatId, messageId);
+      this.classify(db, chatId, messageId);
+    }
+  }
+
+  routeIsCurrent(sessionId: string, turnId: string): boolean {
+    return this.access(false, db => this.routeIsCurrentInTransaction(db, sessionId, turnId)) ?? true;
+  }
+
+  private routeIsCurrentInTransaction(db: DatabaseSyncLike, sessionId: string, turnId: string): boolean {
+    return !db.prepare(`SELECT 1 FROM recall_input_routes i
+      LEFT JOIN recall_current_routes r USING(sessionId)
+      WHERE i.sessionId=? AND i.turnId=? AND (r.route IS NULL OR i.route!=r.route) LIMIT 1`).get(sessionId, turnId);
+  }
+
+  private unread(predicate: string, ...params: (string | number)[]): (RecallNotice & { cursor: number })[] {
     return this.access(false, db => {
-      const rows = db.prepare(`SELECT d.* FROM recall_dispositions d
+      const rows = db.prepare(`SELECT d.*, d.rowid AS cursor FROM recall_dispositions d
         JOIN recall_current_routes r ON r.sessionId=d.sessionId AND r.route=d.route
         LEFT JOIN recall_consumption c USING(id)
-        WHERE c.id IS NULL AND (${predicate}) ORDER BY d.rowid`
-      ).all(...params) as Array<Omit<RecallNotice, 'route'> & { route: string }>;
+        WHERE c.id IS NULL AND (${predicate}) ORDER BY d.rowid LIMIT 64`
+      ).all(...params) as Array<Omit<RecallNotice, 'route'> & { route: string; cursor: number }>;
       return rows.map(({ route, ...notice }) => {
         const [chatId, topicId, revision] = JSON.parse(route) as [string, string | null, number];
         return { ...notice, route: recallRoute(chatId, topicId ? 'thread' : 'chat', topicId ?? undefined, revision) };
@@ -228,11 +360,22 @@ export class LarkTurnRecall {
   }
 
   pendingNotices(sessionIds: readonly string[]): RecallNotice[] {
-    if (!sessionIds.length) return [];
-    return this.unread(`d.sessionId IN (SELECT value FROM json_each(?))
-      AND (d.disposition='notice' OR d.deferred=1 OR d.createdAt<=CAST(? AS INTEGER) OR EXISTS (
+    if (!sessionIds.length) {
+      this.noticeCursor = 0;
+      return [];
+    }
+    const eligible = `d.sessionId IN (SELECT value FROM json_each(?))
+      AND (d.disposition IN ('notice','unknown') OR d.deferred=1 OR d.createdAt<=CAST(? AS INTEGER) OR EXISTS (
         SELECT 1 FROM recall_input_routes r WHERE r.sessionId=d.sessionId AND r.turnId=d.turnId
-          AND r.chatId=d.chatId AND r.messageId=d.messageId AND r.context=1))`, JSON.stringify(sessionIds), String(Date.now() - 5_000)).slice(0, 64);
+          AND r.chatId=d.chatId AND r.messageId=d.messageId AND r.context=1))`;
+    const params = [JSON.stringify(sessionIds), Date.now() - 5_000] as const;
+    const after = this.unread(`${eligible} AND d.rowid>?`, ...params, this.noticeCursor);
+    const wrapped = after.length < 64 && this.noticeCursor
+      ? this.unread(`${eligible} AND d.rowid<=?`, ...params, this.noticeCursor).slice(0, 64 - after.length)
+      : [];
+    const batch = [...after, ...wrapped];
+    this.noticeCursor = batch.at(-1)?.cursor ?? 0;
+    return batch.map(({ cursor, ...notice }) => notice);
   }
 
   canConsume(sessionId: string, id: string): boolean {
@@ -270,7 +413,9 @@ export function larkRecallNoticeRequest(notice: RecallNotice): TriggerRequest {
     },
     instruction: `Recall notice ${notice.id} for Feishu message ${notice.messageId}. `
       + (notice.disposition === 'placeholder' ? recalledLarkInput([notice.messageId])
-        : 'Feishu withdrew a message included in your earlier input. Stop work requested only by that message. Do not repeat its content or send an acknowledgement.'),
+        : notice.disposition === 'unknown'
+          ? 'Feishu withdrew this message. If it reached this conversation, stop work requested only by it. Do not repeat its content or send an acknowledgement.'
+          : 'Feishu withdrew a message included in your earlier input. Stop work requested only by that message. Do not repeat its content or send an acknowledgement.'),
     presentation: { topicMessage: null, thinking: 'hidden' },
     options: { suppressFinalOutput: true },
   };

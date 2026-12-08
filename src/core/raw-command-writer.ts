@@ -24,6 +24,7 @@ export interface RawCommandWriteOptions {
   delay?: (ms: number) => Promise<void>;
   /** Recheck the owning physical generation before every text/key write. */
   isCurrent?: () => boolean;
+  submit?: (write: () => void | boolean) => void | boolean;
 }
 
 /** Type one literal input line WITHOUT submitting it.
@@ -89,15 +90,16 @@ export async function writeRawCommandLine(
   const sendSpecialKeys = backend.sendSpecialKeys?.bind(backend);
   const pasteText = backend.pasteText?.bind(backend);
   const current = () => opts.isCurrent?.() !== false;
+  const submit = (write: () => void | boolean) => (opts.submit ? opts.submit(write) : write()) !== false;
   if (!current()) return false;
 
   if (opts.bracketedPaste) {
-    if (backend.submitBracketedPaste) return backend.submitBracketedPaste(content) !== false;
+    if (backend.submitBracketedPaste) return submit(() => backend.submitBracketedPaste!(content));
     const paste = backend.sendBracketedPaste?.bind(backend) ?? pasteText;
     const accepted = paste ? paste(content) : backend.write(wrapBracketedPaste(content));
     if (accepted === false) return false;
     await delay(beatMs);
-    return current() && (sendSpecialKeys ? sendSpecialKeys('Enter') : backend.write('\r')) !== false;
+    return current() && submit(() => sendSpecialKeys ? sendSpecialKeys('Enter') : backend.write('\r'));
   }
   if (sendSpecialKeys) {
     if (opts.coco && sendText) {
@@ -109,23 +111,23 @@ export async function writeRawCommandLine(
         await delay(opts.cocoThrottleMs ?? 40);
       }
       await delay(beatMs);
-      return current() && sendSpecialKeys('Enter') !== false;
+      return current() && submit(() => sendSpecialKeys('Enter'));
     }
     if (opts.pasteLine && backend.supportsRawCommandPasteLine && pasteText) {
       if (pasteText(content) === false) return false;
       await delay(opts.pasteSettleMs ?? beatMs);
-      return current() && sendSpecialKeys('Enter') !== false;
+      return current() && submit(() => sendSpecialKeys('Enter'));
     }
     if (sendText) {
       if (sendText(content) === false) return false;
       await delay(beatMs);
-      return current() && sendSpecialKeys('Enter') !== false;
+      return current() && submit(() => sendSpecialKeys('Enter'));
     }
   }
 
   if (backend.write(content) === false) return false;
   await delay(beatMs);
-  return current() && backend.write('\r') !== false;
+  return current() && submit(() => backend.write('\r'));
 }
 
 export interface RawCommandDeliveryFinalizer {

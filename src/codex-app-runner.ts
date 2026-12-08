@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { RUNNER_INPUT_DISCARD, RUNNER_INPUT_DISCARD_PROBE } from './adapters/cli/runner-input.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { Buffer } from 'node:buffer';
 import { createConnection, type Socket } from 'node:net';
@@ -923,6 +924,7 @@ function emitRunnerState(
     // signed state. The worker uses this field as a runtime type-ahead gate;
     // authentication alone never releases a prompt.
     acceptingInput: runnerReady,
+    discardableInput: true,
     ...(runnerReady && threadId ? { sideQuestionThreadId: threadId } : {}),
     ...(busy && tracksTurn && activeReplyTurnId ? { activeReplyTurnId } : {}),
     ...(client?.processIdentity ? { processIdentity: client.processIdentity } : {}),
@@ -3070,6 +3072,9 @@ function enqueueLine(line: string): void {
           ...(codexAppSteerable ? { codexAppSteerable: true } : {}),
           receivedAtMs: Date.now(),
         });
+        if (replyTurnId && typeof decoded.inputAttemptId === 'string' && /^[a-f0-9]{32}$/.test(decoded.inputAttemptId)) {
+          emitMarker('input_receipt', { turnId: replyTurnId, attemptId: decoded.inputAttemptId });
+        }
         // If a steerable group is active, opportunistically steer this head into
         // it (pre-final). Otherwise fall through to the serial drain, which
         // starts it as its own turn once the runner is idle. drainQueue's
@@ -3093,6 +3098,17 @@ function handleInput(data: Buffer): void {
   for (const ch of text) {
     if (ch === '\u0003') {
       process.exit(130);
+    } else if (ch === RUNNER_INPUT_DISCARD) {
+      // A recovery probe straddles two discard bytes on the same stdin
+      // stream. Its signed receipt follows any earlier Enter/page receipt.
+      const probe = inputBuffer.startsWith(RUNNER_INPUT_DISCARD_PROBE)
+        ? inputBuffer.slice(RUNNER_INPUT_DISCARD_PROBE.length) : '';
+      inputBuffer = '';
+      if (/^[a-f0-9]{32}$/.test(probe)) {
+        const idle = !processing && !activeTurn && queue.length === 0 && nativeActiveTurnId === undefined;
+        emitMarker('input_discarded', { probe, idle });
+        emitRunnerState();
+      }
     } else if (ch === '\r' || ch === '\n') {
       const line = inputBuffer;
       inputBuffer = '';

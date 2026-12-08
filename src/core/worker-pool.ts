@@ -1382,7 +1382,7 @@ import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { publishTurnFinished } from './turn-finished-event.js';
 import { publishTurnLifecycle } from './plugins/events/lifecycle.js';
-import { LarkTurnRecall, larkRecallSource, matchesRecallRoute, recallRoute } from '../services/lark-turn-recall.js';
+import { LarkTurnRecall, isRecallTurnId, larkRecallSource, matchesRecallRoute, recallRoute } from '../services/lark-turn-recall.js';
 import {
   publishSessionPreviewCleared,
   takeSessionPreviewTarget,
@@ -19917,7 +19917,7 @@ function larkRecipientRoute(ds: DaemonSession) {
   return recallRoute(ds.chatId, ds.scope, ds.session.rootMessageId, ds.session.projectRouteRevision);
 }
 
-function updateLarkRecallRoute(ds: DaemonSession): void {
+export function updateLarkRecallRoute(ds: DaemonSession): void {
   new LarkTurnRecall(config.session.dataDir, ds.larkAppId).updateRoute(ds.session.sessionId, larkRecipientRoute(ds));
 }
 
@@ -23631,6 +23631,12 @@ function sendWorkerInputUnmetered(
   } = {},
   executionCapacityReceipt?: ExecutionCapacityReceipt,
 ): boolean {
+  // The durable notice ID owns one queued activation or Codex App dispatch.
+  // Coalesce before another offer mutates caller, reply or queue bookkeeping.
+  if (typeof isRecallTurnId === 'function' && isRecallTurnId(turnId)
+    && (ds.session.queuedActivationTurnId === turnId
+      || ds.session.queuedActivationTail?.some(entry => entry.turnId === turnId)
+      || ds.session.codexAppDispatchLedger?.some(entry => entry.turnId === turnId))) return true;
   cancelDeploymentContinuation(ds.session, previous => sessionStore.updateDeploymentContinuation(ds.session, previous));
   if (feedbackMaintenanceActive(config.session.dataDir)) return false;
   const remoteRetirementPhase = remoteRetirementAdmissionPhase(ds);
@@ -42539,6 +42545,13 @@ function commitGroupContextDispatch(ds: DaemonSession, payload: CliTurnPayload, 
       epoch: groupContextEpoch(ds.session.sessionId, ds.session.cliSessionId, cliId, turnId),
       ...(ds.session.workerGeneration !== undefined ? { workerGeneration: ds.session.workerGeneration } : {}),
     });
+    if (committed) {
+      const store = new LarkTurnRecall(config.session.dataDir, ds.larkAppId);
+      const route = larkRecipientRoute(ds);
+      store.stageMany(renderedGroupContextMessageIds(committed.dispatched.body).map(messageId => ({
+        chatId: ds.chatId, messageId, sessionId: ds.session.sessionId, turnId, route, context: true,
+      })));
+    }
     if (committed && payload.linkRefs?.sources) {
       const sources = payload.linkRefs.sources.flatMap(source => {
         if (source.sourceType !== 'group_context' || source.kind !== 'text') return [source];

@@ -22,7 +22,7 @@ import { captureAttachedCodexAppProcessIdentity, codexAppEngineHasExited, verify
 import { parseCodexAppEngineIdentityClaim, verifyCodexAppEngineIdentity } from '../src/services/codex-app-engine-identity.js';
 import { readProcessStartIdentity } from '../src/core/session-marker.js';
 import { applyTrustedCodexAppStateMarker, CodexAppReadyAuthority, CodexAppTurnLiveness } from '../src/utils/codex-app-turn-liveness.js';
-import { encodeRunnerInput } from '../src/adapters/cli/runner-input.js';
+import { encodeRunnerInput, RUNNER_INPUT_DISCARD, RUNNER_INPUT_DISCARD_PROBE, writeRunnerInput } from '../src/adapters/cli/runner-input.js';
 import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
 import { captureTitleBootstrap } from '../src/core/session-title.js';
 import { CODEX_APP_ACTIVE_WRITER_EXIT_CODE } from '../src/services/codex-app-runner-protocol.js';
@@ -1638,6 +1638,57 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       const acceptedB = await control.publish('accept');
       await waitFor(harness, () => acceptedB.authCount >= 1);
       expect(readRequests(logPath).filter(request => request.method === 'initialize')).toHaveLength(1);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('discards an abandoned complete frame and delivers a long input followed by queued successors', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-discard-test-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'success', control.bootstrap.path);
+    try {
+      await waitFor(harness, () => control.states.some(state => state.acceptingInput === true && state.discardableInput === true));
+      const keyLog: string[] = [];
+      const send = (text: string) => { harness.child.stdin.write(text); return true; };
+      const keyed = {
+        write: send,
+        sendText: send,
+        sendSpecialKeys(key: string) {
+          keyLog.push(key);
+          if (key === 'C-x') return send(RUNNER_INPUT_DISCARD);
+          if (key === 'Enter') return send('\r');
+          throw new Error('unexpected terminal key ' + key);
+        },
+      };
+      send(CONTROL_PREFIX + encodeRunnerInput('abandoned withdrawn text', undefined, 'old_turn'));
+      const probe = '9'.repeat(32);
+      send(RUNNER_INPUT_DISCARD + RUNNER_INPUT_DISCARD_PROBE + probe + RUNNER_INPUT_DISCARD);
+      await waitFor(harness, () => control.markers.some(marker => marker.kind === 'input_discarded'
+        && marker.payload.probe === probe && marker.payload.idle === true));
+      const payloads = ['这是正常的长消息 '.repeat(730), 'next while the first turn runs', 'third input'];
+      for (const [index, content] of payloads.entries()) {
+        const result = await writeRunnerInput(keyed, CONTROL_PREFIX, content, undefined, 'new_' + index,
+          undefined, undefined, undefined, { gate: {
+            attemptId: String(index).repeat(32), beforeWrite() {}, submit: write => write(),
+          } });
+        expect(result.submitted).toBe(true);
+      }
+      await waitFor(harness, () => control.finals.length === payloads.length);
+      const starts = readRequests(logPath).filter(request => request.method === 'turn/start');
+      expect(starts.map(request => request.params.input[0].text)).toEqual(payloads);
+      expect(control.finals.map(final => final.turnId)).toEqual(['new_0', 'new_1', 'new_2']);
+      expect(control.markers.filter(marker => marker.kind === 'input_receipt').map(marker => marker.payload)).toEqual(
+        payloads.map((_, index) => ({ turnId: 'new_' + index, attemptId: String(index).repeat(32) })),
+      );
+      expect(keyLog).toEqual(['C-x', 'Enter', 'C-x', 'Enter', 'C-x', 'Enter']);
     } finally {
       await stopChild(harness.child);
       await control.close();

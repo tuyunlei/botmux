@@ -29,9 +29,9 @@ describe('Lark recall at turn submission', () => {
     daemon.stage(native);
     daemon.recall(source.chatId, source.messageId);
     daemon.stage(delegated);
-    const before = worker.commitInput(native.sessionId, native.turnId);
+    const before = worker.checkInput(native.sessionId, native.turnId);
     expect(before).toEqual([source.messageId]);
-    expect(worker.commitInput(delegated.sessionId, delegated.turnId)).toEqual(before);
+    expect(worker.checkInput(delegated.sessionId, delegated.turnId)).toEqual(before);
     expect(recalledLarkInput(before)).toContain(source.messageId);
     expect(daemon.pendingNotices(sessions)).toEqual([]);
   });
@@ -39,7 +39,8 @@ describe('Lark recall at turn submission', () => {
   it('retains a post-submission notice for the actual receiving session across duplicate recall and reopen', () => {
     daemon.stage(native);
     daemon.stage(delegated);
-    expect(worker.commitInput(delegated.sessionId, delegated.turnId)).toEqual([]);
+    expect(worker.checkInput(delegated.sessionId, delegated.turnId)).toEqual([]);
+    worker.recordSubmission(delegated.sessionId, delegated.turnId);
     daemon.recall(source.chatId, source.messageId);
     const restarted = new LarkTurnRecall(dir, 'cli_test');
     restarted.recall(source.chatId, source.messageId);
@@ -57,18 +58,19 @@ describe('Lark recall at turn submission', () => {
     expect(larkRecallNoticeRequest(notice!).instruction).toContain(notice!.id);
     restarted.consume(delegated.sessionId, notice!.id);
     expect(restarted.pendingNotices(sessions)).toEqual([]);
-    expect(worker.commitInput(delegated.sessionId, delegated.turnId)).toEqual([source.messageId]);
+    expect(worker.checkInput(delegated.sessionId, delegated.turnId)).toEqual([source.messageId]);
   });
 
   it('isolates app and chat and leaves non-Lark schedule/bridge input eligible', () => {
     daemon.stage(native);
     new LarkTurnRecall(dir, 'cli_other').recall(source.chatId, source.messageId);
     daemon.recall('oc_other', source.messageId);
-    expect(worker.commitInput(native.sessionId, native.turnId)).toEqual([]);
+    expect(worker.checkInput(native.sessionId, native.turnId)).toEqual([]);
+    worker.recordSubmission(native.sessionId, native.turnId);
     daemon.recall(source.chatId, source.messageId);
     for (const turn of ['sched_test:run', 'trg_bridge']) {
       expect(larkRecallSource(source.chatId, turn)).toBeUndefined();
-      expect(worker.commitInput(native.sessionId, turn)).toEqual([]);
+      expect(worker.checkInput(native.sessionId, turn)).toEqual([]);
     }
     expect(daemon.pendingNotices(sessions)).toMatchObject([{ ...native, disposition: 'notice' }]);
   });

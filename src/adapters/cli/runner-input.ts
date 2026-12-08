@@ -41,6 +41,52 @@ export const RUNNER_INPUT_CHUNK_BYTES = 1024;
  *  pane pty between writes. */
 export const RUNNER_INPUT_THROTTLE_MS = 20;
 
+/** CAN is passed through the raw terminal and only clears the runner buffer. */
+export const RUNNER_INPUT_DISCARD = '\x18';
+export const RUNNER_INPUT_DISCARD_PROBE = '::botmux-input-discard:';
+
+export interface RunnerInputGate {
+  attemptId?: string;
+  beforeWrite(): void;
+  submit(write: () => void | boolean): void | boolean;
+}
+
+async function writeDiscardableRunnerInput(pty: PtyHandle, line: string, gate?: RunnerInputGate) {
+  const untouched = { submitted: false, submissionDisposition: 'untouched' } as const;
+  const dirty = { submitted: false, submissionDisposition: 'dirty_unknown' } as const;
+  const submitted = { submitted: true, submissionDisposition: 'submitted' } as const;
+  const keyed = pty.sendText && pty.sendSpecialKeys;
+  if (!keyed) {
+    gate?.beforeWrite();
+    const write = () => pty.write(RUNNER_INPUT_DISCARD + line + '\r');
+    return (gate ? gate.submit(write) : write()) === false ? dirty : submitted;
+  }
+
+  // This may run after a worker died with a complete frame in the buffer.
+  // Clearing the buffer can never deliver it, even when a key write times out.
+  const discard = () => pty.sendSpecialKeys!('C-x');
+  gate?.beforeWrite();
+  if (discard() === false) return untouched;
+  const chunks = chunkAscii(line, RUNNER_INPUT_CHUNK_BYTES);
+  try {
+    for (let i = 0; i < chunks.length; i++) {
+      gate?.beforeWrite();
+      if (pty.sendText!(chunks[i]!) === false) {
+        return discard() === false ? dirty : untouched;
+      }
+      if (i < chunks.length - 1) await delay(RUNNER_INPUT_THROTTLE_MS);
+    }
+    const enter = () => pty.sendSpecialKeys!('Enter');
+    return (gate ? gate.submit(enter) : enter()) === false ? dirty : submitted;
+  } catch (error) {
+    // The next writer also starts with discard. Preserve a recall veto for the
+    // host's exact dispatch settlement even when this best-effort discard fails.
+    try { discard(); } catch { /* next writer discards before any submit */ }
+    if (gate) throw error;
+    return dirty;
+  }
+}
+
 export function encodeRunnerInput(
   content: string,
   codexAppInput?: CodexAppTurnInput,
@@ -48,6 +94,7 @@ export function encodeRunnerInput(
   codexAppSteerable?: boolean,
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
+  inputAttemptId?: string,
 ): string {
   const payload = {
     type: 'message' as const,
@@ -57,6 +104,7 @@ export function encodeRunnerInput(
     ...(replyDispatchAttempt !== undefined ? { replyDispatchAttempt } : {}),
     ...(codexAppSteerable ? { codexAppSteerable: true as const } : {}),
     ...(trustedCaller ? { trustedCaller } : {}),
+    ...(inputAttemptId ? { inputAttemptId } : {}),
   };
   return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
 }
@@ -101,8 +149,11 @@ export async function writeRunnerInput(
   codexAppSteerable?: boolean,
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
+  discardable?: { gate?: RunnerInputGate },
 ): Promise<{ submitted: boolean; submissionDisposition: RunnerSubmissionDisposition }> {
-  const line = `${markerPrefix}${encodeRunnerInput(content, codexAppInput, replyTurnId, codexAppSteerable, trustedCaller, replyDispatchAttempt)}`;
+  const line = `${markerPrefix}${encodeRunnerInput(content, codexAppInput, replyTurnId, codexAppSteerable, trustedCaller, replyDispatchAttempt, discardable?.gate?.attemptId)}`;
+
+  if (discardable) return writeDiscardableRunnerInput(pty, line, discardable.gate);
 
   // Non-tmux fallback (raw PTY): a single write is fine — there's no send-keys
   // process to time out, and the PTY write isn't bounded the same way.

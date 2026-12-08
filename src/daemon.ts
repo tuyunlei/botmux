@@ -21,7 +21,7 @@ import { installPluginLarkReads } from './core/plugins/lark/install.js';
 import { withSeenMessages } from './im/lark/transport/hooks.js';
 import { admitDelegatedSlashTurn, queuedOpeningHasTail, sessionDelegatedSlashCommands } from './core/remote-runner-slash.js';
 import { resolveSandboxMode, sandboxWithholdsBotSecret } from './adapters/cli/sandbox-mode.js';
-import { renderCrossChatReplyHint, renderInboundMessageLocation, type InboundMessageLocation } from './core/reply-message.js';
+import { renderCrossChatReplyHint, type InboundMessageLocation } from './core/reply-message.js';
 import {
   resolveCrossChatFollowedThread,
   type CrossChatCandidateSession,
@@ -77,7 +77,7 @@ import {
 } from './core/report-source-reply.js';
 import { hasOncallGroupChat, oncallPrivateIntakeEnabled } from './services/oncall-group-policy.js';
 import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
-import { buildZeroPromptInput, zeroPromptInjectionForBot, sessionPromptInjection, assertCodexAppAdoptPromptInjection, type PromptInjection } from './core/prompt-injection.js';
+import { zeroPromptInjectionForBot, sessionPromptInjection, assertCodexAppAdoptPromptInjection, type PromptInjection } from './core/prompt-injection.js';
 import { plannedOpeningBackendType } from './core/opening-backend.js';
 import { stripDispatchCompletionProtocol } from './core/dispatch.js';
 import { deliverWithDispatchTurnProtocol, dispatchTurnProtocolContextForInbound, hasBoundDispatchKickoff, selectDispatchKickoffContent } from './core/dispatch-turn-protocol.js';
@@ -854,7 +854,6 @@ import {
   getProjectScanDirsForBot,
   expandHome,
   downloadResources,
-  formatAttachmentsHint,
   buildNewTopicCliInput,
   buildFollowUpCliInput,
   traexRpcContextForSession,
@@ -1352,7 +1351,6 @@ import { normalizeActorEmail } from './cli/current-actor.js';
 import { normalizeBrand, larkHosts } from './im/lark/lark-runtime-hosts.js';
 import { buildDocCommentTurnInput, buildDocWatchWarmupTurnInput } from './core/doc-comment-prompt.js';
 import { advanceDocCommentCursor, docCommentRepliesAfterCursor, latestDocCommentPollCursor } from './core/doc-comment-poller.js';
-import { renderBufferedSenderBlock } from './core/session-manager.js';
 import { shutdownBackendDisposition } from './core/persistent-backend.js';
 import {
   abortRemoteShutdownFleet,
@@ -13350,13 +13348,19 @@ export function __testOnly_setScheduleAuthorityStore(store: ScheduleAuthoritySto
 const sendFailureNoticeTurns = new SendFailureNoticeTurns();
 
 const drainingLarkRecalls = new Set<string>();
+const larkRecallSweeps = new Map<string, LarkTurnRecall>();
 
 async function deliverLarkRecallNotices(appId: string): Promise<void> {
   if (!sessionsRestored || drainingLarkRecalls.has(appId)) return;
   drainingLarkRecalls.add(appId);
   try {
-    const store = new LarkTurnRecall(config.session.dataDir, appId);
     const sessions = [...activeSessions.values()].filter(ds => ds.larkAppId === appId && ds.session.status === 'active');
+    if (!sessions.length) {
+      larkRecallSweeps.delete(appId);
+      return;
+    }
+    const store = larkRecallSweeps.get(appId) ?? new LarkTurnRecall(config.session.dataDir, appId);
+    larkRecallSweeps.set(appId, store);
     await offerLarkRecallNotices(store, sessions.map(ds => ds.session.sessionId), async notice => {
       const target = findActiveBySessionId(notice.sessionId);
       if (!target || target.larkAppId !== appId || target.session.status !== 'active') return;
@@ -29737,17 +29741,6 @@ function vcMeetingApplicationContext(ctx: RoutingContext): string {
       : '');
 }
 
-function mergeVcMeetingApplicationContext(
-  existing: string | undefined,
-  incoming: string,
-): string | undefined {
-  const lines = [...(existing ?? '').split('\n'), ...incoming.split('\n')]
-    .map(line => line.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return undefined;
-  return `${[...new Set(lines)].join('\n')}\n`;
-}
-
 /** 本轮 inbound 已被真正接纳后打标：durable 写入（queuedActivationTail /
  * pendingRepo staging）且已通过 replyInvalidWorkingDirs 之类的放弃闸，或已实际
  * 送达 worker（live send 被接受 / refork·初次冷 fork 成功 / PTY raw input 已写入 /
@@ -34731,218 +34724,103 @@ async function handleThreadReplyAdmittedInner(
     }
     return;
   }
-  if (ds?.pendingRepo || initialStartPending) {
-    const bufferedCodexAppInputAccepted = initialStartPending && !ds.pendingRepo
-      ? codexAppCleanInputAcceptedForSession(ds)
-      : undefined;
-    // Enrich content with attachment hints and mention metadata (same as normal send)
-    const codexAppFollowUpContextParts: string[] = [];
-    if (codexAppMessageContext) codexAppFollowUpContextParts.push(codexAppMessageContext);
-    const attachmentHint = !zeroInjection && attachments.length > 0
-      ? formatAttachmentsHint(attachments, localeForBot(larkAppId), ds.session.cliId) : '';
-    let enriched = zeroInjection ? buildZeroPromptInput(promptContent, attachments)
-      : attachmentHint ? `${promptContent}${attachmentHint}` : promptContent;
-    if (attachmentHint) codexAppFollowUpContextParts.push(attachmentHint);
-    if (!zeroInjection && parsed.mentions && parsed.mentions.length > 0) {
-      const mentionLines = parsed.mentions.map(m => {
-        const idPart = m.openId ? ` → open_id: ${m.openId}` : '';
-        return `- @${m.name}${idPart}`;
-      });
-      const mentionContext = `${tr('daemon.enriched_mentions_label', undefined, localeForBot(larkAppId))}\n${mentionLines.join('\n')}`;
-      enriched += `\n\n${mentionContext}`;
-      codexAppFollowUpContextParts.push(mentionContext);
-    }
-    // Stamp a buffered follow-up with its own <sender> tag ONLY when it comes
-    // from a different user than the first message (ds.pendingSender) — the
-    // deferred spawn already carries that sender's <sender> block, and the
-    // follow-ups now fold into the same <user_message>, so a same-user tag is
-    // pure duplication. A differing sender still gets attributed so the CLI can
-    // tell multi-user buffered messages apart after repo selection unlocks.
-    // This branch is also the synchronization barrier for a pending first
-    // worker. Do not await contact/name resolution here: a commit waiting on
-    // getAvailableBots could otherwise resume first, snapshot stale buffers,
-    // and fork before this message is appended. Event identity is sufficient
-    // for caller equality and sender attribution; names remain optional.
+  if (ds?.pendingRepo || (ds && initialStartPending)) {
     const followUpSender: import('./im/lark/identity-cache.js').ResolvedSender | undefined = callerOpenId
       ? { openId: callerOpenId, type: isForeignBot ? 'bot' : 'user' }
       : undefined;
     stageStructuredLarkTurn(ds, parsed, attachments, followUpSender?.name);
-    if (!zeroInjection) enriched = `${renderInboundMessageLocation(buildTurnMessageLocation(ds))}\n${enriched}`;
-    const hadBufferedFollowUps = (ds.pendingFollowUps?.length ?? 0) > 0;
-    const sameInitialCaller = !!followUpSender?.openId
-      && followUpSender.openId === ds.pendingSender?.openId;
-    if (!zeroInjection && followUpSender?.openId && followUpSender.openId !== ds.pendingSender?.openId) {
-      // This buffer folds into the opening <user_message> after repo selection,
-      // so pair the foreign sender tag with the cursor anti-echo note: without
-      // the adjacent note a cursor session sees an inline ou_xxx:name with no
-      // guard (the builder's own note only covers ds.pendingSender's top-level
-      // tag, and is absent entirely when pendingSender is undefined).
-      const followUpSenderBlock = renderBufferedSenderBlock(
-        followUpSender, ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(larkAppId).config.cliId, localeForBot(larkAppId), larkAppId,
-      );
-      if (followUpSenderBlock) {
-        enriched = `${followUpSenderBlock}\n${enriched}`;
-        codexAppFollowUpContextParts.unshift(followUpSenderBlock);
-      }
-    }
-    if (ds.pendingRepo) {
-      const hasOpening = (ds.pendingPrompt?.trim().length ?? 0) > 0
-        || (ds.pendingAttachments?.length ?? 0) > 0
-        || !!ds.pendingRawInput;
-      ds.session.queued = true;
-      if (!hasOpening) {
-        // A bare /repo placeholder has no N yet. This inbound becomes the
-        // durable opening instead of an impossible successor to an empty ACK.
-        ds.pendingPrompt = promptContent;
-        ds.pendingTurnId = parsed.messageId;
-        ds.pendingStructuredOpeningTurnId = parsed.messageId;
-        ds.pendingTrustedCaller = turnTrustedCaller;
-        ds.pendingCodexAppText = parsed.content;
-        ds.pendingAcceptedInput = ctx.acceptedInput;
-        ds.pendingCodexAppApplicationContext = codexAppApplicationContext;
-        ds.pendingCodexAppMessageContext = codexAppMessageContext;
-        ds.pendingAttachments = attachments.length > 0 ? attachments : undefined;
-        ds.pendingInlineMention = openingPostMention(parsed, larkAppId);
-        ds.pendingMentions = parsed.mentions;
-        ds.pendingSender = followUpSender;
-        // R6-B1: this inbound becomes the durable opening — freeze its plain-human
-        // steer authorization so the repo-selected opening isn't forced-serial.
-        ds.pendingCodexAppSteerable = codexAppSteerable ? true : undefined;
-        const existingSetup = ds.session.pendingRepoSetup;
-        stagePendingRepoSetup(ds, {
-          mode: existingSetup?.mode ?? 'picker',
-          ...(existingSetup?.baseDir ? { baseDir: existingSetup.baseDir } : {}),
-          ...(existingSetup?.force !== undefined ? { force: existingSetup.force } : {}),
-          ...(existingSetup?.worktreePath ? { worktreePath: existingSetup.worktreePath } : {}),
-          ...(existingSetup?.branch ? { branch: existingSetup.branch } : {}),
-          ...(existingSetup?.reuseExisting !== undefined ? { reuseExisting: existingSetup.reuseExisting } : {}),
-          ...(existingSetup?.targetSubdir ? { targetSubdir: existingSetup.targetSubdir } : {}),
-          turnId: parsed.messageId,
-        });
-      } else {
-        const pendingBot = getBot(ds.larkAppId);
-        const botCfg = pendingBot.config;
-        const pendingCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
-        const traexRpcContext = traexRpcContextForSession(ds, pendingCliId);
-        // 此分支是 pending 首个 worker 的同步屏障，不能 await 网络（见上方注释），
-        // 所以不重算 solo，沿用会话注册时算好的 ds.soloSession。
-        const exactFollowUp = buildFollowUpCliInput(promptContent, ds.session.sessionId, {
-          messageLocation: buildTurnMessageLocation(ds),
-          attachments,
-          mentions: parsed.mentions,
-          isAdoptMode: false,
-          cliId: pendingCliId,
-          cliPathOverride: sessionCliPathOverride(ds.session, botCfg),
-          sender: followUpSender,
-          larkAppId,
-          chatId: ds.session.chatId,
-          whiteboardId: ds.session.whiteboardId,
-          substituteTrigger,
-          codexAppText: parsed.content,
-          acceptedInput: ctx.acceptedInput,
-          codexAppApplicationContext,
-          solo: ds.soloSession,
-          selfMention: { name: pendingBot.botName, openId: pendingBot.botOpenId },
-          codexAppMessageContext,
+    const hasOpening = !ds.pendingRepo || (ds.pendingPrompt?.trim().length ?? 0) > 0
+      || (ds.pendingAttachments?.length ?? 0) > 0
+      || !!ds.pendingRawInput;
+    ds.session.queued = true;
+    if (!hasOpening) {
+      // A bare /repo placeholder has no N yet. This inbound becomes the
+      // durable opening instead of an impossible successor to an empty ACK.
+      ds.pendingPrompt = promptContent;
+      ds.pendingTurnId = parsed.messageId;
+      ds.pendingStructuredOpeningTurnId = parsed.messageId;
+      ds.pendingTrustedCaller = turnTrustedCaller;
+      ds.pendingCodexAppText = parsed.content;
+      ds.pendingAcceptedInput = ctx.acceptedInput;
+      ds.pendingCodexAppApplicationContext = codexAppApplicationContext;
+      ds.pendingCodexAppMessageContext = codexAppMessageContext;
+      ds.pendingAttachments = attachments.length > 0 ? attachments : undefined;
+      ds.pendingInlineMention = openingPostMention(parsed, larkAppId);
+      ds.pendingMentions = parsed.mentions;
+      ds.pendingSender = followUpSender;
+      // R6-B1: this inbound becomes the durable opening — freeze its plain-human
+      // steer authorization so the repo-selected opening isn't forced-serial.
+      ds.pendingCodexAppSteerable = codexAppSteerable ? true : undefined;
+      const existingSetup = ds.session.pendingRepoSetup;
+      stagePendingRepoSetup(ds, {
+        mode: existingSetup?.mode ?? 'picker',
+        ...(existingSetup?.baseDir ? { baseDir: existingSetup.baseDir } : {}),
+        ...(existingSetup?.force !== undefined ? { force: existingSetup.force } : {}),
+        ...(existingSetup?.worktreePath ? { worktreePath: existingSetup.worktreePath } : {}),
+        ...(existingSetup?.branch ? { branch: existingSetup.branch } : {}),
+        ...(existingSetup?.reuseExisting !== undefined ? { reuseExisting: existingSetup.reuseExisting } : {}),
+        ...(existingSetup?.targetSubdir ? { targetSubdir: existingSetup.targetSubdir } : {}),
+        turnId: parsed.messageId,
+      });
+    } else {
+      const pendingBot = getBot(ds.larkAppId);
+      const botCfg = pendingBot.config;
+      const pendingCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
+      const traexRpcContext = traexRpcContextForSession(ds, pendingCliId);
+      // 此分支是 pending 首个 worker 的同步屏障，不能 await 网络（见上方注释），
+      // 所以不重算 solo，沿用会话注册时算好的 ds.soloSession。
+      const exactFollowUp = buildFollowUpCliInput(promptContent, ds.session.sessionId, {
+        messageLocation: buildTurnMessageLocation(ds),
+        attachments,
+        mentions: parsed.mentions,
+        isAdoptMode: false,
+        cliId: pendingCliId,
+        cliPathOverride: sessionCliPathOverride(ds.session, botCfg),
+        sender: followUpSender,
+        larkAppId,
+        chatId: ds.session.chatId,
+        whiteboardId: ds.session.whiteboardId,
+        substituteTrigger,
+        codexAppText: parsed.content,
+        acceptedInput: ctx.acceptedInput,
+        codexAppApplicationContext,
+        solo: ds.soloSession,
+        selfMention: { name: pendingBot.botName, openId: pendingBot.botOpenId },
+        codexAppMessageContext,
         sessionBackendType: ds.session.backendType,
         promptInjection: sessionPromptInjection(ds),
         turnId: parsed.messageId,
         linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
         ...(traexRpcContext ? { traexRpcContext } : {}),
-        });
-        ds.session.queuedPrompt ??= ds.pendingPrompt;
-        ds.session.queuedCodexAppText ??= ds.pendingCodexAppText;
-        ds.session.queuedCodexAppMessageContext ??= ds.pendingCodexAppMessageContext;
-        // R5-B1-1: freeze steer authorization onto the pending-repo follower tail.
-        if (codexAppSteerable) exactFollowUp.codexAppSteerable = true;
-        if (turnTrustedCaller) exactFollowUp.trustedCaller = turnTrustedCaller;
-        // No await separates this arrival from its admission, so the FIFO
-        // order is stamped by the admit itself.
-        const admitted = admitQueuedActivationTail(ds, {
-          userPrompt: promptContent,
-          cliInput: exactFollowUp,
-          turnId: parsed.messageId,
-          explicitMention: messageMentionsBot({ mentions: parsed.mentions, content: parsed.rawPostContent }, larkAppId, getBot(larkAppId).botOpenId),
-        });
-        if (!admitted) {
-          markIngressAdmitted(ctx);
-          return;
-        }
+      });
+      ds.session.queuedPrompt ??= ds.pendingPrompt;
+      ds.session.queuedCodexAppText ??= ds.pendingCodexAppText;
+      ds.session.queuedCodexAppMessageContext ??= ds.pendingCodexAppMessageContext;
+      // R5-B1-1: freeze steer authorization onto the pending-repo follower tail.
+      if (codexAppSteerable) exactFollowUp.codexAppSteerable = true;
+      if (turnTrustedCaller) exactFollowUp.trustedCaller = turnTrustedCaller;
+      // No await separates this arrival from its admission, so the FIFO
+      // order is stamped by the admit itself.
+      const admitted = admitQueuedActivationTail(ds, {
+        userPrompt: promptContent,
+        cliInput: exactFollowUp,
+        turnId: parsed.messageId,
+        explicitMention: messageMentionsBot({ mentions: parsed.mentions, content: parsed.rawPostContent }, larkAppId, getBot(larkAppId).botOpenId),
+      });
+      if (!admitted) {
+        markIngressAdmitted(ctx);
+        return;
       }
-      // 本轮已持久化接纳（durable opening 或 durable tail）；下面的状态回复再
-      // 失败也不得诱导重发（PR #846 review）。
-      markIngressAdmitted(ctx);
+    }
+    // 本轮已持久化接纳（durable opening 或 durable tail）；下面的状态回复再
+    // 失败也不得诱导重发（PR #846 review）。
+    markIngressAdmitted(ctx);
+    if (ds.pendingRepo) {
       const pendingReplyKey = ds.worktreeCreating
         ? 'daemon.worktree_building_wait'
         : ds.repoCardMessageId ? 'daemon.choose_repo_first' : 'daemon.choose_repo_no_card';
       await sessionReply(anchor, tr(pendingReplyKey, undefined, localeForBot(larkAppId)), 'text', larkAppId);
-      return;
     }
-
-    // Initial-start compatibility path after repo selection: only the durable
-    // queued-activation gate belongs here. pendingRepoCommitInFlight protects a
-    // second repo selection, but must not divert ordinary turns away from the
-    // already-forked worker into source buffers that will never be consumed.
-    // (sameInitialCaller is computed once above, before the pendingRepo branch.)
-    if (ds.pendingRawInput) {
-      if ((!hadBufferedFollowUps || ds.pendingFollowUpTurnId) && sameInitialCaller) {
-        // The persisted quote target is a single latest-turn pointer. Treat a
-        // same-caller raw command + buffered follow-ups as one batch and join
-        // every staged PTY input to that latest turn. Keeping the raw command
-        // on its older id would fail provenance as soon as the follow-up moves
-        // the durable pointer forward.
-        ds.pendingRawTurnId = parsed.messageId;
-        ds.pendingFollowUpTurnId = parsed.messageId;
-      } else {
-        // Mixed callers cannot share one durable turn pointer. Revoke the
-        // entire batch rather than letting either identity borrow the other.
-        ds.pendingRawTurnId = undefined;
-        ds.pendingFollowUpTurnId = undefined;
-      }
-    } else if (ds.pendingTurnId) {
-      // One deferred model prompt may fold several same-user messages together;
-      // bind it to the newest exact message so the durable quote and marker
-      // still join. If another user contributes, clear authority instead of
-      // letting either identity authorize the combined prompt.
-      if (sameInitialCaller) {
-        ds.pendingTurnId = parsed.messageId;
-      } else {
-        ds.pendingTurnId = undefined;
-      }
-    }
-    if (!ds.pendingFollowUps) ds.pendingFollowUps = [];
-    ds.pendingFollowUps.push(enriched);
-    if (!ds.pendingFollowUpTurnIds) ds.pendingFollowUpTurnIds = [];
-    ds.pendingFollowUpTurnIds.push(parsed.messageId);
-    if (!ds.pendingCodexAppFollowUps) ds.pendingCodexAppFollowUps = [];
-    ds.pendingCodexAppFollowUps.push(parsed.content);
-    if (!ds.pendingCodexAppFollowUpContexts) ds.pendingCodexAppFollowUpContexts = [];
-    ds.pendingCodexAppFollowUpContexts.push(codexAppFollowUpContextParts.join('\n\n'));
-    if (!ds.pendingCodexAppFollowUpGateAccepted) {
-      ds.pendingCodexAppFollowUpGateAccepted = [];
-    }
-    ds.pendingCodexAppFollowUpGateAccepted.push(bufferedCodexAppInputAccepted === true);
-    if (codexAppApplicationContext) {
-      ds.pendingCodexAppApplicationContext = mergeVcMeetingApplicationContext(
-        ds.pendingCodexAppApplicationContext,
-        codexAppApplicationContext,
-      );
-    }
-    if (initialStartPending && !ds.pendingRepo) {
-      logger.info(
-        `[${tag(ds)}] buffered same-anchor turn ${parsed.messageId.substring(0, 12)} `
-        + 'behind reserved initial start',
-      );
-      return;
-    }
-    // Auto-worktree pending (worktreeCreating) has no repo card to point at — the
-    // message IS buffered (folded on commit), so just say "hold on, building worktree"
-    // instead of the misleading "pick a repo from the card above".
-    // 头部 `/repo wt` 失败后会停在 pendingRepo 但从没发过选仓卡：别指着一张不存在的卡。
-    const pendingReplyKey = (ds.worktreeCreating || ds.pendingRepoCommitInFlight)
-      ? 'daemon.worktree_building_wait'
-      : ds.repoCardMessageId ? 'daemon.choose_repo_first' : 'daemon.choose_repo_no_card';
-    await sessionReply(anchor, tr(pendingReplyKey, undefined, localeForBot(larkAppId)), 'text', larkAppId);
     return;
   }
 

@@ -157,14 +157,18 @@ export function applyTurnInput(text: string, input: TurnInputResult): string {
 export function redactRecalledTurnInput(
   input: TurnInputResult, isRecalled: (messageId: string) => boolean, hasRecalls: () => boolean,
 ): TurnInputResult {
-  const legacySourceIds = [...input.context.matchAll(/(?:^|\n)(om_[a-zA-Z0-9_-]+):/g)].map(match => match[1]!);
-  const context = legacySourceIds.some(isRecalled) ? '' : input.context.replace(/<section\b([^>]*)>[\s\S]*?<\/section>/g, (section, attrs: string) => {
-    const sources = /\bfeishu_sources="([^"]+)"/.exec(attrs)?.[1] ?? /\bsources="([^"]+)"/.exec(attrs)?.[1];
-    if (/\bfeishu_recall="true"/.test(attrs)) return ''; // Handled through the worker receipt path.
-    if (sources) return sources.split(' ').some(isRecalled) ? '' : section;
-    if (/provider="group-router-events"/.test(attrs) && hasRecalls()) return '';
-    return section;
-  });
+  const sourceIds = (text: string) => [...text.matchAll(/(?:^|\n)(om_[a-zA-Z0-9_-]+):/g)]
+    .map(match => match[1]!);
+  const context = input.context.includes('<section')
+    ? input.context.replace(/<section\b([^>]*)>([\s\S]*?)<\/section>/g, (section, attrs: string, body: string) => {
+        const sources = /\bfeishu_sources="([^"]+)"/.exec(attrs)?.[1] ?? /\bsources="([^"]+)"/.exec(attrs)?.[1];
+        if (/\bfeishu_recall="true"/.test(attrs)) return '';
+        if (sources) return sources.split(' ').some(isRecalled) ? '' : section;
+        if (!/provider="group-router-events"/.test(attrs)) return section;
+        const legacy = sourceIds(body);
+        return (legacy.length ? legacy.some(isRecalled) : hasRecalls()) ? '' : section;
+      })
+    : sourceIds(input.context).some(isRecalled) ? '' : input.context;
   const replacements = input.replacements.map(entry => {
     const known = entry.feishuSourceMessageIds;
     if (known ? known.some(isRecalled) : entry.original.includes('<shared_group_context') && hasRecalls()) {

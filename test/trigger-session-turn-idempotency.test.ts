@@ -298,7 +298,7 @@ describe('turn-level idempotency — worker LIVE (sendWorkerInput) branch', () =
     const source = { chatId: 'oc_cross_chat_source', messageId: 'om_withdrawn', sessionId: SID, turnId: 'original',
       route: recallRoute(ds.chatId, ds.scope, ds.session.rootMessageId, ds.session.projectRouteRevision) };
     store.stage(source);
-    store.commitInput(source.sessionId, source.turnId);
+    store.recordSubmission(source.sessionId, source.turnId);
     store.recall(source.chatId, source.messageId);
     return { store, notice: store.pendingNotices([SID])[0]! };
   }

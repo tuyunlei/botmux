@@ -53,7 +53,7 @@ function replaceOnce(text: string, candidate: string, replacement: string): stri
  * the dispatched sources: `<image|file|video … path="…"/>` hint items, bridge
  * `- name (path)` lines, a video hint left without a video item, and empty hint
  * blocks left behind. */
-function stripAttachmentReferences(text: string, paths: readonly string[]): string {
+export function stripAttachmentReferences(text: string, paths: readonly string[]): string {
   let out = text;
   for (const path of paths) {
     out = out.replace(new RegExp(`^[ \\t]*<(?:image|file|video) n="\\d+" path="${escapeRegExp(xmlEscape(path))}"[^\\n]*\\/>\\n?`, 'gm'), '');
@@ -75,7 +75,7 @@ function stripAttachmentReferences(text: string, paths: readonly string[]): stri
 const CONTEXT_CHUNK_KEY = /^(botmux_group_history|botmux_attachments)(?:_\d{4})?$/;
 
 /** Reassemble a chunked Codex App context value, rewrite it, and re-chunk it. */
-function rewriteCodexContext(
+export function rewriteCodexContext(
   context: Record<string, { kind: 'untrusted' | 'application'; value: string }>, key: string,
   rewrite: (value: string) => string | undefined,
 ): boolean {

@@ -1,10 +1,14 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { normalizeCommandText, readClaudeFramedComposer } from '../src/core/startup-command-recovery.js';
+import { writeRunnerInput } from '../src/adapters/cli/runner-input.js';
+import { applyTurnInputToStructured, redactGroupHistory, redactStructuredGroupHistory } from '../src/core/plugins/turn-input/worker-input.js';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { LarkTurnRecall, isRecallTurnId, larkRecallNoticeRequest, recalledLarkInput } from '../src/services/lark-turn-recall.js';
-import { prepareCodexAppDispatch, cancelCodexAppDispatch } from '../src/utils/codex-app-dispatch-ledger.js';
+import { appendAcceptedCodexAppDispatch, prepareCodexAppDispatch, cancelCodexAppDispatch, settleCodexAppDispatch } from '../src/utils/codex-app-dispatch-ledger.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { freezeTurnHook, readTurnHook } from '../src/core/plugins/turn-input/store.js';
@@ -71,14 +75,16 @@ it('leaves no prepared structured dispatch after a pre-write recall', async () =
   expect(ledger.find(row => row.state === 'prepared')).toBeUndefined();
 });
 
-it('vetoes adopted Claude Enter if recall arrives during the owned paste', async () => {
+it.each([['during paste', 1], ['before paste after the write lock wait', 0]])(
+  'vetoes adopted Claude input when recall arrives %s', async (_timing, expectedPastes) => {
   vi.useFakeTimers();
   try {
     const { store, recall, input } = staged('adopted', 'original');
     const keys: string[] = [];
+    const pastes: string[] = [];
     const backend = {
       write() {},
-      sendText: () => { recall(); return true; },
+      sendText: (text: string) => { pastes.push(text); recall(); return true; },
       sendSpecialKeys: (key: string) => { keys.push(key); return true; },
     };
     const scope = {
@@ -93,6 +99,8 @@ it('vetoes adopted Claude Enter if recall arrives during the owned paste', async
       publishSandboxRelayCapability() {}, codexBridgeFallbackActive: () => false,
       isStructuredBridgeAdoptInputCli: () => false, adapterInputHandle: (handle: unknown) => handle,
       runAmbiguousSubmissionTransaction: async (_handle: unknown, write: () => Promise<void>, _confirm: unknown, prepare: () => void) => {
+        await Promise.resolve();
+        if (!expectedPastes) recall();
         prepare();
         return { result: await write() };
       },
@@ -102,8 +110,11 @@ it('vetoes adopted Claude Enter if recall arrives during the owned paste', async
     const result = run('withdrawn text', input.turnId, undefined, undefined, undefined, undefined, undefined, { backend });
     await vi.advanceTimersByTimeAsync(250);
     expect(await result).toBe('refused-before-write');
-    expect(await run('next', 'trg_bridge', undefined, undefined, undefined, undefined, undefined, { backend }))
-      .toBe('stale-before-write');
+    if (expectedPastes) {
+      expect(await run('next', 'trg_bridge', undefined, undefined, undefined, undefined, undefined, { backend }))
+        .toBe('stale-before-write');
+    }
+    expect(pastes).toHaveLength(expectedPastes);
     expect(keys).toEqual([]);
   } finally {
     vi.useRealTimers();
@@ -230,7 +241,7 @@ it('a frozen router attachment does not replay withdrawn text in an unrelated tu
 it('settles a notice at the native write and suppresses its replay in a replacement worker', async () => {
   const { scope, flush } = workerSubmitHarness();
   const { store, input, recall } = staged(scope.sessionId, 'original');
-  store.commitInput(input.sessionId, input.turnId);
+  store.recordSubmission(input.sessionId, input.turnId);
   recall();
   const [notice] = store.pendingNotices([input.sessionId]);
   const content = larkRecallNoticeRequest(notice!).instruction!;
@@ -253,4 +264,160 @@ it('settles a notice at the native write and suppresses its replay in a replacem
   loadRecallHelpers(replacement.scope);
   await replacement.flush();
   expect(replacement.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+});
+
+it('recall during a multi-chunk keyed frame never reaches Enter and a successor submits normally', async () => {
+  const { store, recall, input } = staged('runner', 'original');
+  const marker = '::botmux-codex-app:';
+  let buffer = '';
+  let first = true;
+  const submitted: string[] = [];
+  const terminal = {
+    write: () => { throw new Error('keyed transport expected'); },
+    sendText(chunk: string) {
+      buffer += chunk;
+      if (first) { first = false; recall(); }
+      return true;
+    },
+    sendSpecialKeys(key: string) {
+      if (key === 'Enter') submitted.push(JSON.parse(Buffer.from(buffer.slice(marker.length), 'base64').toString()).content);
+      else expect(key).toBe('C-x');
+      buffer = '';
+      return true;
+    },
+  };
+  const check = () => {
+    if (store.checkInput(input.sessionId, input.turnId).length) throw new Error('input withdrawn');
+  };
+  const attempt = 'fixture-attempt';
+  store.beginAttempt(input.sessionId, input.turnId, attempt, 'codex-app:generation', []);
+  await expect(writeRunnerInput(terminal, marker, 'withdrawn text '.repeat(240), undefined, input.turnId,
+    undefined, undefined, undefined, { gate: { beforeWrite: check, submit: write => { check(); return write(); } } }))
+    .rejects.toThrow('input withdrawn');
+  expect(submitted).toEqual([]);
+  expect(store.placeholders(input.sessionId, input.turnId)).toEqual([]);
+  store.resolveAttempt(input.sessionId, attempt, 'untouched');
+  expect(store.placeholders(input.sessionId, input.turnId)).toHaveLength(1);
+  await writeRunnerInput(terminal, marker, 'normal successor', undefined, 'successor', undefined, undefined, undefined, {});
+  expect(submitted).toEqual(['normal successor']);
+  expect(store.attempts(input.sessionId)).toEqual([]);
+});
+
+it('reuses one notice ledger entry and drains it and its normal successor', () => {
+  const notice = { dispatchId: 'first', turnId: 'lark-recall-' + 'a'.repeat(64), content: 'silent' };
+  const normal = { dispatchId: 'normal', turnId: 'normal', content: 'normal' };
+  let ledger = appendAcceptedCodexAppDispatch([], notice);
+  ledger = appendAcceptedCodexAppDispatch(ledger, { ...notice, dispatchId: 'duplicate' });
+  ledger = appendAcceptedCodexAppDispatch(ledger, normal);
+  expect(ledger.map(entry => entry.dispatchId)).toEqual(['first', 'normal']);
+  for (const input of [notice, normal]) {
+    const prepared = prepareCodexAppDispatch(ledger, input);
+    if (!prepared.ok) throw new Error(prepared.error);
+    const settled = settleCodexAppDispatch(prepared.ledger, [], input, 'generation', 1);
+    if (!settled.ok) throw new Error(settled.error);
+    ledger = settled.ledger;
+  }
+  expect(ledger).toEqual([]);
+});
+
+it('retains independent providers and history entries in both rendered representations', () => {
+  const history = '<shared_group_context><message message_id="om_secret">withdrawn</message>'
+    + '<message message_id="om_safe">keep history</message></shared_group_context>';
+  const frozen = { context: '<plugin_context trust="untrusted">'
+    + '<section provider="group-router-events">om_other: first\nom_secret: withdrawn</section>'
+    + '<section provider="another-plugin">keep provider</section></plugin_context>', replacements: [] };
+  const safe = redactRecalledTurnInput(frozen, id => id === 'om_secret', () => true);
+  const fallback = applyTurnInput(redactGroupHistory(history + '\n\nnormal request', ['om_secret']), safe);
+  const structured = applyTurnInputToStructured(redactStructuredGroupHistory({
+    text: 'normal request', additionalContext: { botmux_group_history: { value: history, kind: 'untrusted' } },
+  }, ['om_secret']), safe);
+  for (const rendered of [fallback, JSON.stringify(structured)]) {
+    expect(rendered).not.toContain('withdrawn');
+    expect(rendered).toContain('keep provider');
+    expect(rendered).toContain('keep history');
+    expect(rendered).toContain('normal request');
+  }
+});
+
+it('reconciles failed, confirmed, and permanently unknown attempts and removes their transient rows', () => {
+  const { store, input } = staged('attempts', 'seed');
+  for (const outcome of ['untouched', 'submitted', 'unknown'] as const) {
+    const turn = { ...input, turnId: outcome, messageId: 'om_' + outcome };
+    store.stage(turn);
+    store.beginAttempt(turn.sessionId, turn.turnId, outcome, 'native-target', []);
+    if (outcome !== 'untouched') store.markAttemptSubmitting(outcome);
+    store.recall(turn.chatId, turn.messageId);
+    expect(store.pendingNotices([turn.sessionId])).toHaveLength(0);
+    expect(store.placeholders(turn.sessionId, turn.turnId)).toHaveLength(0);
+    store.resolveAttempt(turn.sessionId, outcome, outcome);
+    if (outcome === 'untouched') {
+      const [placeholder] = store.placeholders(turn.sessionId, turn.turnId);
+      expect(placeholder.disposition).toBe('placeholder');
+      store.consume(turn.sessionId, placeholder.id);
+    } else {
+      const [notice] = store.pendingNotices([turn.sessionId]);
+      expect(notice.disposition).toBe(outcome === 'unknown' ? 'unknown' : 'notice');
+      store.consume(turn.sessionId, notice.id);
+    }
+    expect(store.attempts(turn.sessionId)).toEqual([]);
+    expect(store.pendingNotices([turn.sessionId])).toEqual([]);
+  }
+});
+
+it('rotates blocked notices until a ready recipient beyond the first batch can consume', () => {
+  const { store, input } = staged('sweep', 'seed');
+  const sessions = Array.from({ length: 65 }, (_, index) => 'batch-' + index);
+  for (const [index, sessionId] of sessions.entries()) {
+    const turn = { ...input, sessionId, messageId: 'om_test_' + index };
+    store.stage(turn);
+    store.recordSubmission(sessionId, turn.turnId);
+    store.recall(turn.chatId, turn.messageId);
+  }
+  expect(store.pendingNotices(sessions)).toHaveLength(64);
+  const next = store.pendingNotices(sessions);
+  const ready = next.find(notice => notice.sessionId === sessions.at(-1));
+  expect(ready).toBeDefined();
+  store.consume(ready!.sessionId, ready!.id);
+  expect(store.pendingNotices(sessions).some(notice => notice.id === ready!.id)).toBe(false);
+});
+
+it('a replacement worker clears only its exact parked draft and settles the attempt before accepting its successor', () => {
+  const dir = scratch();
+  const store = new LarkTurnRecall(dir, 'cli_fixture');
+  const sid = 'restored-adoption';
+  const source = { chatId: 'oc_fixture', messageId: 'om_withdrawn', sessionId: sid, turnId: 'old' };
+  store.stage(source);
+  let draft = 'BMX parked draft';
+  const keys: string[] = [];
+  const backend = {
+    getChildPid: () => 42,
+    sendSpecialKeys: (key: string) => { keys.push(key); draft = ''; return true; },
+  };
+  const scope: Record<string, unknown> = {
+    sessionId: sid, lastInitConfig: { larkAppId: 'cli_fixture' },
+    config: { session: { dataDir: dir } }, cliAdapter: { readyPattern: /❯/ },
+    LarkTurnRecall, isRecallTurnId, createHash, randomBytes, normalizeCommandText, readClaudeFramedComposer,
+    readProcessStartIdentity: () => 'owned-process',
+    isStartupComposerVerifiedReadyForProgramStatusFallback: () => draft.length === 0,
+    unattendedComposerScreen: () => ({ rows: draft }),
+    screenRowsText: (body: string) => '────────────────────\n❯ ' + body + '\n────────────────────',
+    verifyClaudeStartupComposerClean: () => true,
+    adapterInputHandle: (value: unknown) => value,
+  };
+  for (const name of ['claudeRecallDraftOwner', 'claudeRecallDraftFingerprint', 'claudeRecallAttempt']) {
+    scope[name] = loadWorkerFunction(name, scope);
+  }
+  const makeAttempt = scope.claudeRecallAttempt as (...args: unknown[]) => { start(): void };
+  makeAttempt(store, backend, sid, source.turnId, draft, [], []).start();
+  store.recall(source.chatId, source.messageId);
+  const replacement = loadWorkerFunction<(target: typeof backend) => boolean>('recoverClaudeRecallDrafts', scope);
+  draft = 'a different human draft';
+  expect(replacement(backend)).toBe(false);
+  expect(keys).toEqual([]);
+  draft = 'BMX parked draft';
+  expect(replacement(backend)).toBe(true);
+  expect(keys).toEqual(['C-u']);
+  expect(draft).toBe('');
+  expect(store.attempts(sid)).toEqual([]);
+  expect(store.placeholders(sid, source.turnId)).toHaveLength(1);
 });

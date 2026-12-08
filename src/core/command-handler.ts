@@ -15,7 +15,7 @@ import { showDefaultModelPicker, showSessionModelPicker, authorizeSessionPinMode
 import { supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import { inspectAntigravityAccounts } from '../services/antigravity-accounts.js';
 import { cancelAntigravityRotationReplay, formatAntigravityStatusLine } from './antigravity-rotation.js';
-import { resetSessionCodexModelSelection, dshRuntimeForSession } from './worker-pool.js';
+import { resetSessionCodexModelSelection, dshRuntimeForSession, updateLarkRecallRoute } from './worker-pool.js';
 import { formatSlashGroupName, parseGroupCreationArgs, resolveGroupCreationAgents, resolveGroupDecorations, knownGroupBotMentions, knownGroupBotNames, shouldOpenGroupCreateCard, type GroupCreationArgs } from '../services/group-creation-options.js';
 import { recordCreatedGroup } from '../services/created-groups-store.js';
 import {
@@ -9260,6 +9260,7 @@ export async function startCodexAppThreadSession(
     }
     current.session.adoptedFrom = undefined;
     sessionStore.updateSession(current.session);
+    updateLarkRecallRoute(current);
     forkWorker(current, '', true);
     noteProjectAssociationChanged(current.session);
     return { status: 'switched' as const, anchor: sessionAnchorId(current) };
@@ -9381,6 +9382,7 @@ export async function startAdoptSession(
     current.session.projectImportSource = 'adopt';
     markProjectImportPending(current.session);
     sessionStore.updateSession(current.session);
+    updateLarkRecallRoute(current);
     const admission = forkAdoptWorker(current);
     if (admission !== 'accepted') {
       current.session.projectImportPending = false;

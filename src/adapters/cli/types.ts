@@ -119,6 +119,10 @@ export interface WriteInputContext {
   beforeClaudeEnter?: () => Promise<boolean>;
   /** Called after paste at the first irreversible Claude submit key. */
   beforeClaudeFirstEnter?: () => void;
+  submitClaudeInput?: (submit: () => boolean) => boolean;
+  protectedClaudePaste?: true;
+  codexAppDiscardableInput?: true;
+  runnerInputGate?: import('./runner-input.js').RunnerInputGate;
   onInputPrepared?: (content: string) => void;
   /** Transport acknowledged both paste and submit key; not a native receipt. */
   onPasteAcknowledged?: () => void;
