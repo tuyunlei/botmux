@@ -44803,6 +44803,7 @@ async function flushPending(): Promise<void> {
       const foregroundRawGeneration = foregroundReady || claudeSteering ? rawInputWriteGeneration : undefined;
       const claudeSteerHost = claudeSteering ? activeTurnAuthority.snapshot() : undefined;
       let steerReceipt: ManagedClaudeSteerReceipt | undefined;
+      let opensForegroundFromSteerDraft = false;
       let foregroundRevokedBeforeWrite = false;
       let foregroundEnterVetoed = false;
       const ownsForegroundRuntime = (): boolean => {
@@ -44814,13 +44815,13 @@ async function flushPending(): Promise<void> {
         return !!current && current.pid === foregroundRuntime.pid && current.birth === foregroundRuntime.birth
           && current.path === foregroundRuntime.path && current.nativeId === foregroundRuntime.nativeId;
       };
-      const foregroundAvailable = (ownedDraft = false): boolean => {
+      const foregroundAvailable = (ownedDraft = false, steer = claudeSteering): boolean => {
         if (!ownsForegroundRuntime()) return false;
         try { bridgeIngest(); } catch { return false; }
-        const ownership = claudeSteering
+        const ownership = steer
           ? !!claudeSteerHost && activeTurnAuthority.matches(claudeSteerHost) && claudePromptMaySteer(item)
           : !activeTurnAuthority.snapshot() || canSupersedeIdleHoldFor(item);
-        return ownsForegroundRuntime() && !claudeForegroundHold(ownedDraft, claudeSteering, ownedDraft && claudeSteering)
+        return ownsForegroundRuntime() && !claudeForegroundHold(ownedDraft, steer, ownedDraft && claudeSteering)
           && (statSafe(foregroundRuntime!.path)?.size ?? -1) === bridgeOffset && ownership;
       };
       const requireForegroundBeforeWrite = (): void => {
@@ -44942,7 +44943,7 @@ async function flushPending(): Promise<void> {
             if (canSupersede) supersedeBackgroundAuthorityHold('superseded_by_message');
           }
         }
-        if (foregroundReady) enterInputTurn();
+        if (foregroundReady || opensForegroundFromSteerDraft) enterInputTurn();
         syncQueuedTurnsFromMarkerDisk();
 
         let currentTurnFinalDelivered = currentTurnHasFinalEvidence();
@@ -44998,7 +44999,7 @@ async function flushPending(): Promise<void> {
             && !!currentBotmuxTurnId
             && q.absorbedIntoTurnId === currentBotmuxTurnId
             && q.absorbedIntoDispatchAttempt === currentBotmuxDispatchAttempt));
-        const isTypeAhead = onlyloopsActiveTurnTypeAhead || claudeSteering || !serialClaude && !!currentBotmuxTurnId
+        const isTypeAhead = onlyloopsActiveTurnTypeAhead || (claudeSteering && !opensForegroundFromSteerDraft) || !serialClaude && !!currentBotmuxTurnId
           && !currentTurnFinalDelivered
           && !!item.turnId
           && item.turnId !== currentBotmuxTurnId
@@ -45169,7 +45170,7 @@ async function flushPending(): Promise<void> {
         // submission mutex. If an older ZMX recovery debt rejects capture,
         // this input is known not to have started and must not leave a latch
         // whose attribution still points at the previous turn.
-        if (durableWrite && !claudeSteering) durableTurnInFlight = true;
+        if (durableWrite && (!claudeSteering || opensForegroundFromSteerDraft)) durableTurnInFlight = true;
         // Track only after the backend accepts this logical transaction. If an
         // older ZMX recovery debt rejects capture, this item never became
         // in-flight and must not participate in restart replay. RPC mode is
@@ -45764,6 +45765,7 @@ async function flushPending(): Promise<void> {
                 claudeSteerReceipts.push(attempt);
                 try {
                   item.noReplay = true;
+                  if (opensForegroundFromSteerDraft) beginCliWriteCycle();
                   prepareNormalWrite();
                 } catch (error) {
                   item.noReplay = priorNoReplay;
@@ -45795,7 +45797,15 @@ async function flushPending(): Promise<void> {
                         armClaudeSteerReceipt('terminal', sanitizeClaudeInput(msg));
                         return true;
                       }
-                      if (!claudePromptMaySteer(item) || claudeOwnerChooserHoldsInput('Steer')) break;
+                      // A native foreground can close during the paste. Use
+                      // this same painted draft to open the next foreground,
+                      // with the same per-input native receipt requirement.
+                      if (foregroundAvailable(true, false)) {
+                        opensForegroundFromSteerDraft = true;
+                        armClaudeSteerReceipt('terminal', sanitizeClaudeInput(msg));
+                        return true;
+                      }
+                      if (claudeOwnerChooserHoldsInput('Steer')) break;
                       await new Promise(resolve => setTimeout(resolve, 250));
                     }
                     foregroundEnterVetoed = true;
