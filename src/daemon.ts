@@ -1506,7 +1506,7 @@ import { normalizeActorEmail } from './cli/current-actor.js';
 import { normalizeBrand, larkHosts } from './im/lark/lark-runtime-hosts.js';
 import { buildDocCommentTurnInput, buildDocWatchWarmupTurnInput } from './core/doc-comment-prompt.js';
 import { advanceDocCommentCursor, docCommentRepliesAfterCursor, latestDocCommentPollCursor } from './core/doc-comment-poller.js';
-import { renderBufferedSenderBlock } from './core/session-manager.js';
+import { renderBufferedClaudeLarkMessage, renderBufferedSenderBlock } from './core/session-manager.js';
 import { shutdownBackendDisposition } from './core/persistent-backend.js';
 import {
   abortRemoteShutdownFleet,
@@ -26594,6 +26594,7 @@ function releaseQueuedActivationReservationNow(ds: DaemonSession, acknowledgedTo
         whiteboardId: ds.session.whiteboardId,
         displayText: rawCodexText,
         codexAppText: rawCodexText || buffered.join('\n\n'),
+        ...(cliId === 'claude-code' ? { preformattedLarkMessages: true } : {}),
         sessionBackendType: ds.session.backendType,
         promptInjection: sessionPromptInjection(ds),
         turnId,
@@ -36147,6 +36148,8 @@ async function handleThreadReplyAdmittedInner(
     if (codexAppMessageContext) codexAppFollowUpContextParts.push(codexAppMessageContext);
     const attachmentHint = !zeroInjection && attachments.length > 0
       ? formatAttachmentsHint(attachments, localeForBot(larkAppId), ds.session.cliId) : '';
+    const bufferedCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(larkAppId).config.cliId;
+    const claudeMessage = !zeroInjection && bufferedCliId === 'claude-code';
     let enriched = zeroInjection ? buildZeroPromptInput(promptContent, attachments)
       : attachmentHint ? `${promptContent}${attachmentHint}` : promptContent;
     if (attachmentHint) codexAppFollowUpContextParts.push(attachmentHint);
@@ -36156,7 +36159,7 @@ async function handleThreadReplyAdmittedInner(
         return `- @${m.name}${idPart}`;
       });
       const mentionContext = `${tr('daemon.enriched_mentions_label', undefined, localeForBot(larkAppId))}\n${mentionLines.join('\n')}`;
-      enriched += `\n\n${mentionContext}`;
+      if (!claudeMessage) enriched += `\n\n${mentionContext}`;
       codexAppFollowUpContextParts.push(mentionContext);
     }
     // Stamp a buffered follow-up with its own <sender> tag ONLY when it comes
@@ -36174,18 +36177,23 @@ async function handleThreadReplyAdmittedInner(
       ? { openId: callerOpenId, type: isForeignBot ? 'bot' : 'user' }
       : undefined;
     stageStructuredLarkTurn(ds, parsed, attachments, followUpSender?.name);
-    if (!zeroInjection) enriched = `${renderInboundMessageLocation(buildTurnMessageLocation(ds))}\n${enriched}`;
+    if (claudeMessage) {
+      enriched = renderBufferedClaudeLarkMessage(enriched, { chatId: ds.chatId, ...buildTurnMessageLocation(ds) },
+        followUpSender, parsed.mentions, larkAppId);
+    } else if (!zeroInjection) {
+      enriched = `${renderInboundMessageLocation(buildTurnMessageLocation(ds))}\n${enriched}`;
+    }
     const hadBufferedFollowUps = (ds.pendingFollowUps?.length ?? 0) > 0;
     const sameInitialCaller = !!followUpSender?.openId
       && followUpSender.openId === ds.pendingSender?.openId;
-    if (!zeroInjection && followUpSender?.openId && followUpSender.openId !== ds.pendingSender?.openId) {
+    if (!zeroInjection && !claudeMessage && followUpSender?.openId && followUpSender.openId !== ds.pendingSender?.openId) {
       // This buffer folds into the opening <user_message> after repo selection,
       // so pair the foreign sender tag with the cursor anti-echo note: without
       // the adjacent note a cursor session sees an inline ou_xxx:name with no
       // guard (the builder's own note only covers ds.pendingSender's top-level
       // tag, and is absent entirely when pendingSender is undefined).
       const followUpSenderBlock = renderBufferedSenderBlock(
-        followUpSender, ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(larkAppId).config.cliId, localeForBot(larkAppId), larkAppId,
+        followUpSender, bufferedCliId, localeForBot(larkAppId), larkAppId,
       );
       if (followUpSenderBlock) {
         enriched = `${followUpSenderBlock}\n${enriched}`;
@@ -36842,6 +36850,7 @@ async function handleThreadReplyAdmittedInner(
             // #794 后续：empty-start 首轮 opening 也走 hook 注入。turnId 与下方
             // sendWorkerInput 的权威 turnId（parsed.messageId）一致，sidecar 可被 claim。
             turnId: parsed.messageId,
+            messageLocation: buildTurnMessageLocation(ds),
             linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
             sessionBackendType: ds.initConfig?.backendType ?? ds.session.backendType,
             // This opening is being delivered to an already-running worker.
@@ -37343,6 +37352,7 @@ async function handleThreadReplyAdmittedInner(
           // turnId 与下方 forkWorker 的权威 turnId 一致（非 queued 时 = parsed.messageId）；
           // queued dashboard 场景的 turnId 是合成的，权威流不同，保持 inline。
           turnId: queuedHasDurableTail ? undefined : parsed.messageId,
+          ...(!queuedHasDurableTail ? { messageLocation: buildTurnMessageLocation(ds) } : {}),
           linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
           sessionBackendType: plannedOpeningBackendType(
             { initConfig: undefined, session: ds.session },
