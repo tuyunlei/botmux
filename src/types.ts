@@ -2892,6 +2892,7 @@ type DaemonToWorkerBase =
   | { type: 'shared_thread_attached_ack'; threadId: string; cliGeneration?: number }
   | { type: 'scheduled_input_admitted'; requestId: string; decision: import('./core/scheduled-input-admission.js').ScheduledInputAdmission }
   | { type: 'active_claude_steer'; requestId: string; request: import('./core/active-claude-steer.js').ActiveClaudeSteerRequest }
+  | { type: 'claude_steer_provider_commit_persisted'; turnId: string; dispatchAttempt: number }
   | { type: 'active_claude_steer_source_checked'; requestId: string; decision: 'valid' | 'withdrawn' | 'closed' | 'source-unverified' }
   | { type: 'deployment_continuation_cancelled'; requestId: string; ok: boolean }
   | { type: 'codex_cli_effort'; requestId: string; effort: string; deadline: number }
