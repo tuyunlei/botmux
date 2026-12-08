@@ -730,7 +730,15 @@ export function workerForkExecArgv(bun: boolean = Boolean(process.versions.bun))
  *  stays bounded by in-flight retirements. */
 const lifecycleRetiringBySessionId = new Map<string, Set<ChildProcess>>();
 
+const workerTurnInputs = new WeakMap<ChildProcess, Set<AbortController>>();
+
+export function cancelWorkerTurnInputs(worker: ChildProcess | undefined | null, reason: string): void {
+  if (!worker) return;
+  for (const request of workerTurnInputs.get(worker) ?? []) request.abort(new Error(reason));
+}
+
 function trackLifecycleRetirement(ds: DaemonSession, worker: ChildProcess): void {
+  cancelWorkerTurnInputs(worker, 'turn_input_worker_retired');
   let workers = lifecycleRetiringWorkers.get(ds);
   if (!workers) {
     workers = new Set();
@@ -13497,6 +13505,7 @@ async function prepareLiveRemoteWorkerClose(
     });
     try {
       worker.send({ type: 'close', requestId } as DaemonToWorker);
+      cancelWorkerTurnInputs(worker, 'turn_input_session_closing');
     } catch (err) {
       finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
@@ -31006,6 +31015,14 @@ function setupWorkerHandlers(
           break;
         }
         let result = unavailable;
+        const controller = new AbortController();
+        const disconnected = () => controller.abort(new Error('turn_input_worker_disconnected'));
+        const waits = workerTurnInputs.get(worker) ?? new Set<AbortController>();
+        waits.add(controller);
+        workerTurnInputs.set(worker, waits);
+        worker.once('disconnect', disconnected);
+        worker.once('exit', disconnected);
+        if (!worker.connected) disconnected();
         try {
           const scope = pluginTurnScope(ds, msg.turnId);
           const frozen = ds.session.turnReplyContexts?.[msg.turnId];
@@ -31036,8 +31053,13 @@ function setupWorkerHandlers(
               ...(transport.inlineBudgetMs !== undefined ? { inlineBudgetMs: transport.inlineBudgetMs } : {}),
             },
             ...(history ? { resources: turnInputResourceHandles(history) } : {}),
-          }, segments);
+          }, segments, worker, controller.signal);
         } catch { logger.warn(`[${t}] plugin turn input unavailable`); }
+        finally {
+          waits.delete(controller);
+          worker.off('disconnect', disconnected);
+          worker.off('exit', disconnected);
+        }
         reply(ownsWorkerSession() ? result : unavailable);
         break;
       }

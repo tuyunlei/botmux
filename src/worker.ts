@@ -65,7 +65,7 @@ import {
   EMPTY_TURN_INPUT, TURN_INPUT_BUDGET, TURN_INPUT_UNAVAILABLE,
   applyTurnInput, parseTurnInputResult, type TurnInputResult,
 } from './core/plugins/turn-input/contract.js';
-import { freezeTurnHook, readTurnHook } from './core/plugins/turn-input/store.js';
+import { readTurnHook } from './core/plugins/turn-input/store.js';
 import { applyTurnInputToStructured } from './core/plugins/turn-input/worker-input.js';
 import { SCHEDULE_PROMPT_UNDELIVERED_ERROR_CODE } from './core/deferred-schedule-settlement.js';
 import { supportsTranscriptReplyDeliveryForBot } from './core/reply-delivery.js';
@@ -56582,9 +56582,9 @@ async function prepareWorkerTurnInput(
         } }, undefined, error => { if (error) finish(fallback); });
       } catch { finish(fallback); }
     });
-    // An IPC failure can race a host response. Whichever candidate was
-    // committed first is the one every retry and replacement receives.
-    return parseTurnInputResult(freezeTurnHook(dataDir, turn, 'input', value)) ?? unavailable;
+    // Only the daemon freezes a completed attempt. IPC loss or a cancelled
+    // owner must not store fallback under the replacement worker's attempt.
+    return parseTurnInputResult(value) ?? unavailable;
   } catch {
     return unavailable;
   }

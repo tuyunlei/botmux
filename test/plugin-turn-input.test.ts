@@ -86,7 +86,8 @@ it('validates the turn-input contribution and grant rules', () => {
   expect(parseBotmuxManifest({ id: 'fixture-input', turnInput: manifest })).toMatchObject({ turnInput: manifest });
   const waiting = { ...manifest, waitForResponse: true };
   expect(parseBotmuxManifest({ id: 'fixture-input', turnInput: waiting })).toMatchObject({ turnInput: waiting });
-  expect(() => parseBotmuxManifest({ id: 'fixture-input', turnInput: { ...waiting, timeoutMs: 1500 } })).toThrow();
+  const mixed = { ...waiting, timeoutMs: 1500 };
+  expect(parseBotmuxManifest({ id: 'fixture-input', turnInput: mixed })).toMatchObject({ turnInput: mixed });
   expect(() => parseBotmuxManifest({ id: 'fixture-input', turnInput: { ...manifest, endpoint: '//outside.test' } })).toThrow();
   // A rule with an unknown capability, a malformed ID or an event capability
   // without events is dropped whole.
@@ -102,8 +103,10 @@ it('renews the recall wait on progress, and releases it on lost progress or a br
   { timeout: 16_000 }, async () => {
   const root = temp();
   const id = 'fixture-input-wait-for-response';
-  plugin(id, { service: { mode: 'manual' }, turnInput: { ...manifest, waitForResponse: true } });
+  plugin(id, { service: { mode: 'manual' }, turnInput: { ...manifest, waitForResponse: true, timeoutMs: 1500 } });
   const auth = getOrCreatePluginCardActionToken(id);
+  let started: () => void = () => {};
+  const firstRequest = new Promise<void>(resolve => { started = resolve; });
   const server = createServer(async (req, res) => {
     expect(req.headers.accept).toBe(TURN_INPUT_PROGRESS_TYPE);
     expect(req.headers.authorization).toBe(`Bearer ${auth}`);
@@ -114,7 +117,13 @@ it('renews the recall wait on progress, and releases it on lost progress or a br
     res.write('{"type":"progress","phase":"received"}\n');
     if (query === 'disconnect') return res.destroy();
     if (query === 'stall') return;
-    const pulse = setInterval(() => res.write('{"type":"progress","phase":"jev"}\n'), 1000);
+    if (query === 'replace-me') { started(); return; }
+    if (query === 'replacement') {
+      res.end(JSON.stringify({ type: 'result', value: { schemaVersion: 1,
+        sections: [{ label: 'replacement', text: 'fresh recall' }] } }) + '\n');
+      return;
+    }
+    const pulse = setInterval(() => res.write('{"type":"progress","phase":"other-provider-stage"}\n'), 1000);
     const result = setTimeout(() => res.end(JSON.stringify({ type: 'result', value: {
       schemaVersion: 1, sections: [{ label: 'late recall', text: 'keep this record' }],
     } }) + '\n'), TURN_INPUT_PROGRESS_IDLE_MS + 400);
@@ -130,6 +139,12 @@ it('renews the recall wait on progress, and releases it on lost progress or a br
   if (!address || typeof address === 'string') throw new Error('expected TCP address');
   writeFileSync(pluginServiceStatePath(id), JSON.stringify({ pluginId: id, status: 'online', port: address.port }));
   const bot = { plugins: [id], pluginGrants: grants(id, ['turn.input']) };
+  const abandoned = turnInputForTurn(root, bot, turn, { ...request, query: 'replace-me' }, [], {});
+  await firstRequest;
+  const fresh = turnInputForTurn(root, bot, turn, { ...request, query: 'replacement' }, [], {});
+  expect(parseTurnInputResult(await abandoned)?.context).toContain('reason="unavailable"');
+  expect(parseTurnInputResult(await fresh)?.context).toContain('fresh recall');
+  expect(parseTurnInputResult(readTurnHook(root, turn, 'input'))?.context).toContain('fresh recall');
   const run = async (query: string) => {
     const attempt = { ...turn, turnId: `om_${query}` };
     return parseTurnInputResult(await turnInputForTurn(root, bot, attempt, { ...request, turnId: attempt.turnId, query }, []));

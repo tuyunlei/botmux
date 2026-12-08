@@ -99,7 +99,7 @@ export function readTurnInputContribution(raw: unknown): TurnInputContribution |
   if (raw === undefined) return;
   const value = raw as Partial<TurnInputContribution> | null;
   if (value?.schemaVersion !== 1 || value.endpoint !== TURN_INPUT_ENDPOINT
-    || (value.waitForResponse !== undefined && (value.waitForResponse !== true || value.timeoutMs !== undefined))
+    || (value.waitForResponse !== undefined && value.waitForResponse !== true)
     || (value.timeoutMs !== undefined && (!Number.isSafeInteger(value.timeoutMs)
       || value.timeoutMs < 1 || value.timeoutMs > TURN_INPUT_MAX_TIMEOUT_MS))) {
     throw new Error('invalid_plugin_turn_input');
