@@ -15,6 +15,28 @@ import {
   type TranscriptEvent,
 } from '../src/services/claude-transcript.js';
 
+describe('native foreground readiness', () => {
+  it('requires a native close and gives a queued task wake priority even if another task still runs', () => {
+    const tracker = new BackgroundTaskTracker();
+    tracker.launch('other-task', 'shell');
+    const notice = '<task-notification>\n<task-id>finished</task-id>\n<status>completed</status>\n</task-notification>';
+    tracker.observe({ type: 'assistant', message: { role: 'assistant', stop_reason: 'end_turn', content: [] } });
+    expect(tracker.canStartForegroundTurn()).toBe(false);
+    tracker.observe({ type: 'system', subtype: 'turn_duration' });
+    expect(tracker.canStartForegroundTurn()).toBe(true);
+    tracker.observe({ type: 'queue-operation', operation: 'enqueue', content: notice });
+    expect(tracker.backgroundWait()).toBe(1);
+    expect(tracker.canStartForegroundTurn()).toBe(false);
+    tracker.observe({ type: 'queue-operation', operation: 'dequeue' });
+    tracker.observe({ type: 'user', message: { role: 'user', content: notice } });
+    expect(tracker.canStartForegroundTurn()).toBe(false);
+    tracker.observe({ type: 'system', subtype: 'turn_duration' });
+    expect(tracker.canStartForegroundTurn()).toBe(true);
+    tracker.reset();
+    expect(tracker.canStartForegroundTurn()).toBe(false);
+  });
+});
+
 function assistantAgent(uuid: string, toolUseId: string, name: 'Agent' | 'Task' = 'Agent'): TranscriptEvent {
   return {
     type: 'assistant',
