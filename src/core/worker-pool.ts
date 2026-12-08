@@ -28664,7 +28664,20 @@ function setupWorkerHandlers(
   // the notice on a session that is no longer running Claude at all.
   if (sessionCliId(ds, getBot(ds.larkAppId).config) !== 'claude-code') {
     ds.modelFallback = undefined;
-    persistStreamCardState(ds);
+    if (ds.session.claudeQuotaRecovery) {
+      const hadActiveClaudeQuota = !!ds.session.claudeQuotaRecovery.active;
+      const quota = ds.session.claudeQuotaRecovery;
+      ds.session.claudeQuotaRecovery = undefined;
+      try {
+        if (hadActiveClaudeQuota) clearUsageLimitState(ds);
+        persistStreamCardState(ds, { forceWrite: !hadActiveClaudeQuota });
+      } catch (error) {
+        ds.session.claudeQuotaRecovery = quota;
+        throw error;
+      }
+    } else {
+      persistStreamCardState(ds);
+    }
   }
   ds.pendingActiveRuntimeCardRefresh = undefined;
   const sessionController = ds.initConfig?.sessionContract ? controllerForSession(ds) : undefined;
@@ -29700,6 +29713,26 @@ function setupWorkerHandlers(
     };
   };
 
+  const notifyQuotaWithFallbackChain = (
+    limit: CliUsageLimitState,
+    turnId: string | undefined,
+    notificationKey: string,
+    ownsLimit: () => boolean,
+    requestUuid?: string,
+  ): void => {
+    const notify = (): void => notifyQuotaLimitEpisode(limit, turnId, ownsLimit, notificationKey, requestUuid);
+    const chainOwnsLimit = callbacks?.startQuotaFallbackChainSwitch?.(ds, {
+      kind: limit.kind,
+      transient: isTransientRateLimit(limit),
+      sourceTurnId: turnId,
+      worker,
+      reply: text => scopedReply(text, 'text', turnId),
+      notifyOwner: quotaChainOwnerDm(ds),
+      fallThrough: () => { if (ownsLimit()) notify(); },
+    });
+    if (!chainOwnsLimit) notify();
+  };
+
   /** 文本帧和截图帧共享单一限额触发边沿，各自在通过来源和静默检查后调用 */
   const notifyUsageLimitEdge = (
     triggerEdge: UsageLimitTriggerEdge | undefined,
@@ -30107,22 +30140,11 @@ function setupWorkerHandlers(
       logger.warn(`[${t}] Antigravity quota rotation refused: session account identity is unknown`);
     }
 
-    const notifyOwnerAndHandOff = (): void => notifyQuotaLimitEpisode(limit, turnId, undefined, notificationKey);
-    const chainOwnsLimit = callbacks?.startQuotaFallbackChainSwitch?.(ds, {
-      kind: limit.kind,
-      transient: isTransientRateLimit(limit),
-      sourceTurnId: turnId,
-      worker,
-      reply: text => scopedReply(text, 'text', turnId),
-      notifyOwner: quotaChainOwnerDm(ds),
-      fallThrough: () => {
-        if (ownsLifecycleMutation() && ds.lastScreenStatus === 'limited' && ds.usageLimit
-          && usageLimitStateKey(ds.usageLimit) === limitKey) notifyOwnerAndHandOff();
-      },
-    });
-    if (!chainOwnsLimit) notifyOwnerAndHandOff();
+    notifyQuotaWithFallbackChain(limit, turnId, notificationKey,
+      () => ownsLifecycleMutation() && ds.lastScreenStatus === 'limited' && !!ds.usageLimit
+        && usageLimitStateKey(ds.usageLimit) === limitKey);
   };
-  const handleClaudeQuotaSignal = (signal: ClaudeQuotaSignal, turnId?: string): void => {
+  const handleClaudeQuotaSignal = (signal: ClaudeQuotaSignal, turnId?: string, dispatchAttempt?: number): void => {
     const now = Date.now();
     const previous = ds.session.claudeQuotaRecovery;
     const previousLimit = ds.usageLimit;
@@ -30159,6 +30181,9 @@ function setupWorkerHandlers(
       const episodeChanged = previous?.active?.id !== next?.active?.id;
       if (episodeChanged && next?.active) {
         ds.lastScreenStatus = 'limited';
+        if (signal.kind === 'refused') rememberCoreOnlyLimit(ds, {
+          structuredNativeGatewayLimit: true, usageLimit: next.active.limit, dispatchAttempt,
+        }, provenScreenTurnId(turnId, dispatchAttempt), ds.workerGeneration);
         armUsageLimitRetryTimer(ds);
         publishWaitingPatch(ds);
         syncUsageRefreshTimer(ds);
@@ -30179,9 +30204,9 @@ function setupWorkerHandlers(
     }
     if (notify && next?.active) {
       const episode = next.active;
-      notifyQuotaLimitEpisode(episode.limit, target,
+      notifyQuotaWithFallbackChain(episode.limit, target, episode.id,
         () => ownsLifecycleMutation() && ds.session.claudeQuotaRecovery?.active?.id === episode.id,
-        episode.id, episode.id);
+        episode.id);
     }
     worker.send({ type: 'claude_quota_state', state: next,
       ...(signal.kind === 'menu' ? { requestId: signal.requestId } : {}),
@@ -31505,7 +31530,7 @@ function setupWorkerHandlers(
       case 'claude_quota': {
         const owns = msg.signal.kind === 'observe' ? ownsWorkerSession() : ownsLifecycleMutation();
         if (!owns || sessionCliId(ds, botCfg) !== 'claude-code') break;
-        handleClaudeQuotaSignal(msg.signal, msg.turnId);
+        handleClaudeQuotaSignal(msg.signal, msg.turnId, msg.dispatchAttempt);
         break;
       }
       case 'admit_scheduled_input': {

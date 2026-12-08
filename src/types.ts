@@ -3102,7 +3102,7 @@ export type WorkerToDaemonBase =
   | { type: 'turn_input_request'; requestId: string; turnId: string; dispatchAttempt?: number; transport: { writeBytes: number; estimatedInputMs?: number; inlineBudgetMs?: number; files: boolean } }
   | { type: 'traex_model_pool_prune'; requestId: string; expectedPolicyKey: string; availableModels: string[]; turnId?: string; dispatchAttempt?: number }
   | import('./services/final-output-handoff.js').FinalOutputOffer
-  | { type: 'claude_quota'; signal: import('./services/claude-quota-recovery.js').ClaudeQuotaSignal; turnId?: string }
+  | { type: 'claude_quota'; signal: import('./services/claude-quota-recovery.js').ClaudeQuotaSignal; turnId?: string; dispatchAttempt?: number }
   | { type: 'admit_scheduled_input'; requestId: string; turnId: string }
   | { type: 'cancel_deployment_continuation'; requestId: string }
   | { type: 'protected_mcp_secret_channel_request'; requestId: string; capabilityId: string }

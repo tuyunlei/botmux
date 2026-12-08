@@ -14243,7 +14243,8 @@ let claudeQuotaState: ClaudeQuotaRecovery | undefined;
 let claudeQuotaRefusalPending = false;
 
 function sendClaudeQuota(signal: ClaudeQuotaSignal, turnId?: string): void {
-  send({ type: 'claude_quota', signal, turnId });
+  send({ type: 'claude_quota', signal, turnId,
+    ...(turnId && turnId === currentBotmuxTurnId ? { dispatchAttempt: currentBotmuxDispatchAttempt } : {}) });
 }
 
 function claudeQuotaBlocksAutomatic(): boolean {
