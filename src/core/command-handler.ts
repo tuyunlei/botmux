@@ -1,4 +1,5 @@
 import { codexAppExecutionLine } from './stream-card-activity.js';
+import { LarkTurnRecall, recallRoute } from '../services/lark-turn-recall.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
 import { sessionDelegatedSlashCommands } from './remote-runner-slash.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
@@ -10148,6 +10149,8 @@ export async function startCodexAppThreadSession(
     }
     current.session.adoptedFrom = undefined;
     sessionStore.updateSession(current.session);
+    new LarkTurnRecall(config.session.dataDir, current.larkAppId).updateRoute(current.session.sessionId,
+      recallRoute(current.chatId, current.scope, current.session.rootMessageId, current.session.projectRouteRevision));
     forkWorker(current, '', true);
     noteProjectAssociationChanged(current.session);
     return { status: 'switched' as const, anchor: sessionAnchorId(current) };
@@ -10313,6 +10316,8 @@ export async function startAdoptSession(
     sessionStore.updateSession(current.session);
     let admission: 'accepted' | 'rejected';
     try {
+      new LarkTurnRecall(config.session.dataDir, current.larkAppId).updateRoute(current.session.sessionId,
+        recallRoute(current.chatId, current.scope, current.session.rootMessageId, current.session.projectRouteRevision));
       admission = forkAdoptWorker(current);
     } catch (err) {
       restorePreviousAdoptLineage();
