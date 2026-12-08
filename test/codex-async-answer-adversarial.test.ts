@@ -87,13 +87,17 @@ function steerScope(): Record<string, any> {
   const path = 'src/codex-app-runner.ts';
   Object.assign(scope, {
     AppServerRpcError: productionClass(path, 'AppServerRpcError', scope),
+    RecallAdmissionVeto: productionClass(path, 'RecallAdmissionVeto', scope),
     activeTurn: root(), queue: [answer()], threadId: 'thread', args: { cwd: process.cwd() },
     buildCodexAppTurnStartParams, emitLifecycle: vi.fn(),
     fenceUnknown: vi.fn(() => { scope.generationFenced = true; }),
     resumeBufferedGroupCompletion: () => false,
   });
   scope.activeTurn.resolveDone = vi.fn();
-  for (const name of ['isExplicitExpectedTurnInactive', 'isDefiniteRpcRejection', 'tryAdmitSteer']) {
+  for (const name of [
+    'requestWithRecallAdmission', 'settleRecallAdmissions', 'resetRecallAdmissions',
+    'isExplicitExpectedTurnInactive', 'isDefiniteRpcRejection', 'tryAdmitSteer',
+  ]) {
     scope[name] = productionFunction(path, name, scope);
   }
   return scope;

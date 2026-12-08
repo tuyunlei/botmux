@@ -64,10 +64,11 @@ import { atomcodeDataDir } from './services/atomcode-models.js';
 import { supportsZeroPromptInjection } from './core/prompt-injection.js';
 import {
   EMPTY_TURN_INPUT, TURN_INPUT_BUDGET, TURN_INPUT_UNAVAILABLE,
-  applyTurnInput, parseTurnInputResult, type TurnInputResult,
+  applyTurnInput, parseTurnInputResult, redactRecalledTurnInput, type TurnInputResult,
 } from './core/plugins/turn-input/contract.js';
 import { readTurnHook } from './core/plugins/turn-input/store.js';
-import { applyTurnInputToStructured } from './core/plugins/turn-input/worker-input.js';
+import { applyTurnInputToStructured, recalledGroupHistoryFiles, redactGroupHistory, redactStructuredGroupHistory } from './core/plugins/turn-input/worker-input.js';
+import { invalidateTurnInputFile } from './core/plugins/turn-input/files.js';
 import { SCHEDULE_PROMPT_UNDELIVERED_ERROR_CODE } from './core/deferred-schedule-settlement.js';
 import { supportsTranscriptReplyDeliveryForBot } from './core/reply-delivery.js';
 import { TurnProgressNotice, progressNoticeIntervalMinutes } from './utils/turn-progress-notice.js';
@@ -214,15 +215,11 @@ import { rawCommandWriteOptionsFor } from './core/raw-command-write-options.js';
 import { classifyRawDispatchFailure, rewrapSubmissionFailure } from './core/raw-dispatch-failure.js';
 import { publishCliSessionIdToDaemon } from './core/cli-session-id-publisher.js';
 import {
-  claudeSteerAttemptKey, claudeSteerJournalDirectory, claudeSteerProcessGone, claudeSteerProcessIdentity,
+  claudeRawCommandFingerprint, claudeRawCommandWasRecorded, claudeSteerAttemptKey, claudeSteerJournalDirectory, claudeSteerProcessGone, claudeSteerProcessIdentity,
   finishClaudeSteerAttempt, inspectRetiredClaudeSteer, observeClaudeInputReceipt,
-  persistClaudeSteerAttempt, readClaudeSteerAttempts, readActiveClaudeDelivery, recordActiveClaudeDelivery,
+  persistClaudeSteerAttempt, readClaudeSteerAttempts,
   type ClaudeInputReceipt, type ManagedClaudeSteerAttempt,
 } from './services/claude-input-receipt.js';
-import { activeClaudeSteerRefusal, activeClaudeSteerTurnId, sameActiveClaudeDelivery, validActiveClaudeDeliveryId,
-  type ActiveClaudeSteerInput, type ActiveClaudeSteerRefusal, type ActiveClaudeSteerResult,
-  type ActiveClaudeSteerReceipt, type ActiveClaudeSteerRoute, type ActiveClaudeSteerScope } from './core/active-claude-steer.js';
-import { getGroupContextMessage } from './services/group-context-store.js';
 import { ActiveTurnAuthority, compatibleAuthorityPrincipal, type TurnAuthorityIdentity } from './core/active-turn-authority.js';
 import { isValidMarkerIdentityTurnId } from './core/turn-id-shape.js';
 import {
@@ -356,6 +353,7 @@ import {
   dropNoReplayPendingInputsOnBackendExit,
   inputForcesSerialTurn,
   mergeQueuedCliInput,
+  replaceQueuedCliInputMembers,
   pendingInputMayFlush,
   promoteInteractiveInputPastSchedules,
   promoteInteractiveInputPastQuotaSchedules,
@@ -376,6 +374,8 @@ import {
 } from './utils/pending-input-queue.js';
 import { parseScheduledTurnId } from './core/scheduled-turn-provenance.js';
 import { recordSessionTurnInput, updateSessionTurnNativeAnchor } from './services/session-turns.js';
+import { LarkTurnRecall, isRecallTurnId, recalledLarkInput } from './services/lark-turn-recall.js';
+import { containsUnknownFeishuFragment } from './services/feishu-input-fragments.js';
 import { remoteWorkerShutdownInputBlocker } from './core/remote-worker-shutdown-readiness.js';
 import { remoteRunnerPassthroughReplyKey } from './core/remote-runner-passthrough.js';
 import { detachIdleRemoteRunnerForTransfer } from './core/transfer-runner-detach.js';
@@ -397,6 +397,7 @@ import {
   isPiSubmitReadyEvent,
   shouldArmPiSubmitReadyGate,
 } from './adapters/cli/pi-submit-ready.js';
+import { normalizeCommandText, readClaudeFramedComposer } from './core/startup-command-recovery.js';
 import { shouldRunStartupCommandsOnSpawn, shouldDeferInitialPromptForStartup, shouldDeferInitialPromptForReattach, judgeStartupCommandAck, STARTUP_COMMAND_ACK_TIMEOUT_MS as DEFAULT_STARTUP_COMMAND_ACK_TIMEOUT_MS } from './core/startup-commands.js';
 import {
   classifyStartupCommandComposer,
@@ -592,6 +593,7 @@ import {
   UNREAD_TURN_RELOCATE_RETRY_MS,
   type BridgeReadPosition,
 } from './services/claude-bridge-blind-turn.js';
+import { RUNNER_INPUT_DISCARD, RUNNER_INPUT_DISCARD_PROBE } from './adapters/cli/runner-input.js';
 import { terminalInputSubmits, wrapBracketedPaste } from './adapters/cli/tui-input.js';
 import { WebTerminalInputController, WebTerminalInputWireState } from './core/web-terminal-input-controller.js';
 import { isNonDrawingControlOnly } from './core/terminal-non-drawing.js';
@@ -1187,6 +1189,7 @@ import { MinimaxFinalReceiver } from './services/minimax-final-control.js';
 import { RunnerControlDecoder } from './adapters/cli/runner-control-channel.js';
 import {
   CODEX_APP_ACTIVE_WRITER_EXIT_CODE,
+  CODEX_APP_SANDBOX_RECALL_WARNING,
   normalizeCodexAppLifecycleEvent,
   normalizeFinalUsage,
 } from './services/codex-app-runner-protocol.js';
@@ -2423,7 +2426,26 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       const turnInput = cfg.pluginTurnContext && cfg.turnId
         ? await prepareWorkerTurnInput(cfg, cfg.turnId, cfg.dispatchAttempt, initialPrompt) : undefined;
       assertRpcEngagementCurrent();
-      const firstTurnPrompt = turnInput ? applyTurnInput(initialPrompt, turnInput) : initialPrompt;
+      const openingUnknown = typeof opaqueFeishuInputScope === 'function' ? opaqueFeishuInputScope(cfg, initialPrompt, turnInput) : undefined;
+      const openingRecall = typeof workerLarkRecall === 'function' ? workerLarkRecall(cfg, cfg.turnId, !!openingUnknown) : undefined;
+      const contextRecalls = openingRecall && cfg.turnId ? openingRecall.recalledContext(cfg.sessionId, cfg.turnId) : [];
+      const recalled = openingRecall && cfg.turnId
+        ? openingRecall.checkInput(cfg.sessionId, cfg.turnId, contextRecalls)
+        : [];
+      const placeholders = typeof workerRecallPlaceholders === 'function' ? workerRecallPlaceholders(openingRecall, cfg.turnId) : [];
+      const placeholderIds = placeholders.map(notice => notice.id);
+      if ((recalled.length && !placeholderIds.length)
+        || (openingRecall && cfg.turnId && !openingRecall.routeIsCurrent(cfg.sessionId, cfg.turnId))
+        || (typeof mayWriteWorkerRecall === 'function' && !mayWriteWorkerRecall(openingRecall, cfg.turnId, placeholderIds))) {
+        return 'not-engaged';
+      }
+      const omitOpeningUnknown = !!(cfg.chatId && openingRecall?.hasRecalls(cfg.chatId));
+      const openingTurnInput = openingRecall && turnInput ? redactWorkerTurnInput(cfg, turnInput) : turnInput;
+      const initialWithContext = openingTurnInput ? applyTurnInput(initialPrompt, openingTurnInput) : initialPrompt;
+      const firstTurnPrompt = placeholders.length ? recalledLarkInput(placeholders.map(notice => notice.messageId))
+        : typeof redactWorkerGroupHistory === 'function'
+          ? redactWorkerGroupHistory(initialWithContext, contextRecalls, [], omitOpeningUnknown)
+          : initialWithContext;
       const firstIdentity: CodexRpcTurnIdentity = {
         turnId: cfg.turnId ?? `codex-rpc-${randomBytes(8).toString('hex')}`,
         ...(cfg.dispatchAttempt !== undefined
@@ -2441,8 +2463,27 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       // Three-state delivery (P1-1, exactly-once priority): 'accepted' (ack or
       // rollout evidence), 'not-sent' (frame never dispatched → safe paste), or
       // 'ambiguous' (dispatched, unconfirmed → engaged but NEVER resend).
-      const first = await engine.sendFirstTurn(firstTurnPrompt, firstIdentity,
+      const openingEngine = engine;
+      const startNative = () => openingEngine.sendFirstTurn(firstTurnPrompt, firstIdentity,
         (tid) => codexRolloutProbe(cfg.cliId, tid, firstTurnPrompt, 12_000));
+      const openingAttempt = openingRecall && cfg.turnId ? randomBytes(16).toString('hex') : undefined;
+      let first: Awaited<ReturnType<typeof startNative>>;
+      if (openingAttempt) {
+        const turnId = cfg.turnId!;
+        openingRecall!.beginAttempt(cfg.sessionId, turnId, openingAttempt, 'rpc:' + engineCliGeneration,
+          [...contextRecalls, ...recalled], placeholderIds, !omitOpeningUnknown && !placeholders.length ? openingUnknown : undefined);
+        openingRecall!.markAttemptSubmitting(openingAttempt);
+        const veto = new SubmissionWriteError('Recall changed before the first native RPC', undefined, false);
+        try {
+          first = await openingRecall!.submitBatchAtBoundary(cfg.sessionId, [{ turnId, attemptId: openingAttempt }],
+            () => { throw veto; }, startNative);
+        } catch (error) {
+          if (error !== veto) throw error;
+          first = { outcome: 'not-sent' };
+        }
+        openingRecall!.resolveAttempt(cfg.sessionId, openingAttempt, first.outcome === 'accepted' ? 'submitted'
+          : first.outcome === 'ambiguous' ? 'unknown' : 'untouched', first.nativeTurnId);
+      } else first = await startNative();
       freshDeliveryOwned = first.outcome !== 'not-sent';
       // restart/close may have settled this exact attempt as ambiguous while the
       // rollout probe was pending. Fence before ANY durable/bridge/global engine
@@ -2457,6 +2498,10 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         log('Codex RPC fresh first turn: frame not dispatched → falling back to paste (safe, single execution)');
         clearRpcEnginePidMarker();
         return 'not-engaged';
+      }
+      if (first.outcome === 'accepted' && !openingAttempt && typeof finishWorkerRecallWrite === 'function') {
+        if (cfg.turnId && !placeholderIds.length) openingRecall?.recordSubmission(cfg.sessionId, cfg.turnId, contextRecalls);
+        finishWorkerRecallWrite(openingRecall, cfg.turnId, placeholderIds);
       }
       if (firstTurnCatalog && deferredPluginSkillCatalog === firstTurnCatalog) {
         // The frame left with the catalog inside it; never attach it again.
@@ -4854,16 +4899,6 @@ function notifyNativeTranscriptConsumedLarkTurn(
         : {}),
     }
     : undefined;
-  if (exactAttempt?.item.activeClaudeSteer && claudeSteerJournal && resolvedSessionId) {
-    const binding = exactAttempt.item.activeClaudeSteer;
-    exactAttempt.activeDelivery = {
-      deliveryId: binding.deliveryId, expectedTurnId: binding.expectedTurnId, expectedAttempt: binding.expectedAttempt,
-      actualTurnId: absorbedHost?.hostTurnId ?? turn.turnId,
-      actualAttempt: absorbedHost?.hostDispatchAttempt ?? turn.dispatchAttempt,
-      nativeSessionId: resolvedSessionId, nativeAnchor: turn.absorbedAtUuid ?? turn.userUuid,
-    };
-    persistActiveClaudeNativeReceipt(exactAttempt);
-  }
   if (exactAttempt?.item.durablePrimaryInbox && exactAttempt.item.dispatchAttempt !== undefined
     && typeof persistAndPublishDurableClaudeReceipt === 'function') {
     persistAndPublishDurableClaudeReceipt(exactAttempt, {
@@ -6978,11 +7013,16 @@ const STARTUP_CMD_CAP_MS = 4_000;
  *  registers the match before submit) → a separate Enter, or fall back to a
  *  single write + CR. Shared by the `raw_input` IPC handler and
  *  runStartupCommands so both stay in lockstep. */
+interface RawRecallBoundary {
+  check(): void;
+  submit?: (write: () => void | boolean) => void | boolean;
+}
 async function sendRawCommandLine(
   be: NonNullable<typeof backend>,
   content: string,
-  opts: { submit?: boolean; turnId?: string } = {},
+  opts: { submit?: boolean; turnId?: string; recallBoundary?: RawRecallBoundary } = {},
 ): Promise<void> {
+  opts.recallBoundary?.check();
   // Long-lived framed runners (minimax, …) must receive even raw passthrough
   // lines through their frame protocol's full submit transaction. The generic
   // literal writer has no pre-flush/chunk-retry/ambiguity semantics: a dropped
@@ -7023,8 +7063,12 @@ async function sendRawCommandLine(
   const writeLifetime = cliLifetimeNonce;
   const writeOptions = {
     ...rawCommandWriteOptionsFor(cliAdapter ?? undefined, lastInitConfig?.cliId, content),
-    isCurrent: () => backend === be && cliSpawnGeneration === writeGeneration
-      && cliLifetimeNonce === writeLifetime && !webTerminalInputWireDirty(),
+    ...(opts.recallBoundary?.submit ? { submit: opts.recallBoundary.submit } : {}),
+    isCurrent: () => {
+      opts.recallBoundary?.check();
+      return backend === be && cliSpawnGeneration === writeGeneration
+        && cliLifetimeNonce === writeLifetime && !webTerminalInputWireDirty();
+    },
   };
   // Mojo is headless: write(content) submits a complete task, and a separate
   // Enter is an empty task that it correctly refuses. Do not add a TUI beat or
@@ -7276,6 +7320,7 @@ async function sendRawCommandLineWithRecoveryFence(
   content: string,
   beforeWrite?: () => void,
   turnId?: string,
+  recallBoundary?: RawRecallBoundary,
 ): Promise<void> {
   const previous = commandLineWriteTail;
   let release!: () => void;
@@ -7288,7 +7333,7 @@ async function sendRawCommandLineWithRecoveryFence(
     );
     const transaction = await runAmbiguousSubmissionTransaction(
       be,
-      () => sendRawCommandLine(be, content, { turnId }),
+      () => sendRawCommandLine(be, content, { turnId, ...(recallBoundary ? { recallBoundary } : {}) }),
       undefined,
       () => {
         invalidatePromptReadinessEvidence();
@@ -9408,6 +9453,13 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
     pendingRawInputs.push(msg);
     return;
   }
+  const rawRecall = typeof workerLarkRecall === 'function' ? workerLarkRecall(lastInitConfig, msg.turnId) : undefined;
+  let rawRecallVetoed = false;
+  const guardRawRecall = rawRecall ? () => {
+    if (rawRecall.routeIsCurrent(sessionId!, msg.turnId!) && !rawRecall.checkInput(sessionId!, msg.turnId!).length) return;
+    rawRecallVetoed = true;
+    throw new SubmissionWriteError('Feishu recalled the command before native submission', undefined, false);
+  } : undefined;
   const writeRawInput = async (
     targetBackend: SessionBackend,
     fence?: AdoptWriteFence,
@@ -9434,11 +9486,31 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
       const rawCommandContent = isCodebuddy
         ? cliAdapter?.prepareRawCommand?.(msg.content) ?? msg.content
         : msg.content;
+      const rawAttempt = guardRawRecall && rawRecall && sessionId && msg.turnId && lastInitConfig?.cliId === 'claude-code'
+        && typeof claudeRecallAttempt === 'function'
+        ? claudeRecallAttempt(rawRecall, targetBackend, sessionId, msg.turnId, rawCommandContent, [], [], undefined, undefined, true)
+        : undefined;
+      const recallBoundary = guardRawRecall && {
+        check: guardRawRecall,
+        ...(rawAttempt ? { submit: (write: () => void | boolean) =>
+          rawAttempt.submit(() => write() !== false, () => {
+            rawRecallVetoed = true;
+            throw new SubmissionWriteError('Feishu recalled the command before the submit key', undefined, false);
+          }) } : {}),
+      };
       await sendRawCommandLineWithRecoveryFence(targetBackend, rawCommandContent, () => {
         // A passthrough (/compact, /model, ...) lands as a REAL mojo turn, so the
         // credential snapshot has to be applied here — at the write moment, which
         // is the same point flushPending applies it for a queued message. Without
         // this, a cleared or rotated JWT did not take effect on these turns.
+        if (guardRawRecall) {
+          guardRawRecall();
+          if (typeof recoverClaudeRecallDrafts === 'function' && lastInitConfig?.cliId === 'claude-code'
+            && !recoverClaudeRecallDrafts(targetBackend)) {
+            throw new SubmissionWriteError('Previous Claude draft still owns the native composer', undefined, false);
+          }
+          rawAttempt?.start();
+        }
         if (typeof snapshotClaudePreStartForLocalPassthrough === 'function') {
           claudePreStart = snapshotClaudePreStartForLocalPassthrough(msg);
         }
@@ -9488,7 +9560,9 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         // transcript; arm the capture before the bytes land.
         const btwQuestion = claudeBtwQuestion(msg.content);
         if (btwQuestion) armBtwCapture(btwQuestion, msg.turnId);
-      }, msg.turnId);
+      }, msg.turnId, ...(recallBoundary ? [recallBoundary] as const : []));
+      if (rawAttempt) rawAttempt.confirm();
+      else if (rawRecall && sessionId && msg.turnId) rawRecall.recordSubmission(sessionId, msg.turnId);
       sent = true;
       // Keep non-CodeBuddy raw delivery synchronous as before: even an async
       // no-op would yield a microtask and perturb authority revocation ordering.
@@ -9503,6 +9577,15 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         sent = false;
       }
     } catch (err: any) {
+      if (rawRecallVetoed) {
+        rawRecall!.deferPlaceholders(sessionId!, msg.turnId!);
+        if (lastInitConfig?.cliId === 'claude-code' && typeof scheduleClaudeRecallRecovery === 'function') {
+          scheduleClaudeRecallRecovery(targetBackend);
+        }
+        emitTurnTerminal(msg.turnId!, 'cancelled', 'lark_message_recalled');
+        if (msg.queuedActivationToken) acknowledgeQueuedActivationToken(msg.queuedActivationToken);
+        return false;
+      }
       recoveryFailureReason = err instanceof SubmissionWriteError
         ? err.recoveryFailureReason
         : undefined;
@@ -13152,6 +13235,8 @@ async function waitForCodexAppEngineRoot(
   const assertCurrent = () => { if (!current()) throw cancelled(); };
   assertCurrent();
   codexAppSignedStateObserved = false;
+  codexAppDiscardableInput = false;
+  codexAppRecallDiscardPending = undefined;
   codexAppInputReady = false;
   codexAppReadyAuthority.beginWork();
   revokePromptReadiness();
@@ -13173,6 +13258,10 @@ async function waitForCodexAppEngineRoot(
  * only after the active generation publishes a valid signed state marker. */
 let codexAppSignedStateObserved = false;
 let codexAppRunnerEmitsTerminalRateLimit = false;
+let codexAppDiscardableInput = false;
+let codexAppRecallNativeAdmission: boolean | undefined;
+const codexAppRecallWrites = new Map<string, { item: PendingCliInput; liveness?: number }>();
+let codexAppRecallDiscardPending: { id: string; generation: string } | undefined;
 let codexAppInputReady = false;
 let codexAppControlFatal = false;
 let codexAppControlPersistentGeneration = false;
@@ -13362,6 +13451,8 @@ function stopCodexAppControlChannel(
   codexAppControlRotation = undefined;
   codexAppProofDeadline.clear();
   codexAppSignedStateObserved = false;
+  codexAppDiscardableInput = false;
+  codexAppRecallDiscardPending = undefined;
   codexAppInputReady = false;
   for (const connection of codexAppControlConnections.values()) {
     clearTimeout(connection.authTimer);
@@ -13408,6 +13499,8 @@ function failCodexAppControlGeneration(reason: string): void {
   log(`Codex App control generation failed closed: ${reason}`);
   codexAppControlProven = false;
   codexAppSignedStateObserved = false;
+  codexAppDiscardableInput = false;
+  codexAppRecallDiscardPending = undefined;
   codexAppInputReady = false;
   codexAppTurnLiveness.clear();
   codexAppReadyAuthority.reset();
@@ -13494,12 +13587,15 @@ function activateCodexAppControlConnection(
   const proofKind = identity.generation === codexAppFreshCandidateGeneration
     ? 'fresh runner'
     : 'warm reattach';
-  if (proofKind === 'fresh runner'
-      && codexAppRecoveredDispatches.some(entry => entry.state === 'prepared')) {
-    // A fresh process cannot prove whether the prior generation buffered a
-    // prepared frame. Fail before persisting/announcing this generation or
-    // ACKing authentication; otherwise the daemon may trim recovery state and
-    // observers can briefly treat an unusable runner as active.
+  if (proofKind === 'fresh runner' && codexAppRecoveredDispatches.some(entry => {
+    if (entry.state !== 'prepared') return false;
+    const store = typeof workerLarkRecall === 'function' ? workerLarkRecall(cfg, entry.turnId) : undefined;
+    return !store || !(store.getAttempt(cfg.sessionId, entry.turnId)
+      || store.hasConfirmedSubmission(cfg.sessionId, entry.turnId)
+      || store.hasUnknownSubmission(cfg.sessionId, entry.turnId));
+  })) {
+    // Older prepared entries without recall settlement evidence still need
+    // the existing generation fence before this worker can accept input.
     connection.socket.destroy();
     failCodexAppControlGeneration(
       'Fresh Codex App runner cannot adopt a recovered prepared dispatch',
@@ -13518,6 +13614,8 @@ function activateCodexAppControlConnection(
   clearCodexAppEngineIdentity();
   codexAppControlProven = true;
   codexAppSignedStateObserved = false;
+  codexAppDiscardableInput = false;
+  codexAppRecallDiscardPending = undefined;
   codexAppInputReady = false;
   if (!codexAppProofDeadline.armed) {
     codexAppProofDeadline.arm(() => {
@@ -13822,6 +13920,8 @@ function acceptCodexAppControlSocket(
       clearCodexAppEngineIdentity();
       codexAppControlProven = false;
       codexAppSignedStateObserved = false;
+      codexAppDiscardableInput = false;
+      codexAppRecallDiscardPending = undefined;
       codexAppInputReady = false;
       codexAppReadyAuthority.beginWork();
       codexAppTurnLiveness.beginReattachObservation();
@@ -14133,6 +14233,8 @@ async function prepareCodexAppControlGeneration(
   codexAppControlStateValue = undefined;
   codexAppControlProven = false;
   codexAppSignedStateObserved = false;
+  codexAppDiscardableInput = false;
+  codexAppRecallDiscardPending = undefined;
   codexAppInputReady = false;
   codexAppReadyAuthority.reset();
   codexAppControlFatal = false;
@@ -29717,6 +29819,15 @@ async function writeAdoptMessage(
     return 'stale-before-write';
   }
   const adoptBackend = executionFence.backend;
+  const adoptedClaude = cliAdapter?.id === 'claude-code' || lastInitConfig?.cliId === 'claude-code';
+  if (adoptedClaude && typeof recoverClaudeRecallDrafts === 'function'
+    && !recoverClaudeRecallDrafts(adoptBackend)) return 'stale-before-write';
+  if (adoptedClaude && typeof claudeForegroundParkedDraft !== 'undefined') {
+    if (claudeForegroundParkedDraft.backend === adoptBackend
+      && claudeForegroundParkedDraft.generation === cliSpawnGeneration
+      && !isStartupComposerVerifiedReadyForProgramStatusFallback(adoptBackend)) return 'stale-before-write';
+    claudeForegroundParkedDraft = undefined;
+  }
   const adoptInterruptGeneration = cliInterruptGeneration;
   // Retry/requeue identity must be the original queue object. Rebuilding it here
   // makes the generation-fenced timer cancel itself when the head is compared by reference.
@@ -29758,11 +29869,60 @@ async function writeAdoptMessage(
     }
     cancelScheduledAdmissionRetry(item);
   }
+  let adoptTurnInput: TurnInputResult | undefined;
   if (lastInitConfig?.pluginTurnContext && turnId) {
-    const turnInput = await prepareWorkerTurnInput(lastInitConfig, turnId, dispatchAttempt, content);
+    adoptTurnInput = await prepareWorkerTurnInput(lastInitConfig, turnId, dispatchAttempt, content);
     if (!adoptWriteFenceIsCurrent(executionFence) || closeRequested) return 'stale-before-write';
-    content = applyTurnInput(content, turnInput);
   }
+
+  const opaqueScope = typeof opaqueFeishuInputScope === 'function' ? opaqueFeishuInputScope(lastInitConfig, content, adoptTurnInput) : undefined;
+  const recallStore = typeof workerLarkRecall === 'function' ? workerLarkRecall(lastInitConfig, turnId, !!opaqueScope) : undefined;
+  const sourceChat = lastInitConfig?.chatId;
+  const omitUnknown = !!(sourceChat && recallStore?.hasRecalls(sourceChat));
+  const placeholders = typeof workerRecallPlaceholders === 'function' ? workerRecallPlaceholders(recallStore, turnId) : [];
+  const placeholderIds = placeholders.map(notice => notice.id);
+  const recalledContext = recallStore && sessionId && turnId ? recallStore.recalledContext(sessionId, turnId) : [];
+  if (adoptTurnInput) {
+    content = applyTurnInput(content, redactWorkerTurnInput(lastInitConfig, adoptTurnInput));
+  }
+  if (recalledContext.length || omitUnknown) {
+    const files = lastInitConfig && turnId && typeof recalledGroupHistoryFiles === 'function'
+      ? recalledGroupHistoryFiles(lastInitConfig, turnId, recalledContext) : [];
+    content = redactWorkerGroupHistory(content, recalledContext, files, omitUnknown);
+  }
+  const hasRecall = !!(recallStore && sessionId && turnId && recallStore.recalledInput(sessionId, turnId).length);
+  if ((hasRecall && !placeholders.length)
+    || (typeof mayWriteWorkerRecall === 'function' && !mayWriteWorkerRecall(recallStore, turnId, placeholderIds))) return 'refused-before-write';
+  if (placeholders.length) content = recalledLarkInput(placeholders.map(notice => notice.messageId));
+  const pendingUnknown = !placeholders.length && !omitUnknown ? opaqueScope : undefined;
+  let recalledBeforeAdoptWrite = false;
+  let recalledOnlyAdoptContext = false;
+  const guardAdoptRecall = (ownsDraft = false) => {
+    if (!recallStore || !sessionId || !turnId) return;
+    if (!mayWriteWorkerRecall(recallStore, turnId, placeholderIds)
+      || !recallStore.routeIsCurrent(sessionId, turnId)
+      || (pendingUnknown && recallStore.hasRecalls(pendingUnknown))
+      || (!hasRecall && recallStore.checkInput(sessionId, turnId, recalledContext).length)) {
+      recalledBeforeAdoptWrite = true;
+      recalledOnlyAdoptContext = !hasRecall && !recallStore.recalledInput(sessionId, turnId).length
+        && (!!pendingUnknown || recallStore.recalledContext(sessionId, turnId).some(id => !recalledContext.includes(id)));
+      recallStore.deferPlaceholders(sessionId, turnId);
+      if (ownsDraft) {
+        claudeForegroundParkedDraft = { backend: adoptBackend, generation: cliSpawnGeneration };
+        if (typeof scheduleClaudeRecallRecovery === 'function') scheduleClaudeRecallRecovery(adoptBackend);
+      }
+      throw new SubmissionWriteError('Lark message recalled before adopt submission', undefined, false);
+    }
+  };
+  const adoptRecallAttempt = adoptedClaude && recallStore && sessionId && turnId && typeof claudeRecallAttempt === 'function'
+    ? claudeRecallAttempt(recallStore, adoptBackend, sessionId, turnId, content,
+        [...recalledContext, ...(hasRecall ? recallStore.recalledInput(sessionId, turnId) : [])], placeholderIds, pendingUnknown)
+    : undefined;
+  const finishAdoptRecall = () => {
+    if (adoptRecallAttempt) { adoptRecallAttempt.confirm(); return; }
+    if (recallStore && sessionId && turnId && !hasRecall) recallStore.recordSubmission(sessionId, turnId, recalledContext);
+    if (typeof finishWorkerRecallWrite === 'function') finishWorkerRecallWrite(recallStore, turnId, placeholderIds);
+  };
 
   let turnSeq = isScheduledWrite ? usageLimitTracker.currentTurn() : 0;
   const beginAdoptTurn = (): void => {
@@ -29798,6 +29958,7 @@ async function writeAdoptMessage(
   let adoptWritePrepared = false;
   const prepareAdoptWrite = (): void => {
     if (adoptWritePrepared) return;
+    guardAdoptRecall();
     // A refused schedule must not acquire credentials, quota or active-turn ownership.
     if (isScheduledWrite) beginAdoptTurn();
     adoptWritePrepared = true;
@@ -29922,6 +30083,7 @@ async function writeAdoptMessage(
         codexBridgeQueue.finishSubmitVerification(adoptStructuredBridgeTurnId, undefined, dispatchAttempt);
       }
       redriveRejectedStructuredReady();
+      if (result?.submitted !== false && !recoveryFailureReason) finishAdoptRecall();
       if (result?.submitted === false || recoveryFailureReason) {
         if (recoveryFailureReason) {
           notifyAmbiguousSubmissionRecovery(recoveryFailureReason, { turnId, dispatchAttempt });
@@ -29955,6 +30117,11 @@ async function writeAdoptMessage(
         }
       }
     } catch (err: any) {
+      if (recalledBeforeAdoptWrite) {
+        if (recalledOnlyAdoptContext) return 'stale-before-write';
+        if (turnId) emitTurnTerminal(turnId, 'cancelled', 'lark_message_recalled', dispatchAttempt);
+        return 'refused-before-write';
+      }
       if (lateScheduledHold) {
         if (lateScheduledHold === 'reject') { discardUnwrittenScheduledInput(scheduledItem); return 'admission-rejected'; }
         return 'stale-before-write';
@@ -29997,14 +30164,26 @@ async function writeAdoptMessage(
           // returning false) throws instead of silently succeeding — the raw path
           // needs the same strict-handle guard as the structured writeInput path.
           const input = adapterInputHandle(submissionBackend);
-          input.sendText!(content);
+          guardAdoptRecall();
+          adoptRecallAttempt?.start();
+          const pasted = adoptRecallAttempt && content.includes('\n')
+            ? input.sendBracketedPaste ? input.sendBracketedPaste(content) : input.write(wrapBracketedPaste(content))
+            : input.sendText!(content);
+          if (pasted === false) throw new SubmissionWriteError('Adopt paste was refused', undefined, false);
           // Beat between text and Enter so Ink-based TUIs register pasted text
           // before submit. The serial queue holds across this await.
           await new Promise(r => setTimeout(r, 200));
           if (!adoptWriteFenceIsCurrent(executionFence)) {
             throw new Error('backend changed before adopt raw Enter');
           }
-          input.sendSpecialKeys!('Enter');
+          if (adoptedClaude) guardAdoptRecall(true);
+          const submit = () => input.sendSpecialKeys!('Enter') !== false;
+          const submitted = adoptRecallAttempt ? adoptRecallAttempt.submit(submit, () => {
+            recalledBeforeAdoptWrite = true;
+            throw new SubmissionWriteError('Recall or routing changed before the Claude submit key', undefined, false);
+          }) : submit();
+          if (!submitted) throw new SubmissionWriteError('Adopt submit was refused', undefined, false);
+          finishAdoptRecall();
         }, recordScheduledHold, false),
         undefined,
         isScheduledWrite ? undefined : prepareAdoptWrite,
@@ -30020,6 +30199,11 @@ async function writeAdoptMessage(
         );
       }
     } catch (err: any) {
+      if (recalledBeforeAdoptWrite) {
+        if (recalledOnlyAdoptContext) return 'stale-before-write';
+        if (turnId) emitTurnTerminal(turnId, 'cancelled', 'lark_message_recalled', dispatchAttempt);
+        return 'refused-before-write';
+      }
       if (lateScheduledHold) {
         if (lateScheduledHold === 'reject') { discardUnwrittenScheduledInput(scheduledItem); return 'admission-rejected'; }
         return 'stale-before-write';
@@ -30043,7 +30227,7 @@ async function writeAdoptMessage(
     }
   } else {
     prepareAdoptWrite();
-    adoptBackend.write(content + '\r');
+    if (adoptBackend.write(content + '\r') !== false) finishAdoptRecall();
   }
   return 'completed';
 }
@@ -33545,6 +33729,7 @@ function waitForCodexAppDaemonPersistence(
 function requestCodexAppDispatchTransition(
   operation: 'submit' | 'cancel' | 'retry',
   entries: Array<{ dispatchId: string; turnId: string; dispatchAttempt?: number }>,
+  reason?: 'lark_message_recalled',
 ): Promise<boolean> {
   if (!sessionId || entries.length === 0) return Promise.resolve(entries.length === 0);
   const requestId = randomBytes(16).toString('hex');
@@ -33554,6 +33739,7 @@ function requestCodexAppDispatchTransition(
     requestId,
     operation,
     entries,
+    ...(reason ? { reason } : {}),
   }));
 }
 
@@ -33650,6 +33836,49 @@ function restoreCodexAppAttestedTurn(
   });
   publishSandboxRelayCapability();
   log('Restored active Codex App human turn from the authenticated generation and exact durable dispatch');
+}
+
+/** Signed idle follows every receipt and final on this connection. A
+ * same-generation draft with no receipt can be discarded by the next writer.
+ * If the original runner is gone after an attempted Enter, suppress replay
+ * and settle the dispatch without claiming the user message was seen. */
+async function recoverIdleCodexAppRecallDispatches(): Promise<boolean> {
+  if (!sessionId || !lastInitConfig?.larkAppId) return false;
+  const sid = sessionId;
+  const store = new LarkTurnRecall(config.session.dataDir, lastInitConfig.larkAppId);
+  const recovery = codexAppTurnDispatchQueue.recoveredPrefix().map(reservation => ({
+    reservation,
+    entry: codexAppRecoveredDispatches.find(entry => entry.dispatchId === reservation.dispatchId),
+    attempt: store.getAttempt(sid, reservation.turnId),
+  }));
+  if (recovery.some(({ reservation, entry, attempt }) => !entry
+    || (!attempt && !store.hasInput(sid, reservation.turnId) && !isRecallTurnId(reservation.turnId)))) return false;
+  const retry: PendingCliInput[] = [];
+  // A prepared predecessor may only transition once every prepared successor
+  // is settled. Requeue from the other end so normal input keeps FIFO order.
+  for (const { reservation, entry, attempt } of recovery.reverse()) {
+    const { turnId, dispatchAttempt } = reservation;
+    const unknown = store.hasUnknownSubmission(sid, turnId) || attempt?.phase === 'submitting';
+    const confirmed = store.hasConfirmedSubmission(sid, turnId);
+    const retire = confirmed || unknown || !store.routeIsCurrent(sid, turnId) || store.recalledInput(sid, turnId).length > 0;
+    if (attempt) store.resolveAttempt(sid, attempt.id, unknown ? 'unknown' : 'untouched');
+    if (!await requestCodexAppDispatchTransition(retire ? 'cancel' : 'retry',
+      [{ dispatchId: entry!.dispatchId, turnId, dispatchAttempt }], retire ? 'lark_message_recalled' : undefined)) return false;
+    codexAppTurnDispatchQueue.cancelExact(reservation.handle);
+    codexAppRecoveredDispatches = codexAppRecoveredDispatches.filter(candidate => candidate.dispatchId !== entry!.dispatchId);
+    if (retire) {
+      store.deferPlaceholders(sid, turnId);
+      if (entry!.queuedActivationToken) acknowledgeQueuedActivationToken(entry!.queuedActivationToken);
+      emitTurnTerminal(turnId, unknown || confirmed ? 'ambiguous' : 'cancelled', 'lark_message_recalled', dispatchAttempt);
+    } else {
+      retry.push({ content: entry!.content, turnId, dispatchAttempt, replyTurnId: entry!.replyTurnId,
+        linkRefMode: entry!.linkRefMode, codexAppInput: entry!.codexAppInput,
+        codexAppSteerable: entry!.codexAppSteerable, vcMeetingImTurnOrigin: entry!.vcMeetingImTurnOrigin,
+        codexAppDispatchId: entry!.dispatchId, queuedActivationToken: entry!.queuedActivationToken });
+    }
+  }
+  pendingMessages.unshift(...retry.reverse());
+  return true;
 }
 
 async function handleTrustedCodexAppMarker(
@@ -34230,6 +34459,73 @@ async function handleTrustedCodexAppMarker(
     return true;
   }
 
+  if (kind === 'input_discarded' && isCodexAppCliId(lastInitConfig?.cliId)) {
+    const pending = codexAppRecallDiscardPending;
+    if (!pending || control?.generation !== pending.generation || payload.probe !== pending.id) return true;
+    codexAppRecallDiscardPending = undefined;
+    if (payload.idle === true && !await recoverIdleCodexAppRecallDispatches()) {
+      failCodexAppControlGeneration('The discarded Codex App buffer could not settle a recovered dispatch');
+      return false;
+    }
+    return true;
+  }
+
+  if ((kind === 'input_receipt' || kind === 'input_admitted' || kind === 'input_vetoed')
+    && isCodexAppCliId(lastInitConfig?.cliId)) {
+    if (!control || !sessionId || !lastInitConfig?.larkAppId || typeof payload.turnId !== 'string'
+      || typeof payload.attemptId !== 'string' || !/^[a-f0-9]{32}$/.test(payload.attemptId)) return false;
+    const store = new LarkTurnRecall(config.session.dataDir, lastInitConfig.larkAppId);
+    const attempt = store.getAttempt(sessionId, payload.turnId);
+    if (kind === 'input_admitted') {
+      if (typeof payload.nativeTurnId !== 'string' || !payload.nativeTurnId) return false;
+      // A sandboxed runner has no host ledger grant. Its signed native
+      // evidence can settle a live attempt, without making the earlier
+      // handoff a native admission check or providing crash recovery proof.
+      if (codexAppRecallNativeAdmission === false && attempt?.id === payload.attemptId
+        && attempt.target === 'codex-app:' + control.generation && attempt.phase === 'submitting') {
+        store.resolveAttempt(sessionId, attempt.id, 'submitted', payload.nativeTurnId);
+      }
+      codexAppRecallWrites.delete(payload.attemptId);
+      return store.hasNativeAdmission(sessionId, payload.turnId, payload.attemptId,
+        'codex-app:' + control.generation, payload.nativeTurnId);
+    }
+    if (!attempt) return true; // already settled, or a replayed marker
+    if (attempt.id !== payload.attemptId || attempt.target !== 'codex-app:' + control.generation) return false;
+    if (kind === 'input_receipt') return true; // queue ownership only
+    if (attempt.phase !== 'draft') return false;
+    const turnId = payload.turnId;
+    const reservation = codexAppTurnDispatchQueue.findByTurnId(turnId);
+    const live = codexAppRecallWrites.get(attempt.id);
+    const recovered = codexAppRecoveredDispatches.find(entry => entry.dispatchId === reservation?.dispatchId);
+    if (!reservation || (!live && !recovered)) return false;
+    const retry = !isRecallTurnId(turnId) && store.routeIsCurrent(sessionId, turnId)
+      && !store.recalledInput(sessionId, turnId).length;
+    if (reservation.dispatchId && !await requestCodexAppDispatchTransition(retry ? 'retry' : 'cancel', [{
+      dispatchId: reservation.dispatchId, turnId, dispatchAttempt: reservation.dispatchAttempt,
+    }], retry ? undefined : 'lark_message_recalled')) return false;
+    store.resolveAttempt(sessionId, attempt.id, 'untouched');
+    codexAppRecallWrites.delete(attempt.id);
+    codexAppTurnDispatchQueue.cancelExact(reservation.handle);
+    if (live?.liveness !== undefined && codexAppTurnLiveness.cancelExact(live.liveness).cancelled) {
+      codexAppReadyAuthority.armLatePromptRecovery();
+    }
+    codexAppRecoveredDispatches = codexAppRecoveredDispatches.filter(entry => entry !== recovered);
+    if (retry) {
+      pendingMessages.unshift(live?.item ?? {
+        content: recovered!.content, turnId, dispatchAttempt: recovered!.dispatchAttempt, replyTurnId: recovered!.replyTurnId,
+        linkRefMode: recovered!.linkRefMode, codexAppInput: recovered!.codexAppInput,
+        codexAppSteerable: recovered!.codexAppSteerable, vcMeetingImTurnOrigin: recovered!.vcMeetingImTurnOrigin,
+        codexAppDispatchId: recovered!.dispatchId, queuedActivationToken: recovered!.queuedActivationToken,
+      });
+    } else {
+      store.deferPlaceholders(sessionId, turnId);
+      const token = live?.item.queuedActivationToken ?? recovered?.queuedActivationToken;
+      if (token) acknowledgeQueuedActivationToken(token);
+      emitTurnTerminal(turnId, 'cancelled', 'lark_message_recalled', reservation.dispatchAttempt);
+    }
+    return true;
+  }
+
   if (kind === 'state' && isCodexAppCliId(lastInitConfig?.cliId)) {
     // Prefer master's namespace-aware engine proof. Retain the strict legacy
     // proof only for an authenticated surviving runner without the new claim;
@@ -34327,6 +34623,8 @@ async function handleTrustedCodexAppMarker(
         return false;
       }
       codexAppSignedStateObserved = false;
+      codexAppDiscardableInput = false;
+      codexAppRecallDiscardPending = undefined;
       codexAppInputReady = false;
       codexAppReadyAuthority.beginWork();
       revokePromptReadiness();
@@ -34344,6 +34642,30 @@ async function handleTrustedCodexAppMarker(
     if (payload.busy === true && payload.tracksTurn !== false) {
       // Restore this turn's caller/identity before applying its busy state.
       restoreCodexAppAttestedTurn(payload.activeReplyTurnId, control);
+    }
+    if (payload.busy === false && codexAppTurnDispatchQueue.recoveredPrefix().length > 0) {
+      if (payload.discardableInput !== true || !control || !backend) {
+        failCodexAppControlGeneration('Codex App recovery requires a runner that can discard its input buffer');
+        return false;
+      }
+      codexAppInputReady = false;
+      if (!codexAppRecallDiscardPending) {
+        const id = randomBytes(16).toString('hex');
+        codexAppRecallDiscardPending = { id, generation: control.generation };
+        if (!codexAppProofDeadline.armed) codexAppProofDeadline.arm(() => {
+          failCodexAppControlGeneration('Codex App did not authenticate the recovered buffer discard');
+        });
+        const probe = RUNNER_INPUT_DISCARD_PROBE + id;
+        const input = adapterInputHandle(backend);
+        const accepted = input.sendSpecialKeys && input.sendText
+          ? input.sendSpecialKeys('C-x') !== false && input.sendText(probe) !== false && input.sendSpecialKeys('C-x') !== false
+          : input.write(RUNNER_INPUT_DISCARD + probe + RUNNER_INPUT_DISCARD) !== false;
+        if (!accepted) {
+          failCodexAppControlGeneration('Codex App could not discard its recovered input buffer');
+          return false;
+        }
+      }
+      return true;
     }
     const state = applyTrustedCodexAppStateMarker(
       codexAppTurnLiveness,
@@ -34364,6 +34686,9 @@ async function handleTrustedCodexAppMarker(
     // This is the first actual readiness proof. Authentication alone cannot
     // clear startup/reconnect failure detection or release queued input.
     codexAppRunnerEmitsTerminalRateLimit = payload.emitsTerminalRateLimit === true;
+    codexAppDiscardableInput = payload.discardableInput === true;
+    codexAppRecallNativeAdmission = typeof payload.recallNativeAdmission === 'boolean'
+      ? payload.recallNativeAdmission : undefined;
     codexAppSignedStateObserved = true;
     codexAppInputReady = true;
     codexAppProofDeadline.clear();
@@ -34384,20 +34709,6 @@ async function handleTrustedCodexAppMarker(
         // mismatched/rejected final advance the FIFO and be ACKed as success.
         failCodexAppControlGeneration(
           'Codex App runner published idle before the required final transaction',
-        );
-        return false;
-      }
-      // Signed idle proves only that the runner has no queued/active turn. It
-      // does NOT prove its raw stdin inputBuffer is empty: the old worker can
-      // die after writing the complete frame but before Enter, then this warm
-      // runner reconnects and reports idle. Resetting prepared→accepted would
-      // let the replacement pre-flush submit that old frame and then replay it
-      // a second time. A recovered prepared entry therefore advances only by
-      // replaying its final/high-water ACK; otherwise fail closed for explicit
-      // operator abandon.
-      if (codexAppTurnDispatchQueue.recoveredPrefix().length > 0) {
-        failCodexAppControlGeneration(
-          'Codex App signed idle cannot prove the recovered prepared frame was never buffered',
         );
         return false;
       }
@@ -38894,123 +39205,15 @@ type ManagedClaudeSteerReceipt = ManagedClaudeSteerAttempt & {
   status: ClaudeInputReceipt;
   accountCopy?: { path: string; file: string; offset: number };
   notifyAfterAccountCopy?: () => void;
-  activeDelivery?: ActiveClaudeSteerReceipt;
-  activeDeliveryRecorded?: true;
   nativeReceiptAcknowledged?: true;
   providerCommitPersisted?: true;
   pendingNativeReceipt?: ManagedClaudeSteerAttempt['nativeReceipt'];
+  replayItem?: PendingCliInput;
 };
 const claudeSteerReceipts: ManagedClaudeSteerReceipt[] = [];
 let claudeSteerJournal: string | undefined;
 let claudeSteerJournalUnreadable = false;
 const isolatedClaudeSteerAttempts = new Set<string>();
-
-type ActiveClaudeBinding = NonNullable<PendingCliInput['activeClaudeSteer']>;
-type ActiveClaudeSourceCheck = Extract<DaemonToWorker, { type: 'active_claude_steer_source_checked' }>['decision'];
-const activeClaudeSourceChecks = new Map<string, (result: ActiveClaudeSourceCheck) => void>();
-const refusedActiveClaudeDeliveries = new Map<string, { binding: ActiveClaudeBinding; reason: ActiveClaudeSteerRefusal }>();
-
-function matchesActiveClaudeScope(target: ActiveClaudeSteerScope): boolean {
-  return target.appId === lastInitConfig?.larkAppId && target.sessionId === sessionId && target.chatId === lastInitConfig.chatId;
-}
-
-function activeClaudeRoute(target: ActiveClaudeSteerScope, turnId: string, attempt?: number): ActiveClaudeSteerRoute {
-  if (!matchesActiveClaudeScope(target) || closeRequested) return 'closed';
-  if (!usesClaudeForegroundFifo() || lastInitConfig?.claudeSteer === false || isDutyTurn(turnId)) return 'ended';
-  if (bridgeBaselineDone) bridgeIngest();
-  const terminal = emittedTurnTerminals.statusOf(sessionId, turnId, attempt);
-  if (terminal === 'cancelled') return 'cancelled';
-  if (terminal) return 'ended';
-  if (currentBotmuxTurnId === turnId && currentBotmuxDispatchAttempt === attempt) {
-    const authority = activeTurnAuthority.snapshot();
-    if (authority?.turnId === turnId && authority.dispatchAttempt === attempt && authority.started
-      && backgroundTaskTracker.hasOpenForegroundTurn() && claudeForegroundRuntime()
-      && !backgroundAuthorityHold.isWakeActive() && !backgroundTaskTracker.hasQueuedTaskWake()) return 'active';
-    return 'pending';
-  }
-  return pendingMessages.some(item => item.turnId === turnId && item.dispatchAttempt === attempt) ? 'pending' : 'ended';
-}
-
-function activeClaudeSourceWithdrawn(binding: ActiveClaudeBinding): boolean {
-  const id = binding.sourceMessageId ?? (binding.sourceTurnId.startsWith('om_') ? binding.sourceTurnId : undefined);
-  return !!id && getGroupContextMessage(binding.appId, binding.chatId, id)?.deleted === true;
-}
-
-function activeClaudeInputRefusal(binding: ActiveClaudeBinding): ActiveClaudeSteerRefusal | undefined {
-  if (!matchesActiveClaudeScope(binding) || closeRequested) return 'closed';
-  try {
-    if (activeClaudeSourceWithdrawn(binding)) return 'withdrawn';
-  } catch {
-    return 'source-unverified';
-  }
-  if (emittedTurnTerminals.statusOf(sessionId, binding.sourceTurnId) === 'cancelled') return 'cancelled';
-  const route = activeClaudeRoute(binding, binding.expectedTurnId, binding.expectedAttempt);
-  if (route !== 'active') return route === 'closed' || route === 'cancelled' ? route : 'not-active';
-}
-
-function rememberActiveClaudeRefusal(binding: ActiveClaudeBinding, reason: ActiveClaudeSteerRefusal): void {
-  refusedActiveClaudeDeliveries.set(binding.deliveryId, { binding, reason });
-  if (refusedActiveClaudeDeliveries.size > 1024) {
-    refusedActiveClaudeDeliveries.delete(refusedActiveClaudeDeliveries.keys().next().value!);
-  }
-}
-
-function admitActiveClaudeSteer(input: ActiveClaudeSteerInput): ActiveClaudeSteerResult {
-  if (!matchesActiveClaudeScope(input)) return activeClaudeSteerRefusal('closed');
-  if (!claudeSteerJournal || !validActiveClaudeDeliveryId(input.deliveryId)) return activeClaudeSteerRefusal('source-unverified');
-  const { content, reconcileOnly, ...binding } = input;
-  // Recall is an XML envelope. Keep it on a single logical composer line so
-  // a late veto can clear our own draft without interrupting the foreground.
-  const wireContent = content.replace(/\r\n?|\n/g, '&#10;');
-  const prior = readActiveClaudeDelivery(claudeSteerJournal, input.deliveryId);
-  if (prior) return sameActiveClaudeDelivery(prior.binding, binding)
-    ? { status: 'consumed', receipt: prior.receipt } : activeClaudeSteerRefusal('delivery-conflict');
-  const turnId = activeClaudeSteerTurnId(input.deliveryId);
-  const existing = claudeSteerReceipts.find(receipt => receipt.item.turnId === turnId)?.item
-    ?? (cliSubmissionInFlight?.item.turnId === turnId ? cliSubmissionInFlight.item : undefined)
-    ?? pendingMessages.find(item => item.turnId === turnId);
-  if (existing?.activeClaudeSteer) return sameActiveClaudeDelivery(existing.activeClaudeSteer, binding)
-    && (reconcileOnly || existing.content === wireContent)
-    ? { status: 'accepted' } : activeClaudeSteerRefusal('delivery-conflict');
-  const refused = refusedActiveClaudeDeliveries.get(input.deliveryId);
-  if (refused) {
-    if (!sameActiveClaudeDelivery(refused.binding, binding)) return activeClaudeSteerRefusal('delivery-conflict');
-    if (refused.reason !== 'source-unverified' || reconcileOnly) return activeClaudeSteerRefusal(refused.reason);
-    refusedActiveClaudeDeliveries.delete(input.deliveryId);
-  }
-  if (reconcileOnly) return activeClaudeSteerRefusal('not-active');
-  if (!content.trim() || content.trimStart().startsWith('/') || Buffer.byteLength(wireContent) > 16_384) {
-    return activeClaudeSteerRefusal('source-unverified');
-  }
-  const refusal = activeClaudeInputRefusal(binding);
-  if (refusal) return activeClaudeSteerRefusal(refusal);
-  return sendToPty(wireContent, turnId, { chatPrompt: true, activeClaudeSteer: binding })
-    ? { status: 'accepted' } : activeClaudeSteerRefusal('closed');
-}
-
-async function checkActiveClaudeWriteSource(binding: ActiveClaudeBinding): Promise<ActiveClaudeSteerRefusal | undefined> {
-  const earlierRefusal = activeClaudeInputRefusal(binding);
-  if (earlierRefusal) return earlierRefusal;
-  const decision = await new Promise<ActiveClaudeSourceCheck>(resolve => {
-    const requestId = randomUUID();
-    const disconnected = () => settle('closed');
-    const settle = (result: ActiveClaudeSourceCheck) => {
-      process.off('disconnect', disconnected);
-      activeClaudeSourceChecks.delete(requestId);
-      resolve(result);
-    };
-    if (!process.connected) { settle('closed'); return; }
-    process.once('disconnect', disconnected);
-    activeClaudeSourceChecks.set(requestId, settle);
-    try {
-      send({ type: 'check_active_claude_steer_source', requestId, source: {
-        appId: binding.appId, sessionId: binding.sessionId, chatId: binding.chatId, threadId: binding.threadId,
-        turnId: binding.sourceTurnId, sourceMessageId: binding.sourceMessageId,
-      } });
-    } catch { settle('source-unverified'); }
-  });
-  return decision === 'valid' ? activeClaudeInputRefusal(binding) : decision;
-}
 
 function restoreManagedClaudeSteerAttempts(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
   if (cfg.cliId !== 'claude-code' || cfg.adoptMode || !process.env.SESSION_DATA_DIR) return;
@@ -39028,7 +39231,14 @@ function restoreManagedClaudeSteerAttempts(cfg: Extract<DaemonToWorker, { type: 
   }
 }
 
+function recallStoreForClaudeSteer(receipt: ManagedClaudeSteerReceipt): LarkTurnRecall | undefined {
+  if (receipt.recallAttemptId && sessionId && lastInitConfig?.larkAppId) {
+    return new LarkTurnRecall(config.session.dataDir, lastInitConfig.larkAppId);
+  }
+}
+
 function settleClaudeSteerReceipt(receipt: ManagedClaudeSteerReceipt, nativeSessionId: string): void {
+  recallStoreForClaudeSteer(receipt)?.resolveAttempt(sessionId!, receipt.recallAttemptId!, 'submitted');
   receipt.status = 'consumed';
   log(`CLI input receipt turn=${shortCorrelationId(receipt.item.turnId)} transport=${receipt.transport} status=consumed`);
   const item = receipt.item;
@@ -39071,16 +39281,6 @@ function persistAndPublishDurableClaudeReceipt(receipt: ManagedClaudeSteerReceip
   commitConsumedClaudeSteer(receipt);
 }
 
-function persistActiveClaudeNativeReceipt(attempt: ManagedClaudeSteerReceipt): void {
-  if (!claudeSteerJournal || !attempt.item.activeClaudeSteer || !attempt.activeDelivery || attempt.activeDeliveryRecorded) return;
-  try {
-    recordActiveClaudeDelivery(claudeSteerJournal, attempt.item.activeClaudeSteer, attempt.activeDelivery);
-    attempt.activeDeliveryRecorded = true;
-  } catch (error) {
-    log(`Retaining active Claude delivery until its native receipt can be written: ${(error as Error).message}`);
-  }
-}
-
 /** The chooser calls this only after Copy → Continue and publication of a
  * different native session. Only the same live Claude process can move the
  * receipt, and records copied from before the dialog are excluded. */
@@ -39112,10 +39312,15 @@ function refreshClaudeSteerReceipt(receipt: ManagedClaudeSteerReceipt): void {
   const delta = drainTranscript(receipt.path, receipt.offset);
   const after = statSafe(receipt.path);
   if (!after || after.dev !== stat.dev || after.ino !== stat.ino || after.size < delta.newOffset) return;
-  receipt.offset = delta.newOffset;
   const status = observeClaudeInputReceipt(receipt.status, receipt.fingerprint, receipt.transport, delta.events);
   if (status === 'consumed') settleClaudeSteerReceipt(receipt, receipt.nativeSessionId);
-  else receipt.status = status;
+  else {
+    if (status === 'held' && receipt.status !== 'held') {
+      recallStoreForClaudeSteer(receipt)?.recordNativeQueueAdmission(sessionId!, receipt.recallAttemptId!);
+    }
+    receipt.status = status;
+  }
+  receipt.offset = delta.newOffset;
 }
 
 function refreshClaudeSteerReceipts(onProgress?: () => void): boolean {
@@ -39138,24 +39343,28 @@ function refreshClaudeSteerReceipts(onProgress?: () => void): boolean {
         const disposition = inspectRetiredClaudeSteer(receipt);
         if (disposition === 'consumed') settleClaudeSteerReceipt(receipt, receipt.nativeSessionId);
         if (disposition === 'unconsumed') {
-          const { turnId, dispatchAttempt, activeClaudeSteer } = receipt.item;
+          recallStoreForClaudeSteer(receipt)?.resolveAttempt(sessionId!, receipt.recallAttemptId!, 'untouched');
+          const { turnId, dispatchAttempt } = receipt.item;
           dropFailedBridgeMark(turnId, dispatchAttempt);
           if (turnId) dropQueuedTurnRecord(turnId, dispatchAttempt, { tombstone: false });
-          if (activeClaudeSteer || (turnId && turnTerminalEmitted(turnId, dispatchAttempt))) {
-            if (activeClaudeSteer) rememberActiveClaudeRefusal(activeClaudeSteer, 'not-active');
+          const store = recallStoreForClaudeSteer(receipt);
+          const sourceTurnIds = receipt.item.structuredSourceTurnIds ?? (turnId ? [turnId] : []);
+          const withdrawn = !!store && sourceTurnIds.length > 0
+            && sourceTurnIds.every(id => store.recalledInput(sessionId!, id).length > 0);
+          if (withdrawn || (turnId && sourceTurnIds.length === 1 && turnTerminalEmitted(turnId, dispatchAttempt))) {
             finishClaudeSteerAttempt(claudeSteerJournal, receipt);
             claudeSteerReceipts.splice(index, 1);
             continue;
           }
-          const parked: ManagedClaudeSteerReceipt = { ...receipt, replayReady: true };
+          const parked: ManagedClaudeSteerReceipt = { ...receipt, replayReady: true, replayItem: undefined };
           persistClaudeSteerAttempt(claudeSteerJournal, parked, receipt);
           claudeSteerReceipts[index] = receipt = parked;
           log(`Returning unconsumed Claude input turn=${shortCorrelationId(turnId)} to the queue`);
         }
       }
       if (receipt.replayReady) {
-        const isThisInput = (item: PendingCliInput) => item.turnId === receipt.item.turnId
-          && item.dispatchAttempt === receipt.item.dispatchAttempt;
+        const isThisInput = (item: PendingCliInput) => item === receipt.replayItem
+          || (item.turnId === receipt.item.turnId && item.dispatchAttempt === receipt.item.dispatchAttempt);
         if (!closeRequested && !(cliSubmissionInFlight && isThisInput(cliSubmissionInFlight.item))
           && !pendingMessages.some(isThisInput)) replay.push(receipt);
         continue;
@@ -39167,8 +39376,6 @@ function refreshClaudeSteerReceipts(onProgress?: () => void): boolean {
       if (!receipt.nativeReceiptAcknowledged) continue;
       if (receipt.item.durablePrimaryInbox && receipt.item.dispatchAttempt !== undefined
         && !receipt.providerCommitPersisted) continue;
-      if (receipt.activeDelivery) persistActiveClaudeNativeReceipt(receipt);
-      if (receipt.item.activeClaudeSteer && !receipt.activeDeliveryRecorded) continue;
       if (claudeSteerJournal) finishClaudeSteerAttempt(claudeSteerJournal, receipt);
       claudeSteerReceipts.splice(index, 1);
     } catch (error) {
@@ -39179,7 +39386,10 @@ function refreshClaudeSteerReceipts(onProgress?: () => void): boolean {
   }
   if (replay.length) {
     replay.sort((left, right) => (left.armedAt ?? 0) - (right.armedAt ?? 0) || left.startOffset - right.startOffset);
-    pendingMessages.unshift(...replay.map(receipt => ({ ...receipt.item })));
+    pendingMessages.unshift(...replay.map(receipt => {
+      receipt.replayItem = { ...receipt.item };
+      return receipt.replayItem;
+    }));
   }
   if (progress || replay.length > 0 || claudeSteerReceipts.length !== originalCount) onProgress?.();
   // Current Claude may retain multiple distinct queued prompts. All other
@@ -39190,21 +39400,189 @@ function refreshClaudeSteerReceipts(onProgress?: () => void): boolean {
 
 function replayingClaudeSteer(item?: PendingCliInput): ManagedClaudeSteerReceipt | undefined {
   if (!item?.turnId) return;
-  return claudeSteerReceipts.find(receipt => receipt.replayReady && receipt.item.turnId === item.turnId
-    && receipt.item.dispatchAttempt === item.dispatchAttempt);
+  return claudeSteerReceipts.find(receipt => receipt.replayReady && (receipt.replayItem === item
+    || (receipt.item.turnId === item.turnId && receipt.item.dispatchAttempt === item.dispatchAttempt)));
 }
 
 function claudePromptMaySteer(item: PendingCliInput): boolean {
   return !!item.turnId && !!currentBotmuxTurnId && item.turnId !== currentBotmuxTurnId
     && !item.absorbedReplyFollowUp
-    && !isDutyTurn(item.turnId) && !privateTurnBlocksSuccessor(item.turnId)
+    && !isDutyTurn(item.turnId) && !isDutyTurn(currentBotmuxTurnId) && !privateTurnBlocksSuccessor(item.turnId)
     && !item.content.trimStart().startsWith('/') && lastInitConfig?.claudeSteer !== false
     && runtimePtyInputPolicy().supportsTypeAhead
     && backgroundTaskTracker.hasOpenForegroundTurn() && activeTurnAuthority.snapshot()?.started === true
     && !backgroundAuthorityHold.isIdleWaiting() && !directRpcTurnBlocksTypeAhead()
     && !programStatusBlockedHoldsTypeAhead() && !currentTurnHasFinalEvidence();
 }
+
+function pruneRecalledQueuedBatch(item: PendingCliInput | undefined): boolean {
+  if (!item || !sessionId || !lastInitConfig?.larkAppId) return true;
+  if (!item.mergedInputs && (item.structuredSourceTurnIds?.length ?? 0) < 2) return true;
+  const sid = sessionId;
+  const store = new LarkTurnRecall(config.session.dataDir, lastInitConfig.larkAppId);
+  const drop = (turnId: string) => {
+    store.deferPlaceholders(sid, turnId);
+    removePromptContextForTurn(sid, turnId);
+    emitTurnTerminal(turnId, 'cancelled', 'lark_message_recalled');
+  };
+  if (!item.mergedInputs) {
+    const ids = item.structuredSourceTurnIds!;
+    if (!ids.some(id => !store.routeIsCurrent(sid, id) || store.recalledInput(sid, id).length)
+      && (!lastInitConfig.chatId || !store.hasRecalls(lastInitConfig.chatId))) return true;
+    for (const id of ids) drop(id);
+    return false;
+  }
+  const surviving = item.mergedInputs.filter(member => {
+    if (!member.turnId || (store.routeIsCurrent(sid, member.turnId) && !store.recalledInput(sid, member.turnId).length)) return true;
+    drop(member.turnId);
+    return false;
+  });
+  if (!surviving.length) return false;
+  if (surviving.length !== item.mergedInputs.length) replaceQueuedCliInputMembers(item, surviving);
+  return true;
+}
 /** An owned paste whose Enter was vetoed may still occupy this composer. */
+let claudeRecallRecovery: ReturnType<typeof setTimeout> | undefined;
+
+function scheduleClaudeRecallRecovery(target: SessionBackend, previous?: readonly string[]): void {
+  if (claudeRecallRecovery || !sessionId || !lastInitConfig?.larkAppId) return;
+  const attempts = previous ?? new LarkTurnRecall(config.session.dataDir, lastInitConfig.larkAppId).attempts(sessionId)
+    .filter(attempt => attempt.target.startsWith('claude:')).map(attempt => attempt.id);
+  if (!attempts.length) return;
+  const generation = cliSpawnGeneration;
+  claudeRecallRecovery = setTimeout(() => {
+    claudeRecallRecovery = undefined;
+    if (backend !== target || cliSpawnGeneration !== generation || closeRequested) return;
+    if (!recoverClaudeRecallDrafts(target, attempts)) {
+      scheduleClaudeRecallRecovery(target, attempts);
+      return;
+    }
+    if (claudeForegroundParkedDraft?.backend === target) claudeForegroundParkedDraft = undefined;
+    void flushPending();
+  }, 350);
+  claudeRecallRecovery.unref?.();
+}
+
+function claudeRecallDraftOwner(target: SessionBackend): string | undefined {
+  const pid = target.getChildPid?.();
+  const birth = pid && readProcessStartIdentity(pid);
+  return birth ? `${pid}:${birth}` : undefined;
+}
+
+function claudeRecallDraftFingerprint(text: string): string {
+  return createHash('sha256').update(normalizeCommandText(text)).digest('hex');
+}
+
+function claudeRecallWriteWasRecorded(path: string, digest: string, startedAt: number, rawProof?: string): boolean {
+  if (rawProof !== undefined) {
+    const [fingerprint, file, offset] = rawProof.split(',');
+    return !!fingerprint && !!file && !!offset && claudeRawCommandWasRecorded(path, file, Number(offset), fingerprint);
+  }
+  return jsonlContainsFingerprint(path, digest, {
+    minEventTimestampMs: startedAt,
+    unwrapTerminalPaste: true,
+    candidateMatcher: candidate => claudeRecallDraftFingerprint(candidate) === digest,
+  });
+}
+
+/** Called before every managed or adopted queue write, including after an
+ * attach. Only an exact framed composer owned by the same native process may
+ * be cleared. A different draft is left intact until the target is empty or
+ * a replacement target is established. */
+function recoverClaudeRecallDrafts(target: SessionBackend, restrictedTo?: readonly string[]): boolean {
+  if (!sessionId || !lastInitConfig?.larkAppId) return true;
+  const store = new LarkTurnRecall(config.session.dataDir, lastInitConfig.larkAppId);
+  const attempts = store.attempts(sessionId).filter(attempt => attempt.target.startsWith('claude:')
+    && (typeof claudeSteerReceipts === 'undefined'
+      || !claudeSteerReceipts.some(receipt => receipt.recallAttemptId === attempt.id))
+    && (!restrictedTo || restrictedTo.includes(attempt.id)));
+  if (!attempts.length) return true;
+  const current = claudeRecallDraftOwner(target);
+  if (!current) return false;
+  for (const { id, turnId, target: attemptTarget, phase } of attempts) {
+    const [, owner, digest, startedAt, rawProof] = attemptTarget.split('|');
+    if (phase === 'submitting' && (owner === current || rawProof !== undefined) && bridgeJsonlPath
+      && claudeRecallWriteWasRecorded(bridgeJsonlPath, digest, Number(startedAt), rawProof)) {
+      store.resolveAttempt(sessionId, id, 'submitted');
+      continue;
+    }
+    if (phase === 'submitting' && owner === current && Date.now() - Number(startedAt) < 5_000) return false;
+    if (owner === current && !isStartupComposerVerifiedReadyForProgramStatusFallback(target)) {
+      const screen = unattendedComposerScreen();
+      if (!screen || !verifyClaudeStartupComposerClean({
+        screenCells: screen.rows, cliId: 'claude-code', readyPattern: cliAdapter?.readyPattern,
+        busyPattern: cliAdapter?.busyPattern, allowOwnedDraft: true,
+      })) return false;
+      const draft = readClaudeFramedComposer(screenRowsText(screen.rows));
+      if (!draft?.text || claudeRecallDraftFingerprint(draft.text) !== digest) {
+        if (lastInitConfig.adoptMode && store.checkInput(sessionId, turnId).length
+          && Number.isFinite(Number(startedAt)) && Date.now() - Number(startedAt) > 1_000) {
+          send({ type: 'claude_recall_rebind', turnId, attemptId: id });
+        }
+        return false;
+      }
+      const input = adapterInputHandle(target);
+      if (input.sendSpecialKeys ? input.sendSpecialKeys('C-u') === false : input.write('\x15') === false) return false;
+      if (!isStartupComposerVerifiedReadyForProgramStatusFallback(target)) return false;
+    }
+    store.resolveAttempt(sessionId, id, phase === 'submitting' ? 'unknown' : 'untouched');
+  }
+  return true;
+}
+
+function claudeRecallAttempt(
+  store: LarkTurnRecall, target: SessionBackend, sid: string, turnId: string, content: string,
+  omitted: readonly string[], placeholders: readonly string[], unknownSourceChat?: string, memberTurnIds?: readonly string[],
+  rawCommand = false,
+) {
+  const id = randomBytes(16).toString('hex');
+  let started = false;
+  let startedAt: number | undefined;
+  let rawProof: string | undefined;
+  return {
+    id,
+    start() {
+      if (started) return;
+      const owner = claudeRecallDraftOwner(target);
+      if (!owner) throw new SubmissionWriteError('Claude input target identity could not be verified', undefined, false);
+      startedAt = Date.now();
+      if (rawCommand) {
+        // Tmux's recovery owner can be the live launcher. The bridge
+        // identifies the descendant that actually writes the transcript.
+        const runtime = target === backend ? claudeForegroundRuntime() : undefined;
+        const stat = runtime ? statSafe(runtime.path) : undefined;
+        rawProof = stat ? `${claudeRawCommandFingerprint(content)},${stat.dev}:${stat.ino},${stat.size}` : '';
+      }
+      store.beginAttempt(sid, turnId, id, `claude:|${owner}|${claudeRecallDraftFingerprint(content)}|${startedAt}`
+        + (rawProof === undefined ? '' : '|' + rawProof),
+        omitted, isRecallTurnId(turnId) ? [turnId] : placeholders, unknownSourceChat, memberTurnIds);
+      started = true;
+    },
+    submit(write: () => boolean, onVeto: () => never): boolean {
+      if (!started) return write();
+      store.markAttemptSubmitting(id);
+      let vetoed = false;
+      try {
+        return store.submitAtBoundary(sid, turnId, id, () => {
+          vetoed = true;
+          return onVeto();
+        }, write) !== false;
+      } finally {
+        if (vetoed) store.markAttemptDraft(id);
+      }
+    },
+    confirm() {
+      if (!started) return;
+      const fingerprint = claudeRecallDraftFingerprint(content);
+      if (bridgeJsonlPath && startedAt !== undefined
+        && claudeRecallWriteWasRecorded(bridgeJsonlPath, fingerprint, startedAt, rawProof)) {
+        store.resolveAttempt(sid, id, 'submitted');
+      }
+      else scheduleClaudeRecallRecovery(target, [id]);
+    },
+  };
+}
+
 let claudeForegroundParkedDraft: { backend: SessionBackend; generation: number } | undefined;
 let claudeForegroundRedrive: ReturnType<typeof setTimeout> | undefined;
 let claudeSteerFingerprintWait: { item: PendingCliInput; receipt: ManagedClaudeSteerReceipt } | undefined;
@@ -39613,12 +39991,14 @@ async function flushPending(): Promise<void> {
   }
   const foregroundBoundaryAtEntry = serialClaude ? claudeForegroundBoundary : 0;
   const foregroundReadyEdgesAtEntry = serialClaude ? promptReadyEdges : 0;
-  while (serialClaude && pendingMessages[0]?.activeClaudeSteer) {
-    const binding = pendingMessages[0]!.activeClaudeSteer!;
-    const refusal = activeClaudeInputRefusal(binding);
-    if (!refusal) break;
+  while (pendingMessages.length && typeof pruneRecalledQueuedBatch === 'function'
+    && !pruneRecalledQueuedBatch(pendingMessages[0])) {
+    const replay = serialClaude ? replayingClaudeSteer(pendingMessages[0]) : undefined;
+    if (replay && claudeSteerJournal) {
+      finishClaudeSteerAttempt(claudeSteerJournal, replay);
+      claudeSteerReceipts.splice(claudeSteerReceipts.indexOf(replay), 1);
+    }
     pendingMessages.shift();
-    rememberActiveClaudeRefusal(binding, refusal);
   }
   while (serialClaude && pendingMessages[0]
     && isolatedClaudeSteerAttempts.has(claudeSteerAttemptKey(pendingMessages[0]))) {
@@ -39627,6 +40007,8 @@ async function flushPending(): Promise<void> {
   }
   const head = pendingMessages[0];
   const headTurnId = head?.turnId ?? '-';
+  if (cliAdapter?.id === 'claude-code' && backend && typeof recoverClaudeRecallDrafts === 'function'
+    && !recoverClaudeRecallDrafts(backend)) return;
   if (serialClaude && claudeForegroundParkedDraft) {
     const parked = claudeForegroundParkedDraft;
     if (parked.backend === backend && parked.generation === cliSpawnGeneration
@@ -39644,21 +40026,25 @@ async function flushPending(): Promise<void> {
   const passiveForeground = serialClaude && head && !head.content?.trimStart().startsWith('/')
     && ((!isPromptReady && backgroundTaskTracker.canStartForegroundTurn()) || readyAfterRetiredProcess());
   if (serialClaude && ((typeof claudeSteerJournalUnreadable !== 'undefined' && claudeSteerJournalUnreadable)
-    || !refreshClaudeSteerReceipts() || claudeSteerWaitingForFingerprint())) return;
+    || (typeof refreshClaudeSteerReceipts === 'function' && !refreshClaudeSteerReceipts())
+    || (typeof claudeSteerWaitingForFingerprint === 'function' && claudeSteerWaitingForFingerprint()))) return;
+  const { supportsTypeAhead: runtimeSupportsTypeAhead, allowBackToBackWrites } = runtimePtyInputPolicy();
+  const effectiveSupportsTypeAhead = typeof shouldAllowTypeAheadOnReattach === 'function'
+    ? shouldAllowTypeAheadOnReattach(
+        typeof reattachOpenTurnGate === 'boolean' && reattachOpenTurnGate && !isCodexAppCliId(lastInitConfig?.cliId),
+        runtimeSupportsTypeAhead,
+      )
+    : runtimeSupportsTypeAhead;
   const steerCandidate = serialClaude && head && claudePromptMaySteer(head);
   const foregroundRuntime = passiveForeground || steerCandidate ? claudeForegroundRuntime() : undefined;
-  const claudeSteerReady = !!steerCandidate && !!foregroundRuntime && !claudeForegroundHold(false, true);
-  if (head?.activeClaudeSteer && !claudeSteerReady) return;
+  const claudeSteerReady = !!steerCandidate && !isPromptReady && effectiveSupportsTypeAhead
+    && !!foregroundRuntime && !claudeForegroundHold(false, true);
   const foregroundHold = foregroundRuntime
     ? claudeForegroundHold(false, false, false, readyAfterRetiredProcess()) : 'unverified-native-session';
   const foregroundReady = !!passiveForeground && !!foregroundRuntime && !foregroundHold;
   if (replayHead && !foregroundReady && !claudeSteerReady) return;
   const claudeSteerAdmits = (candidate: PendingCliInput | undefined): boolean =>
-    claudeSteerReady && candidate === head && !!candidate && claudePromptMaySteer(candidate);
-  // Only native foreground evidence admits a Claude successor while its
-  // durable host is live. Schedule admission does not change that owner.
-  if (serialClaude && !claudeSteerAdmits(head) && !pendingInputMayFlush(durableTurnInFlight, head)) return;
-  const { supportsTypeAhead: runtimeSupportsTypeAhead, allowBackToBackWrites } = runtimePtyInputPolicy();
+    claudeSteerReady && !isPromptReady && candidate === head && !!candidate && claudePromptMaySteer(candidate);
   // Do not fold another message into a turn whose only start signal is a host
   // write. Real start evidence restores the adapter's ordinary type-ahead path.
   if (typeof currentUnstartedDeferredClaudePtyReady === 'function' && currentUnstartedDeferredClaudePtyReady()) return;
@@ -39728,6 +40114,8 @@ async function flushPending(): Promise<void> {
       supersedeBackgroundAuthorityHold('superseded_by_message');
     }
   }
+  // A durable owner permits a successor only at a verified live Claude append.
+  if (serialClaude && !claudeSteerReady && !pendingInputMayFlush(durableTurnInFlight, head)) return;
   const typeAheadAllowed = claudeSteerReady || !serialClaude && (pendingInputAllowsTypeAhead(
     effectiveSupportsTypeAhead,
     durableTurnInFlight,
@@ -40266,7 +40654,13 @@ async function flushPending(): Promise<void> {
       if (reattachSteerFence) {
         if (!pendingMessages[0] || !reattachSteerFenceIsCurrent(pendingMessages[0])) break;
       }
+      if (typeof pruneRecalledQueuedBatch === 'function' && !pruneRecalledQueuedBatch(pendingMessages[0])) {
+        pendingMessages.shift();
+        itemsDroppedInThisFlush++;
+        continue;
+      }
       const catalogAdmissionHead = pendingMessages[0];
+      const catalogAdmissionTurnId = catalogAdmissionHead?.turnId;
       if (catalogAdmissionHead?.turnId
         && admitTraexCatalogModelBeforeInput(catalogAdmissionHead.turnId, catalogAdmissionHead.dispatchAttempt)) break;
       const scheduledHead = pendingMessages[0]!;
@@ -40376,13 +40770,14 @@ async function flushPending(): Promise<void> {
           && !(serialClaude && canSupersedeIdleHoldFor(catalogAdmissionHead)))
           || hookReviewHoldsQueuedWrite()) break;
       }
-      const item = freshnessInputQueue.takeNormal();
-      if (!item) break;
-      if (item.activeClaudeSteer && !claudeSteerAdmits(item)) {
-        rememberActiveClaudeRefusal(item.activeClaudeSteer, 'not-active');
+      if (typeof pruneRecalledQueuedBatch === 'function' && !pruneRecalledQueuedBatch(catalogAdmissionHead)) {
+        pendingMessages.shift();
         itemsDroppedInThisFlush++;
         continue;
       }
+      if (catalogAdmissionHead?.turnId !== catalogAdmissionTurnId) continue;
+      const item = freshnessInputQueue.takeNormal();
+      if (!item) break;
       // A follow-up turn must never be written onto a degraded model while the
       // pool is exhausted and the preferred-model reset is still pending. This
       // is checked on EVERY drain (not only the type-ahead branch, whose
@@ -40510,8 +40905,6 @@ async function flushPending(): Promise<void> {
       const durableWrite = item.dispatchAttempt !== undefined;
       const foregroundRawGeneration = foregroundReady || claudeSteering ? rawInputWriteGeneration : undefined;
       const claudeSteerHost = claudeSteering ? activeTurnAuthority.snapshot() : undefined;
-      const activeOnly = item.activeClaudeSteer;
-      let activeOnlyRefusal: ActiveClaudeSteerRefusal | undefined;
       let steerReceipt: ManagedClaudeSteerReceipt | undefined;
       let opensForegroundFromSteerDraft = false;
       let foregroundRevokedBeforeWrite = false;
@@ -40543,12 +40936,6 @@ async function flushPending(): Promise<void> {
           && (statSafe(foregroundRuntime!.path)?.size ?? -1) === bridgeOffset && ownership;
       };
       const requireForegroundBeforeWrite = (): void => {
-        if (activeOnly) {
-          activeOnlyRefusal = activeClaudeInputRefusal(activeOnly);
-          if (activeOnlyRefusal) {
-            throw new SubmissionWriteError('Active Claude delivery refused before input write', undefined, false);
-          }
-        }
         if (foregroundAvailable()) {
           const earlierReceipt = claudeSteering ? claudeSteerReceipts.find(receipt => receipt.status !== 'consumed'
             && (receipt.fingerprint === fingerprintPromptText(msg)
@@ -40562,16 +40949,40 @@ async function flushPending(): Promise<void> {
       if (claudeSteering) appendAbsorbedReplyNote(item, claudeSteerHost);
       // The turn-input result rewrites the text actually written (and its
       // logical record) the same way, so prompt matching sees what was typed.
-      const turnInputText = turnInput ? applyTurnInput(item.content, turnInput) : item.content;
+      const memberTurnIds = item.mergedInputs?.flatMap(member => member.turnId ?? []);
+      const recallTurnIds = memberTurnIds ?? (item.turnId ? [item.turnId] : []);
+      const opaqueScope = typeof opaqueFeishuInputScope === 'function'
+        ? opaqueFeishuInputScope(lastInitConfig, item.content, turnInput) : undefined;
+      const recallStore = typeof workerLarkRecall === 'function'
+        ? recallTurnIds.map(id => workerLarkRecall(lastInitConfig, id, !!opaqueScope)).find(store => store !== undefined) : undefined;
+      const recalledContext = recallStore && sessionId
+        ? [...new Set(recallTurnIds.flatMap(id => recallStore.recalledContext(sessionId!, id)))] : [];
+      const recalledFiles = item.turnId && lastInitConfig && typeof recalledGroupHistoryFiles === 'function'
+        ? recalledGroupHistoryFiles(lastInitConfig, item.turnId, recalledContext) : [];
+      const sourceChat = lastInitConfig?.chatId;
+      const omitUnknown = !!(sourceChat && recallStore?.hasRecalls(sourceChat));
+      if (turnInput && typeof redactWorkerTurnInput === 'function') turnInput = redactWorkerTurnInput(lastInitConfig, turnInput);
+      const withdrawn = recallStore?.recalledInput(sessionId!, item.turnId!) ?? [];
+      const placeholders = typeof workerRecallPlaceholders === 'function'
+        ? workerRecallPlaceholders(recallStore, item.turnId) : [];
+      const placeholderIds = placeholders.map(notice => notice.id);
+      const withdrawal = placeholders.length ? recalledLarkInput(placeholders.map(notice => notice.messageId)) : undefined;
+      const recallWriteAllowed = () => typeof mayWriteWorkerRecall !== 'function'
+        || mayWriteWorkerRecall(recallStore, item.turnId, placeholderIds);
+      if ((withdrawal || recalledContext.length) && item.turnId && sessionId) removePromptContextForTurn(sessionId, item.turnId);
+      const appliedInput = turnInput ? applyTurnInput(item.content, turnInput) : item.content;
+      const turnInputText = withdrawal ?? (typeof redactWorkerGroupHistory === 'function'
+        ? redactWorkerGroupHistory(appliedInput, recalledContext, recalledFiles, omitUnknown) : appliedInput);
       // Like the host's other write-edge additions, the rewrite moves this
       // turn's prompt-hook sidecar to the new text, or inlines it when it cannot.
-      const turnInputMsg = turnInputText !== item.content && typeof sessionId === 'string' && sessionId && item.turnId
+      const turnInputMsg = !withdrawal && turnInputText !== item.content && typeof sessionId === 'string' && sessionId && item.turnId
         ? rekeyPromptContextWithFallback({
             sessionId, turnId: item.turnId, previousPtyText: item.content, nextPtyText: turnInputText,
           }).content
         : turnInputText;
-      const logicalMsg = item.logicalContent && turnInput
-        ? applyTurnInput(item.logicalContent, turnInput) : item.logicalContent ?? turnInputMsg;
+      const logicalMsg = withdrawal ?? (item.logicalContent && turnInput
+        ? (recalledContext.length ? turnInputText : applyTurnInput(item.logicalContent, turnInput))
+        : item.logicalContent ?? turnInputMsg);
       // The raw Cursor PTY can rewrite soft newlines and share the same
       // prompt prefix across messages. Give each managed write its own
       // transcript marker, leaving zero-injection and native commands alone.
@@ -40586,8 +40997,14 @@ async function flushPending(): Promise<void> {
       });
       const cursorInputMarker = cursorWrite.marker;
       const msg = cursorWrite.content;
-      const pluginStructuredInput = turnInput ? applyTurnInputToStructured(item.codexAppInput, turnInput) : item.codexAppInput;
+      const safeStructuredInput = typeof redactStructuredGroupHistory === 'function'
+        ? redactStructuredGroupHistory(item.codexAppInput, recalledContext, recalledFiles, omitUnknown) : item.codexAppInput;
+      const pluginStructuredInput = withdrawal && item.codexAppInput ? {
+        text: withdrawal, clientUserMessageId: item.codexAppInput.clientUserMessageId,
+      }
+        : turnInput ? applyTurnInputToStructured(safeStructuredInput, turnInput) : safeStructuredInput;
       let submittedText = pluginStructuredInput?.text ?? msg;
+      const unknownSourceChat = !withdrawal && !omitUnknown ? opaqueScope : undefined;
       let turnSeq = usageLimitTracker.currentTurn();
       let bridgeTurnId: string | undefined;
       let steerHandedBack = false;
@@ -40614,6 +41031,99 @@ async function flushPending(): Promise<void> {
       // Remote-runner, RPC and Codex App runner input bypass the composer.
       const typedIntoComposer = !writeBackend.submitTurn && !writeRpcEngine
         && !(item.codexAppInput && writeAdapter.writeStructuredInput);
+      let recallVetoed = false;
+      let recallVetoedOwnedDraft = false;
+      let recallVetoedOnlyContext = false;
+      const checkRecallSource = (at: 'before-draft' | 'handoff' | 'owned-draft'): void => {
+        if (!recallStore) return;
+        if (!recallWriteAllowed() || recallTurnIds.some(id => !recallStore.routeIsCurrent(sessionId!, id))
+          || (withdrawn.length && !withdrawal)) {
+          recallVetoed = true;
+          recallVetoedOwnedDraft = at === 'owned-draft';
+          throw new SubmissionWriteError('Recall input already settled or routed elsewhere', undefined, false);
+        }
+        if (withdrawal) return;
+        const recalled = recallTurnIds.flatMap(id => recallStore.checkInput(sessionId!, id, recalledContext));
+        if (recalled.length || (unknownSourceChat && recallStore.hasRecalls(unknownSourceChat))) {
+          recallVetoed = true;
+          recallVetoedOwnedDraft = at === 'owned-draft';
+          recallVetoedOnlyContext = !!memberTurnIds || !recallStore.recalledInput(sessionId!, item.turnId!).length;
+          throw new SubmissionWriteError('Lark message recalled before native submission', undefined, false);
+        }
+      };
+      const discardableRunner = isCodexAppCliId(writeAdapter.id)
+        && typeof codexAppDiscardableInput !== 'undefined' && codexAppDiscardableInput;
+      if (recallStore && isCodexAppCliId(writeAdapter.id) && (!discardableRunner || codexAppRecallNativeAdmission === undefined)
+        && typeof codexAppDiscardableInput !== 'undefined') {
+        if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
+        if (typeof codexAppTurnDispatchQueue.size === 'function' && codexAppTurnDispatchQueue.size() === 0
+          && isPromptReady && !cliRestartInProgress) {
+          void restartCliProcess('recall_runner_protocol_upgrade', { preservePending: true, preserveUnwrittenInputsOnFailure: true });
+        }
+        break;
+      }
+      const runnerTarget = discardableRunner && typeof codexAppControlStateValue !== 'undefined'
+        ? codexAppControlStateValue?.identities[0]?.generation : undefined;
+      const recallAttemptId = recallStore && sessionId && item.turnId && runnerTarget
+        ? randomBytes(16).toString('hex') : undefined;
+      const omittedRecallSources = [...withdrawn, ...recalledContext];
+      let recallAttemptStarted = false;
+      let recallSubmitAttempted = false;
+      const vetoAtRunnerBoundary = (): never => {
+        recallVetoed = true;
+        recallVetoedOnlyContext = !recallStore?.recalledInput(sessionId!, item.turnId!).length;
+        throw new SubmissionWriteError('Recall or routing changed before the runner submit key', undefined, false);
+      };
+      const runnerInputPolicy = discardableRunner ? {
+        codexAppDiscardableInput: true as const,
+        runnerInputGate: {
+          attemptId: recallAttemptId,
+          turnId: recallAttemptId ? item.turnId : undefined,
+          beforeWrite: () => {
+            checkRecallSource('before-draft');
+            if (recallAttemptId && !recallAttemptStarted) {
+              recallStore!.beginAttempt(sessionId!, item.turnId!, recallAttemptId, 'codex-app:' + runnerTarget,
+                omittedRecallSources, isRecallTurnId(item.turnId) ? [item.turnId] : placeholderIds, unknownSourceChat, memberTurnIds);
+              recallAttemptStarted = true;
+            }
+          },
+          submit: (write: () => void | boolean) => {
+            checkRecallSource('handoff');
+            if (!recallAttemptId) return write();
+            if (codexAppRecallNativeAdmission === false) recallStore!.markAttemptSubmitting(recallAttemptId);
+            return recallStore!.submitAtBoundary(sessionId!, item.turnId!, recallAttemptId, vetoAtRunnerBoundary, () => {
+              recallSubmitAttempted = true;
+              return write();
+            });
+          },
+        },
+      } : {};
+      const claudeAttempt = typedIntoComposer && writeAdapter.id === 'claude-code' && recallStore && sessionId
+        && item.turnId && typeof claudeRecallAttempt === 'function'
+        ? claudeRecallAttempt(recallStore, writeBackend, sessionId, item.turnId, msg,
+          omittedRecallSources, placeholderIds, unknownSourceChat, memberTurnIds)
+        : undefined;
+      const prepareClaudeRecallPaste = () => {
+        checkRecallSource('before-draft');
+        claudeAttempt?.start();
+      };
+      const claudeRecallComposerCurrent = (): boolean => {
+        if (!writeContinuationIsCurrent() || webTerminalInputWireDirty()
+          || cliInterruptGeneration !== writeInterruptGeneration || webTerminalInputGeneration !== writeWebInputGeneration) return false;
+        const screen = typeof unattendedComposerScreen === 'function' ? unattendedComposerScreen() : undefined;
+        if (!screen) return !claudeSteering;
+        const draft = readClaudeFramedComposer(screenRowsText(screen.rows));
+        if (!draft?.text) return !claudeSteering;
+        const expected = claudeRecallDraftFingerprint(sanitizeClaudeInput(msg));
+        return claudeRecallDraftFingerprint(draft.text) === expected
+          || /^\[Pasted text #[0-9]+ \+[0-9]+ lines?\]$/.test(draft.text);
+      };
+      const vetoClaudeSubmission = (ownsDraft: boolean): never => {
+        recallVetoed = true;
+        recallVetoedOwnedDraft = ownsDraft;
+        recallVetoedOnlyContext = !!memberTurnIds || !recallStore?.recalledInput(sessionId!, item.turnId!).length;
+        throw new SubmissionWriteError('Recall or routing changed before Claude submission', undefined, false);
+      };
       const prepareNormalWrite = (): void => {
         if (normalWritePrepared) return;
         // A backend submission mutex may await after dequeue. Capture again
@@ -40626,6 +41136,8 @@ async function flushPending(): Promise<void> {
           webWireWriteRefused = true;
           throw new SubmissionWriteError('Web terminal wire is dirty before the native write', 'web_terminal_input_wire_dirty', false);
         }
+        if (typeof checkRecallSource === 'function'
+            && !writeRpcEngine && (writeAdapter.id !== 'claude-code' || !typedIntoComposer)) checkRecallSource('handoff');
         normalWritePrepared = true;
         if (cliSubmissionInFlight?.item === item) cliSubmissionInFlight.scheduledWritePending = undefined;
         if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
@@ -41026,6 +41538,7 @@ async function flushPending(): Promise<void> {
       const codexAppLivenessHandle = tracksCodexAppLiveness
         ? codexAppTurnLiveness.begin(codexAppFrozenTurnId)
         : undefined;
+      if (recallAttemptId) codexAppRecallWrites.set(recallAttemptId, { item, liveness: codexAppLivenessHandle });
       if (tracksCodexAppLiveness) codexAppReadyAuthority.beginWork();
       // Defense in depth: TmuxPipeBackend's send methods no longer throw on a
       // dead pane (they fire onExit instead), but writeInput can still throw
@@ -41083,6 +41596,7 @@ async function flushPending(): Promise<void> {
               `Steering active Remote Runner turn with input `
               + `${item.turnId.substring(0, 12)} (${msg.length} chars)`,
             );
+            checkRecallSource('handoff');
             result = await writeBackend.submitTurn({
               sessionOrigin: workerSessionEventScope?.origin(item.turnId, item.dispatchAttempt),
               content: msg,
@@ -41192,6 +41706,7 @@ async function flushPending(): Promise<void> {
               }
               rpcTurnGeneration!.steerNativeTurnId = activeNativeTurnId;
               rpcSteering = true;
+              checkRecallSource('handoff');
               rpcNativeTurnId = (await writeRpcEngine.steerTurn(
                 rpcContext?.content ?? msg, rpcTurnIdentity!, activeNativeTurnId,
                 { onDispatch: prepareNormalWrite },
@@ -41201,6 +41716,7 @@ async function flushPending(): Promise<void> {
             // Commit attribution/durable ownership only once the frame is on
             // the socket: a not_sent rejection (dead socket, concurrent start)
             // then leaves nothing to undo and the retained head retries cleanly.
+            checkRecallSource('handoff');
             rpcNativeTurnId = (await writeRpcEngine.sendTurn(
               rpcContext?.content ?? msg,
               rpcTurnIdentity!,
@@ -41263,6 +41779,8 @@ async function flushPending(): Promise<void> {
               pluginStructuredInput!,
               {
                 turnId: item.turnId,
+                dispatchAttempt: item.dispatchAttempt,
+                ...runnerInputPolicy,
                 ...(item.trustedCaller ? { trustedCaller: item.trustedCaller } : {}),
                 ...(item.codexAppSteerable ? { codexAppSteerable: true } : {}),
               },
@@ -41344,14 +41862,15 @@ async function flushPending(): Promise<void> {
                 const cursor = possiblySubmittedByOperator ? terminalPasteCursor! : captureClaudeSteerCursor();
                 const attempt: ManagedClaudeSteerReceipt = {
                   attemptId: randomBytes(16).toString('hex'),
+                  ...(claudeAttempt ? { recallAttemptId: claudeAttempt.id } : {}),
                   item: {
                     turnId: item.turnId,
                     content: item.content,
                     dispatchAttempt: item.dispatchAttempt,
                     durablePrimaryInbox: item.durablePrimaryInbox,
                     structuredSourceTurnIds: item.structuredSourceTurnIds,
+                    mergedInputs: item.mergedInputs,
                     queuedActivationToken: item.queuedActivationToken,
-                    activeClaudeSteer: item.activeClaudeSteer,
                     chatPrompt: item.chatPrompt,
                     replyTurnId: item.replyTurnId,
                     queueAfterActiveTurn: item.queueAfterActiveTurn,
@@ -41371,6 +41890,7 @@ async function flushPending(): Promise<void> {
                   armedAt: Date.now(),
                   fingerprint: fingerprintPromptText(text), transport, status: 'unseen',
                 };
+                if (replayReceipt) attempt.journalKey = replayReceipt.journalKey ?? claudeSteerAttemptKey(replayReceipt.item);
                 try {
                   if (!claudeSteerJournal) throw new Error('Claude steer journal unavailable');
                   persistClaudeSteerAttempt(claudeSteerJournal, attempt, replayReceipt);
@@ -41413,9 +41933,18 @@ async function flushPending(): Promise<void> {
               {
                 turnId: item.turnId,
                 dispatchAttempt: item.dispatchAttempt,
+                ...runnerInputPolicy,
+                ...(claudeAttempt ? {
+                  protectedClaudePaste: true as const,
+                  submitClaudeInput: (submit: () => boolean) => {
+                    if (!claudeRecallComposerCurrent()) return vetoClaudeSubmission(true);
+                    return claudeAttempt.submit(submit, () => vetoClaudeSubmission(true));
+                  },
+                } : {}),
                 ...(claudeSteering ? {
                   beforeSubmit: () => {
                     requireForegroundBeforeWrite();
+                    prepareClaudeRecallPaste();
                     terminalPasteCursor = captureClaudeSteerCursor();
                   },
                   claudeWorkerVerifiesSubmit: true,
@@ -41425,23 +41954,16 @@ async function flushPending(): Promise<void> {
                     // this composer before sending the one irreversible key.
                     while (ownsForegroundRuntime()) {
                       if (foregroundAvailable(true)) {
-                        if (activeOnly) {
-                          activeOnlyRefusal = await checkActiveClaudeWriteSource(activeOnly);
-                          activeOnlyRefusal ??= foregroundAvailable(true) ? undefined : 'not-active';
-                          if (activeOnlyRefusal) break;
-                        }
+                        checkRecallSource('owned-draft');
                         armClaudeSteerReceipt('terminal', sanitizeClaudeInput(msg));
                         return true;
-                      }
-                      if (activeOnly) {
-                        activeOnlyRefusal = activeClaudeInputRefusal(activeOnly);
-                        if (activeOnlyRefusal) break;
                       }
                       // A native foreground can close during the paste. Use
                       // this same painted draft to open the next foreground,
                       // with the same per-input native receipt requirement.
-                      if (!activeOnly && foregroundAvailable(true, false)) {
+                      if (foregroundAvailable(true, false)) {
                         opensForegroundFromSteerDraft = true;
+                        checkRecallSource('owned-draft');
                         armClaudeSteerReceipt('terminal', sanitizeClaudeInput(msg));
                         return true;
                       }
@@ -41454,9 +41976,6 @@ async function flushPending(): Promise<void> {
                     if (terminalPasteCursor && !foregroundWireUnchanged()) {
                       armClaudeSteerReceipt('terminal', sanitizeClaudeInput(msg), true);
                       log(`Holding Claude steer turn=${shortCorrelationId(item.turnId)} after operator input`);
-                    } else if (activeOnlyRefusal && ownsForegroundRuntime()
-                      && !sanitizeClaudeInput(msg).includes('\n') && claudeForegroundComposerVerified(true, true, true)) {
-                      clearStartupCommandComposerLine(writeBackend);
                     }
                     foregroundEnterVetoed = true;
                     return false;
@@ -41464,6 +41983,7 @@ async function flushPending(): Promise<void> {
                 } : foregroundReady ? {
                   beforeSubmit: () => {
                     requireForegroundBeforeWrite();
+                    prepareClaudeRecallPaste();
                     if (replayReceipt && readyAfterRetiredProcess()) replayDraftOffset = bridgeOffset;
                   },
                   beforeClaudeEnter: async () => {
@@ -41473,6 +41993,7 @@ async function flushPending(): Promise<void> {
                     const deadline = Date.now() + 30_000;
                     while (ownsForegroundRuntime() && Date.now() < deadline) {
                       if (foregroundAvailable(true)) {
+                        checkRecallSource('owned-draft');
                         if (replayReceipt) {
                           opensForegroundFromSteerDraft = true;
                           armClaudeSteerReceipt('terminal', sanitizeClaudeInput(msg));
@@ -41488,9 +42009,17 @@ async function flushPending(): Promise<void> {
                     foregroundEnterVetoed = true;
                     return false;
                   },
-                } : serialClaude ? {
-                  beforeSubmit: () => log(`Submitting CLI input turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType}`),
-                } : {}),
+                } : {
+                  ...(serialClaude || (writeAdapter.id === 'claude-code' && recallStore) ? {
+                    beforeSubmit: () => {
+                      prepareClaudeRecallPaste();
+                      if (serialClaude) log(`Submitting CLI input turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType}`);
+                    },
+                  } : {}),
+                  ...(writeAdapter.id === 'claude-code' && recallStore && !withdrawal ? {
+                    beforeClaudeFirstEnter: () => checkRecallSource('owned-draft'),
+                  } : {}),
+                }),
                 ...(writeAdapter.writeInputDefersPreparation === true ? { beforeSubmit: () => {
                   // The adapter's asynchronous precheck may outlive its CLI
                   // generation. Refuse before committing ANY global turn state
@@ -41543,18 +42072,12 @@ async function flushPending(): Promise<void> {
               },
               );
               if (serialClaude) log(`CLI input receipt turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType} status=${
-                terminalReceipt?.submitted === true ? (claudeSteering ? 'written' : 'confirmed') : terminalReceipt?.submissionDisposition
+                terminalReceipt?.submitted === true ? (verifyClaudeTakeup ? 'written' : 'confirmed') : terminalReceipt?.submissionDisposition
                   ?? (terminalReceipt?.submitted === false ? 'unconfirmed' : 'adapter-complete')
               }`);
               return terminalReceipt;
               };
               if (!transport) return terminal();
-              if (activeOnly) {
-                activeOnlyRefusal = await checkActiveClaudeWriteSource(activeOnly);
-                if (activeOnlyRefusal) {
-                  throw new SubmissionWriteError('Active Claude delivery rejected by source check', undefined, false);
-                }
-              }
               const fingerprint = fingerprintPromptText(msg);
               let timeout: ReturnType<typeof setTimeout> | undefined;
               const accepted = new Promise<boolean>(resolve => {
@@ -41575,6 +42098,8 @@ async function flushPending(): Promise<void> {
                 () => {
                   // Record proof before Claude can read the frame. An untouched
                   // socket fallback must never arm peer attribution or disable replay.
+                  checkRecallSource('handoff');
+                  claudeAttempt?.start();
                   if (claudeSteering) {
                     requireForegroundBeforeWrite();
                     armClaudeSteerReceipt('inbox', msg);
@@ -41592,6 +42117,7 @@ async function flushPending(): Promise<void> {
                   item.noReplay = true;
                   if (bridgeTurnId) recordClaudeInboxWrite(bridgeTurnId, item.dispatchAttempt, fingerprint);
                 },
+                claudeAttempt ? write => { claudeAttempt.submit(() => { write(); return true; }, () => vetoClaudeSubmission(false)); } : undefined,
               ).finally(() => { clearTimeout(timeout); inputTransportReceipt = undefined; });
               }, recordScheduledHold),
             settleVerifiableSubmissionForJournal,
@@ -41635,14 +42161,26 @@ async function flushPending(): Promise<void> {
           // Keep its successor off the composer until it is positively empty.
           if (!steerReceipt) claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
           if (verifyClaudeTakeup) {
-            if (!steerReceipt && activeOnly && activeOnlyRefusal) rememberActiveClaudeRefusal(activeOnly, activeOnlyRefusal);
-            else if (!steerReceipt) pendingMessages.unshift(item);
+            if (!steerReceipt) pendingMessages.unshift(item);
           } else if (item.turnId) {
             emitTurnTerminal(item.turnId, 'ambiguous', 'claude_foreground_draft_held', item.dispatchAttempt);
           }
           break;
         }
-        if (claudeSteering && !normalWritePrepared) {
+        if (recallAttemptId && recallAttemptStarted && !recallSubmitAttempted) {
+          recallStore!.resolveAttempt(sessionId!, recallAttemptId, 'untouched');
+          codexAppRecallWrites.delete(recallAttemptId);
+        }
+        if (!verifyClaudeTakeup && !recallAttemptId && result?.submitted !== false && typeof finishWorkerRecallWrite === 'function') {
+          if (claudeAttempt) claudeAttempt.confirm();
+          else {
+            if (recallStore && sessionId && !withdrawal) {
+              for (const id of recallTurnIds) recallStore.recordSubmission(sessionId, id, recalledContext);
+            }
+            finishWorkerRecallWrite(recallStore, item.turnId, placeholderIds);
+          }
+        }
+        if (verifyClaudeTakeup && !normalWritePrepared) {
           claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
           pendingMessages.unshift(item);
           break;
@@ -41694,13 +42232,69 @@ async function flushPending(): Promise<void> {
           scheduleBusyPatternIdleProbe(`${cliName()} frozen-escalation post-write`);
         }
       } catch (err: any) {
+        if (recallAttemptId && recallAttemptStarted && !recallSubmitAttempted) {
+          recallStore!.resolveAttempt(sessionId!, recallAttemptId, 'untouched');
+          codexAppRecallWrites.delete(recallAttemptId);
+        }
+        if (recallVetoed && writeContinuationIsCurrent()) {
+          if (steerReceipt) {
+            refreshClaudeSteerReceipt(steerReceipt);
+            if (steerReceipt.status !== 'unseen'
+              || (recallVetoedOwnedDraft && !ownsForegroundRuntime())) break;
+            if (claudeSteerJournal) finishClaudeSteerAttempt(claudeSteerJournal, steerReceipt);
+            claudeSteerReceipts.splice(claudeSteerReceipts.indexOf(steerReceipt), 1);
+            item.noReplay = undefined;
+          }
+          if (rpcTurnIdentity && rpcTurnGeneration) clearAwaitingRpcActivation(rpcTurnIdentity, rpcTurnGeneration);
+          if (tracksCodexAppLiveness) {
+            if (item.codexAppDispatchId && codexAppFrozenTurnId) {
+              const operation = recallVetoedOnlyContext ? 'retry' : 'cancel';
+              const transitioned = await requestCodexAppDispatchTransition(operation, [{
+                dispatchId: item.codexAppDispatchId, turnId: codexAppFrozenTurnId,
+                ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}),
+              }], operation === 'cancel' ? 'lark_message_recalled' : undefined);
+              if (!writeContinuationIsCurrent()) break;
+              if (!transitioned) {
+                failCodexAppControlGeneration('Daemon could not settle a recalled prepared dispatch');
+                break;
+              }
+              if (operation === 'cancel') {
+                codexAppRecoveredDispatches = codexAppRecoveredDispatches.filter(entry => entry.dispatchId !== item.codexAppDispatchId);
+              }
+            }
+            if (item.queuedActivationToken) acknowledgeQueuedActivationToken(item.queuedActivationToken);
+            if (codexAppDispatchReservation) codexAppTurnDispatchQueue.cancelExact(codexAppDispatchReservation.handle);
+            codexAppPromptReplay.cancelSubmission(codexAppTurnLiveness, codexAppReadyAuthority, codexAppLivenessHandle);
+          }
+          if (recallVetoedOwnedDraft || tracksCodexAppLiveness || (withdrawn.length && !withdrawal) || !recallWriteAllowed()) {
+            if (recallStore && sessionId && item.turnId && (recallVetoedOwnedDraft || tracksCodexAppLiveness)) {
+              recallStore.deferPlaceholders(sessionId, item.turnId);
+            }
+            // Claude has a draft, but Enter was vetoed. Keep the draft isolated
+            // until its normal readiness guard sees an empty composer.
+            if (recallVetoedOwnedDraft) {
+              claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
+              if (typeof scheduleClaudeRecallRecovery === 'function') scheduleClaudeRecallRecovery(writeBackend);
+            }
+            if (item.turnId && sessionId) removePromptContextForTurn(sessionId, item.turnId);
+            if (recallVetoedOnlyContext && !withdrawn.length) {
+              if (tracksCodexAppLiveness) requeueUnsubmittedQueuedActivation(item);
+              if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
+              if (!recallVetoedOwnedDraft) {
+                keepPromptReadyAfterHold();
+                continue;
+              }
+            } else if (item.turnId) {
+              emitTurnTerminal(item.turnId, 'cancelled', 'lark_message_recalled', item.dispatchAttempt);
+            }
+            break;
+          }
+          if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
+          keepPromptReadyAfterHold();
+          continue;
+        }
         if (verifyClaudeTakeup && steerReceipt) {
           log(`Holding Claude steer turn=${shortCorrelationId(item.turnId)} for native evidence after transport error`);
-          break;
-        }
-        if (activeOnly && activeOnlyRefusal) {
-          rememberActiveClaudeRefusal(activeOnly, activeOnlyRefusal);
-          itemsDroppedInThisFlush++;
           break;
         }
         if (foregroundRevokedBeforeWrite && writeContinuationIsCurrent()) {
@@ -42660,7 +43254,6 @@ function sendToPty(
   content: string,
   turnId?: string,
   opts: {
-    activeClaudeSteer?: ActiveClaudeBinding;
     scheduledRun?: import('./types.js').Session['scheduledRun'];
     queueAfterActiveTurn?: true;
     foreignBotInput?: true;
@@ -42717,7 +43310,6 @@ function sendToPty(
     activeTurnAuthority.snapshot()?.caller,
   );
   const next: PendingCliInput = {
-    activeClaudeSteer: opts.activeClaudeSteer,
     scheduledRun: opts.scheduledRun,
     content,
     turnId,
@@ -42808,7 +43400,7 @@ function sendToPty(
   const argvFirstTurnBooted = typeof argvFirstTurnTypeAheadBooted === 'function'
     && argvFirstTurnTypeAheadBooted(supportsTypeAhead);
   const serialClaude = typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo();
-  const shouldMergeQueued = !serialClaude && !traexAutoModelRuntimeEligible()
+  const shouldMergeQueued = !traexAutoModelRuntimeEligible()
     && opts.dispatchAttempt === undefined && !durableTurnInFlight
     && !isFlushing && !shouldWriteNow({
     isPromptReady,
@@ -42818,7 +43410,8 @@ function sendToPty(
     startupComplete: reattachSteerReady || idleDetector?.isStartupComplete() || argvFirstTurnBooted,
     holdForRunnerReload: shouldHoldCodexRunnerInput(codexRunnerFreshness),
     holdForPiSubmitReady: piSubmitReadyGate.shouldHold(),
-  }) && cliAdapter.mergeQueuedInput === true;
+  }) && (serialClaude || cliAdapter.mergeQueuedInput === true)
+    && (typeof isRecallTurnId !== 'function' || (!isRecallTurnId(next.turnId) && !isRecallTurnId(pendingMessages.at(-1)?.turnId)));
   const mergedQueued = shouldMergeQueued && mergeQueuedCliInput(pendingMessages, next);
   if (mergedQueued) {
     log(`Merged queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}" — ${cliName()} ${awaitingFirstPrompt ? 'still booting' : 'is busy'}`);
@@ -47737,7 +48330,8 @@ async function spawnCliBody(
     env?: Record<string, string>;
   } | undefined;
   const hasDurableInitialPrompt = cfg.dispatchAttempt !== undefined || !!cfg.queuedActivationToken;
-  const hookArgvPrompt = cfg.pluginTurnContext && cliAdapter.passesInitialPromptViaArgs
+  const recallTrackedOpening = typeof workerLarkRecall === 'function' && !!workerLarkRecall(cfg, cfg.turnId);
+  const hookArgvPrompt = !recallTrackedOpening && cfg.pluginTurnContext && cliAdapter.passesInitialPromptViaArgs
     && !cfg.adoptMode && !willReattachPersistent && !(effectiveResume && cliAdapter.initialPromptArgsIgnoredOnResume)
     && !spawnHasStartupWork(cfg.startupCommands, cfg.initialNativeRename)
     && traexAutoModelController?.config.trigger !== 'quota' && !shouldDeferScheduledInitialPrompt(cfg)
@@ -47754,7 +48348,7 @@ async function spawnCliBody(
     if (closeRequested || generation !== cliSpawnGeneration) throw new CliSpawnSupersededError();
     cfg.prompt = applyTurnInput(hookArgvPrompt, turnInput);
   }
-  if (shouldPrepareInitialPromptArg({
+  if (!recallTrackedOpening && shouldPrepareInitialPromptArg({
     hasPrompt: !!cfg.prompt,
     willReattachPersistent,
     adoptMode: cfg.adoptMode === true,
@@ -47805,7 +48399,7 @@ async function spawnCliBody(
   const openingPromptForArgLimit = cursorOpeningMarker && cfg.prompt
     ? appendCursorInputMarker(cfg.prompt, cursorOpeningMarker)
     : cfg.prompt;
-  const deferInitialPrompt = deferForContextBytes || shouldDeferScheduledInitialPrompt(cfg) || traexAutoModelController?.config.trigger === 'quota' || shouldDeferInitialPromptForStartup({
+  const deferInitialPrompt = recallTrackedOpening || deferForContextBytes || shouldDeferScheduledInitialPrompt(cfg) || traexAutoModelController?.config.trigger === 'quota' || shouldDeferInitialPromptForStartup({
     hasStartupCommands: spawnHasStartupWork(cfg.startupCommands, cfg.initialNativeRename),
     adoptMode: cfg.adoptMode === true,
     passesInitialPromptViaArgs: cliAdapter.passesInitialPromptViaArgs === true,
@@ -48378,6 +48972,10 @@ async function spawnCliBody(
       ? nativeSubagentRuntimeHookCommand()
       : undefined,
   });
+  if (sandboxRequested && isCodexAppCliId(cfg.cliId)) {
+    args.push('--recall-pre-handoff-only');
+    log(`Codex App sandbox: ${CODEX_APP_SANDBOX_RECALL_WARNING}`);
+  }
   if (isolatedAtomcodeHome) {
     const dataDirIdx = args.indexOf('--data-dir');
     if (dataDirIdx === -1 || args[dataDirIdx + 1] !== isolatedAtomcodeHome) {
@@ -58772,6 +59370,61 @@ function frozenImReplyTurn(turnId: string): boolean {
 
 const pendingTurnInput = new Map<string, (result: string) => void>();
 
+function workerLarkRecall(cfg: typeof lastInitConfig, turnId?: string, opaque = false): LarkTurnRecall | undefined {
+  if (!cfg?.larkAppId || !sessionId || !turnId) return;
+  const store = new LarkTurnRecall(config.session.dataDir, cfg.larkAppId);
+  if (opaque || isRecallTurnId(turnId) || store.hasInput(sessionId, turnId) || store.hasAttempt(sessionId, turnId)) return store;
+}
+
+function opaqueFeishuInputScope(cfg: typeof lastInitConfig, text: string, input?: TurnInputResult): string | undefined {
+  const chatId = cfg?.chatId;
+  if (!chatId?.startsWith('oc_')) return;
+  if (containsUnknownFeishuFragment(text)) return chatId;
+  if (input) {
+    const checked = redactRecalledTurnInput(input, () => false, () => true);
+    if (checked.context !== input.context || checked.replacements.some((entry, index) => entry !== input.replacements[index])) return chatId;
+  }
+}
+
+function finishWorkerRecallWrite(store: LarkTurnRecall | undefined, turnId: string | undefined, placeholderIds: readonly string[]): void {
+  if (!store || !sessionId || !turnId) return;
+  for (const id of isRecallTurnId(turnId) ? [turnId] : placeholderIds) store.consume(sessionId, id);
+}
+
+function mayWriteWorkerRecall(store: LarkTurnRecall | undefined, turnId: string | undefined, placeholderIds: readonly string[]): boolean {
+  if (!store || !sessionId || !turnId) return true;
+  if (isRecallTurnId(turnId) && store.canConsume(sessionId, turnId)
+    && bridgeJsonlPath && jsonlContainsFingerprint(bridgeJsonlPath, turnId, { includeQueueOperations: true })) {
+    store.consume(sessionId, turnId);
+    return false;
+  }
+  return (isRecallTurnId(turnId) ? [turnId] : placeholderIds).every(id => store.canConsume(sessionId!, id));
+}
+
+function workerRecallPlaceholders(store: LarkTurnRecall | undefined, turnId?: string) {
+  return store && sessionId && turnId ? store.placeholders(sessionId, turnId) : [];
+}
+
+function redactWorkerTurnInput(cfg: typeof lastInitConfig, input: TurnInputResult, turnId?: string, dispatchAttempt?: number): TurnInputResult {
+  if (!cfg?.larkAppId || !cfg.chatId) return input;
+  const recall = new LarkTurnRecall(config.session.dataDir, cfg.larkAppId);
+  const statuses = new Map<string, boolean>();
+  let recallRisk: boolean | undefined;
+  return redactRecalledTurnInput(input,
+    id => {
+      const status = statuses.get(id) ?? recall.isRecalled(cfg.chatId!, id);
+      statuses.set(id, status);
+      return status;
+    },
+    () => recallRisk ??= recall.hasRecalls(cfg.chatId!),
+    turnId && typeof invalidateTurnInputFile === 'function' ? reference => invalidateTurnInputFile(config.session.dataDir,
+      { appId: cfg.larkAppId, sessionId: cfg.sessionId, turnId, dispatchAttempt }, reference) : undefined);
+}
+
+function redactWorkerGroupHistory(text: string, recalled: readonly string[], files: readonly string[] = [], omitUnknown = false): string {
+  return redactGroupHistory(text, recalled, files, omitUnknown);
+}
+
 /** Whether a host-owned file under the data directory is readable by this
  * session's CLI: a local, unsandboxed process without read isolation. */
 function turnInputFilesReadable(cfg: Extract<DaemonToWorker, { type: 'init' }>): boolean {
@@ -58786,13 +59439,14 @@ async function prepareWorkerTurnInput(
   cfg: Extract<DaemonToWorker, { type: 'init' }>, turnId: string,
   dispatchAttempt: number | undefined, writeText: string,
 ): Promise<TurnInputResult> {
-  if (!cfg.pluginTurnContext || cfg.promptInjection === 'none') return EMPTY_TURN_INPUT;
+  if (!cfg.pluginTurnContext || cfg.promptInjection === 'none'
+    || (typeof isRecallTurnId === 'function' && isRecallTurnId(turnId))) return EMPTY_TURN_INPUT;
   const turn = { appId: cfg.larkAppId, sessionId: cfg.sessionId, turnId, dispatchAttempt };
   const dataDir = config.session.dataDir;
   const unavailable = { context: TURN_INPUT_UNAVAILABLE, replacements: [] };
   try {
     const prior = parseTurnInputResult(readTurnHook(dataDir, turn, 'input'));
-    if (prior) return prior;
+    if (prior) return typeof redactWorkerTurnInput === 'function' ? redactWorkerTurnInput(cfg, prior, turnId, dispatchAttempt) : prior;
     if (cfg.pluginTurnContext === 'replay') return EMPTY_TURN_INPUT;
     const requestId = randomBytes(16).toString('hex');
     const inlineBudgetMs = cfg.inlineInputBudgetMs ?? cliAdapter?.inlineInputBudgetMs;
@@ -58820,7 +59474,8 @@ async function prepareWorkerTurnInput(
     });
     // Only the daemon freezes a completed attempt. IPC loss or a cancelled
     // owner must not store fallback under the replacement worker's attempt.
-    return parseTurnInputResult(value) ?? unavailable;
+    const result = parseTurnInputResult(value) ?? unavailable;
+    return typeof redactWorkerTurnInput === 'function' ? redactWorkerTurnInput(cfg, result, turnId, dispatchAttempt) : result;
   } catch {
     return unavailable;
   }
@@ -60595,6 +61250,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         }
         spawnCliReconciledActivationToken = undefined;
         const spawnResult = await spawnCli(msg, { pluginGenerationPrepared: rpcPluginGenerationPrepared, retryPaneAgentStart: !msg.restartAttemptId });
+        if (msg.cliId === 'claude-code' && backend && typeof scheduleClaudeRecallRecovery === 'function') {
+          scheduleClaudeRecallRecovery(backend);
+        }
         const {
           effectiveInitialPrompt,
           effectivePromptCodexAppInput,
@@ -61377,6 +62035,24 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
 
     case 'message': {
       if (typeof rememberTurnReplyRoute === 'function') rememberTurnReplyRoute(msg);
+      if (typeof isRecallTurnId === 'function' && isRecallTurnId(msg.turnId)) {
+        const recall = workerLarkRecall(lastInitConfig, msg.turnId);
+        const queued = pendingMessages.find(item => item.turnId === msg.turnId)
+          ?? pendingAdoptMessages.find(item => item.turnId === msg.turnId)
+          ?? (cliSubmissionInFlight?.item.turnId === msg.turnId ? cliSubmissionInFlight.item : undefined);
+        if (queued && queued.codexAppDispatchId === msg.codexAppDispatchId) break;
+        if (queued || !recall || !mayWriteWorkerRecall(recall, msg.turnId, [])) {
+          if (msg.codexAppDispatchId) {
+            const cancelled = await requestCodexAppDispatchTransition('cancel', [{
+              dispatchId: msg.codexAppDispatchId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+            }], 'lark_message_recalled');
+            if (!cancelled) failCodexAppControlGeneration('Could not settle a duplicate recall dispatch');
+          } else if (!queued && msg.queuedActivationToken) {
+            acknowledgeQueuedActivationToken(msg.queuedActivationToken);
+          }
+          break;
+        }
+      }
       if (fatalWorkerErrorPending) {
         // Preserve prior admission facts: a retry of an already accepted
         // input must not become a new "never admitted" rejection.
@@ -61820,6 +62496,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // rotate currentBotmuxTurnId, readiness, the dispatch ledger, or the card.
       if (!isCodexAppCliId(lastInitConfig?.cliId) || !backend || !codexAppControlProven
         || isFlushing || commandLineWritesPending > 0 || cliRestartInProgress
+        || codexAppRecallDiscardPending || !codexAppInputReady
         || shouldHoldCodexRunnerInput(codexRunnerFreshness) || lastInitConfig.adoptMode) {
         send({ type: 'codex_app_effort_result', requestId: msg.requestId, status: 'unavailable' });
         break;
@@ -61828,7 +62505,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         type: 'effort', requestId: msg.requestId, effort: msg.effort,
       })).toString('base64');
       try {
-        if (!backend.write(`::botmux-codex-app:${frame}\n`)) {
+        if (!backend.write(`${codexAppDiscardableInput ? RUNNER_INPUT_DISCARD : ''}::botmux-codex-app:${frame}\n`)) {
           send({ type: 'codex_app_effort_result', requestId: msg.requestId, status: 'error' });
         }
       } catch {
@@ -62931,20 +63608,6 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
-    case 'active_claude_steer': {
-      try {
-        const response = msg.request.op === 'route'
-          ? { route: activeClaudeRoute(msg.request.source, msg.request.source.turnId, msg.request.source.attempt) }
-          : { result: admitActiveClaudeSteer(msg.request.input) };
-        send({ type: 'active_claude_steer_result', requestId: msg.requestId, ...response });
-      } catch (error) {
-        log(`Claude active delivery could not be verified: ${(error as Error).message}`);
-        send({ type: 'active_claude_steer_result', requestId: msg.requestId,
-          result: activeClaudeSteerRefusal('source-unverified') });
-      }
-      break;
-    }
-
     case 'claude_steer_provider_commit_persisted': {
       const receipt = claudeSteerReceipts.find(candidate => candidate.item.turnId === msg.turnId
         && candidate.item.dispatchAttempt === msg.dispatchAttempt && candidate.item.durablePrimaryInbox);
@@ -62954,11 +63617,6 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       }
       break;
     }
-    case 'active_claude_steer_source_checked': {
-      activeClaudeSourceChecks.get(msg.requestId)?.(msg.decision);
-      break;
-    }
-
     case 'deployment_continuation_cancelled': {
       deploymentCancellationReceipts.get(msg.requestId)?.(msg.ok);
       break;
@@ -63174,6 +63832,19 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
 
     case 'detach_for_transfer': {
       log('Transfer detach requested');
+      if (msg.preserveRecallInput) {
+        try {
+          const path = unsentInputJournalPath();
+          if (!path) throw new Error('no unsent input journal');
+          const unwritten = [...pendingMessages, ...pendingAdoptMessages].filter(item => !appendedUnsentInputs.has(item));
+          appendUnsentInputs(path, unwritten);
+          for (const item of unwritten) appendedUnsentInputs.add(item);
+        } catch (error) {
+          log('Recall rebind could not preserve queued input: ' + String(error));
+          await sendAndFlush({ type: 'transfer_detached', requestId: msg.requestId, refused: true });
+          break;
+        }
+      }
       cancelRetiredRuntimeExit();
       stopScreenshotLoop();
       // Ask an idle Remote Runner to detach cleanly before SIGTERM teardown so

@@ -44,6 +44,7 @@ describe('mergeQueuedCliInput', () => {
     expect(pending).toEqual([{
       content: 'first\n\nsecond', turnId: 't2', trustedCaller,
       structuredSourceTurnIds: ['t1', 't2'],
+      mergedInputs: [{ content: 'first', turnId: 't1' }, { content: 'second', turnId: 't2' }],
     }]);
   });
 

@@ -20,6 +20,7 @@ import { WorkerSessionEventScope } from '../src/services/session-event-scope.js'
 import { CodexRunnerFreshnessInputQueue } from '../src/services/codex-runner-freshness.js';
 import { normalizeMojoLivePatch } from '../src/adapters/backend/mojo-types.js';
 import { loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
+import { isDutyTurn } from '../src/utils/duty-turn.js';
 
 function harness(cliId = 'codex') {
   const caller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
@@ -214,6 +215,7 @@ describe('managed Claude foreground FIFO', () => {
       refreshClaudeSteerReceipt: () => {}, claudeForegroundRuntime: () => undefined,
       claudeSteerReceipts: [old('om_first', 1), old('om_second', 2)],
       claudeSteerJournal: 'fixture', claudeSteerProcessGone: () => true, inspectRetiredClaudeSteer: () => 'unconsumed',
+      recallStoreForClaudeSteer: () => undefined,
       dropFailedBridgeMark: vi.fn(), dropQueuedTurnRecord: vi.fn(), turnTerminalEmitted: () => false,
       persistClaudeSteerAttempt: persist, closeRequested: false, cliSubmissionInFlight: undefined, log: vi.fn(),
       shortCorrelationId: (turnId: string) => turnId,

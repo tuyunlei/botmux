@@ -146,25 +146,22 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     mockedWorktree: async (_app: string, _base: string, worktreeOptions: any) => {
       events.push('worktree');
       if (options.replaceOpening) {
-        const start = daemon.indexOf('    if (ds.pendingRepo) {\n      const hasOpening');
-        const end = daemon.indexOf('    // Initial-start compatibility path', start);
-        assert(start > 0 && end > start);
         senderId = 'ou_replacement_sender';
         const replacementCaller = options.anonymous ? undefined : {
           requestLarkAppId: 'test-app', requestUserOpenId: senderId, senderType: 'user',
         };
-        await compile('async function bufferOpening(){' + daemon.slice(start, end) + '}', 'bufferOpening', {
+        const stageOpening = compile(extract(daemon, 'stageReservedLarkOpening'), 'stageReservedLarkOpening', {
           openingPostMention,
-          ds, promptContent:'replacement task', parsed:{messageId:'replacement-turn',content:'replacement task',mentions:[]},
-          codexAppApplicationContext:undefined, codexAppMessageContext:undefined, attachments:[],
-          followUpSender:{openId:senderId,type:'user'}, codexAppSteerable:true, threadTrustedCaller:replacementCaller,
-          // Ordinary replacement has no continuation; use the same caller
-          // selected by the enclosing handler, including explicit absence.
-          turnTrustedCaller:replacementCaller,
           stagePendingRepoSetup:(session: any, args: any)=>{session.session.pendingRepoSetup=args;},
-          markIngressAdmitted:noop,ctx:{},sessionReply:async()=>'',tr:(key: string)=>key,
-          localeForBot:()=> 'en',larkAppId:'test-app',anchor:'root-message',
-        })();
+        });
+        stageOpening(ds, {
+          promptContent: 'replacement task',
+          parsed: {messageId: 'replacement-turn', content: 'replacement task', mentions: []},
+          attachments: [],
+          followUpSender: {openId: senderId, type: 'user'},
+          codexAppSteerable: true,
+          turnTrustedCaller: replacementCaller,
+        });
         turnId = 'replacement-turn';
         ds.session.replyTargets[turnId] = {senderOpenId:senderId};
       }
