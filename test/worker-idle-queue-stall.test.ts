@@ -234,6 +234,39 @@ describe('managed Claude foreground FIFO', () => {
     expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
     expect(h.pendingMessages).toEqual([second]);
   });
+
+  it.each([false, true])('keeps a scheduled Claude steer eligible after asynchronous admission (plugin context=%s)', async pluginTurnContext => {
+    const h = harness('claude-code');
+    const scheduled = h.pendingMessages[0];
+    const human = h.pendingMessages[1];
+    h.isPromptReady = false;
+    Object.assign(h.lastInitConfig, { pluginTurnContext });
+    Object.assign(h, {
+      currentBotmuxTurnId: 'old-attribution',
+      currentTurnHasFinalEvidence: () => false,
+      usesClaudeForegroundFifo: () => true,
+      claudeForegroundBoundary: 0,
+      claudeForegroundParkedDraft: undefined,
+      promptReadyEdges: 0,
+      backgroundTaskTracker: { backgroundWait: () => 0, hasQueuedTaskWake: () => false },
+      parseScheduledTurnId: (turnId: string) => turnId === scheduled.turnId ? { taskId: 'task' } : undefined,
+      automaticScheduledInputTask: () => undefined,
+      requestScheduledWriteAdmission: vi.fn(async () => 'allow'),
+      scheduledAdmissionWasLiteralInvalidated: () => false,
+      cancelScheduledAdmissionRetry: () => undefined,
+      prepareWorkerTurnInput: vi.fn(async () => undefined),
+      freshnessInputQueue: { takeNormal: vi.fn(() => {
+        expect(h.pendingMessages.shift()).toBe(scheduled);
+        return undefined;
+      }) },
+    });
+    await h.flushPending();
+
+    expect(h.requestScheduledWriteAdmission).toHaveBeenCalledWith(scheduled);
+    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
+    expect(h.pendingMessages).toEqual([human]);
+    expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('old-attribution');
+  });
 });
 
 describe('scheduled queue heads do not swallow human input', () => {
