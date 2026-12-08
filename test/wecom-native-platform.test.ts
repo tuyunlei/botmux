@@ -15,6 +15,7 @@ describe('native platform policies',()=>{
  it('restricts summaries to exact route, time and message window, 50 turns and 24 hours when unset',()=>{
   const state:WecomPlatformState={tasks:{old:{message:message(),route:'a',createdAt:0,result:'old'},other:{message:message(),route:'b',createdAt:999,result:'hidden'},recent:{message:message('recent'),route:'a',createdAt:1000,result:'observed'},latest:{message:message('latest'),route:'a',createdAt:1100,result:'latest answer'}}};
   const result=wecomObservedSummary(message(),{summaryRange:{limit:1,sinceHours:1}},state,1200,'a');
+  expect(result.prompt).toMatch(/\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:01[+-]\d{2}:\d{2}\]/);
   expect(result.cursor).toBe('latest');expect(result.prompt).toContain('latest answer');expect(result.prompt).not.toContain('hidden');expect(result.prompt).not.toContain('observed');
   const hour=3600000,now=100*hour,many:WecomPlatformState={tasks:{}};
   for(let i=0;i<60;i++)many.tasks[`t${i}`]={message:message(`turn ${i}`),route:'a',createdAt:now-hour+i,result:`answer ${i}`};
@@ -26,7 +27,9 @@ describe('native platform policies',()=>{
  });
  it('rolls forward memory only after a durable consumed cursor and keeps scope provenance',()=>{
   const state:WecomPlatformState={tasks:{old:{message:message('consumed'),route:'a',createdAt:1},fresh:{message:message('fresh'),route:'a',createdAt:2}},summaryCursors:{a:'old'}};
-  expect(rememberWecomSummary(state,'a','prior summary',3)).toContain('old');
+  const memory = rememberWecomSummary(state,'a','prior summary',3);
+  expect(memory).toContain('old');
+  expect(memory).toMatch(/更新时间：\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00[+-]\d{2}:\d{2}/);
   const prompt=wecomObservedSummary(message(),{summaryMemory:true},state,4,'a').prompt;expect(prompt).toContain('prior summary');expect(prompt).toContain('fresh');expect(prompt).not.toContain('consumed');
  });
  it('writes summary atomically inside real workspace and rejects symlink escapes',()=>{
