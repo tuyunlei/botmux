@@ -86,6 +86,26 @@ describe('current execution proof', () => {
     expect(isCurrentExecutionDocument({ ...document, cliExecution: { ...cliExecution, token: 'forbidden' } })).toBe(false);
   });
 
+  it('returns only the proven turn’s topic when reply origin is requested', async () => {
+    const { ds, input } = fixture();
+    ds.scope = 'chat';
+    ds.currentReplyTarget = { turnId: 'om_old', rootMessageId: 'om_old_topic' };
+    expect(resolveDaemonCurrentExecution(input, { includeReplyOrigin: true }))
+      .toEqual({ ...document, replyRootMessageId: null });
+    ds.session.turnReplyContexts = {
+      [document.turnId]: { target: { mode: 'thread', rootMessageId: 'om_dispatch_topic' } },
+    };
+    const proof = resolveDaemonCurrentExecution(input, { includeReplyOrigin: true });
+    expect(proof).toEqual({ ...document, replyRootMessageId: 'om_dispatch_topic' });
+    expect(resolveDaemonCurrentExecution(input)).toEqual(document);
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify(proof)));
+    expect(await resolveCurrentExecution({ ipcPort: 12345, sessionId: 'session-a', larkAppId: 'cli_a',
+      includeReplyOrigin: true, fetchImpl })).toEqual(proof);
+    expect(JSON.parse(String(fetchImpl.mock.calls[0][1]?.body))).toEqual({
+      sessionId: 'session-a', fields: ['origin', 'reply-origin'],
+    });
+  });
+
   it('proves a machine turn without resolving or authorizing a human actor', async () => {
     const { ds, input } = fixture(); const before = JSON.stringify(ds);
     expect(resolveDaemonCurrentExecution(input)).toEqual(document);
