@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LarkTurnRecall, larkRecallNoticeRequest, larkRecallSource, recalledLarkInput } from '../src/services/lark-turn-recall.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
+import { mergeQueuedCliInput } from '../src/utils/pending-input-queue.js';
 
 describe('Lark recall at turn submission', () => {
   let dir: string;
@@ -104,5 +105,17 @@ describe('Lark recall at turn submission', () => {
     if (!write.mock.calls.length) await flush();
     expect(write.mock.calls.map(([, text]) => text)).toEqual([recalledLarkInput([source.messageId])]);
     expect(daemon.pendingNotices([input.sessionId])).toEqual([]);
+  });
+
+  it('keeps queued inputs independently revocable when their visible text would otherwise coalesce', () => {
+    const caller = { senderType: 'user' as const, requestLarkAppId: 'cli_test', requestUserOpenId: 'ou_test' };
+    const first = { turnId: native.turnId, content: 'native', trustedCaller: caller };
+    const next = { turnId: delegated.turnId, content: 'delegated', trustedCaller: caller };
+    daemon.stage(native);
+    const independentlyRevocable = (turnId?: string) => !!turnId && worker.hasInput(native.sessionId, turnId);
+    expect(mergeQueuedCliInput([{ ...first }], next)).toBe(true);
+    const queue = [first];
+    expect(mergeQueuedCliInput(queue, next, independentlyRevocable)).toBe(false);
+    expect(queue).toEqual([first]);
   });
 });
