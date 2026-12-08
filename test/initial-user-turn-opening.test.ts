@@ -609,21 +609,22 @@ describe('empty-started session — first real business turn must use the new-to
     );
 
     const followUp = liveInputs()[0]!.content;
-    // Host metadata rides the hook envelope; the composer keeps only the user text.
-    expect(followUp).toBe('继续');
+    expect(followUp).toContain('<message_location message_id="om_live_resumed_hook_emphasis"');
+    expect(followUp).toContain('<sender type="user" open_id="ou_owner"');
+    expect(followUp).toContain('<user_message>\n继续\n</user_message>');
     const envelope = claimPromptContext(
       ds.session.sessionId,
       'om_live_resumed_hook_emphasis',
       fingerprintPromptText(followUp),
       prefixOf(followUp),
     );
-    expect(envelope).toContain('<message_location message_id="om_live_resumed_hook_emphasis" placement="thread" root_message_id="om_live_resumed_hook_emphasis_root" />');
+    expect(envelope).not.toContain('<message_location');
     expect(envelope).toContain('<botmux_reminder>');
     expect(envelope).not.toContain('<botmux_formatting>');
     expect(envelope).not.toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
   });
 
-  it('live resumed transcript Claude hook omits same-chat <message_location>, <botmux_formatting>, and <botmux_reminder> from its sidecar', async () => {
+  it('keeps transcript-mode Claude identity inline without writing an empty hook envelope', async () => {
     const anchor = 'om_live_resumed_transcript_hook_emphasis_root';
     const ds = seedEmptyStarted(anchor, { hasHistory: true, pending: false, cliId: 'claude-code' });
     ds.session.backendType = 'pty';
@@ -644,20 +645,17 @@ describe('empty-started session — first real business turn must use the new-to
     );
 
     const followUp = liveInputs()[0]!.content;
-    // Host metadata rides the hook envelope; the composer keeps only the user text.
-    expect(followUp).toBe('继续');
+    expect(followUp).toContain('<message_location message_id="om_live_resumed_transcript_hook_emphasis"');
+    expect(followUp).toContain('<sender type="user" open_id="ou_owner"');
+    expect(followUp).toContain('<user_message>\n继续\n</user_message>');
     const envelope = claimPromptContext(
       ds.session.sessionId,
       'om_live_resumed_transcript_hook_emphasis',
       fingerprintPromptText(followUp),
       prefixOf(followUp),
     );
-    expect(envelope).toContain('<sender ');
-    expect(envelope).not.toContain('<message_location');
-    expect(envelope).not.toContain('<botmux_formatting>');
-    expect(envelope).not.toContain('<botmux_reminder>');
-    expect(envelope).not.toContain('botmux send');
-    expect(envelope).not.toContain('BOTMUX_NOTHING_TO_SEND');
+    expect(envelope).toBeUndefined();
+    expect(followUp).not.toMatch(/<botmux_(?:formatting|reminder)>|botmux send|BOTMUX_NOTHING_TO_SEND/);
   });
 
   it('live worker: opening carries sender, mentions, available bots and attachments', async () => {
@@ -841,14 +839,11 @@ describe('empty-started session — first real business turn must use the new-to
     expect(ds.session.initialUserTurnPending).toBeUndefined();
   });
 
-  it('worker-null refork + auto hook: opening 轮写合法 sidecar（非 speculative follow-up reminder）', async () => {
+  it('worker-null Claude hook keeps opening identity inline without a speculative follow-up envelope', async () => {
     // 三审发现：opening 分支曾无条件先跑 buildReforkCliInput（有写 sidecar 的副作用），
     // 结果被 buildNewTopicCliInput 覆盖丢弃，但 sidecar 已写入 opening 的 turnId，
     // opening 的 hook 会领到这份没发出去的 speculative reminder → 双注入。
-    // 修复后 opening 分支直接用 buildNewTopicCliInput。#794 后续后 opening 也走 hook
-    // 注入：写的是**合法** opening sidecar（whiteboard/sender/mentions，无 follow-up
-    // reminder），opening 内容只剩正文。本测试锁住：sidecar 是 opening envelope（claim
-    // 回的内容不含 <botmux_reminder>），不是 speculative follow-up reminder。
+    // opening 分支直接用 buildNewTopicCliInput 生成正文和需要的 hook context。
     const anchor = 'om_hook_opening_root';
     const ds = seedEmptyStarted(anchor, { live: false, hasHistory: true, cliId: 'claude-code' });
     ds.session.backendType = 'pty';
@@ -870,17 +865,13 @@ describe('empty-started session — first real business turn must use the new-to
       makeCtx(anchor, 'om_hook_first'),
     );
 
-    // opening 走 hook 模式：PTY 文本只剩正文，无 <user_message> 外壳 / reminder
     const opening = forkInputs()[0]!.content;
-    expect(opening).toBe('第一条消息');
-    expect(opening).not.toContain('<user_message>');
     expect(opening).not.toContain('<botmux_reminder>');
-    // sidecar 是合法 opening envelope：claim 回的内容含 sender，不含 follow-up reminder
-    // （若写的是 speculative buildReforkCliInput sidecar，envelope 会含 <botmux_reminder>）
     const envelope = claimPromptContext(ds.session.sessionId, 'om_hook_first', fingerprintPromptText(opening), prefixOf(opening));
-    expect(envelope).toBeDefined();
-    expect(envelope).toContain('<sender ');
-    expect(envelope).not.toContain('<botmux_reminder>');
+    expect(opening).toContain('<message_location message_id="om_hook_first"');
+    expect(opening).toContain('<sender type="user" open_id="ou_owner"');
+    expect(opening).toContain('<user_message>\n第一条消息\n</user_message>');
+    expect(envelope).toBeUndefined();
   });
 
   it('worker-null refork keeps --resume when a non-IM path already fed the CLI', async () => {
