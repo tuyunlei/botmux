@@ -211,7 +211,6 @@ import {
   persistClaudeSteerAttempt, readClaudeSteerAttempts,
   type ClaudeInputReceipt, type ManagedClaudeSteerAttempt,
 } from './services/claude-input-receipt.js';
-import { getGroupContextMessage } from './services/group-context-store.js';
 import { ActiveTurnAuthority, compatibleAuthorityPrincipal, type TurnAuthorityIdentity } from './core/active-turn-authority.js';
 import { isValidMarkerIdentityTurnId } from './core/turn-id-shape.js';
 import {
@@ -362,7 +361,7 @@ import {
 } from './utils/pending-input-queue.js';
 import { parseScheduledTurnId } from './core/scheduled-turn-provenance.js';
 import { recordSessionTurnInput, updateSessionTurnNativeAnchor } from './services/session-turns.js';
-import { LarkTurnRecall, isRecallTurnId, larkRecallSource, recalledLarkInput } from './services/lark-turn-recall.js';
+import { LarkTurnRecall, isRecallTurnId, recalledLarkInput } from './services/lark-turn-recall.js';
 import { containsUnknownFeishuFragment } from './services/feishu-input-fragments.js';
 import { remoteWorkerShutdownInputBlocker } from './core/remote-worker-shutdown-readiness.js';
 import { remoteRunnerPassthroughReplyKey } from './core/remote-runner-passthrough.js';
@@ -21565,7 +21564,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     const offerAbsorbedTriggerReply = (): void => {
       if (lastInitConfig?.cliId !== 'claude-code' || adoptMode || requiresHttpResult || turn.isLocal
         || !turn.turnId.startsWith('trg_') || isDutyTurn(turn.turnId)) return;
-      for (const member of absorbedMembers.toReversed()) {
+      for (const member of [...absorbedMembers].reverse()) {
         if (!member.turnId.startsWith('om_') || !member.absorbedAtUuid || member.sourceJsonlPath !== path) continue;
         const queued = queuedTypeAheadTurns.find(item => item.turnId === member.turnId && item.dispatchAttempt === member.dispatchAttempt);
         if (queued?.trustedCaller && queued.trustedCaller.senderType !== 'user') continue;
