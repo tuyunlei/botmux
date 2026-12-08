@@ -77,6 +77,13 @@ export function claudeRawCommandWasRecorded(
       let row: TranscriptEvent & { commandRun?: { command?: unknown; args?: unknown } };
       try { row = JSON.parse(line); } catch { return; }
       if (!row || row.sessionId !== nativeId || row.isSidechain) return;
+      if (row.type === 'user') {
+        // Prompt commands (custom commands, skills) start a model turn and are
+        // recorded as the expanded user prompt carrying the command tags.
+        const recorded = claudePromptCommandRecord(row);
+        if (recorded !== undefined) matched ||= claudeRawCommandFingerprint(recorded) === fingerprint;
+        return;
+      }
       if (row.type !== 'system' || row.subtype !== 'local_command') return;
       const run = row.commandRun;
       if (typeof run?.command === 'string' && typeof run.args === 'string') {
@@ -85,6 +92,20 @@ export function claudeRawCommandWasRecorded(
     },
   });
   return !!scanned && matched;
+}
+
+/** `/name args` from a native user row that records a prompt command. */
+export function claudePromptCommandRecord(row: TranscriptEvent): string | undefined {
+  const content = (row as { message?: { content?: unknown } }).message?.content;
+  const text = typeof content === 'string' ? content : Array.isArray(content)
+    ? content.map(block => block && typeof block === 'object' && (block as { type?: unknown }).type === 'text'
+      && typeof (block as { text?: unknown }).text === 'string' ? (block as { text: string }).text : '').join('\n')
+    : undefined;
+  if (!text) return;
+  const name = /<command-name>\s*\/?([\w:.-]+)\s*<\/command-name>/.exec(text)?.[1];
+  const args = /<command-args>([\s\S]*?)<\/command-args>/.exec(text)?.[1];
+  if (!name || args === undefined) return;
+  return '/' + name + (args.trim() ? ' ' + args.trim() : '');
 }
 
 export interface ManagedClaudeSteerAttempt {
