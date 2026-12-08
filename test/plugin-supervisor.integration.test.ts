@@ -10,6 +10,7 @@ import { installLocalPlugin } from '../src/core/plugins/install.js';
 import {
   startPluginServices, stopPluginServices, listPluginServiceStatus,
   deletePluginServices, assertPluginServiceStopped, resolvePluginServiceSpec,
+  capturePluginServiceProcess, recoverUnresponsivePluginService,
 } from '../src/core/plugins/service-manager.js';
 import { loadPluginServiceDefinition } from '../src/core/plugins/runtime.js';
 import { resolvePluginServiceRuntime, PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND } from '../src/core/plugins/service-runtime.js';
@@ -887,6 +888,20 @@ describe('plugin services on the built-in supervisor', () => {
     expect((await deletePluginServices(['crash']))[0].action).toBe('deleted');
     await delay(700); // exceeds the known crash backoff; proves cancellation
     expect(proc('crash')).toBeUndefined();
+  }, 30_000);
+
+  it('recovers a stalled plugin without signaling its replacement', async () => {
+    fixture('stalled');
+    await startPluginServices(['stalled']);
+    await ready('stalled');
+    const old = capturePluginServiceProcess('stalled')!;
+    expect(old.pid).toBe(proc('stalled')!.pid);
+    process.kill(old.pid, 'SIGSTOP');
+    expect(await recoverUnresponsivePluginService('stalled', old)).toBe(true);
+    await until(() => !!proc('stalled')?.pid && proc('stalled')!.pid !== old.pid, 'heartbeat recovery');
+    const replacement = proc('stalled')!.pid;
+    expect(await recoverUnresponsivePluginService('stalled', old)).toBe(false);
+    expect(proc('stalled')!.pid).toBe(replacement);
   }, 30_000);
 
   it('honours autorestart=false and escalates a non-cooperative stop', async () => {

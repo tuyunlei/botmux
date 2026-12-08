@@ -474,6 +474,7 @@ vi.mock('../src/utils/logger.js', () => ({
 }));
 
 vi.mock('../src/core/worker-pool.js', () => ({
+  cancelWorkerTurnInputs: vi.fn(),
   resetSessionCodexModelSelection: vi.fn(() => true),
   scheduleStreamingCardTitlePatch: vi.fn(() => false),
   killWorker: vi.fn(),
@@ -852,7 +853,7 @@ import { getBotUnionId } from '../src/services/bot-union-ids-store.js';
 import { isTeamBot } from '../src/services/team-bots-store.js';
 import { getSessionWorkingDir, buildNewTopicPrompt, buildNewTopicCliInput, ensureSessionWhiteboard, getAvailableBots, resumeSession, spawnDashboardSession, activateQueuedSession } from '../src/core/session-manager.js';
 import * as sessionStore from '../src/services/session-store.js';
-import { resetSessionCodexModelSelection } from '../src/core/worker-pool.js';
+import { cancelWorkerTurnInputs, resetSessionCodexModelSelection } from '../src/core/worker-pool.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
 import * as scheduler from '../src/core/scheduler.js';
 import { addReaction, deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, getChatModeStrict, getMessageThreadId, getMessageDetail, UserTokenMissingError, forwardMessage, getChatName } from '../src/im/lark/client.js';
@@ -6427,6 +6428,7 @@ describe('handleCommand', () => {
       expect(ds.session.reportReplyInputId).toBe('msg_001');
       expect(sessionStore.updateSession).toHaveBeenCalledWith(ds.session);
       expect(ds.session.quoteTargetId).toBe('om_request');
+      expect(cancelWorkerTurnInputs).toHaveBeenCalledWith(ds.worker, 'turn_input_user_stop');
     });
     it('does not claim a stop was sent while an Antigravity fork is pending', async () => {
       const ds = makeDaemonSession({ worker: { killed: false, send: vi.fn() } as any });

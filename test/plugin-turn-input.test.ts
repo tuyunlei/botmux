@@ -1,5 +1,6 @@
 import './helpers/require-fenced-data-dir.js';
 import { once } from 'node:events';
+import { logger } from '../src/utils/logger.js';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -13,6 +14,7 @@ import { isEventType } from '../src/core/plugins/events/contract.js';
 import { readPluginGrants } from '../src/core/plugins/grants.js';
 import {
   TURN_INPUT_BUDGET, TURN_INPUT_DEFAULT_TIMEOUT_MS, TURN_INPUT_ENDPOINT, TURN_INPUT_MAX_TIMEOUT_MS,
+  TURN_INPUT_PROGRESS_IDLE_MS, TURN_INPUT_PROGRESS_TYPE,
   applyTurnInput, parseTurnInputResult,
   type TurnInputRequestV1,
 } from '../src/core/plugins/turn-input/contract.js';
@@ -83,6 +85,10 @@ async function serve(id: string, answer: (body: TurnInputRequestV1) => object) {
 
 it('validates the turn-input contribution and grant rules', () => {
   expect(parseBotmuxManifest({ id: 'fixture-input', turnInput: manifest })).toMatchObject({ turnInput: manifest });
+  const waiting = { ...manifest, waitForResponse: true };
+  expect(parseBotmuxManifest({ id: 'fixture-input', turnInput: waiting })).toMatchObject({ turnInput: waiting });
+  const mixed = { ...waiting, timeoutMs: 1500 };
+  expect(parseBotmuxManifest({ id: 'fixture-input', turnInput: mixed })).toMatchObject({ turnInput: mixed });
   expect(() => parseBotmuxManifest({ id: 'fixture-input', turnInput: { ...manifest, endpoint: '//outside.test' } })).toThrow();
   // A rule with an unknown capability, a malformed ID or an event capability
   // without events is dropped whole.
@@ -94,6 +100,62 @@ it('validates the turn-input contribution and grant rules', () => {
   });
 });
 
+it('renews the recall wait on progress, and releases it on lost progress or a broken connection',
+  { timeout: 16_000 }, async () => {
+  const root = temp();
+  const id = 'fixture-input-wait-for-response';
+  plugin(id, { service: { mode: 'manual' }, turnInput: { ...manifest, waitForResponse: true, timeoutMs: 1500 } });
+  const auth = getOrCreatePluginCardActionToken(id);
+  let started: () => void = () => {};
+  const firstRequest = new Promise<void>(resolve => { started = resolve; });
+  const server = createServer(async (req, res) => {
+    expect(req.headers.accept).toBe(TURN_INPUT_PROGRESS_TYPE);
+    expect(req.headers.authorization).toBe(`Bearer ${auth}`);
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { query } = JSON.parse(Buffer.concat(chunks).toString());
+    res.writeHead(200, { 'content-type': TURN_INPUT_PROGRESS_TYPE });
+    res.write('{"type":"progress","phase":"received"}\n');
+    if (query === 'disconnect') return res.destroy();
+    if (query === 'stall') return;
+    if (query === 'replace-me') { started(); return; }
+    if (query === 'replacement') {
+      res.end(JSON.stringify({ type: 'result', value: { schemaVersion: 1,
+        sections: [{ label: 'replacement', text: 'fresh recall' }] } }) + '\n');
+      return;
+    }
+    const pulse = setInterval(() => res.write('{"type":"progress","phase":"other-provider-stage"}\n'), 1000);
+    const result = setTimeout(() => res.end(JSON.stringify({ type: 'result', value: {
+      schemaVersion: 1, sections: [{ label: 'late recall', text: 'keep this record' }],
+    } }) + '\n'), TURN_INPUT_PROGRESS_IDLE_MS + 400);
+    res.on('close', () => { clearInterval(pulse); clearTimeout(result); });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  cleanup.push(() => new Promise<void>(done => {
+    server.close(() => done());
+    server.closeAllConnections();
+  }));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('expected TCP address');
+  writeFileSync(pluginServiceStatePath(id), JSON.stringify({ pluginId: id, status: 'online', port: address.port }));
+  const bot = { plugins: [id], pluginGrants: grants(id, ['turn.input']) };
+  const abandoned = turnInputForTurn(root, bot, turn, { ...request, query: 'replace-me' }, [], {});
+  await firstRequest;
+  const fresh = turnInputForTurn(root, bot, turn, { ...request, query: 'replacement' }, [], {});
+  expect(parseTurnInputResult(await abandoned)?.context).toContain('reason="unavailable"');
+  expect(parseTurnInputResult(await fresh)?.context).toContain('fresh recall');
+  expect(parseTurnInputResult(readTurnHook(root, turn, 'input'))?.context).toContain('fresh recall');
+  const run = async (query: string) => {
+    const attempt = { ...turn, turnId: `om_${query}` };
+    return parseTurnInputResult(await turnInputForTurn(root, bot, attempt, { ...request, turnId: attempt.turnId, query }, []));
+  };
+  const [slow, stalled, disconnected] = await Promise.all([run('slow'), run('stall'), run('disconnect')]);
+  expect(slow?.context).toContain('keep this record');
+  expect(stalled?.context).toContain(`provider="${id}" reason="unavailable"`);
+  expect(disconnected?.context).toContain(`provider="${id}" reason="unavailable"`);
+});
+
 it('leaves the turn and state untouched without a granted provider', async () => {
   const root = temp();
   const result = parseTurnInputResult(await turnInputForTurn(root, { plugins: [] }, turn, request, []))!;
@@ -101,6 +163,71 @@ it('leaves the turn and state untouched without a granted provider', async () =>
   const structured = { text: 'plain message' };
   expect(applyTurnInputToStructured(structured, result)).toBe(structured);
   expect(readdirSync(root)).toEqual(['turn-plugin-snapshots']);
+});
+
+it('abandons recall on new input and keeps the other provider result in the frozen turn', async () => {
+  const root = temp();
+  const recall = 'workspace-recall';
+  const other = 'fixture-other-input';
+  plugin(recall, { service: { mode: 'manual' }, turnInput: { ...manifest, waitForResponse: true } });
+  plugin(other, { service: { mode: 'manual' }, turnInput: manifest });
+  await serve(other, () => ({ schemaVersion: 1, sections: [{ label: 'other', text: 'other provider result' }] }));
+  const auth = getOrCreatePluginCardActionToken(recall);
+  let started: () => void = () => {};
+  const accepted = new Promise<void>(resolve => { started = resolve; });
+  const server = createServer(async (req, res) => {
+    expect(req.headers.authorization).toBe(`Bearer ${auth}`);
+    for await (const _chunk of req) { /* drain request */ }
+    res.writeHead(200, { 'content-type': TURN_INPUT_PROGRESS_TYPE });
+    res.write('{"type":"progress"}\n');
+    started();
+    // Keep the stream open until the host cancels.
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  cleanup.push(() => new Promise<void>(done => {
+    server.close(() => done());
+    server.closeAllConnections();
+  }));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('expected TCP address');
+  writeFileSync(pluginServiceStatePath(recall), JSON.stringify({ pluginId: recall, status: 'online', port: address.port }));
+  const bot = { plugins: [recall, other], pluginGrants: {
+    ...grants(recall, ['turn.input']), ...grants(other, ['turn.input']),
+  } };
+  const skip = new AbortController();
+  const work = turnInputForTurn(root, bot, turn, request, [], {}, undefined, skip.signal);
+  await accepted;
+  skip.abort(new Error('turn_input_new_input'));
+  const result = await work;
+  expect(parseTurnInputResult(result)?.context).toContain('other provider result');
+  expect(parseTurnInputResult(result)?.context).toContain('provider="workspace-recall" reason="unavailable"');
+  expect(readTurnHook(root, turn, 'input')).toBe(result);
+});
+
+it('reports the HTTP status before processing progress or JSON response formats', async () => {
+  const root = temp();
+  const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+  try {
+    for (const streamed of [true, false]) {
+      const id = streamed ? 'fixture-http-stream' : 'fixture-http-json';
+      plugin(id, { service: { mode: 'manual' }, turnInput: { ...manifest, ...(streamed ? { waitForResponse: true } : {}) } });
+      getOrCreatePluginCardActionToken(id);
+      const server = createServer((req, res) => { req.resume(); res.writeHead(403).end(); });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      cleanup.push(() => new Promise<void>(done => server.close(() => done())));
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('expected TCP address');
+      writeFileSync(pluginServiceStatePath(id), JSON.stringify({ pluginId: id, status: 'online', port: address.port }));
+      const attempt = { ...turn, turnId: `om_${id}` };
+      const bot = { plugins: [id], pluginGrants: grants(id, ['turn.input']) };
+      await turnInputForTurn(root, bot, attempt, { ...request, turnId: attempt.turnId }, []);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`plugin=${id} .*reason=plugin_turn_input_http_403`)));
+    }
+  } finally {
+    warn.mockRestore();
+  }
 });
 
 it('starts providers together and isolates expired, offline and out-of-scope answers under one budget', async () => {
