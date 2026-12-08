@@ -97,6 +97,30 @@ describe('Claude native slash command execution receipt', () => {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  it('confirms a prompt command from its native user record', () => {
+    const home = mkdtempSync(join(tmpdir(), 'claude-prompt-command-'));
+    try {
+      const nativeId = '11111111-2222-4333-8444-666666666666';
+      const path = join(home, nativeId + '.jsonl');
+      const line = (row: object) => JSON.stringify(row) + '\n';
+      writeFileSync(path, line({ type: 'user', sessionId: nativeId, message: { role: 'user', content: 'earlier' } }));
+      const stat = statSync(path);
+      const file = `${stat.dev}:${stat.ino}`;
+      const digest = claudeRawCommandFingerprint('/fixturecmd BM-ORDINARY');
+      const confirmed = () => claudeRawCommandWasRecorded(path, file, stat.size, digest);
+      const record = (args: string, extra: object = {}) => ({ type: 'user', sessionId: nativeId, ...extra, message: { role: 'user',
+        content: `<command-message>fixturecmd</command-message>\n<command-name>/fixturecmd</command-name>\n<command-args>${args}</command-args>` } });
+      appendFileSync(path, line(record('BM-OTHER')));
+      appendFileSync(path, line(record('BM-ORDINARY', { isSidechain: true })));
+      expect(confirmed()).toBe(false);
+      appendFileSync(path, line({ ...record('BM-ORDINARY'), message: { role: 'user',
+        content: [{ type: 'text', text: '<command-name>/fixturecmd</command-name>\n<command-args>BM-ORDINARY</command-args>' }] } }));
+      expect(confirmed()).toBe(true);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('pending Claude steer journal', () => {
