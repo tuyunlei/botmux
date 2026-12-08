@@ -1,5 +1,4 @@
-import type { EventV1 } from './contract.js';
-import { chatScope, type PublicationOrigin, type TurnStage } from './host-events.js';
+import { chatScope, type HostReceipt, type TurnStage } from './host-events.js';
 import { ownedEventJournal, ownsEventJournal, publishHostEvent } from './publisher.js';
 import { appendLarkExchange, exchangeObserved, exchangeObservers } from './lark-exchange.js';
 
@@ -14,8 +13,6 @@ export function recordUnobservedWrites(appId: string, chatId: string, turnId: st
   } catch { /* the journal reports its own failures */ }
 }
 
-type Correlation = NonNullable<EventV1['correlation']>;
-
 interface TurnOwner {
   larkAppId: string;
   chatId: string;
@@ -26,7 +23,7 @@ interface TurnOwner {
   reportedIdentityModel?: { sandboxEngaged: boolean };
 }
 
-/** Host acknowledgements are metadata. They carry no prompts, outputs or credentials. */
+/** Turn acknowledgements only carry lifecycle metadata. */
 export function publishTurnLifecycle(
   owner: TurnOwner, stage: TurnStage,
   terminal: { turnId: string; dispatchAttempt?: number; status?: string; completedAtMs?: number },
@@ -53,19 +50,6 @@ export function publishTurnLifecycle(
  * to the daemon that owns the journal; callers that may exit right after a
  * send (the CLI) await it so the receipt is not dropped with the process.
  */
-export function publishDeliveryConfirmed(input: {
-  appId: string;
-  operation: 'send' | 'update';
-  messageId: string;
-  chatId?: string;
-  threadId?: string;
-  parentId?: string;
-  operationId?: string;
-  revision?: string | number;
-  messageType?: string;
-  needsAttentionFrom?: string;
-  correlation?: Correlation;
-  publicationOrigin?: PublicationOrigin;
-}): Promise<void> {
+export function publishDeliveryConfirmed(input: Omit<Extract<HostReceipt, { op: 'delivery' }>, 'op'>): Promise<void> {
   return publishHostEvent({ op: 'delivery', ...input });
 }
