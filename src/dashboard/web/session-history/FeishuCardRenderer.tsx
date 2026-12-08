@@ -411,8 +411,16 @@ function CardElementView(props: {
     const cols = Array.isArray(el.columns) ? el.columns.filter(isObj) : [];
     if (cols.length === 0) return null;
     const isFlow = el.flex_mode === 'flow';
+    // Feishu readback can omit horizontal_spacing. The empty weighted
+    // columns still encode the width of a standalone image.
+    const firstElements = cols[0].elements;
+    const isCompactRow = el.flex_mode === 'none' && cols.length > 1
+      && Array.isArray(firstElements) && firstElements.length === 1
+      && isObj(firstElements[0]) && firstElements[0].tag === 'img'
+      && cols.slice(1).every(col => col.elements == null
+        || (Array.isArray(col.elements) && col.elements.length === 0));
     return (
-      <div className={`fh-card-columns${isFlow ? ' is-flow' : ''}`}>
+      <div className={`fh-card-columns${isFlow ? ' is-flow' : ''}${isCompactRow ? ' is-compact-row' : ''}`}>
         {cols.map((col, idx) => {
           const widthMode = typeof col.width === 'string' ? col.width : 'weighted';
           const weight = typeof col.weight === 'number' && col.weight > 0 ? col.weight : 1;
