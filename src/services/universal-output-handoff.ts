@@ -69,6 +69,9 @@ export function outputSnapshot(appId: string, output: WorkerFinalOutput, now = D
   if (canonical.codexAppSettlement) { canonical.lastUuid = ""; canonical.content = ""; delete canonical.suppressDelivery; }
   delete canonical.durationMs;
   delete canonical.executionStartedAtMs;
+  // Recovery can reconstruct fewer foreground associations than live output.
+  // The host’s membership list does not select this payload’s destination.
+  delete canonical.absorbedTurnIds;
   const native = canonical.codexAppSettlement;
   const key = [appId, frozen.sessionId, frozen.turnId, frozen.dispatchAttempt ?? null,
     native ? [native.generation, native.seq, native.dispatchId] : frozen.lastUuid, frozen.kind ?? 'bridge'];
