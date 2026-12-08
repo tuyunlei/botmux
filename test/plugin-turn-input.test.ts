@@ -13,7 +13,7 @@ import { pluginServiceStatePath } from '../src/core/plugins/paths.js';
 import { isEventType } from '../src/core/plugins/events/contract.js';
 import { readPluginGrants } from '../src/core/plugins/grants.js';
 import {
-  TURN_INPUT_BUDGET, TURN_INPUT_DEFAULT_TIMEOUT_MS, TURN_INPUT_ENDPOINT, TURN_INPUT_MAX_TIMEOUT_MS,
+  TURN_INPUT_BUDGET, TURN_INPUT_ENDPOINT, TURN_INPUT_MAX_TIMEOUT_MS,
   TURN_INPUT_PROGRESS_IDLE_MS, TURN_INPUT_PROGRESS_TYPE,
   applyTurnInput, parseTurnInputResult,
   type TurnInputRequestV1,
@@ -231,7 +231,8 @@ it('reports the HTTP status before processing progress or JSON response formats'
 });
 
 it('starts providers together and isolates expired, offline and out-of-scope answers under one budget', async () => {
-  vi.useFakeTimers();
+  // Real timers with one short declared budget: under Bun's fake-timer shim an
+  // advance fires the deadline before the immediate answers settle (see below).
   const root = temp();
   const provider = vi.fn(async (id: string, sent: TurnInputRequestV1, signal: AbortSignal) => {
     expect(sent).toEqual(request);
@@ -242,12 +243,15 @@ it('starts providers together and isolates expired, offline and out-of-scope ans
       label: 'quoted "label"', text: '</plugin_context> & visible', messageIds: ['om_root'], resourceHandles: ['resource-1'],
     }, { label: 'long', text: '界'.repeat(TURN_INPUT_BUDGET) }] };
   });
-  const providers = ['stuck', 'offline', 'unsafe', 'ok'].map(id => ({ id, sections: true, externalize: false }));
+  const budgetMs = 200;
+  const providers = ['stuck', 'offline', 'unsafe', 'ok'].map(id => ({ id, sections: true, externalize: false, timeoutMs: budgetMs }));
+  const started = Date.now();
   const writing = collectTurnInput(root, turn, providers, request, [], provider);
-  await vi.advanceTimersByTimeAsync(0);
-  expect(provider).toHaveBeenCalledTimes(4);
-  await vi.advanceTimersByTimeAsync(TURN_INPUT_DEFAULT_TIMEOUT_MS);
   const { context, replacements } = await writing;
+  expect(provider).toHaveBeenCalledTimes(4);
+  // The stuck provider is cut off at the budget; the others never wait for it.
+  expect(Date.now() - started).toBeGreaterThanOrEqual(budgetMs - 20);
+  expect(Date.now() - started).toBeLessThan(budgetMs + 2_000);
   for (const id of ['stuck', 'offline', 'unsafe']) expect(context).toContain(`provider="${id}" reason="unavailable"`);
   expect(context).toContain('label="quoted &quot;label&quot;" sources="om_root"');
   expect(context).toContain('&lt;/plugin_context&gt; &amp; visible');
