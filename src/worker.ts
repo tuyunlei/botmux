@@ -15596,19 +15596,28 @@ function observeClaudeBackgroundTasks(
   }
   refreshBackgroundWait();
   let receiptProgress = false;
-  if (typeof claudeSteerReceipts !== 'undefined' && claudeSteerReceipts.length > 0
+  const receiptCanAdvance = typeof claudeSteerReceipts !== 'undefined' && claudeSteerReceipts.length > 0
     && refreshClaudeSteerReceipts(() => { receiptProgress = true; })
-    && (events.length > 0 || receiptProgress) && pendingMessages.length > 0 && !claudeSteerWaitingForFingerprint()) {
-    // flushPending drains the transcript again. An empty drain without a
-    // receipt transition must yield to native IO, timers and parent IPC.
-    queueMicrotask(() => { void flushPending(); });
-  }
-  if (typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo()
+    && (events.length > 0 || receiptProgress) && !claudeSteerWaitingForFingerprint();
+  const foregroundEnded = typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo()
     && (holdEvents.some(isClaudeTurnDurationEvent)
-      || (!foregroundWasClosed && backgroundTaskTracker.canStartForegroundTurn()))) {
-    claudeForegroundBoundary++;
-    if (pendingMessages.length > 0) queueMicrotask(() => { void flushPending(); });
-  }
+      || (!foregroundWasClosed && backgroundTaskTracker.canStartForegroundTurn()));
+  if (foregroundEnded) claudeForegroundBoundary++;
+  if ((receiptCanAdvance || foregroundEnded) && pendingMessages.length > 0) scheduleClaudeTranscriptFlush();
+}
+
+let claudeTranscriptFlush: ReturnType<typeof setImmediate> | undefined;
+function scheduleClaudeTranscriptFlush(): void {
+  if (claudeTranscriptFlush || !backend || closeRequested) return;
+  const generation = cliSpawnGeneration;
+  const currentBackend = backend;
+  // flushPending itself reads the transcript. Coalesce related progress and
+  // let IPC and the tmux exit poller run between flushes.
+  claudeTranscriptFlush = setImmediate(() => {
+    claudeTranscriptFlush = undefined;
+    if (backend === currentBackend && cliSpawnGeneration === generation && !closeRequested) void flushPending();
+  });
+  claudeTranscriptFlush.unref?.();
 }
 
 /** Set by spawnCli when it launched a NEW process to resume the same
@@ -21266,6 +21275,7 @@ function reportModelFallbackObservation(
 }
 
 function performBridgeIngestAndScheduleQuietEmit(): void {
+  if (backend === null && lastInitConfig?.cliId === 'claude-code') return;
   const beforePath = bridgeJsonlPath;
   const beforeOffset = bridgeOffset;
   bridgeIngest();
@@ -21938,11 +21948,12 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // Transcript delivery also has no other channel: an answer written before
     // Claude Code's post-answer memory writes must not be cut down to the
     // postscript that follows them.
+    const trailingTextOptions: Parameters<typeof trailingAssistantText>[2] = replyDeliveryMode() === 'transcript'
+      ? { isHousekeepingToolUse: block => isClaudeMemoryToolUse(block, path), endsWithSentinel: hasTrailingBridgeSentinelLine }
+      : {};
     const assistantText = foldReplyText ? foldReplyText.text : adoptMode
       ? joinAssistantText(matched)
-      : trailingAssistantText(drained.events, turn.assistantUuids, replyDeliveryMode() === 'transcript'
-        ? { isHousekeepingToolUse: block => isClaudeMemoryToolUse(block, path), endsWithSentinel: hasTrailingBridgeSentinelLine }
-        : {});
+      : trailingAssistantText(drained.events, turn.assistantUuids, trailingTextOptions);
     if (assistantText.length === 0) {
       // All this turn said went out live as replies to the messages folded
       // into it: that is its output, so it settles as answered, with no final.
@@ -22089,8 +22100,31 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         }
       }
     };
+    const absorbedMembers = turn.absorbedTurns?.filter(member => !member.isLocal
+      && member.absorbedIntoTurnId === turn.turnId && member.absorbedIntoDispatchAttempt === turn.dispatchAttempt) ?? [];
+    const absorbedTurnIds = [...new Set(absorbedMembers.map(member => member.turnId))];
+    const absorption = absorbedTurnIds.length ? { absorbedTurnIds } : {};
+    const offerAbsorbedTriggerReply = (): void => {
+      if (lastInitConfig?.cliId !== 'claude-code' || adoptMode || requiresHttpResult || turn.isLocal
+        || !turn.turnId.startsWith('trg_') || isDutyTurn(turn.turnId)) return;
+      for (const member of absorbedMembers.toReversed()) {
+        if (!member.turnId.startsWith('om_') || !member.absorbedAtUuid || member.sourceJsonlPath !== path) continue;
+        const queued = queuedTypeAheadTurns.find(item => item.turnId === member.turnId && item.dispatchAttempt === member.dispatchAttempt);
+        if (queued?.trustedCaller && queued.trustedCaller.senderType !== 'user') continue;
+        const foldIndex = hostEvents.findIndex(event => event.uuid === member.absorbedAtUuid);
+        if (foldIndex < 0) continue;
+        const answer = bridgePostText(trailingAssistantText(hostEvents.slice(foldIndex + 1), turn.assistantUuids, trailingTextOptions), false);
+        if (!answer.trim()) continue;
+        send({ type: 'final_output', content: answer, turnId: member.turnId,
+          lastUuid: `${lastUuid}#absorbed-trigger:${member.turnId}`,
+          ...(member.dispatchAttempt !== undefined ? { dispatchAttempt: member.dispatchAttempt } : {}),
+          absorbedTriggerHost: { turnId: turn.turnId, ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}) },
+        });
+        return;
+      }
+    };
     usageLimitTracker.noteTurnCompleted('answered');
-    const handoffOutput = { sessionId: sessionId!, content: deliveredText, lastUuid: lastUuid!, turnId: turn.turnId };
+    const handoffOutput = { sessionId: sessionId!, content: deliveredText, lastUuid: lastUuid!, turnId: turn.turnId, ...absorption };
     if (workerFinalOutputHandoff && handoffTurnIds.has(turn.turnId) && !turn.isLocal && turn.dispatchAttempt === undefined
       && !isLateRecovery
       && canHandoffFinalOutput(handoffOutput)) {
@@ -22104,6 +22138,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       }
       noteFinalCarried(true);
       noteSharedHttpFinal(deliveredText, lastUuid);
+      offerAbsorbedTriggerReply();
       handoffOfferedTurns.add(turn);
       continue;
     }
@@ -22121,6 +22156,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       content: deliveredText,
       lastUuid,
       turnId: turn.turnId,
+      ...absorption,
       // A built-in scheduled turn has no Lark turn of its own: anchor its reply
       // to the topic captured when its task was created (restored from the
       // durable anchor store after a re-attach). Thread scope ignores this and
@@ -22137,6 +22173,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     });
     noteFinalCarried(true);
     noteSharedHttpFinal(deliveredText, lastUuid);
+    offerAbsorbedTriggerReply();
   }
   } catch (error) {
     bridgeQueue.restoreDrained(ready.slice(emitIndex));
