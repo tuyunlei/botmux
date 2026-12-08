@@ -55,14 +55,14 @@ export function observeClaudeInputReceipt(
   return receipt;
 }
 
-/** The native rename record has no timestamp. Restrict command evidence to
- * complete records appended to this session's owned file after the raw write
- * was armed. User records for other commands carry their full command args. */
+/** Match the complete command and arguments, independently of the separator
+ * between them. The fingerprint is stored alongside the physical write cursor. */
 export function claudeRawCommandFingerprint(text: string): string {
   const command = /^(\/[\w:.-]+)(?:[ \t]+(.*))?$/.exec(text.trim());
   return command ? createHash('sha256').update(JSON.stringify([command[1], command[2] ?? ''])).digest('hex') : '';
 }
 
+/** Read only complete records appended to the owned native session file. */
 export function claudeRawCommandWasRecorded(
   path: string, file: string, offset: number, fingerprint: string,
 ): boolean {
@@ -74,15 +74,13 @@ export function claudeRawCommandWasRecorded(
   const scanned = scanJsonlFromOffset(path, offset, {
     expectedStat: stamp, endOffset: stamp.size,
     onLine: line => {
-      let row: TranscriptEvent & { customTitle?: string };
+      let row: TranscriptEvent & { commandRun?: { command?: unknown; args?: unknown } };
       try { row = JSON.parse(line); } catch { return; }
       if (!row || row.sessionId !== nativeId || row.isSidechain) return;
-      if (row.type === 'custom-title' && typeof row.customTitle === 'string') {
-        matched ||= claudeRawCommandFingerprint('/rename ' + row.customTitle) === fingerprint;
-      } else if (row.type === 'user') {
-        const text = extractTurnStartText(row);
-        const command = /^<command-name>(\/[\w:.-]+)<\/command-name>\s*(?:<command-message>[^<]*<\/command-message>\s*)?(?:<command-args>([^<]*)<\/command-args>)?\s*$/.exec(text ?? '');
-        if (command) matched ||= claudeRawCommandFingerprint(command[1] + ' ' + (command[2] ?? '')) === fingerprint;
+      if (row.type !== 'system' || row.subtype !== 'local_command') return;
+      const run = row.commandRun;
+      if (typeof run?.command === 'string' && typeof run.args === 'string') {
+        matched ||= claudeRawCommandFingerprint('/' + run.command + ' ' + run.args) === fingerprint;
       }
     },
   });

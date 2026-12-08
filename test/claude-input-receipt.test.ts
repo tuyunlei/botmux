@@ -2,7 +2,7 @@ import { appendFileSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { claudeSteerAttemptKey, claudeSteerJournalDirectory, finishClaudeSteerAttempt, inspectRetiredClaudeSteer, observeClaudeInputReceipt,
+import { claudeRawCommandFingerprint, claudeRawCommandWasRecorded, claudeSteerAttemptKey, claudeSteerJournalDirectory, finishClaudeSteerAttempt, inspectRetiredClaudeSteer, observeClaudeInputReceipt,
   persistClaudeSteerAttempt, readClaudeSteerAttempts, type ManagedClaudeSteerAttempt } from '../src/services/claude-input-receipt.js';
 import { drainTranscript, fingerprintPromptText, type TranscriptEvent } from '../src/services/claude-transcript.js';
 
@@ -49,6 +49,35 @@ describe('Claude input receipts', () => {
     expect(observeClaudeInputReceipt('held', key, 'terminal', [fold(recorded.replace('clarify', 'changed'))])).toBe('held');
     expect(observeClaudeInputReceipt('held', key, 'terminal', [fold(recorded.replace('/pasted_content id="b8a1"', '/pasted_content id="b8a2"'))])).toBe('held');
     expect(observeClaudeInputReceipt('unseen', key, 'inbox', [fold(recorded, true)])).toBe('unseen');
+  });
+});
+
+describe('Claude native slash command execution receipt', () => {
+  it('requires a complete exact commandRun from the owned post-write window', () => {
+    const home = mkdtempSync(join(tmpdir(), 'claude-raw-command-'));
+    try {
+      const nativeId = '11111111-2222-4333-8444-555555555555';
+      const path = join(home, nativeId + '.jsonl');
+      const run = { type: 'system', subtype: 'local_command', sessionId: nativeId,
+        commandRun: { command: 'rename', args: 'fixture  title' } };
+      const line = (row: object) => JSON.stringify(row) + '\n';
+      writeFileSync(path, line(run));
+      const stat = statSync(path);
+      const file = `${stat.dev}:${stat.ino}`;
+      const digest = claudeRawCommandFingerprint('/rename fixture  title');
+      const confirmed = (identity = file) => claudeRawCommandWasRecorded(path, identity, stat.size, digest);
+      appendFileSync(path, line({ ...run, commandRun: { command: 'rename', args: 'fixture title' } }));
+      appendFileSync(path, line({ ...run, isSidechain: true }));
+      appendFileSync(path, line({ ...run, sessionId: 'unrelated' }));
+      appendFileSync(path, line({ type: 'custom-title', sessionId: nativeId, customTitle: 'fixture  title' }));
+      appendFileSync(path, JSON.stringify(run));
+      expect(confirmed()).toBe(false);
+      appendFileSync(path, '\n');
+      expect(confirmed()).toBe(true);
+      expect(confirmed('0:0')).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });
 
