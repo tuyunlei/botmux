@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { admitSessionCommand } from '../src/services/session-command-gateway.js';
 import { advanceClaudeQuota, type ClaudeQuotaRefusal } from '../src/services/claude-quota-recovery.js';
 
 const a: ClaudeQuotaRefusal = {
@@ -10,6 +11,9 @@ const menu = {
 } as const;
 
 describe('Claude quota recovery in the daemon session record', () => {
+  it('accepts the daemon quota receipt while the same worker rebinds its runtime', () => {
+    expect(admitSessionCommand('claude_quota_state', undefined)).toEqual({ allowed: true });
+  });
   it('survives a restart and permits one named human attempt after the deadline', () => {
     const initial = advanceClaudeQuota(undefined, { kind: 'refused', refusal: a }, a.at);
     const restored = JSON.parse(JSON.stringify(initial));

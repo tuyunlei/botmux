@@ -31503,7 +31503,8 @@ function setupWorkerHandlers(
         break;
       }
       case 'claude_quota': {
-        if (!ownsLifecycleMutation() || sessionCliId(ds, botCfg) !== 'claude-code') break;
+        const owns = msg.signal.kind === 'observe' ? ownsWorkerSession() : ownsLifecycleMutation();
+        if (!owns || sessionCliId(ds, botCfg) !== 'claude-code') break;
         handleClaudeQuotaSignal(msg.signal, msg.turnId);
         break;
       }
