@@ -76,6 +76,7 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   // tests have no capacity token, so a fresh empty map makes the real closure
   // resolve and no-op instead of throwing ReferenceError.
   executionCapacityOwnerReceipts: () => new WeakMap<object, any>(),
+  workerTurnInputs: () => new WeakMap(),
 };
 
 function resolvePoolDependency(scope: Record<string, any>, key: string | symbol): unknown {
@@ -177,7 +178,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     'requiredReplyCotHoldKey', 'settleRequiredReplyBackground', 'settleRequiredReplyCotMessage', 'finalOutputPolicyTurnId',
     'failRequiredReplyCotHolds', 'clearWorkerRuntimeProvenance', 'clearDedupReconcileRetryTimer',
     'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard',
-    'canSafelyReplaceIdleWorker',
+    'canSafelyReplaceIdleWorker', 'cancelWorkerTurnInputs', 'supersedeWorkerRecall',
     'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter'].includes(key)) {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
   }

@@ -67,12 +67,6 @@ function reload() {
   return store.getOwnedSession(ds.session.sessionId)!;
 }
 function manualInput(failPersistence: boolean) {
-  const pool = ts.createSourceFile('worker-pool.ts', readFileSync(new URL('../src/core/worker-pool.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
-  const declaration = pool.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === 'sendWorkerSessionInput');
-  if (!declaration) throw new Error('manual input entry missing');
-  const code = ts.transpileModule(declaration.getText(pool).replace(/^export /, ''), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText;
   const scope: Record<string, any> = {
     controllerForSession,
     cancelDeploymentContinuation, deploymentContinuationAuthority,
@@ -83,9 +77,7 @@ function manualInput(failPersistence: boolean) {
     withTurnCaller: (_session: unknown, message: unknown) => message, bufferTransferInput: () => false,
     afterWorkerIpcBootstrap: (_worker: unknown, effect: () => void) => { effect(); return true; },
   };
-  scope.assistantLiveInputAdmission = loadWorkerPoolFunction('assistantLiveInputAdmission', scope);
-  scope.assistantTransferInputDeliveryAllowed = loadWorkerPoolFunction('assistantTransferInputDeliveryAllowed', scope);
-  return new Function('scope', `with (scope) { ${code}; return sendWorkerSessionInput; }`)(scope);
+  return loadWorkerPoolFunction('sendWorkerSessionInput', scope);
 }
 
 

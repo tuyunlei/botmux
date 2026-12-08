@@ -730,7 +730,23 @@ export function workerForkExecArgv(bun: boolean = Boolean(process.versions.bun))
  *  stays bounded by in-flight retirements. */
 const lifecycleRetiringBySessionId = new Map<string, Set<ChildProcess>>();
 
+type WorkerTurnInputWait = { turnId: string; lifecycle: AbortController; recall: AbortController };
+const workerTurnInputs = new WeakMap<ChildProcess, Set<WorkerTurnInputWait>>();
+
+export function cancelWorkerTurnInputs(worker: ChildProcess | undefined | null, reason: string): void {
+  if (!worker) return;
+  for (const request of workerTurnInputs.get(worker) ?? []) request.lifecycle.abort(new Error(reason));
+}
+
+function supersedeWorkerRecall(worker: ChildProcess | undefined | null, incomingTurnId?: string): void {
+  if (!worker) return;
+  for (const waiting of workerTurnInputs.get(worker) ?? []) {
+    if (waiting.turnId !== incomingTurnId) waiting.recall.abort(new Error('turn_input_new_input'));
+  }
+}
+
 function trackLifecycleRetirement(ds: DaemonSession, worker: ChildProcess): void {
+  cancelWorkerTurnInputs(worker, 'turn_input_worker_retired');
   let workers = lifecycleRetiringWorkers.get(ds);
   if (!workers) {
     workers = new Set();
@@ -13497,6 +13513,7 @@ async function prepareLiveRemoteWorkerClose(
     });
     try {
       worker.send({ type: 'close', requestId } as DaemonToWorker);
+      cancelWorkerTurnInputs(worker, 'turn_input_session_closing');
     } catch (err) {
       finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
@@ -19544,7 +19561,9 @@ function sendOrdinaryImDeliveryTracked(
   };
   pendingOrdinaryImDeliveries.set(key, record);
   onIpcDispatchAttempted?.();
-  return sendOrdinaryImDeliveryAttempt(record);
+  const accepted = sendOrdinaryImDeliveryAttempt(record);
+  if (accepted && message.type === 'message') supersedeWorkerRecall(worker, message.turnId);
+  return accepted;
 }
 
 /**
@@ -20013,6 +20032,9 @@ export function sendWorkerSessionInput(
     }
   };
   const admitted = () => {
+    if (message.type === 'message' || message.type === 'raw_input' || message.type === 'inject_command') {
+      supersedeWorkerRecall(ds.worker, 'turnId' in message ? message.turnId : undefined);
+    }
     if ((message.type === 'message' || message.type === 'raw_input') && message.turnId
       && typeof publishTurnLifecycle === 'function') {
       publishTurnLifecycle(ds, 'admitted', {
@@ -22801,6 +22823,7 @@ function recordAdmittedOrdinaryUserTurn(
   turnId: string,
   opts: { beginRecovery: boolean; dispatchAttempt?: number; input?: OrdinaryTurnRetryInput },
 ): void {
+  supersedeWorkerRecall(ds.worker, turnId);
   publishTurnLifecycle(ds, 'admitted', { turnId, dispatchAttempt: opts.dispatchAttempt });
   const priorRecoveryStatus = ds.session.ordinaryTurnRecovery?.status;
   const priorReadonlyStatus = ds.session.readonlyTaskContinuation?.status;
@@ -23659,7 +23682,10 @@ function sendWorkerInputUnmetered(
       logger.warn(`[${tag(ds)}] Execution capacity input rejected: ${admission.reason}`);
       return false;
     }
-    if (admission && admission.kind !== 'dispatch') return true;
+    if (admission && admission.kind !== 'dispatch') {
+      supersedeWorkerRecall(ds.worker, turnId);
+      return true;
+    }
     if (admission?.kind === 'dispatch') {
       executionCapacityReceipt = { token: admission.token, requestId: request.id, ownerEpoch: admission.ownerEpoch };
       turnId = request.turnId;
@@ -30980,27 +31006,50 @@ function setupWorkerHandlers(
         break;
       }
       case 'turn_input_request': {
-        if (!ownsWorkerSession() || ds.session.status === 'closed' || sessionPromptInjection(ds) === 'none') break;
+        if (typeof msg.requestId !== 'string' || msg.requestId.length > 64) break;
+        const unavailable = JSON.stringify({ context: TURN_INPUT_UNAVAILABLE, replacements: [] });
+        const reply = (result: string) => {
+          if (worker.connected) worker.send({
+            type: 'turn_input_result', requestId: msg.requestId, result,
+          } satisfies DaemonToWorker, () => {});
+        };
+        if (!ownsWorkerSession() || ds.session.status === 'closed' || sessionPromptInjection(ds) === 'none') {
+          reply(unavailable);
+          break;
+        }
         const turn = pluginTurnIdentity(ds, msg.turnId, msg.dispatchAttempt);
         const isMessageId = (value: unknown): value is string =>
           typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
         const transport = msg.transport;
-        if (!validTurnHookIdentity(turn) || typeof msg.requestId !== 'string' || msg.requestId.length > 64
+        if (!validTurnHookIdentity(turn)
           || !transport || !Number.isSafeInteger(transport.writeBytes) || transport.writeBytes < 0
           || (transport.inlineBudgetMs !== undefined
             && (!Number.isSafeInteger(transport.inlineBudgetMs) || transport.inlineBudgetMs < 1))
           || (transport.estimatedInputMs !== undefined
             && (!Number.isSafeInteger(transport.estimatedInputMs) || transport.estimatedInputMs < 0))
-          || typeof transport.files !== 'boolean') break;
-        const scope = pluginTurnScope(ds, msg.turnId);
-        const frozen = ds.session.turnReplyContexts?.[msg.turnId];
-        const target = frozenReplyContextForTurn(ds, msg.turnId).target;
-        const sourceMessageIds = [...new Set([
-          frozen?.sourceMessageId, frozen?.quoteTargetId, target.mode === 'plain' ? undefined : target.rootMessageId,
-          scope.rootMessageId,
-        ].filter(isMessageId))];
-        let result = JSON.stringify({ context: TURN_INPUT_UNAVAILABLE, replacements: [] });
+          || typeof transport.files !== 'boolean') {
+          reply(unavailable);
+          break;
+        }
+        let result = unavailable;
+        const controller = new AbortController();
+        const recall = new AbortController();
+        const waiting = { turnId: msg.turnId, lifecycle: controller, recall };
+        const disconnected = () => controller.abort(new Error('turn_input_worker_disconnected'));
+        const waits = workerTurnInputs.get(worker) ?? new Set<WorkerTurnInputWait>();
+        waits.add(waiting);
+        workerTurnInputs.set(worker, waits);
+        worker.once('disconnect', disconnected);
+        worker.once('exit', disconnected);
+        if (!worker.connected) disconnected();
         try {
+          const scope = pluginTurnScope(ds, msg.turnId);
+          const frozen = ds.session.turnReplyContexts?.[msg.turnId];
+          const target = frozenReplyContextForTurn(ds, msg.turnId).target;
+          const sourceMessageIds = [...new Set([
+            frozen?.sourceMessageId, frozen?.quoteTargetId, target.mode === 'plain' ? undefined : target.rootMessageId,
+            scope.rootMessageId,
+          ].filter(isMessageId))];
           const binding = hasPreparedGroupContext(ds.larkAppId, ds.chatId, msg.turnId)
             ? readGroupContextDeliveryBinding(ds.larkAppId, ds.chatId, msg.turnId) : undefined;
           const history = binding?.sessionId === ds.session.sessionId
@@ -31023,11 +31072,14 @@ function setupWorkerHandlers(
               ...(transport.inlineBudgetMs !== undefined ? { inlineBudgetMs: transport.inlineBudgetMs } : {}),
             },
             ...(history ? { resources: turnInputResourceHandles(history) } : {}),
-          }, segments);
+          }, segments, worker, controller.signal, recall.signal);
         } catch { logger.warn(`[${t}] plugin turn input unavailable`); }
-        if (ownsWorkerSession() && worker.connected) worker.send({
-          type: 'turn_input_result', requestId: msg.requestId, result,
-        } satisfies DaemonToWorker);
+        finally {
+          waits.delete(waiting);
+          worker.off('disconnect', disconnected);
+          worker.off('exit', disconnected);
+        }
+        reply(ownsWorkerSession() ? result : unavailable);
         break;
       }
       case 'link_ref_resolve': {
