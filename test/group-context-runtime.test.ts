@@ -12,12 +12,16 @@ vi.mock('../src/im/lark/client.js', () => ({
   getMessageDetail: (...a: any[]) => network.detail(...a),
   updateMessage: (...a: any[]) => network.update(...a),
 }));
-import { setGroupContextSettings } from '../src/services/group-context-settings-store.js';
+import { getGroupContextSettings, setGroupContextSettings } from '../src/services/group-context-settings-store.js';
 import { _resetGroupContextStoreForTest, getGroupContextMessage, groupContextDbPath, upsertGroupContextMessage } from '../src/services/group-context-store.js';
 import { prepareGroupContextForTurn, observePublishedGroupMessage, captureNativeGroupContextInput } from '../src/services/group-context-runtime.js';
 import { bindGroupContextDelivery, confirmGroupContextDelivery, getDeliveredGroupContextSeqs, writePreparedGroupContext } from '../src/services/group-context-delivery-store.js';
 import { markGroupContextCardPurpose } from '../src/im/lark/group-context-card.js';
 import { ingestGroupContextEvent, setGroupContextSettingsResolver } from '../src/services/group-context-ingest.js';
+import { parseEventMessage, stripLeadingMentions } from '../src/im/lark/message-parser.js';
+import { readGlobalConfig } from '../src/global-config.js';
+import { groupContextQuery } from '../src/services/group-context.js';
+import { groupContextConversationForTurn } from '../src/services/group-context-location.js';
 import { patchPublishedGroupCard } from '../src/services/group-context-publication.js';
 
 let dir: string;
@@ -37,6 +41,7 @@ beforeEach(async () => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   _resetGroupContextStoreForTest();
   setGroupContextSettingsResolver(undefined);
   if (previous === undefined) delete process.env.SESSION_DATA_DIR;
@@ -45,6 +50,58 @@ afterEach(() => {
 });
 
 describe('group context platform integration', () => {
+  it.each([true, false])('prepares prior messages for a bare topic mention only when sharing is effective (%s)', async (enabled) => {
+    const globalPath = join(dir, 'config.json');
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', globalPath);
+    setGroupContextSettingsResolver(getGroupContextSettings);
+    const chatId = 'oc_test_group';
+    const appId = 'cli_b';
+    const now = Date.now();
+    const earlier = {
+      chat_id: chatId, chat_type: 'group', message_id: 'om_earlier',
+      root_id: 'om_root', thread_id: 'omt_test', create_time: String(now - 100),
+      message_type: 'text', content: JSON.stringify({ text: 'EARLIER_TOPIC_MARKER' }),
+    };
+    const sender = { sender_type: 'user', sender_id: { open_id: 'ou_user' } };
+    ingestGroupContextEvent(appId, { sender, message: earlier });
+    expect(getGroupContextMessage(appId, chatId, earlier.message_id)).toBeUndefined();
+
+    writeFileSync(globalPath, JSON.stringify({ groupContextDefaultEnabled: true }));
+    readGlobalConfig({ fresh: true });
+    if (!enabled) await setGroupContextSettings(chatId, { enabled: false });
+
+    network.history.mockResolvedValue([]);
+    network.byThreadId.mockResolvedValue([{
+      ...earlier, msg_type: 'text', body: { content: earlier.content },
+      sender: { id: 'ou_user', sender_type: 'user' },
+    }]);
+    const observed = { ...earlier, message_id: 'om_after_flip', create_time: String(now - 10),
+      content: JSON.stringify({ text: 'POST_FLIP_MARKER' }) };
+    ingestGroupContextEvent(appId, { sender, message: observed });
+    const mention = { ...earlier, message_id: 'om_mention', create_time: String(now),
+      content: JSON.stringify({ text: '@_user_1' }),
+      mentions: [{ key: '@_user_1', name: 'Test Bot', id: { open_id: 'ou_bot' } }],
+    };
+    const { parsed } = parseEventMessage({ sender, message: mention });
+    const query = groupContextQuery(stripLeadingMentions(parsed.content, parsed.mentions));
+    expect(query).toBe('');
+    const prepared = await prepareGroupContextForTurn({
+      appId, chatId, turnId: mention.message_id, createTime: now,
+      query: query!,
+      ...groupContextConversationForTurn(mention, { scope: 'chat', anchor: chatId }),
+    });
+    if (enabled) {
+      expect(prepared?.body).toContain('EARLIER_TOPIC_MARKER');
+      expect(prepared?.body).toContain('POST_FLIP_MARKER');
+      expect(getGroupContextMessage(appId, chatId, earlier.message_id)).toBeDefined();
+    } else {
+      expect(prepared).toBeUndefined();
+      expect(network.byThreadId).not.toHaveBeenCalled();
+      expect(getGroupContextMessage(appId, chatId, observed.message_id)).toBeUndefined();
+      expect(getGroupContextMessage(appId, chatId, earlier.message_id)).toBeUndefined();
+    }
+  });
+
   it('distinguishes authoritative main-chat history from incomplete publication receipts', async () => {
     const now = Date.now();
     const history = { message_id: 'om_quote', root_id: 'om_quoted', chat_id: 'oc_room', create_time: String(now - 5), msg_type: 'text', body: { content: '{"text":"main quote"}' } };

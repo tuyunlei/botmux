@@ -489,6 +489,7 @@ export const config = {
   // Callers compare `!== false` so a test double without the getter keeps the
   // default.
   get groupOwnerNotice(): boolean { return readGlobalConfig().groupOwnerNotice !== false; },
+  get groupContextDefaultEnabled(): boolean { return readGlobalConfig().groupContextDefaultEnabled === true; },
 };
 
 export type Config = typeof config;
