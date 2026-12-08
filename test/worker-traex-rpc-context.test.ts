@@ -503,6 +503,10 @@ function engageHarness(opts: {
   base.invalidateTraexNativeContextReceipt = loadWorkerFunction('invalidateTraexNativeContextReceipt', scope);
   base.prepareIsolatedCodexRpcHome = loadWorkerFunction('prepareIsolatedCodexRpcHome', scope);
   base.commitWorkerLarkInput = () => [];
+  base.workerLarkRecall = () => undefined;
+  base.workerRecallPlaceholders = () => [];
+  base.mayWriteWorkerRecall = () => true;
+  base.finishWorkerRecallWrite = () => {};
   const engage = loadWorkerFunction<(cfg: any) => Promise<string>>('engageCodexRpc', scope);
   const cfg: any = {
     type: 'init', cliId: 'traex', sessionId: 'sid', larkAppId: 'app', chatId: 'oc', rootMessageId: 'om_root',

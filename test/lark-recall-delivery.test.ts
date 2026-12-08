@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
-import { LarkTurnRecall, isRecallTurnId, recalledLarkInput } from '../src/services/lark-turn-recall.js';
+import { LarkTurnRecall, isRecallTurnId, larkRecallNoticeRequest, recalledLarkInput } from '../src/services/lark-turn-recall.js';
 import { prepareCodexAppDispatch, cancelCodexAppDispatch } from '../src/utils/codex-app-dispatch-ledger.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -225,4 +225,32 @@ it('a frozen router attachment does not replay withdrawn text in an unrelated tu
   expect(prompt).not.toContain('history with recalled source');
   expect(prompt).toContain('unrelated attachment');
   expect(prompt).toContain('unrelated prompt');
+});
+
+it('settles a notice at the native write and suppresses its replay in a replacement worker', async () => {
+  const { scope, flush } = workerSubmitHarness();
+  const { store, input, recall } = staged(scope.sessionId, 'original');
+  store.commitInput(input.sessionId, input.turnId);
+  recall();
+  const [notice] = store.pendingNotices([input.sessionId]);
+  const content = larkRecallNoticeRequest(notice!).instruction!;
+  const item = { turnId: notice!.id, content };
+  scope.pendingMessages.splice(0, 1, item);
+  Object.assign(scope, { workerLarkRecall: () => store, bridgeJsonlPath: undefined });
+  loadRecallHelpers(scope);
+  scope.cliAdapter.writeInput = vi.fn(async () => {
+    expect(store.canConsume(input.sessionId, notice!.id)).toBe(true);
+    return { submitted: true };
+  });
+
+  await flush();
+
+  expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  expect(store.pendingNotices([input.sessionId])).toEqual([]);
+  const replacement = workerSubmitHarness();
+  replacement.scope.pendingMessages.splice(0, 1, item);
+  Object.assign(replacement.scope, { workerLarkRecall: () => store, bridgeJsonlPath: undefined });
+  loadRecallHelpers(replacement.scope);
+  await replacement.flush();
+  expect(replacement.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
 });
