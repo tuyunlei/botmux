@@ -1272,6 +1272,26 @@ describe('FeishuHistoryView & message renderers', () => {
     expect(JSON.stringify(renderer!.toJSON())).toContain('隐藏的思考细节');
   });
 
+  it('keeps the empty columns of a sized image in the history preview', () => {
+    const [image, ...spacers] = Array.from({ length: 4 }, (_, index) => ({
+      tag: 'column', width: 'weighted', weight: 1,
+      elements: index === 0 ? [{ tag: 'img', img_key: 'img_v3_test' }] : [],
+    }));
+    const message = buildStructuredHistoryMessage({
+      msg_type: 'interactive',
+      message_id: 'om_image_card',
+      body: { content: JSON.stringify({ schema: '2.0', body: { elements: [{
+        tag: 'column_set', flex_mode: 'none',
+        columns: [image, ...spacers],
+      }] } }) },
+    });
+    const html = renderToStaticMarkup(React.createElement(FeishuHistoryView, {
+      sessionId: 'sess-image', messages: [message],
+    }));
+    expect(html).toContain('fh-card-columns is-compact-row');
+    expect(html.match(/class="fh-card-column"/g)).toHaveLength(4);
+  });
+
   it('shows the prefilled multiline prompt in the read-only history of a real failed-prompt editor', () => {
     const original = 'Compare both release runs.\n    Keep <candidate> & notes.';
     const card = buildFailedPromptEditCard({ turnId: 'turn_fixture', userPrompt: original, cliInput: original,
