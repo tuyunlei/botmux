@@ -194,6 +194,22 @@ describe('managed Claude foreground FIFO', () => {
     expect(maySteer({ turnId: 'om_followup', content: 'follow up' })).toBe(false);
   });
 
+  it('does not treat the previous Claude process queue as an accepted write on resume', () => {
+    const receipt = { status: 'held', nativeSessionId: 'native', pid: 42, processStart: 'start-A' };
+    const runtime = { nativeId: 'native', pid: 42, birth: 'start-A' };
+    const refresh = loadWorkerFunction('refreshClaudeSteerReceipts', {
+      claudeSteerReceipts: [receipt],
+      refreshClaudeSteerReceipt: () => {},
+      claudeForegroundRuntime: () => runtime,
+    });
+    expect(refresh()).toBe(true);
+    runtime.birth = 'start-B';
+    expect(refresh()).toBe(false);
+    runtime.birth = 'start-A';
+    runtime.nativeId = 'rotated';
+    expect(refresh()).toBe(false);
+  });
+
   it.each(['trg_proposal_test', 'schedule:test'])('waits for foreground evidence, then selects a %s head ahead of a human IM', async turnId => {
     const h = harness('claude-code');
     h.activeTurnAuthority.clear();
@@ -212,7 +228,7 @@ describe('managed Claude foreground FIFO', () => {
       claudeForegroundRuntime: () => ({ nativeId: 'same-native-session' }),
       claudeForegroundHold: vi.fn<() => string | undefined>(() => 'composer-not-open'),
       shortCorrelationId: (id: string) => id,
-      backgroundTaskTracker: { backgroundWait: () => 1, hasQueuedTaskWake: () => false },
+      backgroundTaskTracker: { canStartForegroundTurn: () => true, hasQueuedTaskWake: () => false },
       requestScheduledWriteAdmission: vi.fn(async () => 'allow'),
       coalescePendingScheduledInputs: () => undefined,
       scheduledAdmissionWasLiteralInvalidated: () => false,
