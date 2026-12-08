@@ -119,9 +119,11 @@ describe('worker final-output topic transport', () => {
     worker.emit('message', { ...reply, turnId: 'om_unbound', lastUuid: 'unbound' });
     worker.emit('message', { ...reply, absorbedTriggerHost: { turnId: 'trg_loud' }, lastUuid: 'loud' });
     worker.emit('message', reply);
-    await waitFor(() => mocks.reply.mock.calls.length > 0);
-    worker.emit('message', reply);
+    // A repeat comes from a successor's recovery after the first delivery
+    // finished. The daemon dedupes on the delivered key, not on in-flight sends.
     await waitFor(() => ds.lastBridgeEmittedUuid === `${ds.session.sessionId}:${reply.lastUuid}`);
+    worker.emit('message', reply);
+    await new Promise(resolve => setTimeout(resolve, 50));
 
     expect(mocks.reply).toHaveBeenCalledOnce();
     expect(mocks.reply.mock.calls[0]?.[0].path).toMatchObject({ message_id: 'om_source' });
