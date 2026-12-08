@@ -27,7 +27,7 @@ export function createClaudeInboxTransport(nonce: string): InputTransport {
       endpoint = { ...candidate, identity };
       return identity;
     },
-    async write(prompt, isCurrent, onWriteAttempt) {
+    async write(prompt, isCurrent, onWriteAttempt, submitAtBoundary) {
       const target = endpoint;
       if (!target || !isCurrent() || socketIdentity(target.address) !== target.identity) return 'untouched';
       const frame = JSON.stringify({
@@ -53,13 +53,17 @@ export function createClaudeInboxTransport(nonce: string): InputTransport {
           }
           try {
             onWriteAttempt?.();
+            const write = () => {
+              attempted = true;
+              socket.end(frame, () => finish('written'));
+            };
+            if (submitAtBoundary) submitAtBoundary(write);
+            else write();
           } catch (error) {
             socket.destroy();
             reject(error);
             return;
           }
-          attempted = true;
-          socket.end(frame, () => finish('written'));
         });
       });
     },

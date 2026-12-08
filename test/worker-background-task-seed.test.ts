@@ -640,6 +640,7 @@ describe('Claude receipt queue redrive', () => {
       refreshClaudeSteerReceipt: () => {},
       claudeSteerProcessGone: () => true,
       inspectRetiredClaudeSteer: () => 'unconsumed',
+      recallStoreForClaudeSteer: () => undefined,
       dropFailedBridgeMark: () => {},
       dropQueuedTurnRecord: () => {},
       turnTerminalEmitted: () => false,
