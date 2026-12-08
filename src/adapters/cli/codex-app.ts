@@ -120,6 +120,9 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
         context?.turnId,
         context?.codexAppSteerable,
         context?.trustedCaller,
+        context?.dispatchAttempt,
+        undefined,
+        context?.codexAppDiscardableInput ? { gate: context.runnerInputGate } : undefined,
       );
     },
 
@@ -135,6 +138,9 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
         context?.turnId,
         context?.codexAppSteerable,
         context?.trustedCaller,
+        context?.dispatchAttempt,
+        undefined,
+        context?.codexAppDiscardableInput ? { gate: context.runnerInputGate } : undefined,
       );
     },
 

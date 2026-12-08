@@ -655,7 +655,8 @@ describe('triggerSessionTurn rootMessageId target', () => {
       expect(queue[0]?.turnCallerOpenId).toBe('ou_fixture_owner');
       const reverseQueue = [{ ...turn }];
       expect(mergeQueuedCliInput(reverseQueue, {
-        ...ownerLarkInput, turnId: 'om_fixture_later', structuredSourceTurnIds: undefined,
+        ...ownerLarkInput, content: 'From chat later', turnId: 'om_fixture_later',
+        structuredSourceTurnIds: undefined, mergedInputs: undefined,
       })).toBe(true);
       expect(reverseQueue[0]?.turnId).toBe(turn.turnId);
       expect(reverseQueue[0]?.structuredSourceTurnIds).toEqual([turn.turnId, 'om_fixture_later']);
