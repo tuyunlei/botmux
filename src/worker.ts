@@ -39489,16 +39489,19 @@ async function flushPending(): Promise<void> {
           if (rpcTurnIdentity && rpcTurnGeneration) clearAwaitingRpcActivation(rpcTurnIdentity, rpcTurnGeneration);
           if (tracksCodexAppLiveness) {
             if (item.codexAppDispatchId && codexAppFrozenTurnId) {
-              const cancelled = await requestCodexAppDispatchTransition('cancel', [{
+              const operation = recallVetoedOnlyContext ? 'retry' : 'cancel';
+              const transitioned = await requestCodexAppDispatchTransition(operation, [{
                 dispatchId: item.codexAppDispatchId, turnId: codexAppFrozenTurnId,
                 ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}),
-              }], 'lark_message_recalled');
+              }], operation === 'cancel' ? 'lark_message_recalled' : undefined);
               if (!writeContinuationIsCurrent()) break;
-              if (!cancelled) {
-                failCodexAppControlGeneration('Daemon could not cancel a recalled prepared dispatch');
+              if (!transitioned) {
+                failCodexAppControlGeneration('Daemon could not settle a recalled prepared dispatch');
                 break;
               }
-              codexAppRecoveredDispatches = codexAppRecoveredDispatches.filter(entry => entry.dispatchId !== item.codexAppDispatchId);
+              if (operation === 'cancel') {
+                codexAppRecoveredDispatches = codexAppRecoveredDispatches.filter(entry => entry.dispatchId !== item.codexAppDispatchId);
+              }
             }
             if (item.queuedActivationToken) acknowledgeQueuedActivationToken(item.queuedActivationToken);
             if (codexAppDispatchReservation) codexAppTurnDispatchQueue.cancelExact(codexAppDispatchReservation.handle);
@@ -39512,8 +39515,13 @@ async function flushPending(): Promise<void> {
             // until its normal readiness guard sees an empty composer.
             if (recallVetoedOwnedDraft) claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
             if (item.turnId && sessionId) removePromptContextForTurn(sessionId, item.turnId);
-            if (recallVetoedOwnedDraft && recallVetoedOnlyContext && !tracksCodexAppLiveness) {
+            if (recallVetoedOnlyContext && !withdrawn.length) {
+              if (tracksCodexAppLiveness) requeueUnsubmittedQueuedActivation(item);
               if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
+              if (!recallVetoedOwnedDraft) {
+                keepPromptReadyAfterHold();
+                continue;
+              }
             } else if (item.turnId) {
               emitTurnTerminal(item.turnId, 'cancelled', 'lark_message_recalled', item.dispatchAttempt);
             }

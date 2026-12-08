@@ -385,7 +385,7 @@ import { readGroupContextAuthorOrigin } from '../services/group-context-publicat
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, readPreparedGroupContext, hasPreparedGroupContext, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 import { groupContextEpoch, commitGroupContextDispatchIntoPayload } from '../services/group-context-prompt.js';
 import { hasExplicitReplyForTurn } from '../services/bridge-reply-marker.js';
-import { TURN_INPUT_BUDGET, TURN_INPUT_UNAVAILABLE, turnInputResourceHandles, parseTurnInputResult, turnInputFeishuSources } from './plugins/turn-input/contract.js';
+import { TURN_INPUT_BUDGET, TURN_INPUT_UNAVAILABLE, turnInputResourceHandles, turnInputFeishuSources } from './plugins/turn-input/contract.js';
 import { turnInputConfigured } from './plugins/turn-input/config.js';
 import { turnInputForTurn, type TurnInputSegmentText } from './plugins/turn-input/runtime.js';
 import { hasAppTurnHookSnapshots, readTurnMessage, validTurnHookIdentity } from './plugins/turn-input/store.js';
@@ -31050,19 +31050,23 @@ function setupWorkerHandlers(
               ...(transport.inlineBudgetMs !== undefined ? { inlineBudgetMs: transport.inlineBudgetMs } : {}),
             },
             ...(history ? { resources: turnInputResourceHandles(history) } : {}),
-          }, segments);
-          const prepared = parseTurnInputResult(result);
-          if (prepared && ownsWorkerSession() && matchesRecallRoute(recipient, larkRecipientRoute(ds))) {
+          }, segments, prepared => {
+            if (!ownsWorkerSession() || !matchesRecallRoute(recipient, larkRecipientRoute(ds))) {
+              return { context: TURN_INPUT_UNAVAILABLE, replacements: [] };
+            }
             const recall = new LarkTurnRecall(config.session.dataDir, ds.larkAppId);
-            recall.stageMany([...new Set([...turnInputFeishuSources(prepared), ...(history ? renderedGroupContextMessageIds(history) : [])])]
-              .flatMap(id => {
-                const source = larkRecallSource(scope.chatId, id);
-                return source ? [{ ...source, sessionId: ds.session.sessionId, turnId: msg.turnId,
-                  route: recipient, context: true }] : [];
-              }));
-          } else {
-            result = JSON.stringify({ context: TURN_INPUT_UNAVAILABLE, replacements: [] });
-          }
+            const provenance = turnInputFeishuSources(prepared);
+            // The trusted local Router can report a tombstone retained in its
+            // store from before this host began recording recall events.
+            for (const id of provenance.recalls) recall.recall(scope.chatId, id);
+            recall.stageMany([...new Set([...provenance.sources, ...provenance.recalls,
+              ...(history ? renderedGroupContextMessageIds(history) : [])])].flatMap(id => {
+              const source = larkRecallSource(scope.chatId, id);
+              return source ? [{ ...source, sessionId: ds.session.sessionId, turnId: msg.turnId,
+                route: recipient, context: true }] : [];
+            }));
+            return prepared;
+          });
         } catch { logger.warn(`[${t}] plugin turn input unavailable`); }
         if (ownsWorkerSession() && worker.connected) worker.send({
           type: 'turn_input_result', requestId: msg.requestId, result,

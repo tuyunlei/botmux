@@ -160,7 +160,8 @@ export function redactRecalledTurnInput(
   const legacySourceIds = [...input.context.matchAll(/(?:^|\n)(om_[a-zA-Z0-9_-]+):/g)].map(match => match[1]!);
   const context = legacySourceIds.some(isRecalled) ? '' : input.context.replace(/<section\b([^>]*)>[\s\S]*?<\/section>/g, (section, attrs: string) => {
     const sources = /\bfeishu_sources="([^"]+)"/.exec(attrs)?.[1] ?? /\bsources="([^"]+)"/.exec(attrs)?.[1];
-    if (sources) return sources.split(' ').some(isRecalled) && !/\bfeishu_recall="true"/.test(attrs) ? '' : section;
+    if (/\bfeishu_recall="true"/.test(attrs)) return ''; // Handled through the worker receipt path.
+    if (sources) return sources.split(' ').some(isRecalled) ? '' : section;
     if (/provider="group-router-events"/.test(attrs) && hasRecalls()) return '';
     return section;
   });
@@ -174,10 +175,12 @@ export function redactRecalledTurnInput(
   return { context, replacements };
 }
 
-export function turnInputFeishuSources(input: TurnInputResult): string[] {
-  const sources = [...input.context.matchAll(/<section\b([^>]*)>/g)].flatMap(([, attrs]) => {
-    if (/\bfeishu_recall="true"/.test(attrs!)) return [];
-    return /\bfeishu_sources="([^"]+)"/.exec(attrs!)?.[1]?.split(' ') ?? [];
-  });
-  return [...new Set([...sources, ...input.replacements.flatMap(entry => entry.feishuSourceMessageIds ?? [])])];
+export function turnInputFeishuSources(input: TurnInputResult): { sources: string[]; recalls: string[] } {
+  const recalls = new Set<string>();
+  const sources = new Set(input.replacements.flatMap(entry => entry.feishuSourceMessageIds ?? []));
+  for (const [, attrs] of input.context.matchAll(/<section\b([^>]*)>/g)) {
+    const target = /\bfeishu_recall="true"/.test(attrs!) ? recalls : sources;
+    for (const id of /\bfeishu_sources="([^"]+)"/.exec(attrs!)?.[1]?.split(' ') ?? []) target.add(id);
+  }
+  return { sources: [...sources], recalls: [...recalls] };
 }

@@ -201,6 +201,7 @@ const pending = new Map<string, Promise<string>>();
 export async function turnInputForTurn(
   dataDir: string, bot: HookBot, turn: TurnHookIdentity, request: TurnInputRequestV1,
   segments: readonly TurnInputSegmentText[],
+  beforeFreeze?: (input: TurnInputResult) => TurnInputResult,
 ): Promise<string> {
   if (!validTurnHookIdentity(turn)) return JSON.stringify({ context: '', replacements: [] });
   const frozen = readTurnHook(dataDir, turn, 'input');
@@ -222,7 +223,7 @@ export async function turnInputForTurn(
         })) : undefined,
       }, usable);
     } catch { value = { context: TURN_INPUT_UNAVAILABLE, replacements: [] }; }
-    return freezeTurnHook(dataDir, turn, 'input', JSON.stringify(value));
+    return freezeTurnHook(dataDir, turn, 'input', JSON.stringify(beforeFreeze?.(value) ?? value));
   })().finally(() => pending.delete(key));
   pending.set(key, work);
   return work;
