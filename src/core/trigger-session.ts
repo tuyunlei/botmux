@@ -334,6 +334,30 @@ function withoutRenderedKey(options: Record<string, unknown>, key: string): Reco
   return rest;
 }
 
+/** Project time fields from schemas owned by BotMux. Connector-defined
+ * webhook and plugin data is opaque. */
+function renderExternalEventPayload(req: TriggerRequest, timeZone?: string): unknown {
+  const { format, payload } = req.envelope;
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  if (format === 'message_listener' && req.source.type === 'ui' && req.source.connectorId === 'message-listener-preview') {
+    const { createTime, ...match } = payload as Record<string, unknown>;
+    return { ...match, createTime: typeof createTime === 'string' || typeof createTime === 'number'
+      ? formatAgentTime(createTime, timeZone) : undefined };
+  }
+  if (req.source.type !== 'vc_meeting'
+      || !['botmux.vc-meeting.qa.v1', 'botmux.vc-meeting-delivery.v1'].includes(format)) return payload;
+  const timeFields: Record<string, string> = {
+    startTimeMs: 'startTime', occurredFromMs: 'occurredFrom', occurredToMs: 'occurredTo',
+  };
+  return JSON.parse(JSON.stringify(payload, (_key, value: unknown) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).map(([key, field]) =>
+      Object.hasOwn(timeFields, key)
+        ? [timeFields[key], typeof field === 'number' ? formatAgentTime(field, timeZone) : undefined]
+        : [key, field]));
+  }));
+}
+
 /** Data-only part of an external trigger. This is the only portion passed as
  * untrusted structured context; trusted connector instructions remain solely
  * in application context instead of being duplicated at user priority. */
@@ -357,25 +381,10 @@ export function buildExternalEventDataContext(req: TriggerRequest, triggerId: st
   // the request hash either), meaningless to the model and different every turn.
   const nativeGatewayTurn = isNativeGatewayCoreProcess() && req.source.type !== 'headless';
   const optionsForRender = nativeGatewayTurn ? withoutRenderedKey(renderedOptions, 'turnIdempotencyKey') : renderedOptions;
-  // Convert BotMux's own meeting schema timestamps. Generic webhook and
-  // plugin payloads retain their application-defined schema.
-  const meetingTimeFields: Record<string, string> = {
-    startTimeMs: 'startTime', occurredFromMs: 'occurredFrom', occurredToMs: 'occurredTo',
-  };
-  const hostMeetingPayload = compact && ['botmux.vc-meeting.qa.v1', 'botmux.vc-meeting-delivery.v1'].includes(req.envelope.format);
-  const payload = hostMeetingPayload && req.envelope.payload !== undefined
-    ? JSON.parse(JSON.stringify(req.envelope.payload, (_key, value: unknown) => {
-        if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
-        return Object.fromEntries(Object.entries(value).map(([key, field]) =>
-          Object.hasOwn(meetingTimeFields, key)
-            ? [meetingTimeFields[key], typeof field === 'number' ? formatAgentTime(field, timeZone) : undefined]
-            : [key, field]));
-      }))
-    : req.envelope.payload;
   const body = {
     triggerId,
     source: { ...req.source, receivedAt: formatAgentTime(req.source.receivedAt, timeZone) },
-    envelope: compact ? { ...envelopeRest, payload } : req.envelope,
+    envelope: { ...(compact ? envelopeRest : req.envelope), payload: renderExternalEventPayload(req, timeZone) },
     options: optionsForRender,
   };
   const lines: string[] = [];
