@@ -228,7 +228,7 @@ import { runSkillsImCommand } from './skills/im-command.js';
 import { fetchDaemonIpc } from './daemon-ipc-auth.js';
 import { findOnlineDaemon } from '../utils/daemon-discovery.js';
 import { modelPinText } from './model-pin.js';
-import { isSessionRestartInFlight, isSessionEffortChangeInFlight, writeSessionModelPin, sessionAcceptsDirectCommand, recordTurnExplicitMention, stopActiveWorkerTurn } from './worker-pool.js';
+import { isSessionRestartInFlight, isSessionEffortChangeInFlight, writeSessionModelPin, sessionAcceptsDirectCommand, recordTurnExplicitMention, stopActiveWorkerTurn, cancelWorkerTurnInputs } from './worker-pool.js';
 import type { WorkerForkAdmission } from './worker-pool.js';
 import { isP2pForceTopicRoot } from '../services/p2p-force-topic-store.js';
 import { loadSessionCodexReasoningCatalog } from '../services/codex-bot-reasoning-catalog.js';
@@ -5071,6 +5071,7 @@ export async function handleCommand(
           await replyTransferInProgress(replyHere, loc);
           break;
         }
+        cancelWorkerTurnInputs(ds.worker, 'turn_input_user_stop');
         const effectiveCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId;
         if (ds.session.pendingForkSession && effectiveCliId === 'antigravity') {
           await sessionReply(rootId, t('cmd.stop.fork_pending', undefined, loc));
