@@ -14,6 +14,7 @@ import type { LinkRefMode } from '../services/link-ref-types.js';
 export interface PendingCliInput {
   /** Original user-visible text only. Never reconstruct from the prompt. */
   displayText?: string;
+  activeClaudeSteer?: Omit<import('../core/active-claude-steer.js').ActiveClaudeSteerInput, 'content' | 'reconcileOnly'>;
   scheduledRun?: Session['scheduledRun'];
   chatPrompt?: true;
   queueAfterActiveTurn?: true;
@@ -335,6 +336,7 @@ export function mergeQueuedCliInput(
   // would drop or mis-attach the sidecar.
   if (automaticScheduledInputTask(tail) || automaticScheduledInputTask(next)
     || isDecisionBoardTurnId(tail.turnId) || isDecisionBoardTurnId(next.turnId)
+    || tail.activeClaudeSteer || next.activeClaudeSteer
     || tail.queueAfterActiveTurn || next.queueAfterActiveTurn
     // A conditional marker belongs to one logical envelope. Mixed coalescing
     // would either drop that constraint or apply it to a message that never had it.
