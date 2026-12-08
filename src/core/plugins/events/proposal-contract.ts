@@ -1,4 +1,5 @@
 import type { ProposalCapability } from '../grants.js';
+import type { FeishuInputFragment } from '../../../services/feishu-input-fragments.js';
 
 /** `append`: deliver the input into the target session's running turn, as a
  * message a person sends mid-turn is (type-ahead or steer, where the session's
@@ -7,7 +8,7 @@ export type StartDelivery = 'append';
 
 export type Proposal =
   | { kind: 'start'; key: string; target: { rootMessageId?: string; sessionId?: string }; input: string;
-      delivery?: StartDelivery }
+      inputFragments?: FeishuInputFragment[]; delivery?: StartDelivery }
   | { kind: 'action'; key: string; type: Exclude<ProposalCapability, 'turn.start'>;
       target: { messageId?: string }; args: { text?: string; emoji?: string; reactionId?: string; card?: string; revision?: string } };
 
@@ -49,6 +50,19 @@ export function parseSubmission(value: unknown): Submission {
       ...(command.delivery === undefined ? {} : { delivery: command.delivery as StartDelivery }) };
       if (proposal.target.rootMessageId && proposal.target.sessionId) throw invalid();
       if (command.delivery !== undefined && (command.delivery !== 'append' || !proposal.target.sessionId)) throw invalid();
+      if (command.inputFragments !== undefined) {
+        if (!Array.isArray(command.inputFragments) || !command.inputFragments.length
+          || command.inputFragments.length > 1024) throw invalid();
+        const fragments: FeishuInputFragment[] = command.inputFragments.map(value => {
+          const fragment = object(value);
+          return {
+            ...(fragment.messageId == null ? {} : { messageId: message(fragment.messageId) }),
+            text: text(fragment.text, 92 * 1024),
+          };
+        });
+        if (fragments.map(fragment => fragment.text).join('\n') !== proposal.input) throw invalid();
+        proposal.inputFragments = fragments;
+      }
       break;
     case 'action': {
       const args = object(command.args);
