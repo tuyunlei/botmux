@@ -89,14 +89,60 @@ describe('managed Claude foreground FIFO', () => {
       currentBotmuxTurnId: active.turnId,
       lastInitConfig: { claudeSteer: true },
       backgroundTaskTracker: { hasOpenForegroundTurn: () => true },
+      backgroundAuthorityHold: { isIdleWaiting: () => false },
+      runtimePtyInputPolicy: () => ({ supportsTypeAhead: true }),
+      directRpcTurnBlocksTypeAhead: () => false,
+      programStatusBlockedHoldsTypeAhead: () => false,
+      currentTurnHasFinalEvidence: () => false,
+      privateTurnBlocksSuccessor: () => state.currentBotmuxTurnId.startsWith('trg_duty_'),
+      isDutyTurn: (turnId: string) => turnId.startsWith('trg_duty_'),
     };
     const maySteer = loadWorkerFunction('claudePromptMaySteer', state);
     for (const turnId of ['om_human', 'trg_proposal_test', 'schedule:test', 'om_bot', 'trg_programmatic']) {
       expect(maySteer({ turnId, content: 'follow up', queueAfterActiveTurn: true })).toBe(true);
     }
     expect(maySteer({ turnId: 'om_admin', content: '/rename' })).toBe(false);
+    expect(maySteer({ turnId: 'trg_duty_private', content: 'internal guidance' })).toBe(false);
+    state.currentBotmuxTurnId = 'trg_duty_private';
+    expect(maySteer({ turnId: 'om_followup', content: 'visible follow up' })).toBe(false);
+    state.currentBotmuxTurnId = active.turnId;
     state.lastInitConfig.claudeSteer = false;
     expect(maySteer({ turnId: 'om_followup', content: 'follow up' })).toBe(false);
+  });
+
+  it('restores confirmed unconsumed inputs to the front once in original order', () => {
+    const old = (turnId: string, armedAt: number) => ({
+      item: { turnId, content: turnId }, status: 'held', pid: 42, nativeSessionId: 'old', armedAt,
+    });
+    const persist = vi.fn();
+    const scope = {
+      refreshClaudeSteerReceipt: () => {}, claudeForegroundRuntime: () => undefined,
+      claudeSteerReceipts: [old('om_first', 1), old('om_second', 2)],
+      claudeSteerJournal: 'fixture', claudeSteerProcessGone: () => true, inspectRetiredClaudeSteer: () => 'unconsumed',
+      dropFailedBridgeMark: vi.fn(), dropQueuedTurnRecord: vi.fn(), turnTerminalEmitted: () => false,
+      persistClaudeSteerAttempt: persist, closeRequested: false, cliSubmissionInFlight: undefined, log: vi.fn(),
+      shortCorrelationId: (turnId: string) => turnId,
+      pendingMessages: [{ turnId: 'om_later', content: 'later' }],
+    };
+    const refresh = loadWorkerFunction('refreshClaudeSteerReceipts', scope);
+    expect(refresh()).toBe(true);
+    expect(refresh()).toBe(true);
+    expect(scope.pendingMessages.map(item => item.turnId)).toEqual(['om_first', 'om_second', 'om_later']);
+    expect(persist).toHaveBeenCalledTimes(2);
+    expect(persist.mock.calls[0][1]).toMatchObject({ replayReady: true, item: { turnId: 'om_second' } });
+  });
+
+  it('releases a duplicate head after its exact receipt is consumed', () => {
+    const first = { turnId: 'om_first' };
+    const pending = { turnId: 'om_next' };
+    const receipt = { item: first, status: 'held' };
+    const scope = { claudeSteerFingerprintWait: { item: pending, receipt }, pendingMessages: [pending],
+      claudeSteerReceipts: [receipt] };
+    const waits = loadWorkerFunction('claudeSteerWaitingForFingerprint', scope);
+    expect(waits()).toBe(true);
+    receipt.status = 'consumed';
+    expect(waits()).toBe(false);
+    expect(scope.claudeSteerFingerprintWait).toBeUndefined();
   });
 
   it('does not treat the previous Claude process queue as an accepted write on resume', () => {
