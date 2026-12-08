@@ -1,3 +1,9 @@
+import { createHash } from 'node:crypto';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { basename, isAbsolute, join } from 'node:path';
+import type { PendingCliInput } from '../utils/pending-input-queue.js';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { withFileLockSync } from '../utils/file-lock.js';
 import {
   extractClaudeInboxPrompt,
   extractTurnStartText,
@@ -34,4 +40,94 @@ export function observeClaudeInputReceipt(
     if (prompt && fingerprintPromptText(prompt) === fingerprint) return 'consumed';
   }
   return receipt;
+}
+
+export interface ManagedClaudeSteerAttempt {
+  attemptId: string;
+  item: PendingCliInput;
+  path: string;
+  file: string;
+  /** The first byte Claude could have written for this attempt. */
+  startOffset: number;
+  fingerprint: string;
+  transport: 'terminal' | 'inbox';
+  nativeSessionId: string;
+  pid: number;
+  processStart: string;
+}
+
+export function claudeSteerJournalDirectory(dataDir: string, appId: string, sessionId: string): string {
+  if (!/^[\w-]{1,128}$/.test(appId) || !/^[\w-]{1,128}$/.test(sessionId)) {
+    throw new Error('Invalid Claude steer journal identity');
+  }
+  return join(dataDir, 'turn-marks', `${appId}.${sessionId}.claude-steer`);
+}
+
+function attemptFile(directory: string, attempt: ManagedClaudeSteerAttempt): string {
+  const key = createHash('sha256')
+    .update(JSON.stringify([attempt.item.turnId, attempt.item.dispatchAttempt]))
+    .digest('hex');
+  return join(directory, key + '.json');
+}
+
+function validAttempt(value: unknown): value is ManagedClaudeSteerAttempt {
+  if (!value || typeof value !== 'object') return false;
+  const record = value as Partial<ManagedClaudeSteerAttempt>;
+  return typeof record.attemptId === 'string' && /^[0-9a-f]{32}$/.test(record.attemptId)
+    && typeof record.item?.turnId === 'string' && typeof record.item.content === 'string'
+    && (record.item.dispatchAttempt === undefined || Number.isSafeInteger(record.item.dispatchAttempt))
+    && typeof record.path === 'string' && isAbsolute(record.path)
+    && typeof record.nativeSessionId === 'string' && basename(record.path) === record.nativeSessionId + '.jsonl'
+    && typeof record.pid === 'number' && Number.isSafeInteger(record.pid) && record.pid > 0
+    && typeof record.processStart === 'string' && record.processStart.length > 0
+    && /^[\da-f-]{36}$/i.test(record.nativeSessionId)
+    && typeof record.file === 'string' && /^\d+:\d+$/.test(record.file)
+    && typeof record.startOffset === 'number' && Number.isSafeInteger(record.startOffset) && record.startOffset >= 0
+    && typeof record.fingerprint === 'string' && /^[0-9a-f]{64}$/.test(record.fingerprint)
+    && (record.transport === 'terminal' || record.transport === 'inbox');
+}
+
+export function readClaudeSteerAttempts(directory: string): ManagedClaudeSteerAttempt[] {
+  const stat = lstatSync(directory, { throwIfNoEntry: false });
+  if (!stat) return [];
+  if (!stat.isDirectory()) throw new Error('Invalid Claude steer journal directory');
+  return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+    if (!/^[0-9a-f]{64}\.json$/.test(entry.name)) return [];
+    if (!entry.isFile()) throw new Error('Invalid Claude steer journal record');
+    const path = join(directory, entry.name);
+    let value: unknown;
+    try {
+      value = JSON.parse(readFileSync(path, 'utf8'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    }
+    if (!validAttempt(value) || attemptFile(directory, value) !== path) {
+      throw new Error('Invalid Claude steer attempt');
+    }
+    return [value];
+  });
+}
+
+/** Commit ownership before the irreversible key or socket write. Absent proof
+ * of consumption, a successor may observe this attempt but never repeat it. */
+export function persistClaudeSteerAttempt(directory: string, attempt: ManagedClaudeSteerAttempt): void {
+  if (!validAttempt(attempt)) throw new Error('Invalid Claude steer attempt');
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (!lstatSync(directory).isDirectory()) throw new Error('Invalid Claude steer journal directory');
+  const path = attemptFile(directory, attempt);
+  withFileLockSync(path, () => {
+    if (lstatSync(path, { throwIfNoEntry: false })) throw new Error('Claude steer attempt already exists');
+    atomicWriteFileSync(path, JSON.stringify(attempt) + '\n', { mode: 0o600, durable: true, followTargetSymlink: false });
+  }, { maxWaitMs: 0 });
+}
+
+export function finishClaudeSteerAttempt(directory: string, attempt: ManagedClaudeSteerAttempt): void {
+  const path = attemptFile(directory, attempt);
+  withFileLockSync(path, () => {
+    if (!lstatSync(path, { throwIfNoEntry: false })) return;
+    const current: unknown = JSON.parse(readFileSync(path, 'utf8'));
+    if (!validAttempt(current) || current.attemptId !== attempt.attemptId) return;
+    unlinkSync(path);
+  }, { maxWaitMs: 0 });
 }
