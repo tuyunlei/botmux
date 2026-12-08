@@ -156,6 +156,31 @@ describe('FIX-M3 actual delayed dispatch closure with native capacity/store and 
     expect(h.ds.session.codexAppDispatchLedger).toEqual([]);
   });
 
+  it('admitted input cancels only another turn’s recall on the same worker', () => {
+    const h = fixture(false);
+    const makeWait = (turnId: string) => ({
+      turnId, lifecycle: new AbortController(), recall: new AbortController(),
+    });
+    const earlier = makeWait('om_previous_input');
+    const retry = makeWait(TURN);
+    const other = makeWait('om_other_session');
+    h.scope.workerTurnInputs = new WeakMap([
+      [h.old, new Set([earlier, retry])],
+      [h.newer, new Set([other])],
+    ]);
+
+    h.scope.assistantTransferInputDeliveryAllowed = () => false;
+    expect(h.scope.sendWorkerSessionInput(h.ds, h.scope.message)).toBe(false);
+    expect(earlier.recall.signal.aborted).toBe(false);
+
+    h.scope.assistantTransferInputDeliveryAllowed = () => true;
+    expect(h.scope.sendWorkerSessionInput(h.ds, h.scope.message)).toBe(true);
+    expect(earlier.recall.signal.reason).toMatchObject({ message: 'turn_input_new_input' });
+    expect(earlier.lifecycle.signal.aborted).toBe(false);
+    expect(retry.recall.signal.aborted).toBe(false);
+    expect(other.recall.signal.aborted).toBe(false);
+  });
+
   it('no-capacity input keeps the original simple path without process-birth reads', () => {
     const h = fixture(false); expect(h.scope.sendWorkerSessionInput(h.ds, h.scope.message)).toBe(true); h.release(); evidence(h);
     expect(h.old.send).toHaveBeenCalledOnce(); expect(h.scope.readWorkerProcessStart).not.toHaveBeenCalled();
