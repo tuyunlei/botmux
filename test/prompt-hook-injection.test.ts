@@ -125,6 +125,7 @@ import { DEFAULT_CLAUDE_DATA_DIR, sanitizeClaudeInput } from '../src/adapters/cl
 import { claimPromptContext, claimPromptContextAmongTurns, fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
 import { setResponseStyle, invalidateCustomizationCache } from '../src/services/customization-store.js';
 import { t } from '../src/i18n/index.js';
+import { mergeQueuedCliInput } from '../src/utils/pending-input-queue.js';
 
 const RESPONSE_STYLE_CONTRACT = 'Lead with the result. Number only multi-step work.';
 
@@ -186,16 +187,40 @@ describe('buildFollowUpCliInput — hook 注入模式', () => {
     for (const root of [undefined, 'om_topic']) {
       const messageLocation = { messageId: 'om_followup', ...(root ? { rootMessageId: root } : {}) };
       const result = buildFollowUpCliInput('followup', SESSION_ID, followUpOpts({ messageLocation }));
-      // hook 模式：位置元数据随 sender 一起进 envelope，输入框只剩正文。
-      const visible = mode === 'hook' ? claimByPrompt(SESSION_ID, TURN_ID, result.content)! : result.content;
+      const visible = result.content;
       if (mode === 'hook') {
-        expect(result.content).toBe('followup');
-        expect(visible).toBeDefined();
+        const additionalContext = claimByPrompt(SESSION_ID, TURN_ID, result.content);
+        expect(additionalContext).toContain('<botmux_reminder>');
+        expect(additionalContext).not.toContain('<message_location');
+        expect(additionalContext).not.toContain('<sender ');
+        expect(additionalContext).not.toContain('<mentions>');
       }
       expect(visible).toContain('message_id="om_followup"');
       expect(visible).toContain(`placement="${root ? 'thread' : 'chat'}"`);
       if (root) expect(visible).toContain('root_message_id="om_topic"');
       else expect(visible).not.toContain('root_message_id=');
+    }
+  });
+
+  it('keeps the ID, sender, chat placement and mentions of each merged Claude IM', () => {
+    const caller = { requestLarkAppId: LARK_APP_ID, requestUserOpenId: 'ou_sender', senderType: 'user' as const };
+    const inputs = ['one', 'two', 'three'].map(name => ({
+      turnId: `om_${name}`, trustedCaller: caller,
+      content: buildFollowUpCliInput(name, SESSION_ID, followUpOpts({
+        chatId: 'oc_fixture', turnId: `om_${name}`, messageLocation: { messageId: `om_${name}`, rootMessageId: 'om_topic' },
+        mentions: [{ name, openId: `ou_${name}` }],
+      })).content,
+    }));
+    const pending = [inputs[0]!];
+    expect(mergeQueuedCliInput(pending, inputs[1]!)).toBe(true);
+    expect(mergeQueuedCliInput(pending, inputs[2]!)).toBe(true);
+    const messages = pending[0]!.content.split(/(?=<message_location)/).filter(part => part.startsWith('<message_location'));
+    expect(messages).toHaveLength(3);
+    for (const [index, name] of ['one', 'two', 'three'].entries()) {
+      expect(messages[index]).toContain(`message_id="om_${name}" placement="thread" chat_id="oc_fixture" root_message_id="om_topic"`);
+      expect(messages[index]).toContain('<sender type="user" open_id="ou_sender"');
+      expect(messages[index]).toContain(`<mention name="${name}" open_id="ou_${name}" />`);
+      expect(messages[index]).toContain(`<user_message>\n${name}\n</user_message>`);
     }
   });
 
@@ -553,22 +578,19 @@ describe('buildFollowUpCliInput — hook 注入模式', () => {
     }
   });
 
-  it('auto + transcript 无 whiteboard：envelope 只剩 sender，跳过同群 message_location（reminder/formatting 两边都没有）', () => {
+  it('keeps same-chat Claude IM attribution inline with transcript delivery', () => {
     replyDeliveryMock.mockReturnValue('transcript');
     try {
       const result = buildFollowUpCliInput('帮我修个 bug', SESSION_ID, followUpOpts({
         whiteboardId: undefined,
         messageLocation: { messageId: 'om_same_chat', rootMessageId: 'om_root' },
       }));
-      expect(result.content).toBe('帮我修个 bug');
+      expect(result.content).toContain('<user_message>\n帮我修个 bug\n</user_message>');
       expect(result.content).not.toContain('<botmux_reminder>');
       expect(result.content).not.toContain('<botmux_formatting>');
-      expect(result.content).not.toContain('<message_location');
-      const envelope = claimByPrompt(SESSION_ID, TURN_ID, result.content);
-      expect(envelope).toContain('<sender ');
-      expect(envelope).not.toContain('<botmux_reminder>');
-      expect(envelope).not.toContain('<botmux_formatting>');
-      expect(envelope).not.toContain('<message_location');
+      expect(result.content).toContain('<message_location message_id="om_same_chat"');
+      expect(result.content).toContain('<sender ');
+      expect(claimByPrompt(SESSION_ID, TURN_ID, result.content)).toBeUndefined();
     } finally {
       replyDeliveryMock.mockReturnValue('send');
     }
@@ -595,12 +617,11 @@ describe('buildFollowUpCliInput — hook 注入模式', () => {
           mentions: undefined,
           messageLocation: crossLocation,
         }));
-        expect(result.content).toBe('跨群追问');
-        const envelope = claimByPrompt(SESSION_ID, turnId, result.content);
-        expect(envelope, `solo=${solo}`).toContain('<message_location message_id="om_cross_hook"');
-        expect(envelope, `solo=${solo}`).toContain('<cross_chat_reply_hint ');
-        expect(envelope, `solo=${solo}`).not.toContain('<botmux_formatting>');
-        expect(envelope, `solo=${solo}`).not.toContain('<botmux_reminder>');
+        expect(result.content).toContain('跨群追问');
+        expect(result.content, `solo=${solo}`).toContain('<message_location message_id="om_cross_hook"');
+        expect(result.content, `solo=${solo}`).toContain('<cross_chat_reply_hint ');
+        expect(result.content, `solo=${solo}`).toContain('<sender ');
+        expect(claimByPrompt(SESSION_ID, turnId, result.content)).toBeUndefined();
       }
     } finally {
       replyDeliveryMock.mockReturnValue('send');
@@ -790,6 +811,20 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     turnId: TURN_ID,
     sessionBackendType: 'pty' as const,
     ...overrides,
+  });
+
+  it('includes Claude opening IM identity in the prompt instead of the hook', () => {
+    const result = buildNewTopicCliInput('first', SESSION_ID, 'claude-code', undefined, undefined,
+      [{ name: 'Bob', openId: 'ou_bob' }], undefined, undefined, undefined, undefined,
+      { type: 'user', openId: 'ou_sender' }, openingOpts({ turnId: 'om_opening', chatId: 'oc_first' }));
+    expect(result.content).toContain('<message_location message_id="om_opening" placement="chat" chat_id="oc_first" />');
+    expect(result.content).toContain('<sender type="user" open_id="ou_sender"');
+    expect(result.content).toContain('<mention name="Bob" open_id="ou_bob" />');
+    const envelope = claimByPrompt(SESSION_ID, 'om_opening', result.content);
+    expect(envelope).toContain('<whiteboard');
+    expect(envelope).not.toContain('<sender ');
+    expect(envelope).not.toContain('<message_location');
+    expect(envelope).not.toContain('<mentions>');
   });
 
   it('默认开启 + claude-code + preflight 通过 + turnId：whiteboard/sender/mentions/availableBots 进 sidecar，PTY 文本只剩正文且保留 trustedCaller', () => {
