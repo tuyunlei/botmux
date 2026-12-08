@@ -39582,7 +39582,7 @@ async function flushPending(): Promise<void> {
         if (foregroundEnterVetoed) {
           // No Enter was sent, but a partial draft may still be on screen.
           // Keep its successor off the composer until it is positively empty.
-          claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
+          if (!steerReceipt) claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
           if (claudeSteering) {
             if (!steerReceipt) pendingMessages.unshift(item);
           } else if (item.turnId) {
