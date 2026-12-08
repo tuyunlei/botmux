@@ -78,12 +78,40 @@ describe('Lark outbound hook provider replay suppression', () => {
     await sendMessage('app', 'oc_chat', 'answer', 'text', undefined, undefined, { receiptCorrelation: correlation });
     await updateMessage('app', 'om_send', '{}', { receiptCorrelation: correlation });
     expect(mocks.publishDelivery.mock.calls.map(([receipt]) => receipt)).toMatchObject([
-      { operation: 'send', messageId: 'om_send', chatId: 'oc_chat', correlation },
+      { operation: 'send', messageId: 'om_send', chatId: 'oc_chat', correlation, content: 'answer',
+        revision: expect.stringMatching(/^sha256:[a-f0-9]{64}$/) },
       { operation: 'update', messageId: 'om_send', revision: '1234', correlation },
     ]);
     mocks.patch.mockResolvedValueOnce({ code: 230002, msg: 'bot not in chat' });
     await expect(updateMessage('app', 'om_send', '{}')).rejects.toMatchObject({ code: 230002 });
     expect(mocks.publishDelivery).toHaveBeenCalledTimes(2);
+  });
+
+  it('records the sent card text and provider version instead of the response placeholder or callback payload', async () => {
+    const json = JSON.stringify({
+      schema: '2.0', body: { elements: [
+        { tag: 'markdown', content: 'Final visible card body' },
+        { tag: 'button', text: { tag: 'plain_text', content: 'Confirm' },
+          behaviors: [{ type: 'callback', value: { credential: 'fixture-private-callback' } }] },
+      ] },
+    });
+    mocks.reply.mockResolvedValue({ code: 0, data: {
+      message_id: 'om_reply', create_time: '1234', body: { content: '{"text":"provider placeholder"}' },
+    } });
+    await replyMessage('cli_other', 'om_root', json, 'interactive');
+    const [receipt] = mocks.publishDelivery.mock.calls[0];
+    expect(receipt).toMatchObject({ appId: 'cli_other', revision: '1234', messageType: 'interactive' });
+    expect(receipt.content).toContain('Final visible card body');
+    expect(JSON.stringify(receipt)).not.toMatch(/provider placeholder|fixture-private-callback|behaviors/);
+  });
+
+  it('scrubs visible credentials on direct messages and retains metadata for oversized bodies', async () => {
+    await sendUserMessage('app', 'ou_fixture', 'answer; Authorization: Bearer fixture-private-token');
+    await sendMessage('app', 'oc_chat', '中'.repeat(33_000));
+    const [[dm], [oversized]] = mocks.publishDelivery.mock.calls;
+    expect(dm.content).toBe('answer; Authorization: <redacted>');
+    expect(oversized).toMatchObject({ operation: 'send', messageId: 'om_send' });
+    expect(oversized.content).toBeUndefined();
   });
 
   it('publishes attention metadata on new chat, reply, and direct sends only', async () => {
