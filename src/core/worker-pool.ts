@@ -1382,6 +1382,7 @@ import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { publishTurnFinished } from './turn-finished-event.js';
 import { publishTurnLifecycle } from './plugins/events/lifecycle.js';
+import { LarkTurnRecall, larkRecallSource } from '../services/lark-turn-recall.js';
 import {
   publishSessionPreviewCleared,
   takeSessionPreviewTarget,
@@ -19526,6 +19527,7 @@ function sendOrdinaryImDeliveryTracked(
   // execution rather than acquiring a new one on every transport attempt.
   const controller = controllerForSession(ds);
   if (controller && !controller.acceptsUserInput()) return false;
+  if (typeof stageLarkRecallInput === 'function') stageLarkRecallInput(ds, turnId);
   const scoped = controller && !message.sessionCommand?.execution
     ? { ...message, sessionCommand: { ...message.sessionCommand, version: 2 as const,
       execution: controller.admitInput(turnId, message.dispatchAttempt) } }
@@ -19911,6 +19913,15 @@ function withTurnCaller(ds: DaemonSession, message: TransferBufferedInput): Tran
   return { ...message, turnCallerOpenId: openId } as TransferBufferedInput;
 }
 
+function stageLarkRecallInput(ds: DaemonSession, turnId: string | undefined): void {
+  if (!turnId || ds.session.vcMeetingReceiver) return;
+  const context = ds.session.turnReplyContexts?.[turnId];
+  const source = larkRecallSource(context?.crossChatOrigin?.sourceChatId ?? ds.chatId,
+    context?.sourceMessageId ?? (turnId.startsWith('om_') ? turnId : undefined));
+  if (source) new LarkTurnRecall(config.session.dataDir, ds.larkAppId)
+    .stage({ ...source, sessionId: ds.session.sessionId, turnId });
+}
+
 /** Content input must be re-authorized at the actual IPC boundary. Control-only
  * messages deliberately avoid getBot: teardown and unregistered-app IPC rely on
  * their cheap no-registry path. */
@@ -20004,6 +20015,9 @@ export function sendWorkerSessionInput(
     : message;
   const annotated = withTurnCaller(ds, scoped);
   if (!assistantTransferInputDeliveryAllowed(ds, annotated, 'worker session input')) return false;
+  if (annotated.type === 'message' && typeof stageLarkRecallInput === 'function') {
+    stageLarkRecallInput(ds, annotated.turnId);
+  }
   const noteAcceptedNonSilentDirectInput = (): void => {
     if (
       (message.type === 'raw_input' || message.type === 'inject_command')
@@ -28234,6 +28248,7 @@ function forkWorkerPrepared(
   initMsg.scheduledRun = scheduledRunForWorker(ds, initMsg.turnId);
   initMsg.scheduledRuns = scheduledRunsForWorker(ds);
   rememberScheduledTurnCaller(ds, initAttributionTurnId, initTrustedCaller);
+  if (initMsg.prompt && typeof stageLarkRecallInput === 'function') stageLarkRecallInput(ds, initMsg.turnId);
   {
     const initCallerOpenId = turnCallerOpenIdFor(ds, initMsg.turnId);
     if (initCallerOpenId) initMsg = { ...initMsg, turnCallerOpenId: initCallerOpenId };
@@ -31015,6 +31030,7 @@ function setupWorkerHandlers(
             dispatchAttempt: msg.dispatchAttempt,
             query: Array.from((message ?? '').trim()).slice(0, 2048).join(''),
             sourceMessageIds,
+            hostRecallMessageIds: new LarkTurnRecall(config.session.dataDir, ds.larkAppId).submittedRecalls(ds.chatId),
             nativeMessageIds: history ? renderedGroupContextMessageIds(history) : [],
             maxBytes: TURN_INPUT_BUDGET,
             transport: {

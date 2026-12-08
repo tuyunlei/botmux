@@ -57,6 +57,8 @@ export interface TurnInputRequestV1 {
   /** The speaker's message, cut to 2,048 characters. */
   query: string;
   sourceMessageIds: string[];
+  /** A dedicated host event tells the original recipient about these recalls. */
+  hostRecallMessageIds?: string[];
   /** Messages the turn already carries as group history. */
   nativeMessageIds: string[];
   resources?: Array<{ handle: string; messageId: string; type: string }>;
