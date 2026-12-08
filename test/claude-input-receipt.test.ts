@@ -45,6 +45,8 @@ describe('Claude input receipts', () => {
     const queue = { type: 'queue-operation', operation: 'enqueue', content: recorded } as TranscriptEvent;
     expect(observeClaudeInputReceipt('unseen', key, 'terminal', [queue])).toBe('held');
     expect(observeClaudeInputReceipt('held', key, 'terminal', [fold(recorded)])).toBe('consumed');
+    const resumed = { type: 'user', message: { role: 'user', content: '\n\n' + recorded + '\n' } };
+    expect(observeClaudeInputReceipt('unseen', key, 'terminal', [resumed])).toBe('consumed');
     expect(observeClaudeInputReceipt('held', key, 'terminal', [fold(recorded + '\nextra')])).toBe('held');
     expect(observeClaudeInputReceipt('held', key, 'terminal', [fold(recorded.replace('clarify', 'changed'))])).toBe('held');
     expect(observeClaudeInputReceipt('held', key, 'terminal', [fold(recorded.replace('/pasted_content id="b8a1"', '/pasted_content id="b8a2"'))])).toBe('held');

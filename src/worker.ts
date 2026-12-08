@@ -40447,7 +40447,7 @@ async function flushPending(): Promise<void> {
               },
               );
               if (serialClaude) log(`CLI input receipt turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType} status=${
-                terminalReceipt?.submitted === true ? (claudeSteering ? 'written' : 'confirmed') : terminalReceipt?.submissionDisposition
+                terminalReceipt?.submitted === true ? (verifyClaudeTakeup ? 'written' : 'confirmed') : terminalReceipt?.submissionDisposition
                   ?? (terminalReceipt?.submitted === false ? 'unconfirmed' : 'adapter-complete')
               }`);
               return terminalReceipt;

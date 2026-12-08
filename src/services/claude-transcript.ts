@@ -2792,7 +2792,8 @@ export function fingerprintPromptText(text: string): string {
   return createHash('sha256').update(normalisePromptKeyText(text), 'utf8').digest('hex');
 }
 
-/** Claude Code stores a multiline terminal paste in one numbered native frame. */
+/** Claude Code stores a multiline terminal paste in one numbered native frame,
+ * sometimes padded by line breaks outside the complete frame. */
 export function extractClaudeTerminalPasteBody(text: string): string | undefined {
   return /^<pasted_content id="([0-9a-f]{4})">\r?\n([\s\S]*)\r?\n<\/pasted_content id="\1">(?![\s\S])/.exec(text)?.[2];
 }
