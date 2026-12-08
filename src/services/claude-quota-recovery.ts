@@ -1,4 +1,4 @@
-import type { CliUsageLimitState } from '../utils/cli-usage-limit.js';
+import { isTransientRateLimit, type CliUsageLimitState } from '../utils/cli-usage-limit.js';
 
 export interface ClaudeQuotaRefusal {
   id: string;
@@ -8,17 +8,26 @@ export interface ClaudeQuotaRefusal {
   limit: CliUsageLimitState;
 }
 
+/** One recovery attempt granted to one exact input. `runtime` names the
+ * worker process and CLI generation that may use it; any other runtime's
+ * observation returns an unused claim to the episode. */
 interface ClaudeQuotaClaim {
   id: string;
   at: number;
   turnId: string;
   changedLogin?: string;
+  runtime?: string;
+  automatic?: true;
   attemptedAt?: number;
 }
 
 export interface ClaudeQuotaEpisode extends ClaudeQuotaRefusal {
   claim?: ClaudeQuotaClaim;
   notified?: true;
+  /** The one automatic attempt this reset allows has been written. */
+  automaticAttempted?: true;
+  /** Latest written recovery attempt; a refusal after it is a new episode. */
+  lastAttemptAt?: number;
 }
 
 export interface ClaudeQuotaRecovery {
@@ -29,13 +38,29 @@ export interface ClaudeQuotaRecovery {
 }
 
 export type ClaudeQuotaSignal =
-  | { kind: 'observe' }
+  | { kind: 'observe'; runtime?: string }
   | { kind: 'refused'; refusal: ClaudeQuotaRefusal }
   | { kind: 'refusal-login'; episodeId: string; login: string }
-  | { kind: 'menu'; episodeId?: string; requestId: string; humanTurnId: string; login?: string; canEscape: boolean }
+  | { kind: 'menu'; episodeId?: string; requestId: string; inputTurnId: string; runtime?: string; automatic?: true; login?: string; canEscape: boolean }
   | { kind: 'attempted'; episodeId: string; claimId: string; turnId: string; at: number }
-  | { kind: 'login-recovered'; episodeId: string; claimId?: string; login?: string; copiedFromNativeId?: string; at: number }
-  | { kind: 'answered'; nativeId?: string; at: number };
+  | { kind: 'login-recovered'; episodeId: string; claimId?: string; login?: string; copiedFromNativeId?: string; copiedToNativeId?: string; at: number }
+  /** The claim was not used, or its attempt ended without model evidence.
+   * `requeued` means the attempted input is back in the queue unwritten. */
+  | { kind: 'released'; episodeId: string; claimId: string; requeued?: true }
+  | { kind: 'answered'; nativeId?: string; turnId?: string; at: number };
+
+/** Only a refusal with quota meaning opens an episode: a quota phrase or a
+ * stated reset. Claude's own "not your usage limit" 429s and bare 429s stay on
+ * the ordinary error, retry and fallback paths. */
+export function isClaudeQuotaRejection(text: string, limit: CliUsageLimitState): boolean {
+  if (/not your usage limit|temporarily limiting requests/i.test(text)) return false;
+  return /\b(?:hit (?:your )?[\w -]{0,24}limit|[\w-]+ limit (?:has been )?(?:reached|exceeded)|usage limit|out of (?:extra )?usage|quota)\b/i.test(text)
+    || !isTransientRateLimit(limit);
+}
+
+export function claudeQuotaRetryReady(episode: ClaudeQuotaEpisode, now: number): boolean {
+  return episode.limit.retryReady || episode.limit.retryAtMs <= now;
+}
 
 export function advanceClaudeQuota(
   previous: ClaudeQuotaRecovery | undefined,
@@ -47,16 +72,27 @@ export function advanceClaudeQuota(
   // archived transcripts. The worker also fences drains to its live generation.
   const retiredBefore = previous?.retiredBefore;
   const current = retiredBefore !== undefined && now - retiredBefore > 24 * 60 * 60_000 ? undefined : previous;
+  const claim = active?.claim;
+  const release = (requeued = false): ClaudeQuotaRecovery => {
+    const { claim: _released, ...episode } = active!;
+    if (requeued && claim?.automatic) delete episode.automaticAttempted;
+    return { active: episode };
+  };
   switch (signal.kind) {
     case 'observe':
+      // A new worker or CLI generation cannot hold the previous one's grant.
+      // A claim granted before the reset is offered again once it passes.
+      if (claim && ((signal.runtime && claim.runtime !== signal.runtime)
+        || (!claim.attemptedAt && claim.at < active!.limit.retryAtMs && claudeQuotaRetryReady(active!, now)))) return release();
       return current;
     case 'refused': {
       const refusal = signal.refusal;
       if (refusal.at <= (current?.retiredBefore ?? 0)
         || (active && (refusal.id === active.id || refusal.at <= active.at))) return current;
       // Multiple reports during one exhaustion preserve the original deadline
-      // and claim. A refusal after the claimed recovery starts a new episode.
-      if (active && (!active.claim?.attemptedAt || refusal.at < active.claim.attemptedAt)
+      // and claim. A refusal after a written recovery attempt starts a new episode.
+      const attemptAt = claim?.attemptedAt ?? active?.lastAttemptAt;
+      if (active && (!attemptAt || refusal.at < attemptAt)
         && (!active.login || !refusal.login || refusal.login === active.login)) return current;
       return { active: refusal };
     }
@@ -65,30 +101,39 @@ export function advanceClaudeQuota(
       return { active: { ...active, login: signal.login } };
     case 'menu': {
       if (!active || active.id !== signal.episodeId || active.claim || !signal.canEscape) return current;
-      const changed = !!(active.login && signal.login && active.login !== signal.login);
-      if (!changed && !active.limit.retryReady && active.limit.retryAtMs > now) return current;
+      if (signal.automatic && active.automaticAttempted) return current;
+      const changed = !signal.automatic && !!(active.login && signal.login && active.login !== signal.login);
+      if (!changed && !claudeQuotaRetryReady(active, now)) return current;
       return {
         active: { ...active, claim: {
-          id: signal.requestId, at: now, turnId: signal.humanTurnId,
+          id: signal.requestId, at: now, turnId: signal.inputTurnId,
+          ...(signal.runtime ? { runtime: signal.runtime } : {}),
+          ...(signal.automatic ? { automatic: true } : {}),
           ...(changed ? { changedLogin: signal.login } : {}),
         } },
       };
     }
     case 'attempted':
-      if (!active || active.id !== signal.episodeId || !active.claim
-        || active.claim.id !== signal.claimId || active.claim.turnId !== signal.turnId || active.claim.attemptedAt) return current;
-      return { active: { ...active, claim: { ...active.claim, attemptedAt: signal.at } } };
+      if (!active || active.id !== signal.episodeId || !claim
+        || claim.id !== signal.claimId || claim.turnId !== signal.turnId || claim.attemptedAt) return current;
+      return { active: { ...active, ...(claim.automatic ? { automaticAttempted: true } : {}),
+        lastAttemptAt: signal.at, claim: { ...claim, attemptedAt: signal.at } } };
     case 'login-recovered':
-      if (!active || active.id !== signal.episodeId || signal.at <= active.at) return current;
-      if (!(signal.claimId && active.claim?.id === signal.claimId && active.claim.changedLogin)
-        && !(active.login && signal.login && signal.login !== active.login)
-        && !(signal.copiedFromNativeId && signal.copiedFromNativeId === active.nativeId)) return current;
-      return { retiredBefore: signal.at };
+      // A new login is a reason to try, not proof that it has quota. Only a
+      // Copy moves the episode to the copied native conversation.
+      if (!active || active.id !== signal.episodeId || signal.at <= active.at
+        || !signal.copiedToNativeId || signal.copiedFromNativeId !== active.nativeId) return current;
+      return { active: { ...active, nativeId: signal.copiedToNativeId } };
+    case 'released':
+      return active?.id === signal.episodeId && claim?.id === signal.claimId ? release(signal.requeued) : current;
     case 'answered':
       if (!active) return signal.at > (current?.retiredBefore ?? Infinity) ? undefined : current;
-      if (signal.at <= Math.max(active.at, active.claim?.at ?? 0)) return current;
-      if (active.nativeId && signal.nativeId !== active.nativeId
-        && !active.claim?.changedLogin) return current;
+      if (signal.at <= Math.max(active.at, claim?.at ?? 0)) return current;
+      // While a grant is outstanding, only output after its write proves it.
+      if (claim && (!claim.attemptedAt || signal.at < claim.attemptedAt)) return current;
+      // Output of the attempted write counts in whichever native conversation
+      // the live CLI now writes; unsolicited output must be in the refused one.
+      if (!claim && active.nativeId && signal.nativeId !== active.nativeId) return current;
       return { retiredBefore: signal.at };
   }
 }

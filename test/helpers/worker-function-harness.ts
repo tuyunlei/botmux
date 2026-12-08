@@ -537,6 +537,12 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
       return tracker?.detectedThisTurn(tracker.currentTurn()) ?? false;
     };
     if (key === 'claudeQuotaCanWrite') return () => true;
+    // The episode holds come from the real functions, which are inert with no
+    // quota evidence fence (claudeLimitEvidenceAfterMs 0 above).
+    if (key === 'automaticInputHeldByQuota' || key === 'claudeRawInputHeldByQuota') {
+      if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
+      return dependencies.get(key);
+    }
     if (key === 'claudeQuotaState' || key === 'ownerChooserPermit') return undefined;
     if (key === 'ownerChooserRunActive') return () => false;
     if (key === 'ownerChooserEligible') return () => false;

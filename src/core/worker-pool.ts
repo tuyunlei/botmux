@@ -6821,6 +6821,9 @@ function armUsageLimitRetryTimer(ds: DaemonSession, previous?: CliUsageLimitStat
     }
     ds.usageLimit = { ...ds.usageLimit, retryReady: true };
     try {
+      if (ds.session.claudeQuotaRecovery?.active) {
+        ds.session.claudeQuotaRecovery = advanceClaudeQuota(ds.session.claudeQuotaRecovery, { kind: 'observe' }, Date.now());
+      }
       ds.usageLimitPersistPending = true;
       persistStreamCardState(ds);
       ds.usageLimitPersistPending = false;
@@ -29231,6 +29234,7 @@ function setupWorkerHandlers(
     ownsEpisode?: () => boolean,
     notificationKey?: string,
     requestUuid?: string,
+    claudeQuotaNotice?: 'queued' | 'refused',
   ): void => {
     const limitKey = usageLimitStateKey(limit);
     const notifyKey = notificationKey ?? limitKey;
@@ -29241,7 +29245,8 @@ function setupWorkerHandlers(
     if (ds.rateLimitNotifiedKey !== notifyKey) {
       ds.rateLimitNotifiedKey = notifyKey;
       const notifyBody = tr(
-        limit.kind === 'usage' ? 'worker.rate_limit_notify.usage' : 'worker.rate_limit_notify.rate',
+        claudeQuotaNotice === 'queued' ? 'worker.claude_quota_queued'
+          : claudeQuotaNotice === 'refused' ? 'worker.claude_quota_refused' : limit.kind === 'usage' ? 'worker.rate_limit_notify.usage' : 'worker.rate_limit_notify.rate',
         { cliName: sessionCliDisplayName(ds, botCfg), retryLabel: limit.retryLabel },
         loc,
       );
@@ -29719,8 +29724,9 @@ function setupWorkerHandlers(
     notificationKey: string,
     ownsLimit: () => boolean,
     requestUuid?: string,
+    claudeQuotaNotice?: 'queued' | 'refused',
   ): void => {
-    const notify = (): void => notifyQuotaLimitEpisode(limit, turnId, ownsLimit, notificationKey, requestUuid);
+    const notify = (): void => notifyQuotaLimitEpisode(limit, turnId, ownsLimit, notificationKey, requestUuid, claudeQuotaNotice);
     const chainOwnsLimit = callbacks?.startQuotaFallbackChainSwitch?.(ds, {
       kind: limit.kind,
       transient: isTransientRateLimit(limit),
@@ -30148,18 +30154,27 @@ function setupWorkerHandlers(
     const now = Date.now();
     const previous = ds.session.claudeQuotaRecovery;
     const previousLimit = ds.usageLimit;
-    const initial = previous ?? (previousLimit && signal.kind !== 'refused' ? { active: {
-      id: randomUUID(), at: ds.usageLimitRecordedAtMs ?? now, limit: previousLimit,
-    } } : undefined);
+    // A limit persisted before episodes existed resumes as one. A bucketed
+    // cooldown without a stated reset is an ordinary 429 and never does.
+    const initial = previous ?? (previousLimit && signal.kind !== 'refused' && !isTransientRateLimit(previousLimit)
+      ? { active: { id: randomUUID(), at: ds.usageLimitRecordedAtMs ?? now, limit: previousLimit } } : undefined);
     const input = initial?.active && previousLimit?.retryReady && !initial.active.limit.retryReady
       ? { active: { ...initial.active, limit: { ...initial.active.limit, retryReady: true } } }
       : initial;
-    let next = advanceClaudeQuota(input, signal, now);
-    const target = signal.kind === 'menu' ? signal.humanTurnId : turnId;
+    // The automatic attempt is the queue head that ordinary scheduled
+    // admission would let through; a non-scheduled automatic head needs none.
+    const claimAllowed = signal.kind !== 'menu' || !signal.automatic || !parseScheduledTurnId(signal.inputTurnId)
+      || admitScheduledInput(ds.session, ds.larkAppId, signal.inputTurnId, callbacks?.loadScheduledTaskForInput,
+        (taskId, runId) => scheduledRunTriggerForWorker(ds, taskId, runId)) === 'allow';
+    let next = claimAllowed ? advanceClaudeQuota(input, signal, now) : input;
+    const target = signal.kind === 'menu' ? signal.inputTurnId : turnId;
     const grant = signal.kind === 'menu' && next?.active?.claim?.id === signal.requestId;
-    const visible = target && !isSilentScheduledTurn(ds, target)
-      && !managedAuxUiSuppressed(target, undefined) && !isSilentMessageListenerSession(ds.session)
-      && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly });
+    // A silent scheduled run stays silent except for this blocking notice: it
+    // has nobody else to tell that the run is waiting on Claude's limit.
+    const visible = !!target && !isSilentMessageListenerSession(ds.session)
+      && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })
+      && (!managedAuxUiSuppressed(target, undefined)
+        || (isSilentScheduledTurn(ds, target) && !isDutyTurn(target) && !isDutyOwnerTurn(target)));
     const notify = visible && next?.active && !next.active.notified && !grant
       && (signal.kind === 'refused' || signal.kind === 'menu');
     if (notify && next?.active) next = { active: { ...next.active, notified: true } };
@@ -30206,7 +30221,7 @@ function setupWorkerHandlers(
       const episode = next.active;
       notifyQuotaWithFallbackChain(episode.limit, target, episode.id,
         () => ownsLifecycleMutation() && ds.session.claudeQuotaRecovery?.active?.id === episode.id,
-        episode.id);
+        episode.id, signal.kind === 'menu' ? 'queued' : 'refused');
     }
     worker.send({ type: 'claude_quota_state', state: next,
       ...(signal.kind === 'menu' ? { requestId: signal.requestId } : {}),
@@ -31540,8 +31555,13 @@ function setupWorkerHandlers(
           try {
             decision = admitScheduledInput(ds.session, ds.larkAppId, msg.turnId, callbacks?.loadScheduledTaskForInput,
               (taskId, runId) => scheduledRunTriggerForWorker(ds, taskId, runId));
-            if (decision === 'allow' && sessionCliId(ds, botCfg) === 'claude-code'
-              && (ds.session.claudeQuotaRecovery?.active || ds.usageLimit)) decision = 'retain';
+            // During a Claude quota episode only the head holding the
+            // automatic recovery grant may be written.
+            const claudeQuota = sessionCliId(ds, botCfg) === 'claude-code' ? ds.session.claudeQuotaRecovery?.active : undefined;
+            if (decision === 'allow' && claudeQuota) {
+              const claim = claudeQuota.claim;
+              if (!claim?.automatic || claim.turnId !== msg.turnId || claim.attemptedAt) decision = 'retain';
+            }
           }
           catch (error) { logger.warn(`[${t}] Scheduled input admission unavailable: ${String(error)}`); }
         }

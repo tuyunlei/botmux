@@ -18,6 +18,7 @@ import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { projectCoreOnlyProgress, rememberCoreOnlyLimit } from '../src/core/core-only-progress.js';
 import { apiErrorMessageText, classifyClaudeTerminalEvent, eventTimeMs, isTranscriptRateLimitEvent, type TranscriptEvent } from '../src/services/claude-transcript.js';
 import { drainCodexRollout, isCodexRateLimitEvent, type CodexBridgeEvent } from '../src/services/codex-transcript.js';
+import { isClaudeQuotaRejection } from '../src/services/claude-quota-recovery.js';
 import { structuredCodexLimitState, structuredRateLimitState, isTransientRateLimit } from '../src/utils/cli-usage-limit.js';
 
 const TURN = 'turn-1';
@@ -87,7 +88,8 @@ describe('a structured limit the worker emits is a limit of the turn on the core
       claudeLimitRecoveryRevision: 0, cliRestartInProgress: false,
       bridgeJsonlPath: '/test/current.jsonl', sessionIdFromJsonlPath: () => 'current',
       isTranscriptRateLimitEvent, classifyClaudeTerminalEvent, eventTimeMs,
-      apiErrorMessageText, structuredRateLimitState, ownerChooserLastLogin: { key: 'active' },
+      apiErrorMessageText, structuredRateLimitState, isClaudeQuotaRejection, releaseClaudeQuotaAttempt: () => {},
+      ownerChooserLastLogin: { key: 'active' },
       sendClaudeQuota: (signal: unknown) => seen.push(signal),
       claudeQuotaState: { active: { id: 'known' } }, claudeQuotaRefusalPending: false,
     };
@@ -95,7 +97,7 @@ describe('a structured limit the worker emits is a limit of the turn on the core
     const refusal: TranscriptEvent = {
       type: 'assistant', uuid: 'refusal', sessionId: 'current', isApiErrorMessage: true, error: 'rate_limit',
       timestamp: '2026-12-04T02:00:02Z',
-      message: { role: 'assistant', content: [{ type: 'text', text: 'API Error: 429 rate_limit_error' }] },
+      message: { role: 'assistant', content: [{ type: 'text', text: "You've hit your session limit · resets 3am (UTC)" }] },
     };
     emit([{
       type: 'assistant', sessionId: 'current', timestamp: '2026-12-04T02:00:03Z',
@@ -103,6 +105,9 @@ describe('a structured limit the worker emits is a limit of the turn on the core
     }]);
     emit([refusal, { ...refusal, sessionId: 'previous', timestamp: '2026-12-04T02:00:04Z' }]);
     emit([{ ...refusal, uuid: 'new-refusal', timestamp: '2026-12-04T02:00:05Z' }]);
+    // An ordinary 429 with no stated reset stays on the limited-frame path.
+    emit([{ ...refusal, uuid: 'plain-429', timestamp: '2026-12-04T02:00:06Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'API Error: 429 rate_limit_error' }] } }]);
     expect(seen.map(s => s.kind)).toEqual(['answered', 'refused']);
     expect(seen[1].refusal).toMatchObject({ id: 'new-refusal', nativeId: 'current', login: 'active' });
   });

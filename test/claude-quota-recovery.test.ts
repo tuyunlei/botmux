@@ -1,14 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { admitSessionCommand } from '../src/services/session-command-gateway.js';
-import { advanceClaudeQuota, type ClaudeQuotaRefusal } from '../src/services/claude-quota-recovery.js';
+import { advanceClaudeQuota, isClaudeQuotaRejection, type ClaudeQuotaRefusal } from '../src/services/claude-quota-recovery.js';
+import { structuredRateLimitState } from '../src/utils/cli-usage-limit.js';
 
 const a: ClaudeQuotaRefusal = {
   id: 'refusal-a', nativeId: 'native', at: 1_000, login: 'a',
   limit: { limited: true, kind: 'usage', retryAtMs: 5_000, retryLabel: 'later', retryReady: false },
 };
 const menu = {
-  kind: 'menu', episodeId: a.id, humanTurnId: 'human', requestId: 'permit-a', canEscape: true,
+  kind: 'menu', episodeId: a.id, inputTurnId: 'human', requestId: 'permit-a', canEscape: true,
 } as const;
 
 describe('Claude quota recovery in the daemon session record', () => {
@@ -37,7 +38,9 @@ describe('Claude quota recovery in the daemon session record', () => {
     const claimed = advanceClaudeQuota(restored, menu, 5_000);
     expect(claimed?.active?.claim).toEqual({ id: 'permit-a', at: 5_000, turnId: 'human' });
     expect(advanceClaudeQuota(claimed, { ...menu, requestId: 'second' }, 6_000)).toBe(claimed);
-    expect(advanceClaudeQuota(claimed, { kind: 'answered', at: 6_100, nativeId: a.nativeId }, 6_100))
+    expect(advanceClaudeQuota(claimed, { kind: 'answered', at: 6_100, nativeId: a.nativeId }, 6_100)).toBe(claimed);
+    const attempted = advanceClaudeQuota(claimed, { kind: 'attempted', episodeId: a.id, claimId: 'permit-a', turnId: 'human', at: 6_000 }, 6_000);
+    expect(advanceClaudeQuota(attempted, { kind: 'answered', at: 6_100, nativeId: a.nativeId }, 6_100))
       .toEqual({ retiredBefore: 6_100 });
   });
 
@@ -55,20 +58,88 @@ describe('Claude quota recovery in the daemon session record', () => {
     expect(advanceClaudeQuota(claim, { ...evidence, login: 'c' }, 2_001)).toBe(claim);
   });
 
-  it('replaces a settled refusal on the same native id and a second switch has its own claim', () => {
+  it('treats a changed login as a reason to try, and only the attempt decides the episode', () => {
     const initial = advanceClaudeQuota(undefined, { kind: 'refused', refusal: a }, a.at);
     const claimed = advanceClaudeQuota(initial, { ...menu, login: 'b' }, 3_000);
     expect(claimed?.active?.claim?.changedLogin).toBe('b');
     const recovered = advanceClaudeQuota(claimed, {
       kind: 'login-recovered', episodeId: a.id, claimId: 'permit-a', at: 3_001,
     }, 3_001);
-    expect(recovered).toEqual({ retiredBefore: 3_001 });
-    expect(advanceClaudeQuota(recovered, { kind: 'refused', refusal: { ...a, at: 2_999 } }, 4_000)).toBe(recovered);
-    const b = { ...a, id: 'refusal-b', login: 'b', at: 4_000 };
-    const next = advanceClaudeQuota(recovered, { kind: 'refused', refusal: b }, 4_000);
-    expect(next).toEqual({ active: b });
-    const nextClaim = advanceClaudeQuota(next, { ...menu, episodeId: b.id, login: 'c', requestId: 'permit-b' }, 4_001);
-    expect(nextClaim?.active?.claim?.id).toBe('permit-b');
+    expect(recovered).toBe(claimed);
+    // Output before the granted write is not evidence for the new login.
+    expect(advanceClaudeQuota(claimed, { kind: 'answered', at: 3_002, nativeId: a.nativeId }, 3_002)).toBe(claimed);
+    const attempted = advanceClaudeQuota(claimed, {
+      kind: 'attempted', episodeId: a.id, claimId: 'permit-a', turnId: 'human', at: 3_010,
+    }, 3_010);
+    // The new login is spent too: its refusal is a new episode with its own deadline.
+    const b = { ...a, id: 'refusal-b', login: 'b', at: 3_020 };
+    expect(advanceClaudeQuota(attempted, { kind: 'refused', refusal: b }, 3_020)).toEqual({ active: b });
+    // Or it answers, in whichever native conversation the CLI now writes.
+    expect(advanceClaudeQuota(attempted, { kind: 'answered', at: 3_030, nativeId: 'copied' }, 3_030))
+      .toEqual({ retiredBefore: 3_030 });
+  });
+
+  it('moves the episode to a copied conversation without retiring it', () => {
+    const initial = advanceClaudeQuota(undefined, { kind: 'refused', refusal: a }, a.at);
+    const copied = advanceClaudeQuota(initial, {
+      kind: 'login-recovered', episodeId: a.id, copiedFromNativeId: 'native', copiedToNativeId: 'copy', at: 2_000,
+    }, 2_000);
+    expect(copied).toEqual({ active: { ...a, nativeId: 'copy' } });
+    expect(advanceClaudeQuota(copied, { kind: 'answered', at: 2_100, nativeId: 'native' }, 2_100)).toBe(copied);
+    expect(advanceClaudeQuota(copied, { kind: 'answered', at: 2_100, nativeId: 'copy' }, 2_100)).toEqual({ retiredBefore: 2_100 });
+  });
+
+  it('returns unused or failed grants without leaving claim fields behind', () => {
+    const initial = advanceClaudeQuota(undefined, { kind: 'refused', refusal: a }, a.at)!;
+    const claimed = advanceClaudeQuota(initial, { ...menu, runtime: 'w1:1' }, 5_000);
+    expect(claimed?.active?.claim).toEqual({ id: 'permit-a', at: 5_000, turnId: 'human', runtime: 'w1:1' });
+    // The same runtime keeps it; a replacement worker or CLI generation returns it.
+    expect(advanceClaudeQuota(claimed, { kind: 'observe', runtime: 'w1:1' }, 5_001)).toBe(claimed);
+    expect(advanceClaudeQuota(claimed, { kind: 'observe', runtime: 'w2:1' }, 5_001)).toEqual(initial);
+    expect(advanceClaudeQuota(claimed, { kind: 'released', episodeId: a.id, claimId: 'other' }, 5_001)).toBe(claimed);
+    expect(advanceClaudeQuota(claimed, { kind: 'released', episodeId: a.id, claimId: 'permit-a' }, 5_001)).toEqual(initial);
+    // A changed-login grant taken before the reset is offered again once it passes.
+    const early = advanceClaudeQuota(advanceClaudeQuota(initial, { kind: 'refusal-login', episodeId: a.id, login: 'a' }, 1_100),
+      { ...menu, login: 'b' }, 2_000);
+    expect(advanceClaudeQuota(early, { kind: 'observe' }, 4_999)).toBe(early);
+    expect(advanceClaudeQuota(early, { kind: 'observe' }, 5_000)?.active?.claim).toBeUndefined();
+    // A written attempt that ends without output goes back to holding; the
+    // next refusal after it opens a new episode.
+    const attempted = advanceClaudeQuota(claimed, { kind: 'attempted', episodeId: a.id, claimId: 'permit-a', turnId: 'human', at: 5_010 }, 5_010);
+    expect(advanceClaudeQuota(attempted, { kind: 'observe' }, 9_000)).toBe(attempted);
+    const back = advanceClaudeQuota(attempted, { kind: 'released', episodeId: a.id, claimId: 'permit-a' }, 5_020);
+    expect(back).toEqual({ active: { ...a, lastAttemptAt: 5_010 } });
+    expect(advanceClaudeQuota(back, { kind: 'refused', refusal: { ...a, id: 'late', at: 5_005 } }, 5_030)).toBe(back);
+    const renewed = { ...a, id: 'after-attempt', at: 5_040 };
+    expect(advanceClaudeQuota(back, { kind: 'refused', refusal: renewed }, 5_040)).toEqual({ active: renewed });
+  });
+
+  it('allows one automatic attempt per reset after the deadline', () => {
+    const initial = advanceClaudeQuota(undefined, { kind: 'refused', refusal: a }, a.at)!;
+    const auto = { ...menu, inputTurnId: 'schedule:a1b2c3d4:x', automatic: true, login: 'b' } as const;
+    expect(advanceClaudeQuota(initial, auto, 4_999)).toBe(initial);
+    const claimed = advanceClaudeQuota(initial, auto, 5_000);
+    expect(claimed?.active?.claim).toEqual({ id: 'permit-a', at: 5_000, turnId: 'schedule:a1b2c3d4:x', automatic: true });
+    const attempted = advanceClaudeQuota(claimed, { kind: 'attempted', episodeId: a.id, claimId: 'permit-a', turnId: 'schedule:a1b2c3d4:x', at: 5_100 }, 5_100);
+    expect(attempted?.active?.automaticAttempted).toBe(true);
+    const failed = advanceClaudeQuota(attempted, { kind: 'released', episodeId: a.id, claimId: 'permit-a' }, 5_200);
+    expect(advanceClaudeQuota(failed, { ...auto, requestId: 'again' }, 5_300)).toBe(failed);
+    expect(advanceClaudeQuota(failed, { ...menu, requestId: 'person' }, 5_300)?.active?.claim?.id).toBe('person');
+    // An attempt that went back into the queue unwritten keeps its chance.
+    const requeued = advanceClaudeQuota(attempted, { kind: 'released', episodeId: a.id, claimId: 'permit-a', requeued: true }, 5_200);
+    expect(requeued?.active?.automaticAttempted).toBeUndefined();
+    expect(advanceClaudeQuota(requeued, { ...auto, requestId: 'again' }, 5_300)?.active?.claim?.id).toBe('again');
+  });
+
+  it('opens an episode only for a refusal with quota meaning', () => {
+    const at = Date.UTC(2026, 11, 9, 4);
+    const now = new Date(at);
+    const verdict = (text: string) => isClaudeQuotaRejection(text, structuredRateLimitState(text, now, at));
+    expect(verdict('API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited')).toBe(false);
+    expect(verdict('API Error: 429 rate_limit_error')).toBe(false);
+    expect(verdict("You've hit your weekly limit · resets Dec 7 at 5pm (Asia/Singapore)")).toBe(true);
+    expect(verdict('Fable limit reached ∙ resets 3pm')).toBe(true);
+    expect(verdict('Claude usage limit reached. Your limit will reset at 5pm.')).toBe(true);
   });
 
   it('only a refusal belonging after the actual attempt replaces the consumed claim', () => {
