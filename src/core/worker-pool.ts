@@ -1954,7 +1954,7 @@ import { admitScheduledInput } from './scheduled-input-admission.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from './scheduled-send.js';
 import { findScheduleRunTrigger } from '../services/schedule-run-log-store.js';
 import { triggerFailureStaysWithCaller, turnFailureAudience, type TurnFailureAudience } from './turn-failure-notice.js';
-import { inheritActiveTurnFinalSuppression, isTriggerFailureSuppressed, isTriggerFinalSuppressed, recordTriggerFailureSuppression } from './trigger-final-suppression.js';
+import { allowsAbsorbedTriggerReply, inheritActiveTurnFinalSuppression, isTriggerFailureSuppressed, isTriggerFinalSuppressed, isTriggerOutputSuppressed, recordTriggerFailureSuppression } from './trigger-final-suppression.js';
 import { deferredTopicRootFactsFromDetail } from './deferred-topic-claim.js';
 import { readDeferredTopicBinding, writeDeferredTopicBinding } from './deferred-topic-binding.js';
 import {
@@ -46517,6 +46517,24 @@ function setupWorkerHandlers(
     }
   };
   const handleWorkerMessage = async (msg: WorkerToDaemon): Promise<void> => {
+    // Suppression is set by the host at input admission. A replaced execution
+    // cannot make an intentionally internal output eligible for a group reply.
+    if (msg.type === 'absorbed_reply' && !msg.progress && isTriggerOutputSuppressed(ds, msg)) return;
+    if (msg.type === 'final_output' && !msg.codexAppSettlement
+      && (isTriggerOutputSuppressed(ds, msg) || (msg.absorbedTriggerHost && !allowsAbsorbedTriggerReply(ds, msg)))) {
+      if (ds.worker !== worker || (msg.sessionId !== undefined && msg.sessionId !== ds.session.sessionId)) return;
+      if (!msg.handoff) {
+        finalOutputPersistAck(worker, msg, ds)(true);
+        return;
+      }
+      if (msg.handoff.version !== 2 || msg.handoff.token !== ds.initConfig?.finalOutputHandoff?.token
+        || msg.sessionId !== ds.session.sessionId) return;
+      const snapshot = outputSnapshot(ds.larkAppId, msg);
+      if (msg.handoff.id === snapshot.id && msg.handoff.fingerprint === snapshot.fingerprint) {
+        worker.send({ type: 'final_output_settled', id: snapshot.id, fingerprint: snapshot.fingerprint, token: msg.handoff.token });
+      }
+      return;
+    }
     if (!sessionController || !contractWorker || msg.type === 'worker_ipc_ready') return handleLegacyWorkerMessage(msg);
     // Catalog maintenance precedes native spawn, so it cannot require an
     // executor binding. The private child channel, current worker generation,
