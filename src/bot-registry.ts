@@ -2901,6 +2901,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * core/explicit-send-only.ts). */
   explicitSendOnly?: boolean;
   inputTransport?: import('./adapters/cli/input-transport.js').InputTransportName;
+  /** Allow locally managed Claude sessions to accept input during a foreground turn. */
+  claudeSteer?: boolean;
   /** Optional chat allowlist for inputTransport. */
   inputPolicyChatIds?: string[];
   /** Implicit IM turn quotes. Defaults to true for compatibility. */
@@ -6524,6 +6526,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       hideClosedCardWorkingDir: entry.hideClosedCardWorkingDir === true || undefined,
       hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true || undefined,
       explicitSendOnly: entry.explicitSendOnly === true || undefined,
+      claudeSteer: entry.claudeSteer === false ? false : undefined,
       inputTransport: entry.inputTransport === 'inbox' || entry.inputTransport === 'tmux' ? entry.inputTransport : undefined,
       inputPolicyChatIds: Array.isArray(entry.inputPolicyChatIds)
         ? entry.inputPolicyChatIds.filter((id: unknown): id is string => typeof id === 'string' && id.length > 0)
