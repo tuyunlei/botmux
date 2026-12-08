@@ -567,6 +567,33 @@ describe('seedBackgroundTasksFromTranscript seeds BridgeTurnQueue for re-attache
 });
 
 describe('Claude receipt queue redrive', () => {
+  it('coalesces transcript progress and drops a scheduled flush from an exited backend', () => {
+    const callbacks: Array<() => void> = [];
+    const flushPending = vi.fn();
+    const scope = {
+      claudeTranscriptFlush: undefined,
+      backend: {} as object | null,
+      closeRequested: false,
+      cliSpawnGeneration: 1,
+      setImmediate: (callback: () => void) => { callbacks.push(callback); return { unref() {} }; },
+      flushPending,
+    };
+    const schedule = loadWorkerFunction<() => void>('scheduleClaudeTranscriptFlush', scope);
+    schedule();
+    schedule();
+    expect(callbacks).toHaveLength(1);
+    scope.backend = null;
+    callbacks.shift()!();
+    schedule();
+    expect(callbacks).toHaveLength(0);
+    expect(flushPending).not.toHaveBeenCalled();
+    scope.backend = {};
+    scope.cliSpawnGeneration++;
+    schedule();
+    callbacks.shift()!();
+    expect(flushPending).toHaveBeenCalledOnce();
+  });
+
   it('yields to IPC and timers after draining an empty transcript batch', () => {
     const schedule = vi.fn();
     const refresh = vi.fn();
@@ -582,7 +609,7 @@ describe('Claude receipt queue redrive', () => {
       refreshClaudeSteerReceipts: refresh,
       pendingMessages: [{}],
       claudeSteerWaitingForFingerprint: () => false,
-      queueMicrotask: schedule,
+      scheduleClaudeTranscriptFlush: schedule,
     });
 
     observe([]);
@@ -623,8 +650,7 @@ describe('Claude receipt queue redrive', () => {
       cliSubmissionInFlight: undefined,
       pendingMessages,
       claudeSteerWaitingForFingerprint: () => false,
-      queueMicrotask: (callback: () => void) => scheduled.push(callback),
-      flushPending: () => observe([]),
+      scheduleClaudeTranscriptFlush: () => scheduled.push(() => observe([])),
     };
     const observe = loadWorkerFunction<(events: TranscriptEvent[]) => void>('observeClaudeBackgroundTasks', {
       ...scope,
