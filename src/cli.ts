@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { assertInternalWorkerImAllowed, internalWorkerOwnsSession } from './services/internal-task-output-policy.js';
+import { formatAgentTime } from './utils/agent-time.js';
+import { agentTimeZone } from './services/agent-time-zone.js';
 import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
 import { dutyPublicationTextHash, dutyPublicationUuid } from './services/duty-publication.js';
 import { scheduleCreatePlacement, scheduleSupportLines } from './core/schedule-followup.js';
@@ -12531,7 +12533,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
         ...(effectiveScope === 'ambient' ? {
           ambient: {
             source: 'chat',
-            beforeCreateTime: ambientBeforeCreateTime,
+            beforeCreateTime: formatAgentTime(ambientBeforeCreateTime, agentTimeZone(appId)),
             excludeRootMessageId: threadRootMessageId,
           },
         } : {}),
@@ -12566,10 +12568,18 @@ async function cmdHistory(rest: string[]): Promise<void> {
       if (window && dashboardInWindow) {
         let mixedOutput: Record<string, unknown> | undefined;
         try {
+          const timeZone = agentTimeZone(appId);
+          const feishuTimeById = new Map(window.feishu.map((m: any) => [m.message_id, Number(m.create_time) || 0]));
           const combined = [
-            ...decorated.messages.map(message => ({ ...message, source: 'feishu' as const })),
-            ...filterDashboardHistory(window.dashboard, readOptions),
-          ].sort((a, b) => (Number(a.createTime) || 0) - (Number(b.createTime) || 0));
+            ...decorated.messages.map(message => ({
+              sortTime: feishuTimeById.get(message.messageId) ?? (Number(message.createTime) || Date.parse(message.createTime) || 0),
+              item: { ...message, source: 'feishu' as const },
+            })),
+            ...filterDashboardHistory(window.dashboard, readOptions).map(message => ({
+              sortTime: Number(message.createTime) || 0,
+              item: { ...message, createTime: formatAgentTime(message.createTime, timeZone) ?? message.createTime },
+            })),
+          ].sort((a, b) => a.sortTime - b.sortTime).map(entry => entry.item);
           mixedOutput = { ...decorated, ...dashboardNotice, messages: combined, total: combined.length,
             contextHint: '飞书和后台记录按同一会话的时间顺序返回。dashboard 记录是内部工作依据。引用或转发后台内容须走现有的后台发布或授权代发流程。retrieval 中的消息计数与详情状态仅描述飞书记录。',
           };
