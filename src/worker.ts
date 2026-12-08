@@ -93,6 +93,7 @@ import {
  *   6. On 'close', kills CLI and exits
  *   7. On 'restart', kills CLI and re-spawns with --resume
  */
+import type { ClaudeQuotaRecovery, ClaudeQuotaSignal } from './services/claude-quota-recovery.js';
 import { selectInputTransport, submitCliInput, type InputTransport, type InputTransportBinding } from './adapters/cli/input-transport.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { accessSync, chmodSync, mkdirSync, writeFileSync, unlinkSync, rmdirSync, existsSync, statSync, lstatSync, readdirSync, readlinkSync, readFileSync, realpathSync, watch as fsWatch, constants as fsConstants, type FSWatcher } from 'node:fs';
@@ -7123,7 +7124,8 @@ async function sendRawCommandLine(
   const writeOptions = {
     ...rawCommandWriteOptionsFor(cliAdapter ?? undefined, lastInitConfig?.cliId, content),
     isCurrent: () => backend === be && cliSpawnGeneration === writeGeneration
-      && cliLifetimeNonce === writeLifetime && !webTerminalInputWireDirty(),
+      && cliLifetimeNonce === writeLifetime && !webTerminalInputWireDirty()
+      && !claudeOwnerChooserHoldsInput('Command write'),
   };
   // Mojo is headless: write(content) submits a complete task, and a separate
   // Enter is an empty task that it correctly refuses. Do not add a TUI beat or
@@ -9434,6 +9436,11 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
     log(`Deferred local passthrough until the previous local command settles: ${msg.content}`);
     return;
   }
+  if (claudeOwnerChooserHoldsInput('Passthrough') || (claudeLimitEvidenceAfterMs && claudeQuotaBlocksAutomatic())) {
+    if (requeueAtHead) freshnessInputQueue.prependRaw(msg);
+    else freshnessInputQueue.enqueueRaw(msg);
+    return;
+  }
   if (sessionInputBlocksDeliveryNow()) {
     if (requeueAtHead) freshnessInputQueue.prependRaw(msg);
     else freshnessInputQueue.enqueueRaw(msg);
@@ -9476,6 +9483,9 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         ? cliAdapter?.prepareRawCommand?.(msg.content) ?? msg.content
         : msg.content;
       await sendRawCommandLineWithRecoveryFence(targetBackend, rawCommandContent, () => {
+        if (claudeOwnerChooserHoldsInput('Command write') || (claudeLimitEvidenceAfterMs && claudeQuotaBlocksAutomatic())) {
+          throw new SubmissionWriteError('Claude quota holds raw input', 'claude_quota_held', false);
+        }
         // A passthrough (/compact, /model, ...) lands as a REAL mojo turn, so the
         // credential snapshot has to be applied here — at the write moment, which
         // is the same point flushPending applies it for a queued message. Without
@@ -9547,6 +9557,11 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
       recoveryFailureReason = err instanceof SubmissionWriteError
         ? err.recoveryFailureReason
         : undefined;
+      if (recoveryFailureReason === 'claude_quota_held') {
+        if (requeueAtHead) freshnessInputQueue.prependRaw(msg);
+        else freshnessInputQueue.enqueueRaw(msg);
+        return false;
+      }
       disarmSwitchConfirm();
       disarmBtwCapture();
       switch (classifyRawDispatchFailure(err, isWorkflowWorker())) {
@@ -14221,29 +14236,20 @@ const usageLimitTracker = createUsageLimitTracker<RuntimeScreenStatus>({
   isOutputActive: isOutputActivelyProgressing,
 });
 
-// Floor for the current local Claude transcript generation. A copied JSONL can
-// carry the old login's refusals even though each line is new to this reader.
+// Native evidence is generation-bound; the daemon owns the quota episode.
 let claudeLimitEvidenceAfterMs = 0;
-let claudeLimitRetiredNativeId: string | undefined;
 let claudeLimitRecoveryRevision = 0;
-let claudeLoginRecoveryGeneration: number | undefined;
+let claudeQuotaState: ClaudeQuotaRecovery | undefined;
+let claudeQuotaRefusalPending = false;
 
-function invalidateClaudeUsageLimitEvidence(retiredNativeId?: string): void {
-  claudeLimitRetiredNativeId = retiredNativeId;
-  claudeLimitEvidenceAfterMs = Date.now();
-  claudeLimitRecoveryRevision += 1;
-  usageLimitTracker.beginTurn(currentUsageLimitSnapshot());
-  usageLimitTracker.noteTurnCompleted();
+function sendClaudeQuota(signal: ClaudeQuotaSignal, turnId?: string): void {
+  send({ type: 'claude_quota', signal, turnId });
 }
 
-function publishClaudeLoginRecovery(content: string): void {
-  if (claudeLoginRecoveryGeneration !== cliSpawnGeneration) return;
-  claudeLoginRecoveryGeneration = undefined;
-  send({
-    type: 'screen_update', content, status: projectedRuntimeScreenStatus(),
-    usageLimitRecovery: 'claude-login-changed',
-    turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt,
-  });
+function claudeQuotaBlocksAutomatic(): boolean {
+  return claudeLimitEvidenceAfterMs
+    ? !!claudeQuotaState?.active || claudeQuotaRefusalPending
+    : usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn());
 }
 
 const antigravityQuotaState = createAntigravityQuotaStateMachine();
@@ -14433,6 +14439,7 @@ function classifyUsageLimitWithNativeEvidence(
     if (classified.usageLimitRecovery) out.usageLimitRecovery = classified.usageLimitRecovery;
     return out;
   }
+  if (typeof claudeLimitEvidenceAfterMs === 'number' && claudeLimitEvidenceAfterMs) return { status };
   const result = usageLimitTracker.classify(evidence, status);
   if (currentBotmuxTurnId !== undefined) {
     lastUsageLimitCaptureTurn = {
@@ -20492,17 +20499,17 @@ function maybeEmitStructuredRateLimit(events: readonly TranscriptEvent[]): void 
   const nativeId = fenced && bridgeJsonlPath ? sessionIdFromJsonlPath(bridgeJsonlPath) : undefined;
   if (fenced && cliRestartInProgress) return;
   if (fenced) {
-    // Ascertain recovery before inspecting rejections in the same drain. An
-    // older record appended after a completed model response remains older.
     for (const ev of events) {
       if (!ev.isSidechain && (!ev.sessionId || ev.sessionId === nativeId)
         && ev.message?.model && ev.message.model !== '<synthetic>'
         && classifyClaudeTerminalEvent(ev)?.status === 'completed') {
-        const recoveredAt = eventTimeMs(ev) ?? 0;
-        if (recoveredAt > claudeLimitEvidenceAfterMs) {
-          claudeLimitEvidenceAfterMs = recoveredAt;
-          if (nativeId === claudeLimitRetiredNativeId) claudeLimitRetiredNativeId = undefined;
-          claudeLimitRecoveryRevision += 1;
+        const at = eventTimeMs(ev) ?? 0;
+        if (at > claudeLimitEvidenceAfterMs) {
+          claudeLimitEvidenceAfterMs = at;
+          if (claudeQuotaState || claudeQuotaRefusalPending) {
+            claudeLimitRecoveryRevision += 1;
+            sendClaudeQuota({ kind: 'answered', nativeId, at }, currentBotmuxTurnId);
+          }
         }
       }
     }
@@ -20510,8 +20517,7 @@ function maybeEmitStructuredRateLimit(events: readonly TranscriptEvent[]): void 
   for (const ev of events) {
     if (!ev.uuid || emittedRateLimitUuids.has(ev.uuid)) continue;
     if (!isTranscriptRateLimitEvent(ev)) continue;
-    if (fenced && (ev.isSidechain || (nativeId && nativeId === claudeLimitRetiredNativeId)
-      || (ev.sessionId && ev.sessionId !== nativeId)
+    if (fenced && (ev.isSidechain || (ev.sessionId && ev.sessionId !== nativeId)
       || (eventTimeMs(ev) ?? 0) <= claudeLimitEvidenceAfterMs)) continue;
     emittedRateLimitUuids.add(ev.uuid);
     // Prefer a clock parsed from the record's own text ("... resets 10:40pm");
@@ -20520,6 +20526,12 @@ function maybeEmitStructuredRateLimit(events: readonly TranscriptEvent[]): void 
     // the stated reset later than the provider meant.
     const usageLimit = structuredRateLimitState(apiErrorMessageText(ev), new Date(), eventTimeMs(ev));
     usageLimitTracker.noteStructuredLimit(usageLimit);
+    if (fenced) {
+      claudeQuotaRefusalPending = true;
+      sendClaudeQuota({ kind: 'refused', refusal: { id: ev.uuid, nativeId, at: eventTimeMs(ev)!,
+        login: ownerChooserLastLogin?.key, limit: usageLimit } }, currentBotmuxTurnId);
+      return;
+    }
     send({
       type: 'screen_update',
       content: currentUsageLimitSnapshot(),
@@ -28467,7 +28479,7 @@ async function writeAdoptMessage(
   if (!adoptWriteFenceIsCurrent(executionFence)) return 'stale-before-write';
   if (turnId && parseScheduledTurnId(turnId)) {
     const item = scheduledItem;
-    if (automaticScheduledInputTask(item) && usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn())) return 'stale-before-write';
+    if (automaticScheduledInputTask(item) && claudeQuotaBlocksAutomatic()) return 'stale-before-write';
     const decision = await requestScheduledWriteAdmission(item);
     if (scheduledAdmissionWasStopped(item)) {
       cancelScheduledAdmissionRetry(item);
@@ -30317,7 +30329,7 @@ async function flushPendingInjections(): Promise<void> {
     holdNativeInputForHardBlock();
     return;
   }
-  if (claudeOwnerChooserHoldsInput('Injection flush')) return;
+  if (claudeOwnerChooserHoldsInput('Injection flush') || (claudeLimitEvidenceAfterMs && claudeQuotaBlocksAutomatic())) return;
   injectionFlushing = true;
   try {
     while (pendingInjections.length > 0 && backend && isPromptReady && !bareShellLaunchBlocked
@@ -30340,7 +30352,7 @@ async function flushPendingInjections(): Promise<void> {
       // cross-process), unlike pendingMessages which killCli preserves.
       if (cliRestartInProgress) return;
       if (webTerminalInputWireDirty()) return;
-      if (claudeOwnerChooserHoldsInput('Injection flush')) return;
+      if (claudeOwnerChooserHoldsInput('Injection flush') || (claudeLimitEvidenceAfterMs && claudeQuotaBlocksAutomatic())) return;
       const item = pendingInjections.shift()!;
       const cmd = item.command;
       if (item.kind !== 'keepalive'
@@ -31346,11 +31358,27 @@ let ownerChooserRunGeneration = -1;
 let ownerChooserFailedGeneration = -1;
 let ownerChooserCheckTimer: ReturnType<typeof setTimeout> | null = null;
 let ownerChooserHoldLogged = false;
-let ownerChooserLoginProbe: (() => Promise<string | undefined>) | undefined;
-let ownerChooserLastLogin: string | undefined;
-let ownerChooserCurrentLogin: string | undefined;
+interface ClaudeChooserLogin { email: string; key: string }
+let ownerChooserLoginProbe: (() => Promise<ClaudeChooserLogin | undefined>) | undefined;
+let ownerChooserLastLogin: ClaudeChooserLogin | undefined;
+let ownerChooserCurrentLogin: ClaudeChooserLogin | undefined;
 let ownerChooserLoginProbePending = false;
-let ownerChooserEscGeneration = -1;
+let ownerChooserNextMenuProbeAt = 0;
+let ownerChooserMenuRequest: { id: string; episode: string; generation: number;
+  backend: SessionBackend; webInput: number; interrupt: number } | undefined;
+let ownerChooserPermit: { id: string; turnId: string; generation: number; used: boolean; recoveryReported?: true } | undefined;
+let ownerChooserViewportChecks = 0;
+
+function claudeQuotaHumanInput() {
+  return pendingMessages.find(isClaudeOrdinaryImPrompt);
+}
+
+function claudeQuotaCanWrite(item: PendingCliInput): boolean {
+  if (!claudeLimitEvidenceAfterMs || !claudeQuotaBlocksAutomatic()) return true;
+  return !!ownerChooserPermit && ownerChooserPermit.id === claudeQuotaState?.active?.claim?.id
+    && ownerChooserPermit.generation === cliSpawnGeneration
+    && ownerChooserPermit.turnId === item.turnId && !ownerChooserPermit.used;
+}
 
 /** Last turn input written to Claude: the message a running session queued when the chooser opened. */
 let ownerChooserLastWrite: { content: string; atMs: number; generation: number } | undefined;
@@ -31358,14 +31386,20 @@ let ownerChooserLastWrite: { content: string; atMs: number; generation: number }
 const OWNER_CHOOSER_QUEUED_INPUT_WINDOW_MS = 60_000;
 
 function initOwnerChooserLogin(bin: string, cwd: string, env: NodeJS.ProcessEnv, generation: number): void {
-  const probe = () => new Promise<string | undefined>(resolve => {
+  const probe = () => new Promise<ClaudeChooserLogin | undefined>(resolve => {
     execFile(bin, ['auth', 'status', '--json'], { cwd, env, timeout: 3_000, maxBuffer: 8192 }, (err, out) => {
       if (err) { resolve(undefined); return; }
       try {
         const status = JSON.parse(out);
-        resolve(status.loggedIn === true && status.authMethod === 'claude.ai'
-          && status.apiProvider === 'firstParty' && typeof status.email === 'string'
-          ? status.email.toLowerCase() : undefined);
+        if (status.loggedIn !== true || status.authMethod !== 'claude.ai'
+          || status.apiProvider !== 'firstParty' || typeof status.email !== 'string') {
+          resolve(undefined);
+          return;
+        }
+        const email = status.email.toLowerCase();
+        const accountId = typeof status.accountUuid === 'string' ? status.accountUuid : email;
+        const organizationId = typeof status.orgId === 'string' ? status.orgId : '';
+        resolve({ email, key: createHash('sha256').update(JSON.stringify([accountId, organizationId])).digest('hex') });
       } catch { resolve(undefined); }
     });
   });
@@ -31379,7 +31413,7 @@ function initOwnerChooserLogin(bin: string, cwd: string, env: NodeJS.ProcessEnv,
   });
 }
 
-function refreshOwnerChooserLogin(onLogin?: (login: string) => void): void {
+function refreshOwnerChooserLogin(onLogin?: (login: ClaudeChooserLogin | undefined) => void): void {
   if (!ownerChooserLoginProbe || ownerChooserLoginProbePending) return;
   const generation = cliSpawnGeneration;
   ownerChooserLoginProbePending = true;
@@ -31388,7 +31422,7 @@ function refreshOwnerChooserLogin(onLogin?: (login: string) => void): void {
     if (generation !== cliSpawnGeneration) return;
     ownerChooserLoginProbePending = false;
     ownerChooserCurrentLogin = login;
-    if (login) onLogin?.(login);
+    onLogin?.(login);
   });
 }
 
@@ -31406,68 +31440,127 @@ function ownerChooserRunActive(): boolean {
   return !!ownerChooserDriver?.isRunning() && ownerChooserRunGeneration === cliSpawnGeneration;
 }
 
-/** Protect queued input with the authoritative viewport, never scrollback. */
+/** Ordinary writes use the local renderer hint; a blocked session and all
+ * dialog actions recheck the authoritative viewport. */
 function claudeOwnerChooserHoldsInput(source: string): boolean {
   if (!ownerChooserEligible() || cliRestartInProgress) return false;
   if (ownerChooserRunActive()) return true;
+  if (!ownerChooserHoldLogged && !claudeQuotaBlocksAutomatic() && source !== 'Screen'
+    && !mayShowClaudeOwnerChooser(renderer?.rawSnapshot() || lastAnalyzerSnapshot || '')) return false;
   const target = backend!;
   let raw = '';
-  try { raw = captureBackendScreen(target); } catch { return true; }
+  try {
+    ownerChooserViewportChecks++;
+    raw = captureBackendScreen(target);
+  } catch { return true; }
   if (!raw.trim()) return true;
   const screen = parseClaudeOwnerScreen(raw);
+  if (screen?.kind === 'rate_limit_menu' || (!screen && claudeQuotaBlocksAutomatic() && hasClaudeOwnerComposer(raw))) {
+    const human = claudeQuotaHumanInput();
+    const episode = claudeQuotaState?.active;
+    if (human?.turnId && episode && (!episode.claim || (!episode.notified && !ownerChooserPermit)) && !ownerChooserMenuRequest) {
+      const now = Date.now();
+      if (now >= ownerChooserNextMenuProbeAt) {
+        ownerChooserNextMenuProbeAt = now + 10_000;
+        const generation = cliSpawnGeneration;
+        const webInput = webTerminalInputGeneration;
+        const interrupt = cliInterruptGeneration;
+        const ask = (login?: ClaudeChooserLogin): void => {
+          if (backend !== target || generation !== cliSpawnGeneration || cliRestartInProgress
+            || webInput !== webTerminalInputGeneration || interrupt !== cliInterruptGeneration
+            || claudeQuotaHumanInput() !== human || claudeQuotaState?.active?.id !== episode.id) return;
+          const requestId = randomUUID();
+          ownerChooserMenuRequest = { id: requestId, episode: episode.id, generation, backend: target, webInput, interrupt };
+          sendClaudeQuota({ kind: 'menu', episodeId: episode.id, requestId, humanTurnId: human.turnId!,
+            login: login?.key, canEscape: screen?.kind !== 'rate_limit_menu' || screen.canEscape !== false }, human.turnId);
+        };
+        if (!episode.claim && ownerChooserLoginProbe && !ownerChooserLoginProbePending) refreshOwnerChooserLogin(ask);
+        else ask();
+      }
+    }
+    if (screen?.kind === 'rate_limit_menu') {
+      if (!ownerChooserHoldLogged) log(`${source}: Claude quota menu holds input`);
+      if (human && !episode && !claudeQuotaRefusalPending && !nativeInputBlockLogged) {
+        nativeInputBlockLogged = true;
+        send({ type: 'user_notify', turnId: human.turnId, dispatchAttempt: human.dispatchAttempt,
+          message: t('worker.native_input_surface_held', { cliName: cliName() }) });
+      }
+      ownerChooserHoldLogged = true;
+      if (human && episode && !episode.claim) scheduleOwnerChooserCheck(Math.max(300, ownerChooserNextMenuProbeAt - Date.now()));
+      return true;
+    }
+  }
   if (!screen) {
-    if (hasClaudeOwnerComposer(raw)) publishClaudeLoginRecovery(raw);
+    const episode = claudeQuotaState?.active;
+    if (episode?.claim?.changedLogin && ownerChooserPermit?.id === episode.claim.id
+      && !ownerChooserPermit.recoveryReported && hasClaudeOwnerComposer(raw)) {
+      ownerChooserPermit.recoveryReported = true;
+      sendClaudeQuota({ kind: 'login-recovered', episodeId: episode.id, claimId: episode.claim.id, at: Date.now() });
+    }
     if (ownerChooserHoldLogged) {
       ownerChooserHoldLogged = false;
+      nativeInputBlockLogged = false;
       queueMicrotask(() => { void flushPending(); void flushPendingInjections(); });
     }
     return false;
   }
-  if (!ownerChooserHoldLogged) {
-    ownerChooserHoldLogged = true;
-    log(`${source}: Claude's input dialog is on screen (${screen.kind}); holding input`);
-  }
-  if (screen.kind === 'rate_limit_menu') {
-    const generation = cliSpawnGeneration;
-    const webInput = webTerminalInputGeneration;
-    const interrupt = cliInterruptGeneration;
-    if (ownerChooserEscGeneration !== generation && ownerChooserLastLogin
-      && pendingMessages.some(item => item.turnId && !parseScheduledTurnId(item.turnId))) {
-      refreshOwnerChooserLogin(login => {
-        if (backend !== target || generation !== cliSpawnGeneration || cliRestartInProgress
-          || webInput !== webTerminalInputGeneration || interrupt !== cliInterruptGeneration
-          || ownerChooserEscGeneration === generation || login === ownerChooserLastLogin
-          || !ownerChooserEligible()) return;
-        let current = '';
-        try { current = captureBackendScreen(target); } catch { return; }
-        if (parseClaudeOwnerScreen(current)?.kind !== 'rate_limit_menu') return;
-        ownerChooserEscGeneration = generation;
-        if (sendTermActionOnce(target, 'esc') !== false) {
-          ownerChooserLastLogin = login;
-          // Until the chooser rebinds, this transcript still belongs to the
-          // prior login even if a refusal is timestamped after Esc.
-          invalidateClaudeUsageLimitEvidence(bridgeJsonlPath ? sessionIdFromJsonlPath(bridgeJsonlPath) : undefined);
-          claudeLoginRecoveryGeneration = generation;
-        }
-        scheduleOwnerChooserCheck();
-      });
-    }
-    return true;
-  }
-  // A failed run leaves the dialog to a person (notice already sent); a
-  // confirmation BotMux did not open is someone in the Web terminal.
+  ownerChooserHoldLogged = true;
   if (ownerChooserFailedGeneration === cliSpawnGeneration || screen.kind === 'confirm') return true;
   startOwnerChooserRun(screen.kind === 'chooser' ? screen.loggedInAs : undefined);
   return true;
 }
 
-function scheduleOwnerChooserCheck(): void {
+function scheduleOwnerChooserCheck(delay = 300): void {
   if (ownerChooserCheckTimer) return;
   ownerChooserCheckTimer = setTimeout(() => {
     ownerChooserCheckTimer = null;
     claudeOwnerChooserHoldsInput('Screen');
-  }, 300);
+  }, delay);
   ownerChooserCheckTimer.unref?.();
+}
+
+function applyClaudeQuotaState(state: ClaudeQuotaRecovery | undefined, requestId?: string): void {
+  const prior = claudeQuotaState;
+  claudeQuotaState = state;
+  claudeQuotaRefusalPending = false;
+  if (prior?.active?.id !== state?.active?.id) {
+    claudeLimitRecoveryRevision++;
+    ownerChooserNextMenuProbeAt = 0;
+    ownerChooserPermit = undefined;
+    if (state?.active) scheduleOwnerChooserCheck();
+  }
+  if (requestId && ownerChooserMenuRequest?.id === requestId) {
+    const request = ownerChooserMenuRequest;
+    ownerChooserMenuRequest = undefined;
+    const episode = state?.active;
+    const claim = episode?.claim;
+    const target = backend;
+    const human = claudeQuotaHumanInput();
+    if (claim?.id === request.id && episode?.id === request.episode && claim.turnId === human?.turnId
+      && target && target === request.backend && request.generation === cliSpawnGeneration
+      && request.webInput === webTerminalInputGeneration && request.interrupt === cliInterruptGeneration
+      && ownerChooserEligible() && !cliRestartInProgress) {
+      let raw = '';
+      try { raw = captureBackendScreen(target); } catch { /* no trusted viewport */ }
+      ownerChooserViewportChecks++;
+      const screen = parseClaudeOwnerScreen(raw);
+      const menu = screen?.kind === 'rate_limit_menu' && screen.canEscape !== false;
+      if (menu || (!screen && hasClaudeOwnerComposer(raw))) {
+        if (!menu || sendTermActionOnce(target, 'esc') !== false) {
+          ownerChooserPermit = { id: claim.id, turnId: claim.turnId, generation: cliSpawnGeneration, used: false };
+          log(`Claude quota recovery authorized (viewportChecks=${ownerChooserViewportChecks}, menu=${menu})`);
+          ownerChooserViewportChecks = 0;
+          if (claim.changedLogin && ownerChooserCurrentLogin?.key === claim.changedLogin) {
+            ownerChooserLastLogin = ownerChooserCurrentLogin;
+          }
+          scheduleOwnerChooserCheck();
+        }
+      }
+    }
+  }
+  if (prior?.active?.id !== state?.active?.id || ownerChooserPermit || (state?.active && !state.active.claim)) {
+    queueMicrotask(() => { void flushPending(); void flushPendingInjections(); });
+  }
 }
 
 function ownerChooserTranscriptHasInput(content: string, sinceMs: number): boolean {
@@ -31503,7 +31596,7 @@ function startOwnerChooserRun(nativeChooserLogin?: string): void {
     // A restricted launch cannot run a sibling auth probe in the CLI's
     // credential domain. Its PID-owned chooser identifies the Copy target.
     // Only the independent probe can authorize Esc or clear a quota episode.
-    currentLogin: () => ownerChooserLoginProbe ? ownerChooserCurrentLogin : nativeChooserLogin,
+    currentLogin: () => ownerChooserLoginProbePending ? undefined : ownerChooserCurrentLogin?.email ?? nativeChooserLogin,
     refreshLogin: () => refreshOwnerChooserLogin(),
     peekCliSessionId: readPidSessionId,
     transcriptHasInput: ownerChooserTranscriptHasInput,
@@ -31526,12 +31619,10 @@ function startOwnerChooserRun(nativeChooserLogin?: string): void {
       }
       log(`Claude account-owner chooser: run ended (${outcome.reason})`);
     } else if (outcome.status === 'copied') {
-      if (ownerChooserLastLogin && ownerChooserCurrentLogin && ownerChooserLastLogin !== ownerChooserCurrentLogin) {
-        invalidateClaudeUsageLimitEvidence();
-        claudeLoginRecoveryGeneration = generation;
-      }
+      const episode = claudeQuotaState?.active;
+      if (episode) sendClaudeQuota({ kind: 'login-recovered', episodeId: episode.id,
+        copiedFromNativeId: preCliSessionId, login: ownerChooserCurrentLogin?.key, at: Date.now() });
       ownerChooserLastLogin = ownerChooserCurrentLogin;
-      publishClaudeLoginRecovery(currentUsageLimitSnapshot());
       log(`Claude account-owner chooser: done; now CLI session ${outcome.cliSessionId}, input=${outcome.input}`);
     } else {
       if (isCurrent()) ownerChooserFailedGeneration = generation;
@@ -37444,7 +37535,7 @@ function promotePendingHumanInterruption(): boolean {
   const queue = lastInitConfig?.adoptMode && pendingAdoptMessages.length > 0 ? pendingAdoptMessages : pendingMessages;
   const head = queue[0] ?? {};
   const quotaBlockedAutomaticHead = isPromptReady && automaticScheduledInputTask(head) !== undefined
-    && usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn());
+    && claudeQuotaBlocksAutomatic();
   if (quotaBlockedAutomaticHead) {
     // The quota-blocked CLI is idle, so this remains a serial queue selection,
     // not type-ahead. It applies equally to adopt and idle remote backends; their
@@ -37816,7 +37907,7 @@ async function flushPending(): Promise<void> {
     && !!(candidate.turnId && typeof parseScheduledTurnId === 'function' && parseScheduledTurnId(candidate.turnId))
     && !(typeof automaticScheduledInputTask === 'function' && automaticScheduledInputTask(candidate) !== undefined
       && typeof usageLimitTracker !== 'undefined'
-      && usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn()))
+      && claudeQuotaBlocksAutomatic())
     && canSupersedeIdleHoldFor(candidate)
   );
   if (pendingMessages.length > 0 && canSupersedeIdleHoldFor(pendingMessages[0]!)) {
@@ -38044,7 +38135,8 @@ async function flushPending(): Promise<void> {
     // Commands deferred behind a previous rename run before the latest pending
     // rename. Some passthroughs (/clear, /new) can rotate the native session;
     // applying the canonical title last keeps the resume-picker label aligned.
-    if (rawInputReady && pendingRawInputs.length > 0 && backend) {
+    if (rawInputReady && pendingRawInputs.length > 0 && backend
+      && !(claudeLimitEvidenceAfterMs && claudeQuotaBlocksAutomatic())) {
       const raw = freshnessInputQueue.takeRaw();
       if (!raw) return;
       if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
@@ -38355,7 +38447,7 @@ async function flushPending(): Promise<void> {
       const scheduledHead = pendingMessages[0]!;
       if (scheduledHead.turnId && parseScheduledTurnId(scheduledHead.turnId)) {
         if (automaticScheduledInputTask(scheduledHead)
-          && usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn())) {
+          && claudeQuotaBlocksAutomatic()) {
           keepPromptReadyAfterHold();
           break;
         }
@@ -38423,7 +38515,7 @@ async function flushPending(): Promise<void> {
           && !(serialClaude && canSupersedeIdleHoldFor(catalogAdmissionHead)))
           || hookReviewHoldsQueuedWrite()) break;
       }
-      if (claudeOwnerChooserHoldsInput('Flush')) break;
+      if (claudeOwnerChooserHoldsInput('Flush') || !claudeQuotaCanWrite(pendingMessages[0]!)) break;
       const item = freshnessInputQueue.takeNormal();
       if (!item) break;
       // A follow-up turn must never be written onto a degraded model while the
@@ -38627,6 +38719,10 @@ async function flushPending(): Promise<void> {
           heldByClaudeDialog = true;
           throw new SubmissionWriteError('Claude input dialog', undefined, false);
         }
+        if (!normalWritePrepared && !claudeQuotaCanWrite(item)) {
+          heldByClaudeDialog = true;
+          throw new SubmissionWriteError('Claude quota holds input', undefined, false);
+        }
         if (normalWritePrepared) return;
         // A backend submission mutex may await after dequeue. Capture again
         // at the literal write edge, before rotating capture or turn authority.
@@ -38637,6 +38733,13 @@ async function flushPending(): Promise<void> {
         if (webTerminalInputWireDirty()) {
           webWireWriteRefused = true;
           throw new SubmissionWriteError('Web terminal wire is dirty before the native write', 'web_terminal_input_wire_dirty', false);
+        }
+        const quotaEpisode = claudeLimitEvidenceAfterMs ? claudeQuotaState?.active : undefined;
+        if (quotaEpisode && ownerChooserPermit && ownerChooserPermit.turnId === item.turnId
+          && ownerChooserPermit.generation === cliSpawnGeneration) {
+          ownerChooserPermit.used = true;
+          sendClaudeQuota({ kind: 'attempted', episodeId: quotaEpisode.id, claimId: ownerChooserPermit.id,
+            turnId: ownerChooserPermit.turnId, at: Date.now() }, item.turnId);
         }
         normalWritePrepared = true;
         if (cliSubmissionInFlight?.item === item) cliSubmissionInFlight.scheduledWritePending = undefined;
@@ -42796,7 +42899,11 @@ async function spawnCliBody(
   const spawnGeneration = ++cliSpawnGeneration;
   cursorSpawnDiscovery = undefined;
   if (cfg.cliId === 'claude-code' && !cfg.adoptMode && !isRemoteBackendType(cfg.backendType)) {
-    invalidateClaudeUsageLimitEvidence();
+    claudeLimitEvidenceAfterMs = Date.now();
+    claudeLimitRecoveryRevision++;
+    ownerChooserPermit = ownerChooserMenuRequest = undefined;
+    usageLimitTracker.beginTurn(currentUsageLimitSnapshot());
+    sendClaudeQuota({ kind: 'observe' });
   }
   bytedcliColdSandboxGeneration = undefined;
   localProtectedMcpContainmentActiveCapabilityIds = [];
@@ -45981,7 +46088,8 @@ async function spawnCliBody(
   const openingPromptForArgLimit = cursorOpeningMarker && cfg.prompt
     ? appendCursorInputMarker(cfg.prompt, cursorOpeningMarker)
     : cfg.prompt;
-  const deferInitialPrompt = deferForContextBytes || shouldDeferScheduledInitialPrompt(cfg) || traexAutoModelController?.config.trigger === 'quota' || shouldDeferInitialPromptForStartup({
+  const deferInitialPrompt = (cfg.cliId === 'claude-code' && !!claudeQuotaState?.active)
+    || deferForContextBytes || shouldDeferScheduledInitialPrompt(cfg) || traexAutoModelController?.config.trigger === 'quota' || shouldDeferInitialPromptForStartup({
     hasStartupCommands: spawnHasStartupWork(cfg.startupCommands, cfg.initialNativeRename),
     adoptMode: cfg.adoptMode === true,
     passesInitialPromptViaArgs: cliAdapter.passesInitialPromptViaArgs === true,
@@ -58301,6 +58409,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         }
       }
       lastInitConfig = msg;
+      claudeQuotaState = msg.claudeQuotaRecovery;
       resetFollowUpReplyStateForInit();
       resetFoldBackgroundUpdatesStateForInit();
       antigravityQuotaState.restore({
@@ -60845,6 +60954,11 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     case 'absorbed_reply_delivered': {
       antigravityBackgroundReplyPreview.acknowledge(msg.turnId, msg.dispatchAttempt, msg.replyUuid);
       noteAbsorbedReplyDelivered(msg.turnId, msg.dispatchAttempt, msg.replyUuid);
+      break;
+    }
+
+    case 'claude_quota_state': {
+      if (lastInitConfig?.cliId === 'claude-code') applyClaudeQuotaState(msg.state, msg.requestId);
       break;
     }
 

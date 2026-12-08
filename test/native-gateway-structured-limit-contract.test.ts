@@ -80,21 +80,16 @@ describe('a structured limit the worker emits is a limit of the turn on the core
     expect(progressAfterCoreReceives(sent[0])?.limit).toMatchObject({ kind: 'rate' });
   });
 
-  it('drops copied and late old Claude refusals but allows a fresh refusal after recovery', () => {
-    const sent: unknown[] = [];
+  it('sends only current native refusal and recovery evidence to the daemon', () => {
+    const seen: any[] = [];
     const scope = {
-      ...emitterScope(sent),
-      claudeLimitEvidenceAfterMs: Date.parse('2026-12-04T02:00:00Z'),
-      claudeLimitRecoveryRevision: 0,
-      claudeLimitRetiredNativeId: 'current',
-      cliRestartInProgress: false,
-      bridgeJsonlPath: '/test/current.jsonl',
-      sessionIdFromJsonlPath: () => 'current',
-      isTranscriptRateLimitEvent,
-      classifyClaudeTerminalEvent,
-      eventTimeMs,
-      apiErrorMessageText,
-      structuredRateLimitState,
+      ...emitterScope([]), claudeLimitEvidenceAfterMs: Date.parse('2026-12-04T02:00:00Z'),
+      claudeLimitRecoveryRevision: 0, cliRestartInProgress: false,
+      bridgeJsonlPath: '/test/current.jsonl', sessionIdFromJsonlPath: () => 'current',
+      isTranscriptRateLimitEvent, classifyClaudeTerminalEvent, eventTimeMs,
+      apiErrorMessageText, structuredRateLimitState, ownerChooserLastLogin: { key: 'active' },
+      sendClaudeQuota: (signal: unknown) => seen.push(signal),
+      claudeQuotaState: { active: { id: 'known' } }, claudeQuotaRefusalPending: false,
     };
     const emit = loadWorkerFunction<(events: readonly TranscriptEvent[]) => void>('maybeEmitStructuredRateLimit', scope);
     const refusal: TranscriptEvent = {
@@ -102,21 +97,14 @@ describe('a structured limit the worker emits is a limit of the turn on the core
       timestamp: '2026-12-04T02:00:02Z',
       message: { role: 'assistant', content: [{ type: 'text', text: 'API Error: 429 rate_limit_error' }] },
     };
-    emit([{ ...refusal, uuid: 'still-bound-to-old-login' }]);
-    expect(sent).toHaveLength(0);
     emit([{
       type: 'assistant', sessionId: 'current', timestamp: '2026-12-04T02:00:03Z',
       message: { role: 'assistant', model: 'claude-test', stop_reason: 'end_turn', content: 'a real answer' },
     }]);
-    emit([
-      refusal,
-      { ...refusal, uuid: 'old-login', sessionId: 'original', timestamp: '2026-12-04T02:00:04Z' },
-    ]);
-    expect(sent).toHaveLength(0);
-
-    emit([{ ...refusal, uuid: 'new-login', timestamp: '2026-12-04T02:00:05Z' }]);
-    expect(sent).toHaveLength(1);
-    expect(progressAfterCoreReceives(sent[0])?.limit).toMatchObject({ kind: 'rate' });
+    emit([refusal, { ...refusal, sessionId: 'previous', timestamp: '2026-12-04T02:00:04Z' }]);
+    emit([{ ...refusal, uuid: 'new-refusal', timestamp: '2026-12-04T02:00:05Z' }]);
+    expect(seen.map(s => s.kind)).toEqual(['answered', 'refused']);
+    expect(seen[1].refusal).toMatchObject({ id: 'new-refusal', nativeId: 'current', login: 'active' });
   });
 
   it('Codex rollout usage-limit terminal', () => {

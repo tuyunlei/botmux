@@ -533,6 +533,12 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'claudeOwnerChooserHoldsInput') return () => false;
     if (key === 'noteOwnerChooserInputWrite') return () => {};
     if (key === 'claudeLimitEvidenceAfterMs') return 0;
+    if (key === 'claudeQuotaBlocksAutomatic') return () => {
+      const tracker = scope.usageLimitTracker as { detectedThisTurn(seq: number): boolean; currentTurn(): number } | undefined;
+      return tracker?.detectedThisTurn(tracker.currentTurn()) ?? false;
+    };
+    if (key === 'claudeQuotaCanWrite') return () => true;
+    if (key === 'claudeQuotaState' || key === 'ownerChooserPermit') return undefined;
     if (key === 'ownerChooserRunActive') return () => false;
     if (key === 'ownerChooserEligible') return () => false;
     if (key === 'recordStructuredInput') return () => {};

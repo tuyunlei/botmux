@@ -64,7 +64,7 @@ export type ClaudeOwnerScreen =
     copyTo: string;
     focused: ClaudeOwnerConfirmOption | null;
   }
-  | { kind: 'rate_limit_menu' }
+  | { kind: 'rate_limit_menu'; canEscape?: false }
   /** One of the screens above, but not in a shape this module can act on. */
   | { kind: 'unrecognised'; reason: string };
 
@@ -186,10 +186,15 @@ export function parseClaudeOwnerScreen(rawScreen: string): ClaudeOwnerScreen | n
   // The command and weekly-limit banner can both survive in scrollback.
   const menu = lines.slice(Math.max(tailStart, lastIndexMatching(lines, COMPOSER_RULE_RE) + 1));
   if (menu.some(line => /^[ ┃│]*What do you want to do\?$/.test(line))
-    && menu.some(line => /^[ ┃│❯›>]*1\. Stop and wait for limit to reset$/.test(line))
-    && menu.some(line => /^[ ┃│❯›>]*2\. Wait here, then continue automatically at .+$/.test(line))
-    && menu.some(line => /^[ ┃│]*[❯›>] +[1-9]\. /.test(line))) {
-    return { kind: 'rate_limit_menu' };
+    && menu.some(line => /^[ ┃│❯›>]*1\. Stop and wait for limit to reset$/.test(line))) {
+    const options = menu.map(line => line.replace(/^[ ┃│❯›>]*/, ''));
+    const second = options.findIndex(line => line.startsWith('2. '));
+    const next = options.findIndex((line, index) => index > second && (/^[1-9]\. /.test(line) || !line || /^Enter to confirm/.test(line)));
+    const wait = second < 0 ? '' : options.slice(second, next < 0 ? undefined : next).join(' ');
+    const focused = menu.filter(line => /^[ ┃│]*[❯›>] +[1-9]\. /.test(line));
+    const complete = focused.length === 1
+      && /^2\. Wait here, then continue automatically (?:at \S.+|shortly|when the limit resets)$/.test(wait);
+    return complete ? { kind: 'rate_limit_menu' } : { kind: 'rate_limit_menu', canEscape: false };
   }
   return null;
 }
@@ -197,7 +202,7 @@ export function parseClaudeOwnerScreen(rawScreen: string): ClaudeOwnerScreen | n
 /** Cheap pre-filter for a PTY chunk or rendered snapshot: may it show the
  *  chooser or its confirmation? Whitespace may be cursor moves in a chunk. */
 export function mayShowClaudeOwnerChooser(text: string): boolean {
-  if (!text) return false;
+  if (!/another|Copy|What|Stop|limit/i.test(text)) return false;
   const plain = stripAnsiScreenText(text).replace(/\s+/g, '');
   return plain.includes('Thissessionbelongstoanotheraccount')
     || plain.includes('Copythissessionto')

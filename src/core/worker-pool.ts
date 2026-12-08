@@ -1,3 +1,4 @@
+import { advanceClaudeQuota, type ClaudeQuotaSignal } from '../services/claude-quota-recovery.js';
 import {
   consumeTerminalWakeHoldForAttach,
   holdTerminalWakeForHandshake,
@@ -6621,6 +6622,8 @@ export function clearUsageLimitState(
   ds: DaemonSession,
   opts?: { clearUnclaimedProvisionalFailedTurn?: boolean },
 ): void {
+  if (ds.session.claudeQuotaRecovery?.active
+    && (!ds.session.cliId || ds.session.cliId === 'claude-code')) return;
   const previous = ds.usageLimit;
   if (previous) rememberSessionAntigravityQuota(ds, previous);
   const prevFailed = ds.session.lastFailedTurn;
@@ -6658,6 +6661,8 @@ export function clearUsageLimitState(
 /** Clear in-memory usage-limit timers, latches, and turn scope at a new-turn or
  *  re-fork boundary before the caller invokes `persistStreamCardState(ds)`. */
 export function resetUsageLimitForNewTurn(ds: DaemonSession): void {
+  if (ds.session.claudeQuotaRecovery?.active
+    && (!ds.session.cliId || ds.session.cliId === 'claude-code')) return;
   if (ds.usageLimit) rememberSessionAntigravityQuota(ds, ds.usageLimit);
   cancelComposerRecoveryRetry(ds);
   cancelUsageLimitPersistRetry(ds);
@@ -6826,10 +6831,16 @@ function armUsageLimitRetryTimer(ds: DaemonSession, previous?: CliUsageLimitStat
     publishWaitingPatch(ds);
     syncUsageRefreshTimer(ds);
     scheduleUsageLimitCardPatch(ds);
+    if (ds.session.claudeQuotaRecovery?.active && ds.worker && !ds.worker.killed) {
+      ds.worker.send({ type: 'claude_quota_state', state: ds.session.claudeQuotaRecovery } satisfies DaemonToWorker);
+    }
   }, delayMs);
 }
 
 export function restoreUsageLimitRuntimeState(ds: DaemonSession): void {
+  if (!ds.session.cliId || ds.session.cliId === 'claude-code') {
+    ds.usageLimit = ds.session.claudeQuotaRecovery?.active?.limit ?? ds.usageLimit;
+  }
   if (!ds.usageLimit) return;
   // 旧会话只存了当前限额，恢复时先保留它的身份，后续清除状态也能识别残留提示
   rememberSessionAntigravityQuota(ds, ds.usageLimit);
@@ -7202,7 +7213,7 @@ function resolveUsageAwareScreenStatus(
     expiredAntigravityQuota?: CliUsageLimitState;
     antigravityQuotaCursor?: AntigravityQuotaRecoveryCursor;
     content?: string;
-    usageLimitRecovery?: 'antigravity-ready-composer' | 'claude-login-changed';
+    usageLimitRecovery?: 'antigravity-ready-composer';
     turnId?: string;
     dispatchAttempt?: number;
     directSubmit?: boolean;
@@ -7236,10 +7247,8 @@ function resolveUsageAwareScreenStatus(
       || Boolean(content && isAntigravityWorkingScreen(content)));
     const composerRecovered = frame.usageLimitRecovery === 'antigravity-ready-composer'
       && sessionCliId(ds, getBot(ds.larkAppId).config) === 'antigravity';
-    const claudeLoginRecovered = frame.usageLimitRecovery === 'claude-login-changed'
-      && sessionCliId(ds, getBot(ds.larkAppId).config) === 'claude-code';
     if (expiredSameEpisode || isExpiredNativeAntigravityQuota(previous, nowMs)
-      || workRecovered || composerRecovered || claudeLoginRecovered) {
+      || workRecovered || composerRecovered) {
       try {
         clearUsageLimitState(ds, { clearUnclaimedProvisionalFailedTurn: composerRecovered });
       } catch (error) {
@@ -27834,6 +27843,7 @@ function forkWorkerPrepared(
     rootMessageId: sessionAnchorId(ds),
     workingDir: cwd,
     cliId: agentCfg.cliId,
+    ...(agentCfg.cliId === 'claude-code' ? { claudeQuotaRecovery: ds.session.claudeQuotaRecovery } : {}),
     ...(agentCfg.cliId === 'antigravity' ? {
       antigravityQuotaHistory: ds.antigravityQuotaHistory ?? ds.session.antigravityQuotaHistory,
       antigravityActiveQuota: ds.usageLimit,
@@ -29207,6 +29217,7 @@ function setupWorkerHandlers(
     turnId: string | undefined,
     ownsEpisode?: () => boolean,
     notificationKey?: string,
+    requestUuid?: string,
   ): void => {
     const limitKey = usageLimitStateKey(limit);
     const notifyKey = notificationKey ?? limitKey;
@@ -29223,7 +29234,7 @@ function setupWorkerHandlers(
       );
       const ownerOpenId = ds.session.ownerOpenId;
       const notifyText = ownerOpenId ? `<at id=${ownerOpenId}></at> ${notifyBody}` : notifyBody;
-      scopedReply(notifyText, 'text', turnId).catch((err: any) => {
+      scopedReply(notifyText, 'text', turnId, { uuid: requestUuid }).catch((err: any) => {
         logger.debug(`[${t}] Failed to deliver rate-limit notification: ${err?.message ?? err}`);
       });
     }
@@ -29328,7 +29339,7 @@ function setupWorkerHandlers(
     turnId: string; dispatchAttempt?: number; directSubmitId?: string; status: string;
   }): void => {
     const limit = ds.usageLimit;
-    if (msg.status !== 'completed' || !limit || !ownsLifecycleMutation()) return;
+    if (msg.status !== 'completed' || !limit || !ownsLifecycleMutation() || ds.session.claudeQuotaRecovery?.active) return;
     // An in-flight Antigravity account rotation settles the limit itself.
     if (ds.antigravityRotation?.inFlightToken) return;
     const hw = ds.turnDispatchAttemptHighWater;
@@ -29377,7 +29388,7 @@ function setupWorkerHandlers(
     expiredAntigravityQuota?: CliUsageLimitState;
     antigravityQuotaCursor?: AntigravityQuotaRecoveryCursor;
     content?: string;
-    usageLimitRecovery?: 'antigravity-ready-composer' | 'claude-login-changed';
+    usageLimitRecovery?: 'antigravity-ready-composer';
     turnId?: string;
     dispatchAttempt?: number;
     directSubmit?: boolean;
@@ -29475,6 +29486,10 @@ function setupWorkerHandlers(
     frame: UsageLimitFrameInput,
     provenTurn: string | undefined,
   ): AppliedUsageLimitFrame => {
+    if (ds.session.claudeQuotaRecovery?.active && sessionCliId(ds, botCfg) === 'claude-code') {
+      return { aborted: false, prevStatus: ds.lastScreenStatus, previousLimit: ds.usageLimit,
+        nextStatus: 'limited', triggerEdge: undefined, limitSurfaceChanged: false };
+    }
     const prevStatus = ds.lastScreenStatus;
     const previousLimit = ds.usageLimit;
     const prevTurnScope = ds.usageLimitTurnScope;
@@ -30106,6 +30121,71 @@ function setupWorkerHandlers(
       },
     });
     if (!chainOwnsLimit) notifyOwnerAndHandOff();
+  };
+  const handleClaudeQuotaSignal = (signal: ClaudeQuotaSignal, turnId?: string): void => {
+    const now = Date.now();
+    const previous = ds.session.claudeQuotaRecovery;
+    const previousLimit = ds.usageLimit;
+    const initial = previous ?? (previousLimit && signal.kind !== 'refused' ? { active: {
+      id: randomUUID(), at: ds.usageLimitRecordedAtMs ?? now, limit: previousLimit,
+    } } : undefined);
+    const input = initial?.active && previousLimit?.retryReady && !initial.active.limit.retryReady
+      ? { active: { ...initial.active, limit: { ...initial.active.limit, retryReady: true } } }
+      : initial;
+    let next = advanceClaudeQuota(input, signal, now);
+    const target = signal.kind === 'menu' ? signal.humanTurnId : turnId;
+    const grant = signal.kind === 'menu' && next?.active?.claim?.id === signal.requestId;
+    const visible = target && !isSilentScheduledTurn(ds, target)
+      && !managedAuxUiSuppressed(target, undefined) && !isSilentMessageListenerSession(ds.session)
+      && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly });
+    const notify = visible && next?.active && !next.active.notified && !grant
+      && (signal.kind === 'refused' || signal.kind === 'menu');
+    if (notify && next?.active) next = { active: { ...next.active, notified: true } };
+    if (next !== previous) {
+      ds.session.claudeQuotaRecovery = next;
+      ds.usageLimit = next?.active?.limit;
+      try {
+        persistStreamCardState(ds, { forceWrite: true });
+      } catch (error) {
+        ds.session.claudeQuotaRecovery = previous;
+        ds.session.usageLimit = previousLimit;
+        ds.usageLimit = previousLimit;
+        logger.warn(`[${t}] Claude quota persistence failed: ${String(error)}`);
+        if (signal.kind === 'menu') worker.send({
+          type: 'claude_quota_state', state: previous, requestId: signal.requestId,
+        } satisfies DaemonToWorker);
+        return;
+      }
+      const episodeChanged = previous?.active?.id !== next?.active?.id;
+      if (episodeChanged && next?.active) {
+        ds.lastScreenStatus = 'limited';
+        armUsageLimitRetryTimer(ds);
+        publishWaitingPatch(ds);
+        syncUsageRefreshTimer(ds);
+        scheduleUsageLimitCardPatch(ds);
+      } else if (previous?.active && !next?.active) {
+        if (ds.usageLimitRetryTimer) clearTimeout(ds.usageLimitRetryTimer);
+        ds.usageLimitRetryTimer = undefined;
+        ds.usageLimitTurnScope = undefined;
+        ds.usageLimitRecordedOrder = undefined;
+        ds.usageLimitRecordedAtMs = undefined;
+        ds.rateLimitNotifiedKey = undefined;
+        bumpStreamCardStatusRevision(ds);
+        ds.lastScreenStatus = 'idle';
+        publishUsageLimitRecovery('idle', target);
+        syncUsageRefreshTimer(ds);
+        scheduleUsageLimitCardPatch(ds);
+      }
+    }
+    if (notify && next?.active) {
+      const episode = next.active;
+      notifyQuotaLimitEpisode(episode.limit, target,
+        () => ownsLifecycleMutation() && ds.session.claudeQuotaRecovery?.active?.id === episode.id,
+        episode.id, episode.id);
+    }
+    worker.send({ type: 'claude_quota_state', state: next,
+      ...(signal.kind === 'menu' ? { requestId: signal.requestId } : {}),
+    } satisfies DaemonToWorker);
   };
   const traexCatalogContextKey = traexCatalogConfigKey(botCfg);
   ensureOrdinaryTurnRecoveryAttached(ds, botCfg);
@@ -31422,6 +31502,11 @@ function setupWorkerHandlers(
         );
         break;
       }
+      case 'claude_quota': {
+        if (!ownsLifecycleMutation() || sessionCliId(ds, botCfg) !== 'claude-code') break;
+        handleClaudeQuotaSignal(msg.signal, msg.turnId);
+        break;
+      }
       case 'admit_scheduled_input': {
         let decision: import('./scheduled-input-admission.js').ScheduledInputAdmission = 'retain';
         if (ds.worker === worker && ds.workerGeneration === workerGeneration
@@ -31429,6 +31514,8 @@ function setupWorkerHandlers(
           try {
             decision = admitScheduledInput(ds.session, ds.larkAppId, msg.turnId, callbacks?.loadScheduledTaskForInput,
               (taskId, runId) => scheduledRunTriggerForWorker(ds, taskId, runId));
+            if (decision === 'allow' && sessionCliId(ds, botCfg) === 'claude-code'
+              && (ds.session.claudeQuotaRecovery?.active || ds.usageLimit)) decision = 'retain';
           }
           catch (error) { logger.warn(`[${t}] Scheduled input admission unavailable: ${String(error)}`); }
         }
@@ -39122,7 +39209,7 @@ function setupWorkerHandlers(
     // Catalog maintenance precedes native spawn, so it cannot require an
     // executor binding. The private child channel, current worker generation,
     // account/config fingerprint and locked policy CAS authorize it instead.
-    if (msg.type === 'traex_model_pool_prune' || msg.type === 'admit_scheduled_input' || msg.type === 'turn_input_request') return handleLegacyWorkerMessage(msg);
+    if (msg.type === 'traex_model_pool_prune' || msg.type === 'admit_scheduled_input' || msg.type === 'claude_quota' || msg.type === 'turn_input_request') return handleLegacyWorkerMessage(msg);
     // V1 recovery authenticates its frozen offer/token in the existing host
     // store. It cannot acquire executor control from a new worker envelope.
     if (msg.type === 'final_output_offer') return handleLegacyWorkerMessage(msg);
