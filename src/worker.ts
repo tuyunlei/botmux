@@ -5130,7 +5130,11 @@ function notifyNativeTranscriptConsumedLarkTurn(
       absorbedHost,
     );
   } else if (turn.userUuid) {
-    acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId, turn.userUuid, turn.dispatchAttempt);
+    if (turn.dispatchAttempt === undefined) {
+      acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId, turn.userUuid);
+    } else {
+      acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId, turn.userUuid, turn.dispatchAttempt);
+    }
   } else {
     acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId);
   }
