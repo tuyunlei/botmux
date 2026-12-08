@@ -1339,7 +1339,7 @@ export interface Session {
    *  A turn that re-sends that failed input reuses the card when it fails
    *  the same way (services/failed-turn-rewind.ts). */
   lastFailureCard?: { turnId: string; messageId: string; ownerOpenId?: string };
-  /** Exact external turns whose failures stay with their caller, including recovery after restart. */
+  /** Exact external turns whose automatic finals are internal. Retained across worker and daemon recovery. */
   suppressedTriggerFailureTurns?: Record<string, number>;
   /** A failed input that was cut from the transcript and re-sent (alone or
    *  ahead of a newer input) as `turnId`. While that turn keeps failing
@@ -2701,6 +2701,7 @@ type DaemonToWorkerBase =
    * outbox, or superseded by a newer report; the worker may stop reporting it. */
   | { type: 'cli_launch_notice_ack'; key: string }
   | { type: 'scheduled_input_admitted'; requestId: string; decision: import('./core/scheduled-input-admission.js').ScheduledInputAdmission }
+  | { type: 'claude_steer_provider_commit_persisted'; turnId: string; dispatchAttempt: number }
   | { type: 'deployment_continuation_cancelled'; requestId: string; ok: boolean }
   | { type: 'codex_cli_effort'; requestId: string; effort: string; deadline: number }
   | { type: 'codex_cli_effort_cancel'; requestId: string }

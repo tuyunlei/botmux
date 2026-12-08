@@ -565,3 +565,82 @@ describe('seedBackgroundTasksFromTranscript seeds BridgeTurnQueue for re-attache
     expect(resetCalls).toHaveLength(1);
   });
 });
+
+describe('Claude receipt queue redrive', () => {
+  it('yields to IPC and timers after draining an empty transcript batch', () => {
+    const schedule = vi.fn();
+    const refresh = vi.fn();
+    refresh.mockReturnValue(true);
+    const observe = loadWorkerFunction<(events: TranscriptEvent[]) => void>('observeClaudeBackgroundTasks', {
+      backgroundTaskTracker: { canStartForegroundTurn: () => false, observe: () => {} },
+      refreshBackgroundWait: () => {},
+      applyBackgroundAuthorityTransition: () => {},
+      applyClaudeTranscriptEventToAuthorityHold: () => {},
+      backgroundAuthorityHold: {},
+      legacyAgentAckPairer: {},
+      claudeSteerReceipts: [{}],
+      refreshClaudeSteerReceipts: refresh,
+      pendingMessages: [{}],
+      claudeSteerWaitingForFingerprint: () => false,
+      queueMicrotask: schedule,
+    });
+
+    observe([]);
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(schedule).not.toHaveBeenCalled();
+
+    observe([prompt(1_000)]);
+    expect(schedule).toHaveBeenCalledOnce();
+
+    schedule.mockClear();
+    refresh.mockImplementation((onProgress: () => void) => { onProgress(); return true; });
+    observe([]);
+    expect(schedule).toHaveBeenCalledOnce();
+  });
+
+  it('returns a dead Claude process’s held input to the queue once and lets IPC run', () => {
+    const held = { turnId: 'old-held', content: 'retained follow-up' };
+    const newer = { turnId: 'new-arrival', content: 'subsequent input' };
+    const pendingMessages = [newer];
+    const scheduled: Array<() => void> = [];
+    const persist = vi.fn();
+    const scope = {
+      backgroundTaskTracker: { canStartForegroundTurn: () => false },
+      refreshBackgroundWait: () => {},
+      claudeSteerReceipts: [{ item: held, status: 'held' }],
+      claudeSteerJournal: 'fixture-journal',
+      claudeForegroundRuntime: () => undefined,
+      refreshClaudeSteerReceipt: () => {},
+      claudeSteerProcessGone: () => true,
+      inspectRetiredClaudeSteer: () => 'unconsumed',
+      dropFailedBridgeMark: () => {},
+      dropQueuedTurnRecord: () => {},
+      turnTerminalEmitted: () => false,
+      persistClaudeSteerAttempt: persist,
+      shortCorrelationId: (turnId: string) => turnId,
+      log: () => {},
+      closeRequested: false,
+      cliSubmissionInFlight: undefined,
+      pendingMessages,
+      claudeSteerWaitingForFingerprint: () => false,
+      queueMicrotask: (callback: () => void) => scheduled.push(callback),
+      flushPending: () => observe([]),
+    };
+    const observe = loadWorkerFunction<(events: TranscriptEvent[]) => void>('observeClaudeBackgroundTasks', {
+      ...scope,
+      refreshClaudeSteerReceipts: loadWorkerFunction('refreshClaudeSteerReceipts', scope),
+    });
+
+    observe([]);
+    expect(persist).toHaveBeenCalledOnce();
+    expect(persist).toHaveBeenCalledWith('fixture-journal', expect.objectContaining({ item: held, replayReady: true }),
+      expect.objectContaining({ item: held, status: 'held' }));
+    expect(pendingMessages).toEqual([held, newer]);
+    expect(scheduled).toHaveLength(1);
+
+    scheduled.shift()!();
+    expect(scheduled).toHaveLength(0);
+    expect(persist).toHaveBeenCalledOnce();
+    expect(pendingMessages).toEqual([held, newer]);
+  });
+});

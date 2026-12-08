@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ts from 'typescript';
+import { isTriggerFailureSuppressed, isTriggerOutputSuppressed } from '../../src/core/trigger-final-suppression.js';
 import { controllerForSession } from '../../src/core/session-controller.js';
 import { activeSessionKey } from '../../src/core/types.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
@@ -166,6 +167,8 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // Direct-submit recovery IDs are exercised against the full worker-pool
   // handler in rate-limit-notify. Unrelated source slices use a miss rather
   // than materializing a partial module-local recovery ledger.
+  if (key === 'isTriggerOutputSuppressed') return isTriggerOutputSuppressed;
+  if (key === 'isTriggerFailureSuppressed') return isTriggerFailureSuppressed;
   if (key === 'noteDirectInputSubmission') return () => false;
   // #4450 auto-title poller / title-patch seams for sliced worker-pool handlers.
   if (key === 'cliAutoTitlePoller') return scope[key] ??= { trigger: () => {}, dispose: () => {} };
