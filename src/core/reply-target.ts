@@ -168,11 +168,11 @@ function capEvictedAdmissions(evictedAt: Record<string, string>, max: number): R
 /** Prune `targets` down to REPLY_TARGETS_MAX oldest-first, IN PLACE, and return
  *  the structured prune result: `through` is the new high-water mark = max
  *  (previous watermark, latest evicted `updatedAt`), while `evictedAt` preserves
- *  the exact admission time of the batch's evicted turns. Both replyTargets
- *  writers (beginReplyTargetTurn + trigger-final-suppression's
- *  inheritTriggerReplyAnchor) route eviction through
- *  {@link commitReplyTargetPrune} so the ISO watermark stays a plain string for
- *  older readers and the evicted admissions accumulate in a separate field.
+ *  the exact admission time of the batch's evicted turns. Reply target writers
+ *  (beginReplyTargetTurn) route eviction through {@link commitReplyTargetPrune}
+ *  so the ISO watermark stays a plain string for older readers and the evicted
+ *  admissions accumulate in a separate field — `botmux send` compares the
+ *  returned watermark against the turn window to decide incompleteness.
  *
  *  `pinnedTurnIds` lists turns whose routing record a LIVE built-in CronCreate
  *  task (or a running background task) still reports into (see
