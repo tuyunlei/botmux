@@ -16,6 +16,37 @@ const input: ActiveClaudeSteerInput = {
   content: '<workspace_recall trust="untrusted">Relevant evidence</workspace_recall>',
 };
 
+it('routes only a live native foreground with the requested turn and attempt', () => {
+  const scope = {
+    matchesActiveClaudeScope: () => true,
+    closeRequested: false,
+    usesClaudeForegroundFifo: () => true,
+    isDutyTurn: () => false,
+    sessionId: input.sessionId,
+    bridgeBaselineDone: true,
+    bridgeIngest: vi.fn(),
+    emittedTurnTerminals: { statusOf: vi.fn((): string | undefined => undefined) },
+    currentBotmuxTurnId: input.expectedTurnId,
+    currentBotmuxDispatchAttempt: input.expectedAttempt,
+    activeTurnAuthority: { snapshot: () => ({ turnId: input.expectedTurnId, dispatchAttempt: input.expectedAttempt, started: true }) },
+    backgroundTaskTracker: { hasOpenForegroundTurn: () => true, hasQueuedTaskWake: () => false },
+    claudeForegroundRuntime: vi.fn((): object | undefined => ({ nativeId: nativeSessionId })),
+    backgroundAuthorityHold: { isWakeActive: () => false },
+    pendingMessages: [{ turnId: 'om_queued', dispatchAttempt: 3 }],
+  };
+  const route = loadWorkerFunction<(target: ActiveClaudeSteerInput, turnId: string, attempt?: number) => string>(
+    'activeClaudeRoute', scope,
+  );
+  expect(route(input, input.expectedTurnId, input.expectedAttempt)).toBe('active');
+  expect(route(input, input.expectedTurnId, 3)).toBe('ended');
+  expect(route(input, 'om_queued', 3)).toBe('pending');
+  expect(route(input, 'om_other', input.expectedAttempt)).toBe('ended');
+  scope.claudeForegroundRuntime.mockReturnValue(undefined);
+  expect(route(input, input.expectedTurnId, input.expectedAttempt)).toBe('pending');
+  scope.emittedTurnTerminals.statusOf.mockReturnValue('completed');
+  expect(route(input, input.expectedTurnId, input.expectedAttempt)).toBe('ended');
+});
+
 it('admits one bound active delivery and rejects an ended or withdrawn origin before enqueue', () => {
   const pendingMessages: PendingCliInput[] = [];
   const scope = {
