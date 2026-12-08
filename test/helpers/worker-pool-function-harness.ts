@@ -412,8 +412,7 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
     'failRequiredReplyCotHolds', 'clearWorkerRuntimeProvenance', 'clearDedupReconcileRetryTimer',
     'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard', 'replacementStartReadiness',
     'canSafelyReplaceIdleWorker', 'isWorkerReadyForSuspend', 'cancelWorkerTurnInputs', 'supersedeWorkerRecall',
-    'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter',
-    'publishExecutionCapacityProjection',
+    'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter', 'triggerOutputWithheld', 'suppressedTriggerFailureNotice', 'publishExecutionCapacityProjection',
     // PR #4884: the cli_session_id / worker-reset / fresh-spawn clauses call this
     // module-local lifecycle clearer; sliced legacy handlers erase the module
     // scope, so resolve the real extracted function (its dashboardEventBus
