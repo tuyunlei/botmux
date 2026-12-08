@@ -39473,6 +39473,10 @@ async function flushPending(): Promise<void> {
   // flushPendingInjections 消费完 barrier 后由其 finally 的 re-kick 排空。
   if (shouldDeferUserFlush(pendingInjections)) return;
   if (bareShellLaunchBlocked) return;  // launch is held at a bare shell — don't type prompts into it
+  const serialClaude = typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo();
+  // Only managed Claude can admit a successor as a live steer of a durable turn.
+  // Other CLIs must keep their delivery gate ahead of composer and dialog probes.
+  if (!serialClaude && !pendingInputMayFlush(durableTurnInFlight, pendingMessages[0])) return;
   // A no-native or locally-unregistered RPC delivery is deliberately
   // fail-closed: its exact execution state is unknown. Codex normally permits
   // type-ahead/steer, but admitting a successor here could merge it into the
@@ -39567,7 +39571,6 @@ async function flushPending(): Promise<void> {
   if (claudeBridgeActive && bridgeBaselineDone && typeof bridgeIngest === 'function') {
     try { bridgeIngest(); } catch { /* best-effort */ }
   }
-  const serialClaude = typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo();
   const foregroundBoundaryAtEntry = serialClaude ? claudeForegroundBoundary : 0;
   const foregroundReadyEdgesAtEntry = serialClaude ? promptReadyEdges : 0;
   const head = pendingMessages[0];
@@ -39668,7 +39671,7 @@ async function flushPending(): Promise<void> {
     && !currentTurnHasFinalEvidence();
   const claudeTypeAhead = canClaudeTypeAhead(head);
   // Only a live Claude steer can share a durable attempt before its terminal.
-  if (!claudeTypeAhead && !pendingInputMayFlush(durableTurnInFlight, head)) return;
+  if (serialClaude && !claudeTypeAhead && !pendingInputMayFlush(durableTurnInFlight, head)) return;
   const typeAheadAllowed = claudeTypeAhead || !serialClaude && (pendingInputAllowsTypeAhead(
     effectiveSupportsTypeAhead,
     durableTurnInFlight,
