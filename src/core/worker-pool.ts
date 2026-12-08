@@ -28925,6 +28925,7 @@ function setupWorkerHandlers(
   // The live worker produced an answer the contract will not post. Without the
   // notice the card stays "working" and the user never learns the reply is gone.
   const undeliveredFinalNotices = new Set<string>();
+  const absorbedTriggerFinalsInFlight = new Map<string, Array<(owned: boolean) => void>>();
   const archivedUndeliveredFinals = new Map<string, import('../services/undelivered-reply-archive.js').ArchivedUndeliveredReply | null>();
   const reportUndeliveredFinal = (final: Extract<WorkerToDaemon, { type: 'final_output' }>, reason: string): void => {
     if (ds.worker !== worker || isTriggerOutputSuppressed(ds, final)) return;
@@ -30737,7 +30738,23 @@ function setupWorkerHandlers(
           if (sessionController && ownsWorkerSession() && !isSessionTransferring(ds) && !sessionController.currentAuthority()) {
             reportUndeliveredFinal(msg, 'superseded_runtime');
           }
-          deliverFinalOutputWithShutdownDrain(ds, msg, t, ownsLifecycleMutation, answerPersisted);
+          if (!msg.absorbedTriggerHost) {
+            deliverFinalOutputWithShutdownDrain(ds, msg, t, ownsLifecycleMutation, answerPersisted);
+            return undefined;
+          }
+          // The first provider write may still be awaiting its receipt when
+          // a duplicate member final arrives. Share that attempt and its ACK.
+          const inFlight = absorbedTriggerFinalsInFlight.get(dedupeKey);
+          if (inFlight) {
+            inFlight.push(answerPersisted);
+            return undefined;
+          }
+          const acknowledgements = [answerPersisted];
+          absorbedTriggerFinalsInFlight.set(dedupeKey, acknowledgements);
+          deliverFinalOutputWithShutdownDrain(ds, msg, t, ownsLifecycleMutation, owned => {
+            absorbedTriggerFinalsInFlight.delete(dedupeKey);
+            acknowledgements.forEach(acknowledge => acknowledge(owned));
+          });
           return undefined;
         }
         try {
@@ -39253,9 +39270,6 @@ function setupWorkerHandlers(
     // executor binding. The private child channel, current worker generation,
     // account/config fingerprint and locked policy CAS authorize it instead.
     if (msg.type === 'traex_model_pool_prune' || msg.type === 'admit_scheduled_input' || msg.type === 'turn_input_request') return handleLegacyWorkerMessage(msg);
-    // The pre-write source lookup only returns a scoped validity decision to
-    // the current worker. The handler checks generation and session again,
-    // including after the lookup, so a runtime rotation cannot strand the ACK.
     // V1 recovery authenticates its frozen offer/token in the existing host
     // store. It cannot acquire executor control from a new worker envelope.
     if (msg.type === 'final_output_offer') return handleLegacyWorkerMessage(msg);
