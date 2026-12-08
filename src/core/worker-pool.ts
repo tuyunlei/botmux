@@ -19914,7 +19914,7 @@ function withTurnCaller(ds: DaemonSession, message: TransferBufferedInput): Tran
 }
 
 function stageLarkRecallInput(ds: DaemonSession, turnId: string | undefined): void {
-  if (!turnId || ds.session.vcMeetingReceiver) return;
+  if (!turnId) return;
   const context = ds.session.turnReplyContexts?.[turnId];
   const source = larkRecallSource(context?.crossChatOrigin?.sourceChatId ?? ds.chatId,
     context?.sourceMessageId ?? (turnId.startsWith('om_') ? turnId : undefined));
@@ -28248,7 +28248,6 @@ function forkWorkerPrepared(
   initMsg.scheduledRun = scheduledRunForWorker(ds, initMsg.turnId);
   initMsg.scheduledRuns = scheduledRunsForWorker(ds);
   rememberScheduledTurnCaller(ds, initAttributionTurnId, initTrustedCaller);
-  if (initMsg.prompt && typeof stageLarkRecallInput === 'function') stageLarkRecallInput(ds, initMsg.turnId);
   {
     const initCallerOpenId = turnCallerOpenIdFor(ds, initMsg.turnId);
     if (initCallerOpenId) initMsg = { ...initMsg, turnCallerOpenId: initCallerOpenId };
@@ -28260,6 +28259,7 @@ function forkWorkerPrepared(
       commitAcceptedInputTitle(ds, initTitlePlan);
     }
   } else {
+    if (initMsg.prompt && typeof stageLarkRecallInput === 'function') stageLarkRecallInput(ds, initMsg.turnId);
     afterWorkerIpcBootstrap(worker, () => {
       if (ds.worker !== worker || ds.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
       // Bootstrap may wait while a human stops, supersedes the task, or rebinds

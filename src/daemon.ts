@@ -13360,8 +13360,17 @@ async function deliverLarkRecallNotices(appId: string): Promise<void> {
     for (const notice of store.pendingNotices(sessions.map(ds => ds.session.sessionId))) {
       const target = findActiveBySessionId(notice.sessionId);
       if (!target || target.larkAppId !== appId || target.session.status !== 'active') continue;
-      const result = await triggerSessionTurn(larkRecallNoticeRequest(notice), { larkAppId: appId, activeSessions });
-      if (result.ok && result.action !== 'ignored') store.noteNotified(notice);
+      const result = await triggerSessionTurn(larkRecallNoticeRequest(notice), {
+        larkAppId: appId, activeSessions, localSessionNotice: target,
+      });
+      if (result.ok && result.action !== 'ignored') {
+        store.settleNotice(notice, 'accepted');
+      } else if (result.idempotent) {
+        // The dispatch ledger owns any ambiguous post-barrier attempt. A
+        // fresh key here could send a second notice to the same session.
+        store.settleNotice(notice, 'uncertain');
+        logger.warn(`[lark-recall] notice handoff unconfirmed for ${notice.messageId} in ${notice.sessionId}`);
+      }
     }
   } catch (error) {
     logger.warn(`[lark-recall] ${error instanceof Error ? error.message : String(error)}`);

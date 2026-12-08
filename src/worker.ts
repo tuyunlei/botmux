@@ -38413,6 +38413,7 @@ async function flushPending(): Promise<void> {
       const recallStore = typeof workerLarkRecall === 'function' ? workerLarkRecall(lastInitConfig, item.turnId) : undefined;
       const withdrawn = recallStore?.recalledInput(sessionId!, item.turnId!) ?? [];
       const withdrawal = withdrawn.length ? recalledLarkInput(withdrawn) : undefined;
+      if (withdrawal && item.turnId && sessionId) removePromptContextForTurn(sessionId, item.turnId);
       const turnInputText = withdrawal ?? (turnInput ? applyTurnInput(item.content, turnInput) : item.content);
       // Like the host's other write-edge additions, the rewrite moves this
       // turn's prompt-hook sidecar to the new text, or inlines it when it cannot.
@@ -38437,7 +38438,9 @@ async function flushPending(): Promise<void> {
       });
       const cursorInputMarker = cursorWrite.marker;
       const msg = cursorWrite.content;
-      const pluginStructuredInput = withdrawal && item.codexAppInput ? { text: withdrawal }
+      const pluginStructuredInput = withdrawal && item.codexAppInput ? {
+        text: withdrawal, clientUserMessageId: item.codexAppInput.clientUserMessageId,
+      }
         : turnInput ? applyTurnInputToStructured(item.codexAppInput, turnInput) : item.codexAppInput;
       let submittedText = pluginStructuredInput?.text ?? msg;
       let turnSeq = usageLimitTracker.currentTurn();
@@ -38467,9 +38470,14 @@ async function flushPending(): Promise<void> {
       const typedIntoComposer = !writeBackend.submitTurn && !writeRpcEngine
         && !(item.codexAppInput && writeAdapter.writeStructuredInput);
       let recallVetoed = false;
-      const commitRecallSource = (): void => {
-        if (!withdrawal && recallStore?.commitInput(sessionId!, item.turnId!).length) {
+      let recallVetoedOwnedDraft = false;
+      const checkRecallSource = (at: 'before-draft' | 'handoff' | 'owned-draft'): void => {
+        if (withdrawal || !recallStore) return;
+        const recalled = at === 'before-draft' ? recallStore.recalledInput(sessionId!, item.turnId!)
+          : recallStore.commitInput(sessionId!, item.turnId!);
+        if (recalled.length) {
           recallVetoed = true;
+          recallVetoedOwnedDraft = at === 'owned-draft';
           throw new SubmissionWriteError('Lark message recalled before native submission', undefined, false);
         }
       };
@@ -38485,7 +38493,7 @@ async function flushPending(): Promise<void> {
           webWireWriteRefused = true;
           throw new SubmissionWriteError('Web terminal wire is dirty before the native write', 'web_terminal_input_wire_dirty', false);
         }
-        if (!writeRpcEngine && (writeAdapter.id !== 'claude-code' || !typedIntoComposer)) commitRecallSource();
+        if (!writeRpcEngine && (writeAdapter.id !== 'claude-code' || !typedIntoComposer)) checkRecallSource('handoff');
         normalWritePrepared = true;
         if (cliSubmissionInFlight?.item === item) cliSubmissionInFlight.scheduledWritePending = undefined;
         if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
@@ -38940,7 +38948,7 @@ async function flushPending(): Promise<void> {
               `Steering active Remote Runner turn with input `
               + `${item.turnId.substring(0, 12)} (${msg.length} chars)`,
             );
-            commitRecallSource();
+            checkRecallSource('handoff');
             result = await writeBackend.submitTurn({
               sessionOrigin: workerSessionEventScope?.origin(item.turnId, item.dispatchAttempt),
               content: msg,
@@ -39050,7 +39058,7 @@ async function flushPending(): Promise<void> {
               }
               rpcTurnGeneration!.steerNativeTurnId = activeNativeTurnId;
               rpcSteering = true;
-              commitRecallSource();
+              checkRecallSource('handoff');
               rpcNativeTurnId = (await writeRpcEngine.steerTurn(
                 rpcContext?.content ?? msg, rpcTurnIdentity!, activeNativeTurnId,
                 { onDispatch: prepareNormalWrite },
@@ -39060,7 +39068,7 @@ async function flushPending(): Promise<void> {
             // Commit attribution/durable ownership only once the frame is on
             // the socket: a not_sent rejection (dead socket, concurrent start)
             // then leaves nothing to undo and the retained head retries cleanly.
-            commitRecallSource();
+            checkRecallSource('handoff');
             rpcNativeTurnId = (await writeRpcEngine.sendTurn(
               rpcContext?.content ?? msg,
               rpcTurnIdentity!,
@@ -39201,7 +39209,7 @@ async function flushPending(): Promise<void> {
                 turnId: item.turnId,
                 dispatchAttempt: item.dispatchAttempt,
                 ...(foregroundReady ? {
-                  beforeSubmit: requireForegroundBeforeWrite,
+                  beforeSubmit: () => { requireForegroundBeforeWrite(); checkRecallSource('before-draft'); },
                   beforeClaudeEnter: async () => {
                     // The draft belongs to this flush. If a task completion
                     // arrived during paste, let its native turn finish before
@@ -39209,7 +39217,7 @@ async function flushPending(): Promise<void> {
                     const deadline = Date.now() + 30_000;
                     while (ownsForegroundRuntime() && Date.now() < deadline) {
                       if (foregroundAvailable(true)) {
-                        commitRecallSource();
+                        checkRecallSource('owned-draft');
                         beginCliWriteCycle();
                         prepareNormalWrite();
                         log(`Submitting CLI input turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType}`);
@@ -39221,11 +39229,14 @@ async function flushPending(): Promise<void> {
                     return false;
                   },
                 } : {
-                  ...(serialClaude ? {
-                    beforeSubmit: () => log(`Submitting CLI input turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType}`),
+                  ...(serialClaude || (writeAdapter.id === 'claude-code' && recallStore) ? {
+                    beforeSubmit: () => {
+                      checkRecallSource('before-draft');
+                      if (serialClaude) log(`Submitting CLI input turn=${shortCorrelationId(item.turnId)} transport=${effectiveBackendType}`);
+                    },
                   } : {}),
                   ...(writeAdapter.id === 'claude-code' && recallStore && !withdrawal ? {
-                    beforeClaudeEnter: async () => { commitRecallSource(); return true; },
+                    beforeClaudeFirstEnter: () => checkRecallSource('owned-draft'),
                   } : {}),
                 }),
                 ...(writeAdapter.writeInputDefersPreparation === true ? { beforeSubmit: () => {
@@ -39305,7 +39316,7 @@ async function flushPending(): Promise<void> {
                 () => {
                   // Record proof before Claude can read the frame. An untouched
                   // socket fallback must never arm peer attribution or disable replay.
-                  commitRecallSource();
+                  checkRecallSource('handoff');
                   if (foregroundReady) {
                     requireForegroundBeforeWrite();
                     beginCliWriteCycle();
@@ -39387,10 +39398,15 @@ async function flushPending(): Promise<void> {
       } catch (err: any) {
         if (recallVetoed && writeContinuationIsCurrent()) {
           if (rpcTurnIdentity && rpcTurnGeneration) clearAwaitingRpcActivation(rpcTurnIdentity, rpcTurnGeneration);
-          if (writeAdapter.id === 'claude-code' && cliSubmissionInFlight?.composerOwned) {
+          if (tracksCodexAppLiveness) {
+            if (codexAppDispatchReservation) codexAppTurnDispatchQueue.cancelExact(codexAppDispatchReservation.handle);
+            codexAppPromptReplay.cancelSubmission(codexAppTurnLiveness, codexAppReadyAuthority, codexAppLivenessHandle);
+          }
+          if (recallVetoedOwnedDraft || tracksCodexAppLiveness) {
             // Claude has a draft, but Enter was vetoed. Keep the draft isolated
             // until its normal readiness guard sees an empty composer.
-            claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
+            if (recallVetoedOwnedDraft) claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
+            if (item.turnId && sessionId) removePromptContextForTurn(sessionId, item.turnId);
             if (item.turnId) emitTurnTerminal(item.turnId, 'cancelled', 'lark_message_recalled', item.dispatchAttempt);
             break;
           }

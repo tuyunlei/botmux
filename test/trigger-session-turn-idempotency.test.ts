@@ -18,6 +18,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { validateTriggerRequest, type TriggerRequest } from '../src/services/trigger-types.js';
+import { larkRecallNoticeRequest } from '../src/services/lark-turn-recall.js';
+import { isInChat } from '../src/services/groups-store.js';
 import { buildOrchestratorReportTrigger, deliverReportSessionRelay, retryAutomaticDispatchReport } from '../src/core/report-session-relay.js';
 import type { DaemonSession } from '../src/core/types.js';
 
@@ -289,6 +291,28 @@ describe('turn-level idempotency — worker LIVE (sendWorkerInput) branch', () =
     expect(result.ok).toBe(true);
     expect(ds.suppressedTriggerFinalTurns?.has(result.triggerId!)).toBe(true);
     expect(ds.asyncTriggerResults).toBeUndefined();
+  });
+
+  it('dispatches a local recall notice to the exact session once, without a Feishu read or automatic reply', async () => {
+    const ds = existingDs({ worker: { killed: false, send: vi.fn() } as any });
+    mockGetBot.mockReturnValue({ config: { cliId: 'claude-code', apiOnly: false } });
+    ds.chatId = ds.session.chatId = 'oc_lead';
+    existingRows[0].chatId = 'oc_lead';
+    const req = larkRecallNoticeRequest({ chatId: ds.chatId, messageId: 'om_withdrawn', sessionId: SID, turnId: 'original' });
+    const deps = { larkAppId: APP, activeSessions: activeWith(ds), localSessionNotice: ds };
+    vi.mocked(isInChat).mockClear();
+    const rejected = await triggerSessionTurn(req, { ...deps, externalRequest: true });
+    expect(rejected.ok).toBe(false);
+    expect(mockSendWorkerInput).not.toHaveBeenCalled();
+    const result = await triggerSessionTurn(req, deps);
+    const replay = await triggerSessionTurn(req, deps);
+    expect(result.ok).toBe(true);
+    expect(replay.triggerId).toBe(result.triggerId);
+    expect(mockSendWorkerInput).toHaveBeenCalledOnce();
+    expect(mockSendWorkerInput.mock.calls[0]?.[0]).toBe(ds);
+    expect(isInChat).not.toHaveBeenCalled();
+    expect(ds.suppressedTriggerFinalTurns?.has(result.triggerId!)).toBe(true);
+    expect(ds.session.hiddenThinkingTurns).toContain(result.triggerId);
   });
 
   it('same key + DIFFERENT payload → 409 idempotency_conflict, no second send', async () => {

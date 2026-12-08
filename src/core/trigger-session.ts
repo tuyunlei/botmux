@@ -84,6 +84,9 @@ export interface TriggerSessionDeps {
    *  from outside (core/turn-origin isExternallySubmittedTriggerSource).
    *  Internal relays calling triggerSessionTurn directly never set it. */
   externalRequest?: boolean;
+  /** Host-owned, quiet notice for this exact registered session. It does not
+   * select a destination through Feishu or publish a reply there. */
+  localSessionNotice?: DaemonSession;
   /** Set by the signed webhook's dedicated host IPC route. */
   verifiedUserWebhook?: boolean;
   webhookCredentialProof?: string;
@@ -1817,6 +1820,14 @@ async function dispatchSessionTurn(
   if (req.target.sessionId && !ds) {
     return { ok: false, errorCode: 'session_not_found', error: `active session not found: ${req.target.sessionId}` };
   }
+  const localNotice = deps.localSessionNotice !== undefined;
+  if (localNotice && (deps.externalRequest || !ds || ds !== deps.localSessionNotice
+      || ds.larkAppId !== larkAppId || ds.session.status !== 'active'
+      || rootMessageId || req.target.chatId || ownerActor || runAs !== undefined
+      || req.presentation?.topicMessage !== null || req.presentation.thinking !== 'hidden'
+      || req.options?.suppressFinalOutput !== true)) {
+    return { ok: false, errorCode: 'session_not_found', error: 'local notice requires the exact active session' };
+  }
 
   // A trusted payload executes as instructions, so it must stay inside the
   // connector's scope. The edge enforces fixed chatId / allowChats on chatId,
@@ -1868,7 +1879,7 @@ async function dispatchSessionTurn(
     ? chatId.slice('headless_'.length)
     : undefined;
   let inChat = true;
-  if (!httpVirtual) {
+  if (!httpVirtual && !localNotice) {
     inChat = await groupsStore.isInChat(larkAppId, chatId);
   }
   if (!inChat) {
@@ -2007,7 +2018,7 @@ async function dispatchSessionTurn(
       const targetKey = activeSessionKey(target);
       const stillRegistered = deps.activeSessions.get(targetKey) === target
         || [...deps.activeSessions.values()].includes(target);
-      if (!stillRegistered || target.session.status !== 'active' || (owner && target.larkAppId !== larkAppId)) {
+      if (!stillRegistered || target.session.status !== 'active' || ((owner || localNotice) && target.larkAppId !== larkAppId)) {
         return {
           ok: false,
           triggerId,

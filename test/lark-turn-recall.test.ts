@@ -1,8 +1,9 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LarkTurnRecall, larkRecallNoticeRequest, larkRecallSource, recalledLarkInput } from '../src/services/lark-turn-recall.js';
+import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 
 describe('Lark recall at turn submission', () => {
   let dir: string;
@@ -51,7 +52,7 @@ describe('Lark recall at turn submission', () => {
     });
     expect(larkRecallNoticeRequest(delegated).options?.turnIdempotencyKey)
       .toBe(larkRecallNoticeRequest({ ...delegated, turnId: 'retry' }).options?.turnIdempotencyKey);
-    restarted.noteNotified(delegated);
+    restarted.settleNotice(delegated, 'accepted');
     expect(restarted.pendingNotices(sessions)).toEqual([]);
     expect(worker.commitInput(delegated.sessionId, delegated.turnId)).toEqual([source.messageId]);
   });
@@ -67,5 +68,41 @@ describe('Lark recall at turn submission', () => {
       expect(worker.commitInput(native.sessionId, turn)).toEqual([]);
     }
     expect(daemon.pendingNotices(sessions)).toEqual([native]);
+  });
+
+  it('replaces a queued delegated turn in the actual worker drain before calling its adapter', async () => {
+    const { scope, flush } = workerSubmitHarness();
+    const input = { ...delegated, sessionId: scope.sessionId, turnId: scope.pendingMessages[0].turnId };
+    daemon.stage(input);
+    daemon.recall(source.chatId, source.messageId);
+    scope.workerLarkRecall = () => worker;
+    scope.recalledLarkInput = recalledLarkInput;
+    scope.removePromptContextForTurn = vi.fn();
+    const write = vi.fn(async (_backend: unknown, _text: string) => ({ submitted: true }));
+    scope.cliAdapter.writeInput = write;
+    await flush();
+    expect(write).toHaveBeenCalledOnce();
+    expect(write.mock.calls[0]?.[1]).toBe(recalledLarkInput([source.messageId]));
+    expect(daemon.pendingNotices([input.sessionId])).toEqual([]);
+  });
+
+  it('rechecks a withdrawal that arrives after the worker prepared the prompt but before the write', async () => {
+    const { scope, flush } = workerSubmitHarness();
+    const input = { ...native, sessionId: scope.sessionId, turnId: scope.pendingMessages[0].turnId };
+    daemon.stage(input);
+    scope.workerLarkRecall = () => worker;
+    scope.recalledLarkInput = recalledLarkInput;
+    scope.removePromptContextForTurn = vi.fn();
+    const write = vi.fn(async (_backend: unknown, _text: string) => ({ submitted: true }));
+    scope.cliAdapter.writeInput = write;
+    const transaction = scope.runAmbiguousSubmissionTransaction;
+    scope.runAmbiguousSubmissionTransaction = (...args: unknown[]) => {
+      daemon.recall(source.chatId, source.messageId);
+      return transaction(...args);
+    };
+    await flush();
+    if (!write.mock.calls.length) await flush();
+    expect(write.mock.calls.map(([, text]) => text)).toEqual([recalledLarkInput([source.messageId])]);
+    expect(daemon.pendingNotices([input.sessionId])).toEqual([]);
   });
 });
