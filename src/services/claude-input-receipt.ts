@@ -2,8 +2,6 @@ import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import type { PendingCliInput } from '../utils/pending-input-queue.js';
-import { sameActiveClaudeDelivery, validActiveClaudeDeliveryId, type ActiveClaudeSteerInput,
-  type ActiveClaudeSteerReceipt } from '../core/active-claude-steer.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { pidNotProvablyGone } from '../utils/process-alive.js';
@@ -11,6 +9,7 @@ import { readAttestedProcessStartIdentity, readLinuxBootIdentity } from '../util
 import { scanJsonlFromOffset } from './jsonl-cursor.js';
 import {
   extractClaudeInboxPrompt,
+  extractClaudeTerminalPasteBody,
   extractTurnStartText,
   fingerprintPromptText,
   isMeaningfulQueuedCommand,
@@ -31,10 +30,15 @@ export function observeClaudeInputReceipt(
   onConsumed?: (event: TranscriptEvent) => void,
 ): ClaudeInputReceipt {
   if (receipt === 'consumed') return receipt;
+  const matches = (text: string): boolean => {
+    if (fingerprintPromptText(text) === fingerprint) return true;
+    const body = transport === 'terminal' ? extractClaudeTerminalPasteBody(text) : undefined;
+    return body !== undefined && fingerprintPromptText(body) === fingerprint;
+  };
   for (const event of events) {
     if (event.isSidechain) continue;
     if (event.type === 'queue-operation' && event.operation === 'enqueue') {
-      if (typeof event.content === 'string' && fingerprintPromptText(event.content) === fingerprint) {
+      if (typeof event.content === 'string' && matches(event.content)) {
         receipt = 'held';
       }
       continue;
@@ -43,7 +47,7 @@ export function observeClaudeInputReceipt(
       : isMeaningfulUserEvent(event) || isMeaningfulQueuedCommand(event) || isMidTurnAbsorbedQueuedCommand(event)
         ? extractTurnStartText(event)
         : undefined;
-    if (prompt && fingerprintPromptText(prompt) === fingerprint) {
+    if (prompt && matches(prompt)) {
       onConsumed?.(event);
       return 'consumed';
     }
@@ -51,10 +55,45 @@ export function observeClaudeInputReceipt(
   return receipt;
 }
 
+/** Match the complete command and arguments, independently of the separator
+ * between them. The fingerprint is stored alongside the physical write cursor. */
+export function claudeRawCommandFingerprint(text: string): string {
+  const command = /^(\/[\w:.-]+)(?:[ \t]+(.*))?$/.exec(text.trim());
+  return command ? createHash('sha256').update(JSON.stringify([command[1], command[2] ?? ''])).digest('hex') : '';
+}
+
+/** Read only complete records appended to the owned native session file. */
+export function claudeRawCommandWasRecorded(
+  path: string, file: string, offset: number, fingerprint: string,
+): boolean {
+  if (!/^[0-9a-f]{64}$/.test(fingerprint) || !Number.isSafeInteger(offset) || offset < 0) return false;
+  const stamp = statSync(path, { throwIfNoEntry: false });
+  if (!stamp?.isFile() || stamp.size < offset || `${stamp.dev}:${stamp.ino}` !== file) return false;
+  const nativeId = basename(path, '.jsonl');
+  let matched = false;
+  const scanned = scanJsonlFromOffset(path, offset, {
+    expectedStat: stamp, endOffset: stamp.size,
+    onLine: line => {
+      let row: TranscriptEvent & { commandRun?: { command?: unknown; args?: unknown } };
+      try { row = JSON.parse(line); } catch { return; }
+      if (!row || row.sessionId !== nativeId || row.isSidechain) return;
+      if (row.type !== 'system' || row.subtype !== 'local_command') return;
+      const run = row.commandRun;
+      if (typeof run?.command === 'string' && typeof run.args === 'string') {
+        matched ||= claudeRawCommandFingerprint('/' + run.command + ' ' + run.args) === fingerprint;
+      }
+    },
+  });
+  return !!scanned && matched;
+}
+
 export interface ManagedClaudeSteerAttempt {
   attemptId: string;
+  recallAttemptId?: string;
+  /** Keep a replay on its original journal file if withdrawal changes the batch head. */
+  journalKey?: string;
   item: Pick<PendingCliInput, 'turnId' | 'content' | 'dispatchAttempt'
-    | 'durablePrimaryInbox' | 'structuredSourceTurnIds' | 'queuedActivationToken' | 'activeClaudeSteer'
+    | 'durablePrimaryInbox' | 'structuredSourceTurnIds' | 'queuedActivationToken' | 'mergedInputs'
     | 'chatPrompt' | 'replyTurnId' | 'queueAfterActiveTurn' | 'foreignBotInput' | 'trustedCaller' | 'trustedController'
     | 'turnCallerOpenId' | 'scheduledRun' | 'vcMeetingImTurnOrigin' | 'taskContinuation' | 'linkRefMode'>;
   path: string;
@@ -137,13 +176,15 @@ export function claudeSteerAttemptKey(item: Pick<PendingCliInput, 'turnId' | 'di
 }
 
 function attemptFile(directory: string, attempt: ManagedClaudeSteerAttempt): string {
-  return join(directory, claudeSteerAttemptKey(attempt.item) + '.json');
+  return join(directory, (attempt.journalKey ?? claudeSteerAttemptKey(attempt.item)) + '.json');
 }
 
 function validAttempt(value: unknown): value is ManagedClaudeSteerAttempt {
   if (!value || typeof value !== 'object') return false;
   const record = value as Partial<ManagedClaudeSteerAttempt>;
   return typeof record.attemptId === 'string' && /^[0-9a-f]{32}$/.test(record.attemptId)
+    && (record.journalKey === undefined || /^[a-f0-9]{64}$/.test(record.journalKey))
+    && (record.recallAttemptId === undefined || /^[0-9a-f]{32}$/.test(record.recallAttemptId))
     && typeof record.item?.turnId === 'string' && typeof record.item.content === 'string'
     && (record.item.dispatchAttempt === undefined || Number.isSafeInteger(record.item.dispatchAttempt))
     && typeof record.path === 'string' && isAbsolute(record.path)
@@ -215,39 +256,5 @@ export function finishClaudeSteerAttempt(directory: string, attempt: ManagedClau
       || current.replayReady !== attempt.replayReady || current.accountCopyPending !== attempt.accountCopyPending
       || Boolean(current.nativeReceipt) !== Boolean(attempt.nativeReceipt)) return;
     unlinkSync(path);
-  }, { maxWaitMs: 0 });
-}
-
-type ActiveDeliveryBinding = Omit<ActiveClaudeSteerInput, 'content' | 'reconcileOnly'>;
-type ActiveDeliveryRecord = { binding: ActiveDeliveryBinding; receipt: ActiveClaudeSteerReceipt };
-
-function activeDeliveryReceiptPath(directory: string, id: string): string {
-  if (!validActiveClaudeDeliveryId(id)) throw new Error('Invalid Claude active delivery ID');
-  return join(directory, `receipt-${id}.json`);
-}
-
-export function readActiveClaudeDelivery(directory: string, id: string): ActiveDeliveryRecord | undefined {
-  const path = activeDeliveryReceiptPath(directory, id);
-  const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (!stat) return;
-  if (!stat.isFile()) throw new Error('Invalid Claude active delivery receipt');
-  const record = JSON.parse(readFileSync(path, 'utf8')) as ActiveDeliveryRecord;
-  if (record.binding?.deliveryId !== id || record.receipt?.deliveryId !== id
-    || typeof record.receipt.actualTurnId !== 'string' || typeof record.receipt.nativeSessionId !== 'string') {
-    throw new Error('Invalid Claude active delivery receipt');
-  }
-  return record;
-}
-
-export function recordActiveClaudeDelivery(directory: string, binding: ActiveDeliveryBinding, receipt: ActiveClaudeSteerReceipt): void {
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const path = activeDeliveryReceiptPath(directory, binding.deliveryId);
-  withFileLockSync(path, () => {
-    const existing = readActiveClaudeDelivery(directory, binding.deliveryId);
-    if (existing) {
-      if (!sameActiveClaudeDelivery(existing.binding, binding)) throw new Error('Conflicting Claude active delivery');
-      return;
-    }
-    atomicWriteFileSync(path, JSON.stringify({ binding, receipt }) + '\n', { mode: 0o600, durable: true, followTargetSymlink: false });
   }, { maxWaitMs: 0 });
 }

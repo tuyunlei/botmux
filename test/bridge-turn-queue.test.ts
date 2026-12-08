@@ -52,7 +52,7 @@ function toolResult(uuid: string): TranscriptEvent {
 }
 
 it.each([
-  ['tmux', 2], ['tmux', 3], ['inbox', 2], ['inbox', 3],
+  ['tmux', 2], ['tmux', 3], ['tmux multiline paste', 3], ['inbox', 2], ['inbox', 3],
 ] as const)('settles %s batches of %i native user records with their first turn', (transport, count) => {
   const consumed: Array<[string, string | undefined]> = [];
   const q = new BridgeTurnQueue(undefined, undefined, (turn, proof) => {
@@ -63,23 +63,27 @@ it.each([
   const at = Date.now();
   const messages = Array.from({ length: count }, (_, i) => ({
     turnId: `om_batch_${i}`, text: `<user_message>Distinct queued message ${i}</user_message>`,
-  }));
+  })).map(({ turnId, text }, i) => {
+    if (transport !== 'tmux multiline paste') return { turnId, text, recorded: text };
+    const body = `<message_location message_id="${turnId}" />\n${text}`;
+    return { turnId, text: body, recorded: `<pasted_content id="${8112 + i}">\n${body}\n</pasted_content id="${8112 + i}">` };
+  });
   for (const { turnId, text } of messages) {
     q.mark(turnId, makeFingerprint(text), at, normaliseForFingerprint(text));
     if (transport === 'inbox') q.recordInboxWrite(turnId, undefined, fingerprintPromptText(text));
   }
-  if (transport === 'tmux') {
-    q.ingest(messages.map(({ text }) => ({ type: 'queue-operation', operation: 'enqueue', content: text,
+  if (transport !== 'inbox') {
+    q.ingest(messages.map(({ recorded }) => ({ type: 'queue-operation', operation: 'enqueue', content: recorded,
       timestamp: new Date(at + 1).toISOString() })), path);
     q.ingest(messages.map(() => ({ type: 'queue-operation', operation: 'dequeue',
       timestamp: new Date(at + 2).toISOString() })), path);
   }
   q.ingest([duration('prior-duration')], path);
-  for (const [i, { text }] of messages.entries()) {
+  for (const [i, { text, recorded }] of messages.entries()) {
     const event: TranscriptEvent = transport === 'inbox'
       ? { ...user(`user-${i}`, `Another Claude session sent a message:\n${text}`),
         origin: { kind: 'peer' }, promptSource: 'system', isMeta: true }
-      : user(`user-${i}`, text);
+      : user(`user-${i}`, recorded);
     event.parentUuid = i === 0 ? 'prior-duration' : `user-${i - 1}`;
     const attributed = q.ingest([event], path);
     expect(attributed.map(ev => ev.uuid)).toEqual(i === 0 ? ['user-0'] : []);

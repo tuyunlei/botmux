@@ -4064,6 +4064,28 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(repliedText()).toContain('仍在提交中');
   });
 
+  it.each(['repo', 'worktree', 'opening'] as const)(
+    'keeps independent Feishu source identity for two messages held behind %s', async phase => {
+      const anchor = 'om_recall_buffer_' + phase;
+      const session = seedThreadSession(anchor, 'recall buffered input');
+      session.pendingRepo = phase !== 'opening';
+      session.worktreeCreating = phase === 'worktree';
+      session.initialStartPending = phase === 'opening';
+      session.pendingPrompt = 'original opening body';
+      session.pendingTurnId = 'om_original_opening';
+      for (const [turnId, body] of [['om_first_waiter', 'FIRST WAITING BODY'], ['om_second_waiter', 'SECOND WAITING BODY']]) {
+        await handleThreadReply(makeEventData(turnId, body, anchor), makeCtx(anchor, turnId));
+      }
+      expect(session.pendingTurnId).toBe('om_original_opening');
+      const tail = session.session.queuedActivationTail ?? [];
+      expect(tail.map(entry => entry.turnId)).toEqual(['om_first_waiter', 'om_second_waiter']);
+      expect(tail[0].cliInput.content).toContain('FIRST WAITING BODY');
+      expect(tail[0].cliInput.content).not.toContain('SECOND WAITING BODY');
+      expect(tail[1].cliInput.content).toContain('SECOND WAITING BODY');
+      expect(tail[1].cliInput.content).not.toContain('FIRST WAITING BODY');
+    },
+  );
+
   it('replays a retained queued activation exactly, then releases the later inbound with its own turn id', async () => {
     const anchor = 'om_reparked_activation_root';
     const ds = seedThreadSession(anchor, 're-parked activation');
