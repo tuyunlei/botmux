@@ -138,6 +138,7 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   // scope, so each fixture gets a fresh empty set (no worker is retiring).
   lifecycleRetiringWorkers: () => new WeakMap<object, any>(),
   latestWorkerRestartEpisodes: () => new WeakMap<object, number>(),
+  workerTurnInputs: () => new WeakMap(),
 };
 
 export function resolvePoolDependency(scope: Record<string, any>, key: string | symbol): unknown {
@@ -407,7 +408,7 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
     'requiredReplyCotHoldKey', 'settleRequiredReplyBackground', 'settleRequiredReplyCotMessage', 'finalOutputPolicyTurnId',
     'failRequiredReplyCotHolds', 'clearWorkerRuntimeProvenance', 'clearDedupReconcileRetryTimer',
     'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard', 'replacementStartReadiness',
-    'canSafelyReplaceIdleWorker', 'isWorkerReadyForSuspend',
+    'canSafelyReplaceIdleWorker', 'isWorkerReadyForSuspend', 'cancelWorkerTurnInputs', 'supersedeWorkerRecall',
     'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter',
     'publishExecutionCapacityProjection',
     // PR #4884: the cli_session_id / worker-reset / fresh-spawn clauses call this

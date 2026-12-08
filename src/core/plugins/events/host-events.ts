@@ -11,10 +11,14 @@ export type PublicationOrigin = {
   chatId: string; sessionId: string; turnId: string; dispatchAttempt?: number; sourceMessageId?: string;
 };
 
+// Leave room for the event envelope in the 128 KiB journal record.
+export const MAX_DELIVERY_CONTENT_BYTES = 96 * 1024;
+
 /**
  * A host event as plain data, so a process that does not own the journal can
  * hand it to the daemon that does. The daemon builds the stored event from it.
- * Host acknowledgements are metadata: no prompts, outputs or credentials.
+ * A delivery acknowledgment may carry rendered text from a confirmed write.
+ * It must never carry transport headers, callback values, or credentials.
  */
 export type HostEventRequest =
   | {
@@ -24,7 +28,8 @@ export type HostEventRequest =
   | {
     op: 'delivery'; appId: string; operation: 'send' | 'update'; messageId: string;
     chatId?: string; threadId?: string; parentId?: string; operationId?: string;
-    revision?: string | number; messageType?: string; needsAttentionFrom?: string; correlation?: Correlation;
+    revision?: string | number; messageType?: string; content?: string;
+    needsAttentionFrom?: string; correlation?: Correlation;
     publicationOrigin?: PublicationOrigin;
   }
   | { op: 'webhook'; appId: string; event: Draft; fingerprint: string }
@@ -76,7 +81,7 @@ export function buildHostEvent(
       data: stage === 'terminal' ? { status } : stage === 'committed' ? { evidence: 'worker_queue_commit' } : {},
     };
   }
-  const { operation, messageId, parentId, correlation, revision, publicationOrigin } = request;
+  const { operation, messageId, parentId, correlation, revision, content, publicationOrigin } = request;
   const location = request.chatId && request.threadId ? undefined
     : locate('', messageId) ?? (parentId ? locate('', parentId) : undefined);
   const chatId = request.chatId ?? location?.chatId;
@@ -89,6 +94,7 @@ export function buildHostEvent(
     providerType: HOST_DELIVERY_EVENT, partition: partition(appId, scope, correlation?.sessionId),
     receivedAt: Date.now(), provenance: 'live', subject: { kind: 'message', id: messageId }, correlation,
     data: { operation, messageType: request.messageType, parentId, revision,
+      ...(content === undefined ? {} : { content }),
       ...(operation === 'send' && scope.kind === 'chat' && publicationOrigin?.chatId === scope.id
         ? { publicationOrigin } : {}),
       ...(operation === 'send' && request.needsAttentionFrom ? { needsAttentionFrom: request.needsAttentionFrom } : {}) },
@@ -135,6 +141,8 @@ export function parseHostEventRequest(raw: unknown): HostEventRequest | undefine
       || !optional(raw.chatId, text) || !optional(raw.threadId, text) || !optional(raw.parentId, text)
       || !optional(raw.operationId, text) || !optional(raw.messageType, text)
       || !optional(raw.revision, value => text(value) || count(value))
+      || !optional(raw.content, value => raw.revision !== undefined && text(value, MAX_DELIVERY_CONTENT_BYTES)
+        && Buffer.byteLength(JSON.stringify(value)) <= MAX_DELIVERY_CONTENT_BYTES)
       || !optional(raw.needsAttentionFrom, value => raw.operation === 'send' && isAttentionRecipient(value))
       || !optional(raw.publicationOrigin, value => raw.operation === 'send'
         && raw.correlation === undefined && parsePublicationOrigin(value))
