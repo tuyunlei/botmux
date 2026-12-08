@@ -152,7 +152,13 @@ export function cardMarkdownTexts(card: unknown): string[] {
     if (!value || typeof value !== 'object') return;
     const node = value as Record<string, unknown>;
     if ((node.tag === 'markdown' || node.tag === 'lark_md') && typeof node.content === 'string') out.push(node.content);
-    for (const child of Object.values(node)) visit(child);
+    for (const [key, child] of Object.entries(node)) {
+      // Callback values and chart datasets can contain objects shaped like
+      // Markdown elements, but Feishu never renders them as card Markdown.
+      if (key === 'behaviors' || key === 'chart_spec') continue;
+      if (key === 'value' && typeof node.tag === 'string') continue;
+      visit(child);
+    }
   };
   visit(card);
   return out;

@@ -278,6 +278,8 @@ import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { repairCardStrongPunctuation } from './im/lark/card-strong-punctuation.js';
 import { getIdentity, listIdentities } from './im/lark/identity-cache.js';
 import { buildPostMessageContent, classifySendBody, imMentionTag, parseSendFormatFlag, prependMentions, resolvePostImages, sendFormatFor, type SendTier } from './im/lark/send-format.js';
+import { mentionsInSendPayload, MissingSendMentionsError, renderBodyMentionsForIm } from './im/lark/send-payload-mentions.js';
+import { prepareLarkMentionContent } from './im/lark/mention-policy.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
@@ -16972,6 +16974,17 @@ async function cmdSend(
   }
   let primaryQuotedId: string | null = null;
   let vcMeetingListenerReplyReplay = false;
+  let requiredMentions: NamedMention[] = [];
+  let primaryPayloadMentions = new Map<string, string>();
+  const inspectPrimaryMentions = (content: string, msgType: string) => {
+    const rendered = mentionsInSendPayload(prepareLarkMentionContent(appId, content, msgType), msgType);
+    const missing = requiredMentions.filter(mention => !rendered.has(mention.open_id));
+    if (missing.length > 0) {
+      throw new MissingSendMentionsError('最终消息中缺少显式指定的 @，本次未发送。请在正文要 @ 的位置写 '
+        + missing.map(({ open_id, name }) => `${name || open_id}：<at id=${open_id}></at>`).join('、'));
+    }
+    return rendered;
+  };
   const dispatchPrimaryUnlocked = async (
     content: string,
     msgType: string,
@@ -16992,6 +17005,7 @@ async function cmdSend(
       throw new Error(`VC listener assistant reply refused (${prepared.reason}): ${prepared.detail}`);
     }
     const canonicalOutput = prepared?.canonicalOutput ?? proposedOutput;
+    primaryPayloadMentions = inspectPrimaryMentions(canonicalOutput.content, canonicalOutput.msgType);
     if (durableCoordinationPrimary) {
       if (!currentTurnId) {
         throw new Error('durable primary send requires a bound current turn');
@@ -17191,6 +17205,7 @@ async function cmdSend(
     markerContent: string,
     terminalCarrier: TurnTerminalCarrierKind = 'standard_reply_card',
   ): Promise<string> => {
+    primaryPayloadMentions = inspectPrimaryMentions(primaryContent, msgType);
     const handoffDeliveryId = await prepareMentionHandoff();
     let result: Awaited<ReturnType<typeof executeTurnPrimary>>;
     try {
@@ -17537,6 +17552,9 @@ async function cmdSend(
       if (!name) { try { name = getIdentity(appId, mention.open_id)?.name; } catch { /* cache unavailable */ } }
       return name ? { ...mention, name } : mention;
     });
+    // Existing topic policy can explicitly remove recipients before rendering.
+    // Every remaining --mention / --mention-back must survive rendering.
+    requiredMentions = namedMentions.filter(mention => explicitMentionOpenIds.has(mention.open_id));
     // `@名字` written in the body is explicit intent: resolve it against the
     // destination chat's members (people and bots) and mention them in place,
     // whatever --mention / --no-mention say (those only decide whom BotMux
@@ -18045,8 +18063,12 @@ async function cmdSend(
             })
           : [];
         const names = new Map(namedMentions.map(m => [m.open_id, m.name] as const));
-        const lead = leadIds.map(id => imMentionTag(id, names.get(id)));
-        let body = prependMentions(inline.text, lead, imTier);
+        const renderedBody = renderBodyMentionsForIm(inline.text, names);
+        const bodyBotIds = mentions.filter(mention => bodyBotOpenIds.has(mention.open_id)).map(mention => mention.open_id);
+        const lead = [...new Set([...bodyBotIds, ...leadIds])]
+          .filter(id => !renderedBody.usedIds.has(id))
+          .map(id => imMentionTag(id, names.get(id)));
+        let body = prependMentions(renderedBody.text, lead, imTier);
         if (imTier === 'post') body = resolvePostImages(body, imageKeys);
         // The Lark client wraps a text body into {"text": …} itself.
         imContent = imTier === 'post' ? buildPostMessageContent(body) : body;
@@ -18081,6 +18103,7 @@ async function cmdSend(
       const replyRecord = canUseReplyCard ? replyStore.read(replyKey) : undefined;
       if (replyRecord && replyKey) {
         if (replyRecord.chatId !== targetChatId) throw new Error('Reply-card destination changed; send refused');
+        inspectPrimaryMentions(replyCardJson, 'interactive');
         let delivered: Awaited<ReturnType<typeof replyStore.update>> | undefined;
         let undeliveredProgressHint = '进度已保存到本轮记录；请用 botmux send --response-kind final 发送完整答复。';
         resolveActualDeliveredTargetForLedger = () => replyCardDeliveredTarget;
@@ -18107,13 +18130,16 @@ async function cmdSend(
               ? { mode: 'thread', rootMessageId: deferredTopicRootMessageIdForOutput }
               : sendTarget,
             send: (body, uuid) => dispatchPrimaryUnlocked(body, 'interactive', undefined, completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : (uuid ?? providerUuid)),
-            patch: (id, body) => patchPublishedGroupCard(appId, targetChatId, id, body, replyRecord.rootId,
-              effectiveResponseKind === 'final' ? groupContextAuthorOrigin : undefined,
-              async (lookup) => {
-                await revalidateIsolatedOriginBeforeEffect(lookup);
-                revalidateVcMeetingManagedSend();
-                beginScheduledProviderEffect();
-              }),
+            patch: (id, body) => {
+              primaryPayloadMentions = inspectPrimaryMentions(body, 'interactive');
+              return patchPublishedGroupCard(appId, targetChatId, id, body, replyRecord.rootId,
+                effectiveResponseKind === 'final' ? groupContextAuthorOrigin : undefined,
+                async (lookup) => {
+                  await revalidateIsolatedOriginBeforeEffect(lookup);
+                  revalidateVcMeetingManagedSend();
+                  beginScheduledProviderEffect();
+                });
+            },
             isWithdrawn: error => error instanceof MessageWithdrawnError,
             render: record => {
               const botCfg = getBot(appId).config;
@@ -18545,9 +18571,14 @@ async function cmdSend(
         + `（附件是独立消息，主消息 ${messageId} 上查不到它们）`,
       );
     }
-    const mentionedAll = [...mentions.map(m => ({ open_id: m.open_id, name: m.name })), ...writtenMentions
+    const resolvedMentions = [...mentions.map(m => ({ open_id: m.open_id, name: m.name })), ...writtenMentions
       .filter((m, i, all) => !mentions.some(x => x.open_id === m.open_id) && all.findIndex(x => x.open_id === m.open_id) === i)
       .map(m => ({ open_id: m.open_id, name: m.name, written: true as const }))];
+    const resolvedById = new Map(resolvedMentions.map(mention => [mention.open_id, mention]));
+    const mentionedAll = [...primaryPayloadMentions].map(([open_id, label]) => {
+      const resolved = resolvedById.get(open_id);
+      return { ...resolved, open_id, name: resolved?.name || knownNames.get(open_id) || label };
+    });
     const atSummary = (mentionedAll.length > 0
       ? `@${mentionedAll.map(m => m.name || m.open_id).join(',')}`
       : '未@任何人')
@@ -18652,6 +18683,7 @@ async function cmdSend(
       sessionId: sid,
       quotedMessageId: primaryQuotedId,
       mentioned: mentionedAll,
+      resolvedMentions,
       ...(droppedNotice ? { droppedMentions: { ids: topicMentions.dropped, reason: droppedNotice } } : {}),
       ...(unresolvedMentions.length > 0 ? { unresolvedMentions } : {}),
       ...(primaryTier !== 'card' ? { msgType: primaryTier } : {}),
@@ -18679,6 +18711,10 @@ async function cmdSend(
     }));
   } catch (err: any) {
     if (err instanceof TopicSendError) throw err;
+    if (err instanceof MissingSendMentionsError) {
+      console.error(`botmux send: ${err.message}`);
+      process.exit(2);
+    }
     try { if (effectiveResponseKind === 'final') scheduledSendAttempt?.fail(err); } catch { /* best-effort */ }
     sendFailureObserver?.fail(err);
     console.error(`发送失败: ${describeSendFailure(err)}`);

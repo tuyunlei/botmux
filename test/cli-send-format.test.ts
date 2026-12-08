@@ -25,7 +25,7 @@ const TURN = 'om_turn_1';
 
 interface Run { msgType: string; content: any; path: string; stdout: any; stderr: string; raw: string }
 
-function runSend(input: { args: string[]; bot?: Record<string, unknown>; expectStatus?: number; env?: Record<string, string>; dataFiles?: Record<string, unknown> }): Run {
+function runSend(input: { args: string[]; bot?: Record<string, unknown>; expectStatus?: number; env?: Record<string, string>; dataFiles?: Record<string, unknown>; card?: Record<string, unknown> }): Run {
   const root = mkdtempSync(join(tmpdir(), 'botmux-send-format-'));
   const dataDir = join(root, 'data');
   try {
@@ -59,7 +59,9 @@ function runSend(input: { args: string[]; bot?: Record<string, unknown>; expectS
         },
       },
     });
-    const result = spawnSyncTsScript(fixture, ['send', ...input.args], {
+    const cardPath = join(root, 'card.json');
+    if (input.card) writeFileSync(cardPath, JSON.stringify(input.card));
+    const result = spawnSyncTsScript(fixture, ['send', ...input.args, ...(input.card ? ['--card-file', cardPath] : [])], {
       cwd: repoRoot,
       env: {
         PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir,
@@ -176,6 +178,83 @@ const members = (items: Array<[string, string]>) => ({ BOTMUX_TEST_CHAT_MEMBERS:
 const cardBody = (run: Run) => (run.content.body.elements as any[])
   .filter(element => element.tag === 'markdown' && element.element_id !== 'botmux_reply_footer')
   .map(element => element.content).join('\n');
+
+describe.each(['card', 'text', 'post'])('mention receipts with the footer off (%s)', format => {
+  const bot = { replyFooterEnabled: false };
+  const send = (args: string[], expectStatus?: number) => runSend({
+    args: ['--format', format, ...args], bot, expectStatus,
+    env: { BOTMUX_TEST_PATCH_CHAT_ID: CHAT },
+  });
+  const body = (run: Run) => format === 'card' ? cardBody(run)
+    : format === 'text' ? run.content.text : run.content.zh_cn.content[0][0].text;
+  const label = '张三';
+
+  it('receipts a native body tag carried by the payload', () => {
+    const run = send(['--no-mention', `<at id=${HUMAN}></at> ${label} 看一下。`]);
+    expect(body(run)).toContain(format === 'card' ? `<at id=${HUMAN}></at>` : `<at user_id="${HUMAN}">`);
+    expect(run.stdout.mentioned).toEqual([{ open_id: HUMAN, name: label }]);
+    expect(run.stdout.resolvedMentions).toEqual([]);
+  });
+
+  it('keeps the same plain name as prose', () => {
+    const run = send(['--no-mention', `${label} 看一下。`]);
+    expect(body(run)).toBe(`${label} 看一下。`);
+    expect(run.stdout.mentioned).toEqual([]);
+  });
+
+  it('refuses an explicit recipient missing from the payload', () => {
+    const run = send(['--mention', `${HUMAN}:${label}`, `${label} 看一下。`], 2);
+    expect(run.raw).not.toContain('CAPTURE_REPLY=');
+    expect(run.stderr).toContain(`${label}：<at id=${HUMAN}></at>`);
+  });
+
+  it('quotes without mentioning the quoted sender', () => {
+    const run = send(['--no-mention', '--quote', TURN, `${label} 看一下。`]);
+    expect(body(run)).toBe(`${label} 看一下。`);
+    expect(run.path).toContain(`/messages/${TURN}/reply`);
+    expect(run.stdout).toMatchObject({ quotedMessageId: TURN, mentioned: [] });
+  });
+});
+
+it('leaves a Markdown code example out of the card mention receipt', () => {
+  const run = runSend({ args: ['--no-mention', `示例：\`<at id=${HUMAN}></at>\``] });
+  expect(cardBody(run)).toContain(`\`<at id=${HUMAN}></at>\``);
+  expect(run.stdout.mentioned).toEqual([]);
+});
+
+it('refuses a missing explicit recipient before sending into a topic', () => {
+  const root = 'om_other_topic';
+  const run = runSend({
+    args: ['--into', root, '--mention', `${HUMAN}:张三`, '张三 看一下。'],
+    bot: { replyFooterRecipients: false },
+    env: { BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify({ [root]: { chat_id: CHAT } }) },
+    expectStatus: 2,
+  });
+  expect(run.raw).not.toContain('CAPTURE_REPLY=');
+  expect(run.stderr).toContain(`张三：<at id=${HUMAN}></at>`);
+});
+
+it('reports a body tag removed by the provider mention policy as plain text', () => {
+  const run = runSend({
+    args: ['--no-mention', `<at id=${HUMAN}>张三</at> 看一下。`],
+    env: { BOTMUX_LARK_MENTION_POLICY: 'none', BOTMUX_LARK_MENTION_APP_ID: APP },
+  });
+  expect(cardBody(run)).toBe('张三 看一下。');
+  expect(run.stdout.mentioned).toEqual([]);
+});
+
+it('leaves a mention-shaped chart data row out of the custom card receipt', () => {
+  const content = `<at id=${HUMAN}></at>`;
+  const run = runSend({
+    args: ['--no-mention'],
+    card: { schema: '2.0', body: { elements: [{
+      tag: 'chart', chart_spec: { type: 'bar', data: { values: [{ tag: 'markdown', content, count: 1 }] },
+        xField: 'tag', yField: 'count' },
+    }] } },
+  });
+  expect(run.content.body.elements[0].chart_spec.data.values[0].content).toBe(content);
+  expect(run.stdout.mentioned).toEqual([]);
+});
 
 describe('botmux send: @名字 written in the body', () => {
   const people = members([['ou_li', '李四'], ['ou_alice', 'Alice']]);
