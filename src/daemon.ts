@@ -33723,6 +33723,17 @@ function decideLivePrincipalLaneReference(args: {
 
 export const __testOnly_decideLivePrincipalLaneReference = decideLivePrincipalLaneReference;
 
+function usesManagedClaudeSteer(ds: DaemonSession, content: string): boolean {
+  if (content.trimStart().startsWith('/') || ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode) return false;
+  const bot = getBot(ds.larkAppId).config;
+  const cliId = ds.initConfig?.cliId ?? ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.cliId;
+  if (cliId !== 'claude-code') return false;
+  const backend = ds.initConfig?.backendType ?? ds.session.backendType
+    ?? resolvePairedSpawnBackendType(cliId, undefined, bot.backendType, config.daemon.backendType);
+  return !isRemoteBackendType(backend)
+    && (ds.initConfig ? ds.initConfig.claudeSteer : bot.claudeSteer) !== false;
+}
+
 async function handlePrincipalLaneLiveMessage(
   data: any,
   ctx: RoutingContext,
@@ -33746,6 +33757,7 @@ async function handlePrincipalLaneLiveMessage(
   // （分道会话没有主人、用 worktree cwd，会被准入闸拒掉，消息就丢了）。
   if (sourceDs.session.assistantOwnerOpenId) return false;
   const parsed = parseEventMessage(data).parsed;
+  if (usesManagedClaudeSteer(sourceDs, parsed.content)) return false;
   const senderOpenId = parsed.senderId;
   const isForeignBotSender = parsed.senderType === 'app'
     || parsed.senderType === 'bot'
@@ -36019,6 +36031,7 @@ async function handleThreadReplyAdmittedInner(
   const activePrincipalTurn = ds.activeInteractiveTurn;
   if (config.crossPrincipalInterruption
     && activePrincipalTurn
+    && !usesManagedClaudeSteer(ds, parsed.content)
     && !serialGroupInput
     && threadTrustedCaller
     && !sameTrustedPrincipal(activePrincipalTurn.caller, threadTrustedCaller)
