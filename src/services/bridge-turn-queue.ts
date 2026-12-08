@@ -2152,7 +2152,7 @@ export class BridgeTurnQueue {
       ({ events, fallback } = this.orderManagedHttpRead(events, sourceJsonlPath, managedHttpRead));
     }
     let batchMadeUuidProgress = false;
-    const authorityExcluded = fallback ? new Set([fallback.orphanFinal]) : undefined;
+    let authorityExcluded = fallback ? new Set([fallback.orphanFinal]) : undefined;
     for (const ev of events) {
       if (ev.type === 'queue-operation') {
         this.observeCliQueueOperation(ev, sourceJsonlPath, internal?.nativeAttributionScope);
@@ -2466,6 +2466,11 @@ export class BridgeTurnQueue {
         this.clearPendingBackgroundWake(pendingWakeObserver);
         const excludedMark = fallback && !isCurrentManagedHttpUser(ev, fallback) ? fallback.mark : undefined;
         if (excludedMark) authorityExcluded?.add(ev);
+        if (!excludedMark && this.isBatchUserInput(ev, sourceJsonlPath, matchedInbox)
+          && this.handleAbsorbedInput(ev, sourceJsonlPath, pendingWakeObserver, internal?.nativeAttributionScope, matchedInbox, true)) {
+          (authorityExcluded ??= new Set()).add(ev);
+          continue;
+        }
         this.handleTurnStart(uuid, ev, sourceJsonlPath, excludedMark, internal?.directSubmitLive === true, internal?.skipFingerprintlessHead, internal?.nativeAttributionScope, matchedInbox);
       } else if (ev.type === 'attachment' && ev.attachment?.type === 'queued_command') {
         this.noteAbsorbedBackgroundNotice(ev);
@@ -3450,6 +3455,21 @@ export class BridgeTurnQueue {
     if (left?.turn) left.turn.cliQueueReleasedAtMs = atMs;
   }
 
+  /** Claude can drain several queued user inputs before issuing one model
+   * request. Only join exact managed inputs with native queue or inbox proof,
+   * under the same unstarted conversation chain on this transcript. */
+  private isBatchUserInput(ev: TranscriptEvent, sourceJsonlPath?: string, matchedInbox?: BridgePendingTurn): boolean {
+    const host = this.collecting;
+    if (!host?.exactContentMatch || host.isLocal || host.terminalObserved || host.closedByDurationMarker || host.hasAssistantActivity
+      || !this.durationMarkerSeen || !sourceJsonlPath || host.sourceJsonlPath !== sourceJsonlPath
+      || !this.matchesCollectingTurnLineage(ev)) return false;
+    const live = this.liveStates.get(host);
+    if (!live?.startUuid || live.apiRequestInFlight) return false;
+    if (matchedInbox && host.inboxFingerprint) return true;
+    const next = this.queue.find(turn => !turn.started);
+    return host.cliQueueReleasedAtMs !== undefined && next?.cliQueueReleasedAtMs !== undefined;
+  }
+
   /** A message typed while a turn ran, which Claude Code folded into that turn
    *  as a system reminder instead of starting a new one. Not a turn boundary
    *  (the running turn keeps collecting), but it is where the pending Lark
@@ -3464,6 +3484,7 @@ export class BridgeTurnQueue {
     pendingWakeObserver?: PendingWakeCotObserver,
     nativeScope?: BridgeNativeAttributionScope,
     matchedInbox?: BridgePendingTurn,
+    requireExact = false,
   ): boolean {
     const next = matchedInbox ?? this.nextMarkForNativeEvent(ev, sourceJsonlPath, nativeScope);
     if (!next) return false;
@@ -3482,8 +3503,9 @@ export class BridgeTurnQueue {
       const eventTimeMs = Number.isFinite(tsParsed) ? tsParsed : Date.now();
       const conflict = residueAttributionConflictTurns(evaluations, evaluation);
       if (conflict.length > 0) this.noteResidueConflict(conflict, eventTimeMs);
-      if (next.capacityObservation || next.nativeAttributionScope ? !evaluation.match.legacyExactContentMatch
-        : ((!evaluation.match.fingerprintMatch && !evaluation.match.truncationMatch) || conflict.length > 0)) return false;
+      if ((requireExact && !evaluation.match.legacyExactContentMatch)
+        || (next.capacityObservation || next.nativeAttributionScope ? !evaluation.match.legacyExactContentMatch
+          : ((!evaluation.match.fingerprintMatch && !evaluation.match.truncationMatch) || conflict.length > 0))) return false;
       fullContentMatch = next.capacityObservation || next.nativeAttributionScope ? true : evaluation.match.legacyFullContentMatch;
       exactContentMatch = evaluation.match.legacyExactContentMatch;
     }
@@ -3492,7 +3514,7 @@ export class BridgeTurnQueue {
     next.exactContentMatch = exactContentMatch;
     this.resolveResidueConflictFor(next);
     if (!next.sourceJsonlPath) next.sourceJsonlPath = sourceJsonlPath;
-    next.markTimeMs = atMs;
+    next.markTimeMs = eventTimeMs(ev) ?? Date.now();
     const host = this.collecting;
     if (host && !host.terminalObserved
       && host.isLocal && !host.userUuid && (host.wakeNonTerminalMonitor || host.isBackgroundWake)) {
