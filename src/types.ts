@@ -3153,6 +3153,10 @@ export interface WorkerFinalOutput {
   replyTurnId?: string;
   /** Opted-in gateway only. The final can survive a crash without its host terminal. */
   gatewayMergedTurnIds?: string[];
+  /** Inputs proven to share this final's native foreground turn. */
+  absorbedTurnIds?: string[];
+  /** Candidate reply under an absorbed IM's own identity if its trigger host is silent. */
+  absorbedTriggerHost?: { turnId: string; dispatchAttempt?: number };
   /** Shared answer for a folded HTTP caller. Discard if that caller has no sink. */
   httpOnly?: true;
   /** Zero-injection terminal input uses normal final rendering, with the
