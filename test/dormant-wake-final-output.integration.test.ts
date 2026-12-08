@@ -140,8 +140,9 @@ describe.skipIf(!runnable)('a message waking a suspended Claude session', () => 
     const at = (needle: string) => log.indexOf(needle);
     expect(at('Ready gate released (signal timeout fallback)'), log).toBeGreaterThan(-1);
     expect(at('Startup command confirmed'), log).toBeGreaterThan(at('Ready gate released (signal timeout fallback)'));
-    expect(at('Writing to PTY'), log).toBeGreaterThan(at('Startup command confirmed'));
-    expect(at('Published CLI session id'), log).toBeGreaterThan(at('Writing to PTY'));
+    const wakeInput = at(`CLI input receipt turn=${WAKE_TURN} transport=tmux status=confirmed`);
+    expect(wakeInput, log).toBeGreaterThan(at('Startup command confirmed'));
+    expect(at('Published CLI session id'), log).toBeGreaterThan(wakeInput);
     expect(controller.operation(restartAttemptId)?.phase).toBe('confirmed');
     expect(log).not.toContain('mayExecute=false');
     expect(controller.store.runtime(controller.ref)?.identity?.nativeSessionId).toBe(h.sessionId);
