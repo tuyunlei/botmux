@@ -224,9 +224,11 @@ export function coalesceAutomaticScheduledInputs(pending: PendingCliInput[]): Pe
 export function mergeQueuedCliInput(
   pending: PendingCliInput[],
   next: PendingCliInput,
+  isIndependentlyRevocable?: (turnId: string | undefined) => boolean,
 ): boolean {
   const tail = pending[pending.length - 1];
   if (!tail) return false;
+  if (isIndependentlyRevocable?.(tail.turnId) || isIndependentlyRevocable?.(next.turnId)) return false;
   // A durable delivery is an immutable envelope. Neither a later IM message
   // nor another delivery may be concatenated into it (and a durable `next`
   // must likewise start its own turn). Structured Codex App turns also carry

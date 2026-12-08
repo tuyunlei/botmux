@@ -40507,7 +40507,8 @@ function sendToPty(
     holdForRunnerReload: shouldHoldCodexRunnerInput(codexRunnerFreshness),
     holdForPiSubmitReady: piSubmitReadyGate.shouldHold(),
   }) && cliAdapter.mergeQueuedInput === true;
-  const mergedQueued = shouldMergeQueued && mergeQueuedCliInput(pendingMessages, next);
+  const mergedQueued = shouldMergeQueued && mergeQueuedCliInput(pendingMessages, next,
+    turnId => typeof workerLarkRecall === 'function' && workerLarkRecall(lastInitConfig, turnId) !== undefined);
   if (mergedQueued) {
     log(`Merged queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}" — ${cliName()} ${awaitingFirstPrompt ? 'still booting' : 'is busy'}`);
   } else {

@@ -19916,8 +19916,7 @@ function withTurnCaller(ds: DaemonSession, message: TransferBufferedInput): Tran
 function stageLarkRecallInput(ds: DaemonSession, turnId: string | undefined): void {
   if (!turnId) return;
   const context = ds.session.turnReplyContexts?.[turnId];
-  const source = larkRecallSource(context?.crossChatOrigin?.sourceChatId ?? ds.chatId,
-    context?.sourceMessageId ?? (turnId.startsWith('om_') ? turnId : undefined));
+  const source = larkRecallSource(context?.crossChatOrigin?.sourceChatId ?? ds.chatId, context?.sourceMessageId);
   if (source) new LarkTurnRecall(config.session.dataDir, ds.larkAppId)
     .stage({ ...source, sessionId: ds.session.sessionId, turnId });
 }
@@ -43051,6 +43050,7 @@ function forkAdoptWorkerUnmetered(
   initializeWorkerIpcBootstrap(worker);
   afterWorkerIpcBootstrap(worker, () => {
     if (ds.worker !== worker || ds.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
+    if (initMsg.prompt && typeof stageLarkRecallInput === 'function') stageLarkRecallInput(ds, initMsg.turnId);
     opts?.onIpcDispatchAttempted?.();
     worker.send(initMsg);
   });
