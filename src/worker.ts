@@ -38036,8 +38036,10 @@ function claudeRecallAttempt(
       if (!owner) throw new SubmissionWriteError('Claude input target identity could not be verified', undefined, false);
       startedAt = Date.now();
       if (rawCommand) {
-        const runtime = claudeForegroundRuntime();
-        const stat = runtime && `${runtime.pid}:${runtime.birth}` === owner ? statSafe(runtime.path) : undefined;
+        // Tmux's recovery owner can be the live launcher. The bridge
+        // identifies the descendant that actually writes the transcript.
+        const runtime = target === backend ? claudeForegroundRuntime() : undefined;
+        const stat = runtime ? statSafe(runtime.path) : undefined;
         rawProof = stat ? `${claudeRawCommandFingerprint(content)},${stat.dev}:${stat.ino},${stat.size}` : '';
       }
       store.beginAttempt(sid, turnId, id, `claude:|${owner}|${claudeRecallDraftFingerprint(content)}|${startedAt}`
