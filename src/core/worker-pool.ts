@@ -28540,6 +28540,7 @@ function forkWorkerPrepared(
     // adopt init 不带它：adopt 的失败兜底本就由 adoptMode 门禁抑制。
     ...(botCfg.suppressDeliveredFinalFailureNotice === true ? { suppressDeliveredFinalFailureNotice: true } : {}),
     promptInjection: sessionPromptInjection(ds),
+    ...(botCfg.claudeSteer === false ? { claudeSteer: false } : {}),
     ...(botCfg.inputTransport && (!botCfg.inputPolicyChatIds || botCfg.inputPolicyChatIds.includes(ds.chatId))
       ? { inputTransport: botCfg.inputTransport } : {}),
     // Claude Code prompt-cache lifetime (global promptCache ⊕ bot override),
@@ -32160,6 +32161,13 @@ function setupWorkerHandlers(
           const run = scheduledSessionRun(ds.session, msg.turnId);
           if (taskId && run) {
             const turnId = msg.turnId;
+            if (msg.proofKind === 'claude_transcript_user_record'
+              && msg.absorbedIntoTurnId && msg.absorbedIntoTurnId !== turnId) {
+              const folded = { ...run, absorbedIntoTurnId: msg.absorbedIntoTurnId };
+              ds.session.scheduledRuns = { ...ds.session.scheduledRuns, [turnId]: folded };
+              if (ds.session.scheduledRun?.turnId === turnId) ds.session.scheduledRun = folded;
+              sessionStore.updateSession(ds.session);
+            }
             void import('./scheduler.js')
               .then(scheduler => scheduler.noteWorkerRuntimeAccepted(
                 taskId, run.runId, ds.chatId, turnId, ds.larkAppId,
