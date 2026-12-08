@@ -2792,6 +2792,11 @@ export function fingerprintPromptText(text: string): string {
   return createHash('sha256').update(normalisePromptKeyText(text), 'utf8').digest('hex');
 }
 
+/** Claude Code stores a multiline terminal paste in one numbered native frame. */
+export function extractClaudeTerminalPasteBody(text: string): string | undefined {
+  return /^<pasted_content id="([0-9]+)">\r?\n([\s\S]*)\r?\n<\/pasted_content id="\1">(?![\s\S])/.exec(text)?.[2];
+}
+
 /**
  * Normalisation candidates for input read back from a CLI transcript.
  * The first candidate is always the legacy identity above. The second drops

@@ -8,6 +8,7 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import {
   extractClaudeInboxPrompt,
+  extractClaudeTerminalPasteBody,
   extractTurnStartText,
   fingerprintPromptText,
   isMeaningfulQueuedCommand,
@@ -18,13 +19,6 @@ import {
 
 export type ClaudeInputReceipt = 'unseen' | 'held' | 'consumed';
 
-/** Claude Code stores a multiline terminal paste inside a single native frame.
- * Only remove that complete frame and still compare the entire submitted body. */
-function matchesTerminalPaste(text: string, fingerprint: string): boolean {
-  const frame = /^<pasted_content id="([0-9]+)">\r?\n([\s\S]*)\r?\n<\/pasted_content id="\1">(?![\s\S])/.exec(text);
-  return frame !== null && fingerprintPromptText(frame[2]!) === fingerprint;
-}
-
 /** Only the owned transcript, from the physical write's byte cursor, may be
  * passed here. An enqueue is evidence against retry, never model consumption. */
 export function observeClaudeInputReceipt(
@@ -34,8 +28,11 @@ export function observeClaudeInputReceipt(
   events: readonly TranscriptEvent[],
 ): ClaudeInputReceipt {
   if (receipt === 'consumed') return receipt;
-  const matches = (text: string): boolean => fingerprintPromptText(text) === fingerprint
-    || (transport === 'terminal' && matchesTerminalPaste(text, fingerprint));
+  const matches = (text: string): boolean => {
+    if (fingerprintPromptText(text) === fingerprint) return true;
+    const body = transport === 'terminal' ? extractClaudeTerminalPasteBody(text) : undefined;
+    return body !== undefined && fingerprintPromptText(body) === fingerprint;
+  };
   for (const event of events) {
     if (event.isSidechain) continue;
     if (event.type === 'queue-operation' && event.operation === 'enqueue') {
