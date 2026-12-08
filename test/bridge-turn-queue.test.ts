@@ -93,6 +93,58 @@ it.each([
   expect(q.size()).toBe(0);
 });
 
+it.each([
+  ['tmux', 2], ['tmux', 3], ['inbox', 2], ['inbox', 3],
+] as const)('settles %s batches of %i held inputs drained by /stop on a session\'s first turn', (transport, count) => {
+  // A fresh transcript whose first turn is interrupted never writes a
+  // duration marker. The interrupt record is itself the boundary: Claude
+  // drains every held input into one new turn, so none of them may be left
+  // behind without a terminal.
+  const consumed: Array<[string, string | undefined]> = [];
+  const q = new BridgeTurnQueue(undefined, undefined, (turn, proof) => {
+    if (proof.fullContentMatch) consumed.push([turn.turnId, turn.absorbedIntoTurnId]);
+  });
+  const path = '/claude/native.jsonl';
+  const at = Date.now();
+  const opening = '<user_message>Opening request</user_message>';
+  q.mark('om_opening', makeFingerprint(opening), at, normaliseForFingerprint(opening));
+  q.ingest([user('opening-user', opening), { ...assistantToolUse('opening-tool'), parentUuid: 'opening-user' }], path);
+  const messages = Array.from({ length: count }, (_, i) => ({
+    turnId: `om_held_${i}`, text: `<user_message>Held message ${i}</user_message>`,
+  }));
+  for (const { turnId, text } of messages) {
+    q.mark(turnId, makeFingerprint(text), at, normaliseForFingerprint(text));
+    if (transport === 'inbox') q.recordInboxWrite(turnId, undefined, fingerprintPromptText(text));
+  }
+  if (transport === 'tmux') {
+    q.ingest(messages.map(({ text }) => ({ type: 'queue-operation', operation: 'enqueue', content: text,
+      timestamp: new Date(at + 1).toISOString() })), path);
+  }
+  q.ingest([{ ...user('interrupt', '[Request interrupted by user for tool use]'), parentUuid: 'opening-tool' }], path);
+  if (transport === 'tmux') {
+    q.ingest(messages.map(() => ({ type: 'queue-operation', operation: 'dequeue',
+      timestamp: new Date(at + 2).toISOString() })), path);
+  }
+  for (const [i, { text }] of messages.entries()) {
+    const event: TranscriptEvent = transport === 'inbox'
+      ? { ...user(`held-${i}`, `Another Claude session sent a message:\n${text}`),
+        origin: { kind: 'peer' }, promptSource: 'system', isMeta: true }
+      : user(`held-${i}`, text);
+    event.parentUuid = i === 0 ? 'interrupt' : `held-${i - 1}`;
+    q.ingest([event], path);
+  }
+  const cancelled = q.drainEmittable({ explicitTerminalOnly: true });
+  expect(cancelled.map(turn => [turn.turnId, turn.terminalOutcome?.errorCode])).toEqual([['om_opening', 'user_interrupted']]);
+  q.ingest([{ ...assistant('answer', 'One answer'), parentUuid: `held-${count - 1}` },
+    { type: 'system', subtype: 'turn_duration', uuid: 'final-duration' }], path);
+  const settled = q.drainEmittable({ explicitTerminalOnly: true });
+  expect(settled.map(turn => turn.turnId)).toEqual(messages.map(message => message.turnId));
+  expect(settled.every(turn => turn.terminalObserved)).toBe(true);
+  expect(consumed).toEqual([['om_opening', undefined],
+    ...messages.map(({ turnId }, i): [string, string | undefined] => [turnId, i === 0 ? undefined : messages[0]!.turnId])]);
+  expect(q.size()).toBe(0);
+});
+
 describe('BridgeTurnQueue peer reports', () => {
   const prompt = 'Inspect the current request';
   const peer = (uuid: string): TranscriptEvent => ({
