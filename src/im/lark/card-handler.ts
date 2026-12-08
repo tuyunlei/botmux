@@ -1,5 +1,6 @@
 import { canPickDormantRoute, markRoutePin } from '../../core/codex-model-route.js';
 import { bindSessionWorkingDir } from '../../core/session-working-dir.js';
+import { agentTimeZone } from '../../services/agent-time-zone.js';
 import { sessionCliPathOverride } from '../../core/cli-selection-snapshot.js';
 import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
 import { BOT_MEMORY_PROPOSAL_ACTION, buildBotMemoryProposalCard } from './bot-memory-card.js';
@@ -4320,7 +4321,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         logger.warn(`[${tag(ds)}] /quote read failed: ${err instanceof Error ? err.message : err}`);
         return { toast: { type: 'error', content: t('card.quote.toast_failed', { error: err instanceof Error ? err.message : String(err) }, loc) } };
       }
-      transcript = renderQuoteTranscript(raw, topicTitle, followUpClaim?.text, raw.length >= fetchLimit, larkAppId, partialRecovery.gap);
+      transcript = renderQuoteTranscript(raw, topicTitle, followUpClaim?.text, raw.length >= fetchLimit, agentTimeZone(larkAppId), larkAppId, partialRecovery.gap);
       if (transcript.rendered === 0) {
         if (partialRecovery.gap) {
           return { toast: { type: 'error', content: t('card.quote.toast_failed', { error: partialRecovery.gap.reason }, loc) } };
