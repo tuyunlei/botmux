@@ -39257,7 +39257,7 @@ const activeClaudeSourceChecks = new Map<string, (result: ActiveClaudeSourceChec
 const refusedActiveClaudeDeliveries = new Map<string, { binding: ActiveClaudeBinding; reason: ActiveClaudeSteerRefusal }>();
 
 function matchesActiveClaudeScope(target: ActiveClaudeSteerScope): boolean {
-  return target.appId === lastInitConfig?.larkAppId && target.sessionId === sessionId && target.chatId === chatId;
+  return target.appId === lastInitConfig?.larkAppId && target.sessionId === sessionId && target.chatId === lastInitConfig.chatId;
 }
 
 function activeClaudeRoute(target: ActiveClaudeSteerScope, turnId: string, attempt?: number): ActiveClaudeSteerRoute {
@@ -39284,7 +39284,11 @@ function activeClaudeSourceWithdrawn(binding: ActiveClaudeBinding): boolean {
 
 function activeClaudeInputRefusal(binding: ActiveClaudeBinding): ActiveClaudeSteerRefusal | undefined {
   if (!matchesActiveClaudeScope(binding) || closeRequested) return 'closed';
-  if (activeClaudeSourceWithdrawn(binding)) return 'withdrawn';
+  try {
+    if (activeClaudeSourceWithdrawn(binding)) return 'withdrawn';
+  } catch {
+    return 'source-unverified';
+  }
   if (emittedTurnTerminals.statusOf(sessionId, binding.sourceTurnId) === 'cancelled') return 'cancelled';
   const route = activeClaudeRoute(binding, binding.expectedTurnId, binding.expectedAttempt);
   if (route !== 'active') return route === 'closed' || route === 'cancelled' ? route : 'not-active';
@@ -39315,8 +39319,11 @@ function admitActiveClaudeSteer(input: ActiveClaudeSteerInput): ActiveClaudeStee
     && (reconcileOnly || existing.content === wireContent)
     ? { status: 'accepted' } : activeClaudeSteerRefusal('delivery-conflict');
   const refused = refusedActiveClaudeDeliveries.get(input.deliveryId);
-  if (refused) return sameActiveClaudeDelivery(refused.binding, binding)
-    ? activeClaudeSteerRefusal(refused.reason) : activeClaudeSteerRefusal('delivery-conflict');
+  if (refused) {
+    if (!sameActiveClaudeDelivery(refused.binding, binding)) return activeClaudeSteerRefusal('delivery-conflict');
+    if (refused.reason !== 'source-unverified' || reconcileOnly) return activeClaudeSteerRefusal(refused.reason);
+    refusedActiveClaudeDeliveries.delete(input.deliveryId);
+  }
   if (reconcileOnly) return activeClaudeSteerRefusal('not-active');
   if (!content.trim() || content.trimStart().startsWith('/') || Buffer.byteLength(wireContent) > 16_384) {
     return activeClaudeSteerRefusal('source-unverified');
@@ -41514,7 +41521,7 @@ async function flushPending(): Promise<void> {
                 // active turn or written marks preparation commits.
                 if (!deferredQueueOwned && !foregroundReady && !claudeSteering) prepareNormalWrite();
               } : () => {},
-              () => {
+              async () => {
               const captureClaudeSteerCursor = () => {
                 const path = foregroundRuntime!.path;
                 const stat = statSafe(path);

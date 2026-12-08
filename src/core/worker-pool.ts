@@ -3178,8 +3178,13 @@ export async function checkActiveClaudeSteerSource(ds: DaemonSession, source: Ac
   if (!sourceId) return 'valid';
   try {
     if (getGroupContextMessage(source.appId, source.chatId, sourceId)?.deleted) return 'withdrawn';
-    await assertMessageTopicAvailable(source.appId, sourceId, (app, id) =>
-      getTopicMessageDetail(app, id, { userCardContent: false, signal: AbortSignal.timeout(3_500) }));
+    await assertMessageTopicAvailable(source.appId, sourceId, async (app, id) => {
+      const detail = await getTopicMessageDetail(app, id, { userCardContent: false, signal: AbortSignal.timeout(3_500) });
+      const message = detail?.items?.find((item: { message_id?: string }) => item.message_id === id);
+      if (message?.chat_id && message.chat_id !== source.chatId) throw new Error('Claude steer source chat changed');
+      if (message?.thread_id && source.threadId && message.thread_id !== source.threadId) throw new Error('Claude steer source topic changed');
+      return detail;
+    });
     return ds.session.status === 'active' ? 'valid' : 'closed';
   } catch (error) {
     return error instanceof TopicSendError && error.code === 'TOPIC_SEND_BLOCKED' ? 'withdrawn' : 'source-unverified';
@@ -3219,7 +3224,7 @@ export function createManagedClaudeRecallSteer(dataDir: string, registry: Readon
       if (!ds) return 'closed';
       const validity = await checkActiveClaudeSteerSource(ds, source);
       if (validity !== 'valid') return validity === 'source-unverified' ? 'pending' : validity;
-      if (!ds.worker?.connected || ds.worker.killed) return 'ended';
+      if (!ds.worker?.connected || ds.worker.killed) return ds.initialStartPending || ds.pendingRepo ? 'pending' : 'ended';
       return (await requestActiveClaudeSteer(ds.worker, { op: 'route', source }))?.route ?? 'pending';
     },
     async append(input: ActiveClaudeSteerInput): Promise<ActiveClaudeSteerResult['status']> {
