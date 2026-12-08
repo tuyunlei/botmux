@@ -96,7 +96,7 @@ export function inspectRetiredClaudeSteer(attempt: ManagedClaudeSteerAttempt): '
       onLine: line => {
         if (!line.trim()) return;
         const event = JSON.parse(line) as TranscriptEvent;
-        if (!event || typeof event !== 'object' || Array.isArray(event)) throw new Error('Invalid Claude transcript row');
+        if (!event || typeof event.type !== 'string') throw new Error('Invalid Claude transcript row');
         receipt = observeClaudeInputReceipt(receipt, attempt.fingerprint, attempt.transport, [event]);
       },
     });
@@ -189,7 +189,8 @@ export function finishClaudeSteerAttempt(directory: string, attempt: ManagedClau
   withFileLockSync(path, () => {
     if (!lstatSync(path, { throwIfNoEntry: false })) return;
     const current: unknown = JSON.parse(readFileSync(path, 'utf8'));
-    if (!validAttempt(current) || current.attemptId !== attempt.attemptId) return;
+    if (!validAttempt(current) || current.attemptId !== attempt.attemptId
+      || current.replayReady !== attempt.replayReady || current.accountCopyPending !== attempt.accountCopyPending) return;
     unlinkSync(path);
   }, { maxWaitMs: 0 });
 }
