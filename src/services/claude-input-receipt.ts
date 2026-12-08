@@ -66,6 +66,12 @@ export interface ManagedClaudeSteerAttempt {
   armedAt?: number;
   replayReady?: true;
   accountCopyPending?: true;
+  nativeReceipt?: {
+    nativeSessionId?: string;
+    nativeTurnId?: string;
+    hostTurnId?: string;
+    hostDispatchAttempt?: number;
+  };
 }
 
 export function claudeSteerProcessIdentity(pid: number): string | undefined {
@@ -138,6 +144,11 @@ function validAttempt(value: unknown): value is ManagedClaudeSteerAttempt {
     && (record.armedAt === undefined || Number.isSafeInteger(record.armedAt))
     && (record.replayReady === undefined || record.replayReady === true)
     && (record.accountCopyPending === undefined || record.accountCopyPending === true)
+    && (record.nativeReceipt === undefined || (record.nativeReceipt !== null && typeof record.nativeReceipt === 'object'
+      && (record.nativeReceipt.nativeSessionId === undefined || typeof record.nativeReceipt.nativeSessionId === 'string')
+      && (record.nativeReceipt.nativeTurnId === undefined || typeof record.nativeReceipt.nativeTurnId === 'string')
+      && (record.nativeReceipt.hostTurnId === undefined || typeof record.nativeReceipt.hostTurnId === 'string')
+      && (record.nativeReceipt.hostDispatchAttempt === undefined || Number.isSafeInteger(record.nativeReceipt.hostDispatchAttempt))))
     && /^[\da-f-]{36}$/i.test(record.nativeSessionId)
     && typeof record.file === 'string' && /^\d+:\d+$/.test(record.file)
     && typeof record.startOffset === 'number' && Number.isSafeInteger(record.startOffset) && record.startOffset >= 0
@@ -176,7 +187,8 @@ export function persistClaudeSteerAttempt(directory: string, attempt: ManagedCla
     if (lstatSync(path, { throwIfNoEntry: false })) {
       const current: unknown = previous && JSON.parse(readFileSync(path, 'utf8'));
       if (!previous || !validAttempt(current) || current.attemptId !== previous.attemptId
-        || current.replayReady !== previous.replayReady || current.accountCopyPending !== previous.accountCopyPending) {
+        || current.replayReady !== previous.replayReady || current.accountCopyPending !== previous.accountCopyPending
+        || Boolean(current.nativeReceipt) !== Boolean(previous.nativeReceipt)) {
         throw new Error('Claude steer attempt already exists or changed');
       }
     } else if (previous) throw new Error('Claude steer attempt disappeared');
@@ -190,7 +202,8 @@ export function finishClaudeSteerAttempt(directory: string, attempt: ManagedClau
     if (!lstatSync(path, { throwIfNoEntry: false })) return;
     const current: unknown = JSON.parse(readFileSync(path, 'utf8'));
     if (!validAttempt(current) || current.attemptId !== attempt.attemptId
-      || current.replayReady !== attempt.replayReady || current.accountCopyPending !== attempt.accountCopyPending) return;
+      || current.replayReady !== attempt.replayReady || current.accountCopyPending !== attempt.accountCopyPending
+      || Boolean(current.nativeReceipt) !== Boolean(attempt.nativeReceipt)) return;
     unlinkSync(path);
   }, { maxWaitMs: 0 });
 }
