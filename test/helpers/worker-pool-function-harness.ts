@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import type ts from 'typescript';
 import { compiledSlice, typescript } from './source-slices.js';
+import { isTriggerFailureSuppressed, isTriggerOutputSuppressed } from '../../src/core/trigger-final-suppression.js';
 import { controllerForSession } from '../../src/core/session-controller.js';
 import { activeSessionKey, sessionAnchorId } from '../../src/core/types.js';
 import { larkToolIdentityEnabled } from '../../src/core/lark-tool-binding.js';
@@ -439,6 +440,8 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   // Direct-submit recovery IDs are exercised against the full worker-pool
   // handler in rate-limit-notify. Unrelated source slices use a miss rather
   // than materializing a partial module-local recovery ledger.
+  if (key === 'isTriggerOutputSuppressed') return isTriggerOutputSuppressed;
+  if (key === 'isTriggerFailureSuppressed') return isTriggerFailureSuppressed;
   if (key === 'noteDirectInputSubmission') return () => false;
   if (key === 'noteNextStepDirectSubmit') return noteNextStepDirectSubmit;
   // #4450 auto-title poller / title-patch seams for sliced worker-pool handlers.
