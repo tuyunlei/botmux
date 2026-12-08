@@ -38995,7 +38995,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     await globalController.primeAtStartup(scopePaths.global);
     installGlobalConfigReadSnapshot(globalController.snapshotHooks);
     let groupContextGeneration = 0;
-    let groupContextRegistry: GroupContextSettingsRegistry = await readWithConfigStartupBudget(
+    let groupContextRegistry: GroupContextSettingsRegistry | undefined = await readWithConfigStartupBudget(
       () => readGroupContextSettingsDocument(scopePaths['group-context']),
       DEFAULT_CONFIG_SNAPSHOT_PRIME_BUDGET_MS,
       budgetMs => {
@@ -39009,7 +39009,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         + `${error instanceof Error ? error.message : String(error)}`,
       );
       return undefined;
-    }) ?? { schemaVersion: 1 as const, configs: {} };
+    });
     installGroupContextSettingsReadSnapshot({
       path: scopePaths['group-context'],
       read: () => groupContextRegistry,
