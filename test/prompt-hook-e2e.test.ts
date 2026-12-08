@@ -390,8 +390,10 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
       },
     );
 
-    expect(opening.content).toBe(rawUserMsg);
-    expect(opening.content).not.toContain('<user_message>');
+    expect(opening.content).toContain(rawUserMsg);
+    expect(opening.content).toContain(`<message_location message_id="${openingTurnId}"`);
+    expect(opening.content).toContain('<sender type="user" open_id="ou_sender_e2e"');
+    expect(opening.content).toContain('<mentions>');
     expect(opening.content).not.toContain('<available_bots');
     expect(opening.trustedCaller).toEqual(trustedCaller);
 
@@ -454,8 +456,8 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
       hookSpecificOutput: { hookEventName: string; additionalContext: string };
     };
     expect(openingHookJson.hookSpecificOutput.hookEventName).toBe('UserPromptSubmit');
-    expect(openingHookJson.hookSpecificOutput.additionalContext).toContain('<sender ');
-    expect(openingHookJson.hookSpecificOutput.additionalContext).toContain('<mentions>');
+    expect(openingHookJson.hookSpecificOutput.additionalContext).not.toContain('<sender ');
+    expect(openingHookJson.hookSpecificOutput.additionalContext).not.toContain('<mentions>');
     expect(openingHookJson.hookSpecificOutput.additionalContext).toContain('<available_bots');
     expect(workerMessages.some(m => (m as { type?: string }).type === 'prompt_submitted')).toBe(true);
 
@@ -497,7 +499,9 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
       messageLocation: { messageId: followUpTurnId, rootMessageId: 'om_root' },
       linkRefMode: 'enabled',
     });
-    expect(followUp.content).toBe('看下这个链接');
+    expect(followUp.content).toContain(`<message_location message_id="${followUpTurnId}"`);
+    expect(followUp.content).toContain('<sender type="user" open_id="ou_sender_e2e"');
+    expect(followUp.content).toContain('<user_message>\n看下这个链接\n</user_message>');
 
     const linkRefRuntime = createLinkRefRuntime(dataDir);
     try {
@@ -530,8 +534,8 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
       };
       expect(followUpHookJson.hookSpecificOutput.additionalContext).toContain('<botmux_reminder>');
       expect(followUpHookJson.hookSpecificOutput.additionalContext).not.toContain('<botmux_formatting>');
-      expect(followUpHookJson.hookSpecificOutput.additionalContext).toContain('message_id="om_e2e_followup_2"');
-      expect(followUpHookJson.hookSpecificOutput.additionalContext).toContain('<sender ');
+      expect(followUpHookJson.hookSpecificOutput.additionalContext).not.toContain('<message_location');
+      expect(followUpHookJson.hookSpecificOutput.additionalContext).not.toContain('<sender ');
     } finally {
       linkRefRuntime.close();
     }

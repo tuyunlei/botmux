@@ -503,9 +503,11 @@ function engageHarness(opts: {
   base.invalidateTraexNativeContextReceipt = loadWorkerFunction('invalidateTraexNativeContextReceipt', scope);
   base.prepareIsolatedCodexRpcHome = loadWorkerFunction('prepareIsolatedCodexRpcHome', scope);
   base.commitWorkerLarkInput = () => [];
+  base.opaqueFeishuInputScope = () => undefined;
   base.workerLarkRecall = () => undefined;
   base.workerRecallPlaceholders = () => [];
   base.mayWriteWorkerRecall = () => true;
+  base.redactWorkerGroupHistory = (text: string) => text;
   base.finishWorkerRecallWrite = () => {};
   const engage = loadWorkerFunction<(cfg: any) => Promise<string>>('engageCodexRpc', scope);
   const cfg: any = {
