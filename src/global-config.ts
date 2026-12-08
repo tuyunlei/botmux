@@ -367,6 +367,8 @@ export interface GlobalConfig {
    *  written (turning it back on deletes the key). Read per creation, so a flip
    *  applies without restarting any daemon — see config.ts `groupOwnerNotice`. */
   groupOwnerNotice?: boolean;
+  /** Enable context sharing in groups without an explicit group setting. */
+  groupContextDefaultEnabled?: boolean;
   /** Machine-wide repo picker display mode. Missing / 'all' preserves legacy
    *  behavior (repos + linked worktrees). 'repos' lists only main worktrees in
    *  selection cards; explicit /repo /abs/path/to/worktree still works. */
@@ -1346,6 +1348,7 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   const groupNamePrefix = normalizeGroupNamePrefix(raw.groupNamePrefix);
   if (groupNamePrefix) out.groupNamePrefix = groupNamePrefix;
   if (typeof raw.groupOwnerNotice === 'boolean') out.groupOwnerNotice = raw.groupOwnerNotice;
+  if (typeof raw.groupContextDefaultEnabled === 'boolean') out.groupContextDefaultEnabled = raw.groupContextDefaultEnabled;
   const repoPickerMode = readRepoPickerMode(raw.repoPickerMode);
   if (repoPickerMode) out.repoPickerMode = repoPickerMode;
   const worktreeRoot = normalizeWorktreeRoot(raw.worktreeRoot);

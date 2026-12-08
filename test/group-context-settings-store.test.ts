@@ -13,6 +13,9 @@ import { join } from 'node:path';
 import {
   GROUP_CONTEXT_SETTINGS_FILE_ENV,
   getGroupContextSettings,
+  groupContextSettingsStorePath,
+  installGroupContextSettingsReadSnapshot,
+  type GroupContextSettingsRegistry,
   setGroupContextSettings,
 } from '../src/services/group-context-settings-store.js';
 import { createDurableConfigCoordinator } from '../src/services/durable-config-coordinator.js';
@@ -46,6 +49,45 @@ describe('group context settings store', () => {
 
     expect(getGroupContextSettings('app_one', 'oc_group', dir)).toEqual(expected);
     expect(getGroupContextSettings('app_two', 'oc_group', dir)).toEqual(expected);
+  });
+
+  it('inherits the machine default until a group has an explicit entry', async () => {
+    const dir = dataDir();
+    const globalPath = join(dir, 'config.json');
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', globalPath);
+    writeFileSync(globalPath, JSON.stringify({ groupContextDefaultEnabled: true }));
+    const defaults = {
+      enabled: true,
+      maxContextChars: 24_000,
+      retentionDays: 30,
+      maxMessages: 10_000,
+    };
+    expect(getGroupContextSettings('app_one', 'oc_new', dir)).toEqual(defaults);
+    await expect(setGroupContextSettings('oc_tuned', { maxMessages: 500 }, dir))
+      .resolves.toEqual({ ...defaults, maxMessages: 500 });
+    await setGroupContextSettings('oc_disabled', { enabled: false }, dir);
+    expect(getGroupContextSettings('app_two', 'oc_disabled', dir)).toEqual({ ...defaults, enabled: false });
+    expect(getGroupContextSettings('app_two', 'oc_new', dir)).toEqual(defaults);
+    expect(getGroupContextSettings('app_two', 'om_not_a_group', dir).enabled).toBe(false);
+  });
+
+  it('keeps sharing disabled until a valid settings snapshot arrives', () => {
+    const dir = dataDir();
+    const globalPath = join(dir, 'config.json');
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', globalPath);
+    writeFileSync(globalPath, JSON.stringify({ groupContextDefaultEnabled: true }));
+    let registry: GroupContextSettingsRegistry | undefined;
+    const dispose = installGroupContextSettingsReadSnapshot({
+      path: groupContextSettingsStorePath(dir),
+      read: () => registry,
+    });
+    try {
+      expect(getGroupContextSettings('app_one', 'oc_group', dir).enabled).toBe(false);
+      registry = { schemaVersion: 1, configs: {} };
+      expect(getGroupContextSettings('app_one', 'oc_group', dir).enabled).toBe(true);
+    } finally {
+      dispose();
+    }
   });
 
   it('returns disabled defaults for invalid chat IDs and prototype keys', () => {
@@ -225,6 +267,9 @@ describe('group context settings store', () => {
 
   it('fails closed with a warning when stored settings are malformed', () => {
     const dir = dataDir();
+    const globalPath = join(dir, 'config.json');
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', globalPath);
+    writeFileSync(globalPath, JSON.stringify({ groupContextDefaultEnabled: true }));
     writeFileSync(join(dir, 'group-context-settings.json'), JSON.stringify({
       schemaVersion: 1,
       configs: { oc_group: { enabled: true } },
