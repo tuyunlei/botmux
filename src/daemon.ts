@@ -39512,6 +39512,7 @@ async function handlePrincipalLaneLiveMessage(
   // （分道会话没有主人、用 worktree cwd，会被准入闸拒掉，消息就丢了）。
   if (sourceDs.session.assistantOwnerOpenId) return false;
   const parsed = parseEventMessage(data).parsed;
+  if (usesManagedClaudeSteer(sourceDs, parsed.content)) return false;
   const senderOpenId = parsed.senderId;
   const isForeignBotSender = parsed.senderType === 'app'
     || parsed.senderType === 'bot'
@@ -42393,7 +42394,7 @@ async function handleThreadReplyAdmittedInner(
   // A known app/bot operator is not an owner, so it has no user-typed controller
   // for a later bot message to miss, and owner handling does not take the user branch.
   const activePrincipalTurn = ds.activeInteractiveTurn;
-  if (activePrincipalTurn && threadTrustedCaller && shouldDivertCrossPrincipalInput({
+  if (activePrincipalTurn && threadTrustedCaller && !usesManagedClaudeSteer(ds, parsed.content) && shouldDivertCrossPrincipalInput({
     enabled: config.crossPrincipalInterruption,
     active: activePrincipalTurn,
     caller: threadTrustedCaller,
