@@ -54,12 +54,17 @@ afterEach(() => {
 
 it('forwards a receipt from a process that does not own the journal to the owning daemon', async () => {
   const correlation = { sessionId: 'fixture-session', turnId: 'om_source' };
-  await publishDeliveryConfirmed({ appId, chatId, operation: 'send', messageId: 'om_out', correlation });
+  const delivery = { appId, chatId, operation: 'send' as const, messageId: 'om_out',
+    correlation, content: 'the final reply', revision: '1234' };
+  await publishDeliveryConfirmed(delivery);
   expect(ipc.calls).toEqual([{
     port: 47123, path: HOST_EVENT_ROUTE,
-    body: { op: 'delivery', appId, chatId, operation: 'send', messageId: 'om_out', correlation },
+    body: { op: 'delivery', ...delivery },
   }]);
   expect(readdirSync(dataDir)).toEqual([]);
+  const parsed = parseHostEventRequest(ipc.calls[0]?.body);
+  if (parsed?.op !== 'delivery') throw new Error('expected a delivery receipt');
+  expect(buildHostEvent(parsed, () => undefined).data).toMatchObject({ content: delivery.content, revision: delivery.revision });
 });
 
 it('does not contact the daemon when no plugin is granted the event', async () => {
@@ -104,6 +109,9 @@ it('accepts forwarded events only in the owning daemon and only in a known shape
   for (const invalid of [
     null, { ...request, op: 'unknown' }, { ...request, operation: 'delete' }, { ...request, messageId: '' },
     { ...request, correlation: { dispatchAttempt: -1 } },
+    { ...request, content: 'text without a revision' },
+    { ...request, content: { text: 'unexpected object' }, revision: '1234' },
+    { ...request, content: '\\'.repeat(52_000), revision: '1234' },
     { op: 'turn', appId, stage: 'toString', sessionId: 's', turnId: 't', scope: { kind: 'unresolved' } },
     { op: 'webhook', appId, fingerprint: 'f', event: { source: { kind: 'webhook', appId: 'cli_other' } } },
   ]) expect(acceptHostEventRequest(invalid).status).toBe(400);
