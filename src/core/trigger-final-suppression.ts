@@ -61,8 +61,22 @@ export function recordTriggerFailureSuppression(ds: DaemonSession, turnId: strin
 }
 
 export function isTriggerFailureSuppressed(ds: DaemonSession, turnId: string | undefined): boolean {
-  return !!turnId && (Object.hasOwn(ds.session.suppressedTriggerFailureTurns ?? {}, turnId)
+  return !!turnId && (Object.hasOwn(ds.session?.suppressedTriggerFailureTurns ?? {}, turnId)
     || isTriggerFinalSuppressed(ds, turnId));
+}
+
+/** Admission owns this decision even when a restored producer has no execution grant.
+ * A synthetic recovery final keeps the policy of the input it is recovering. */
+export function isTriggerOutputSuppressed(ds: DaemonSession, output: {
+  turnId: string;
+  replyTurnId?: string;
+  dispatchAttempt?: number;
+}): boolean {
+  const turnId = output.turnId.startsWith('late-recovery-') && output.replyTurnId
+    ? output.replyTurnId : output.turnId;
+  if (isTriggerFailureSuppressed(ds, turnId)) return true;
+  const armedThrough = ds.suppressedFinalOutputTurns?.get(turnId);
+  return output.dispatchAttempt !== undefined && armedThrough !== undefined && output.dispatchAttempt <= armedThrough;
 }
 
 export function disarmTriggerFinalSuppression(ds: DaemonSession, turnId: string): void {
