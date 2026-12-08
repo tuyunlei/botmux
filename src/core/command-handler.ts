@@ -1,4 +1,5 @@
 import { codexAppExecutionLine } from './stream-card-activity.js';
+import { LarkTurnRecall, recallRoute } from '../services/lark-turn-recall.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
 import { sessionDelegatedSlashCommands } from './remote-runner-slash.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
@@ -10403,11 +10404,16 @@ export async function startCodexAppThreadSession(
       delete current.session.existingAppServerEndpoint;
     }
     current.session.adoptedFrom = undefined;
+    const recallStore = new LarkTurnRecall(config.session.dataDir, current.larkAppId);
+    let recallRouteAdvanced = false;
     updateSessionWithOptionalOpeningTransition(current.session,
       consumeAntigravitySharedOpeningForTakeover(current.session, previousOpeningTakeover));
     const importedOpeningTakeover = captureAntigravitySharedOpeningTakeoverSnapshot(current.session);
     const importedCodexRuntime = captureCodexRuntime();
     try {
+      recallStore.updateRoute(current.session.sessionId,
+        recallRoute(current.chatId, current.scope, current.session.rootMessageId, current.session.projectRouteRevision));
+      recallRouteAdvanced = true;
       forkWorker(current, '', true);
     } catch (error) {
       const rollbackWriteOptions = antigravitySharedOpeningTakeoverWriteOptions(
@@ -10417,14 +10423,25 @@ export async function startCodexAppThreadSession(
       Object.assign(current.session, structuredClone(previousSession));
       restoreCodexRuntime(previousCodexRuntime);
       let rollbackError: unknown;
+      let sessionRolledBack = false;
       try {
         updateSessionWithOptionalOpeningTransition(current.session, rollbackWriteOptions);
+        sessionRolledBack = true;
       } catch (rollbackFailure) {
         rollbackError = rollbackFailure;
         // updateSession restores the actual durable row on failure. Keep the
         // runtime on that imported route rather than claiming the rollback won.
         restoreCodexRuntime(importedCodexRuntime);
         logger.warn(`[adopt] Failed to roll back Codex App thread takeover: ${String(rollbackFailure)}`);
+      }
+      if (sessionRolledBack && recallRouteAdvanced) {
+        try {
+          recallStore.updateRoute(current.session.sessionId,
+            recallRoute(current.chatId, current.scope, current.session.rootMessageId, current.session.projectRouteRevision));
+        } catch (recallRollbackFailure) {
+          rollbackError = recallRollbackFailure;
+          logger.warn(`[adopt] Failed to roll back recall route after Codex App thread takeover: ${String(recallRollbackFailure)}`);
+        }
       }
       noteProjectAssociationChanged(current.session);
       if (rollbackError) {
@@ -10996,6 +11013,8 @@ export async function startAdoptSession(
       // already-pending notification from an earlier import instead of losing it.
       current.session.projectImportPending = lineage.session.projectImportPending ?? false;
     };
+    const recallStore = new LarkTurnRecall(config.session.dataDir, current.larkAppId);
+    let recallRouteAdvanced = false;
     const restorePreviousAdoptLineage = (): { status: 'restored' } | { status: 'failed'; error: unknown } => {
       const rollbackWriteOptions = importedAdoptLineage
         ? antigravitySharedOpeningTakeoverWriteOptions(previousAdoptLineage.session, importedAdoptLineage.session)
@@ -11003,7 +11022,6 @@ export async function startAdoptSession(
       applyAdoptLineage(previousAdoptLineage);
       try {
         updateSessionWithOptionalOpeningTransition(current.session, rollbackWriteOptions);
-        return { status: 'restored' };
       } catch (err) {
         // A failed CAS/write restores the imported durable row. Mirror its
         // runtime fields instead of leaving a previous-lineage facade over it.
@@ -11011,6 +11029,16 @@ export async function startAdoptSession(
         logger.warn(`[adopt] Failed to restore previous lineage after rejected adopt: ${String(err)}`);
         return { status: 'failed', error: err };
       }
+      if (recallRouteAdvanced) {
+        try {
+          recallStore.updateRoute(current.session.sessionId,
+            recallRoute(current.chatId, current.scope, current.session.rootMessageId, current.session.projectRouteRevision));
+        } catch (err) {
+          logger.warn(`[adopt] Failed to restore previous recall route after rejected adopt: ${String(err)}`);
+          return { status: 'failed', error: err };
+        }
+      }
+      return { status: 'restored' };
     };
     current.workingDir = target.cwd;
     current.session.workingDir = target.cwd;
@@ -11030,6 +11058,9 @@ export async function startAdoptSession(
     importedAdoptLineage = captureAdoptLineage();
     let admission: 'accepted' | 'rejected';
     try {
+      recallStore.updateRoute(current.session.sessionId,
+        recallRoute(current.chatId, current.scope, current.session.rootMessageId, current.session.projectRouteRevision));
+      recallRouteAdvanced = true;
       admission = forkAdoptWorker(current);
     } catch (err) {
       const rollback = restorePreviousAdoptLineage();

@@ -18,7 +18,6 @@ export interface PendingCliInput {
    *  its own (absorbed-reply-route.ts). It runs as its own turn, never steered
    *  into another one. */
   absorbedReplyFollowUp?: true;
-  activeClaudeSteer?: Omit<import('../core/active-claude-steer.js').ActiveClaudeSteerInput, 'content' | 'reconcileOnly'>;
   scheduledRun?: Session['scheduledRun'];
   chatPrompt?: true;
   queueAfterActiveTurn?: true;
@@ -47,6 +46,8 @@ export interface PendingCliInput {
    *  recovery retries so per-turn restart caps hold across fresh turn IDs. */
   eligibilityRecoveryOriginTurnId?: string;
   structuredSourceTurnIds?: string[];
+  /** Original payload and provenance of each member of an ordinary batch. */
+  mergedInputs?: Array<{ content: string; turnId?: string; displayText?: string }>;
   replyTurnId?: string;
   dispatchAttempt?: number;
   /** This item belongs to the durable-primary Lark Inbox commit protocol. */
@@ -309,7 +310,6 @@ export function mergeQueuedCliInput(
   // per-message attribution/context, so concatenating only their visible text
   // would drop or mis-attach the sidecar.
   if (automaticScheduledInputTask(tail) || automaticScheduledInputTask(next)
-    || tail.activeClaudeSteer || next.activeClaudeSteer
     || tail.queueAfterActiveTurn || next.queueAfterActiveTurn
     || tail.dispatchAttempt !== undefined || next.dispatchAttempt !== undefined
     || tail.codexAppDispatchId || next.codexAppDispatchId
@@ -326,20 +326,16 @@ export function mergeQueuedCliInput(
   // queued messages and kept only the later turnId while silently retaining no
   // trustworthy sender boundary. New Lark turns carry trustedCaller; unknown
   // legacy callers fail closed and stay as separate turns.
-  if (!sameTrustedPrincipal(tail.trustedCaller, next.trustedCaller)) return false;
-  const sourceIds = (item: PendingCliInput) => item.structuredSourceTurnIds ?? (item.turnId ? [item.turnId] : []);
-  tail.structuredSourceTurnIds = [...sourceIds(tail), ...sourceIds(next)];
-  tail.content = `${tail.content}\n\n${next.content}`;
-  if (tail.displayText || next.displayText) tail.displayText = [tail.displayText, next.displayText].filter(Boolean).join("\n\n");
-  if (!isPersonActorTurnId(tail.turnId) || isPersonActorTurnId(next.turnId)) {
-    tail.turnId = next.turnId ?? tail.turnId;
-  }
+  if (!sameTrustedPrincipal(tail.trustedCaller, next.trustedCaller) || tail.chatPrompt !== next.chatPrompt
+    || tail.content.trimStart().startsWith('/') || next.content.trimStart().startsWith('/')) return false;
+  replaceQueuedCliInputMembers(tail, [
+    ...(tail.mergedInputs ?? [{ content: tail.content, turnId: tail.turnId, ...(tail.displayText ? { displayText: tail.displayText } : {}) }]),
+    ...(next.mergedInputs ?? [{ content: next.content, turnId: next.turnId, ...(next.displayText ? { displayText: next.displayText } : {}) }]),
+  ]);
   const tailEnqueuedAt = isValidEnqueuedAt(tail.enqueuedAt) ? tail.enqueuedAt : undefined;
   const nextEnqueuedAt = isValidEnqueuedAt(next.enqueuedAt) ? next.enqueuedAt : undefined;
-  if (tailEnqueuedAt !== undefined && nextEnqueuedAt !== undefined) {
-    tail.enqueuedAt = Math.min(tailEnqueuedAt, nextEnqueuedAt);
-  } else if (tailEnqueuedAt === undefined && nextEnqueuedAt !== undefined) {
-    tail.enqueuedAt = nextEnqueuedAt;
+  if (nextEnqueuedAt !== undefined) {
+    tail.enqueuedAt = Math.min(tailEnqueuedAt ?? nextEnqueuedAt, nextEnqueuedAt);
   }
   const recoveries = [tail.unsentInputRecovery, next.unsentInputRecovery]
     .filter((recovery): recovery is NonNullable<PendingCliInput['unsentInputRecovery']> => !!recovery);
@@ -350,6 +346,16 @@ export function mergeQueuedCliInput(
     };
   }
   return true;
+}
+
+export function replaceQueuedCliInputMembers(item: PendingCliInput, members: NonNullable<PendingCliInput['mergedInputs']>): void {
+  const turnIds = members.flatMap(member => member.turnId ?? []);
+  item.mergedInputs = members.length > 1 ? members : undefined;
+  item.content = members.map(member => member.content).join('\n\n');
+  const displayTexts = members.map(member => member.displayText).filter(Boolean);
+  item.displayText = displayTexts.length > 0 ? displayTexts.join('\n\n') : undefined;
+  item.turnId = turnIds.slice().reverse().find(isPersonActorTurnId) ?? turnIds.at(-1);
+  item.structuredSourceTurnIds = members.length > 1 ? turnIds : undefined;
 }
 
 /** Durable delivery and ordinary IM turns share one CLI but must not steer
