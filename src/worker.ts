@@ -38978,10 +38978,11 @@ function claudeForegroundComposerVerified(allowOwnedDraft = false, allowBusy = f
   });
 }
 
-function claudeForegroundHold(allowOwnedDraft = false, steer = false, requireDraft = false): string | undefined {
+function claudeForegroundHold(allowOwnedDraft = false, steer = false, requireDraft = false,
+  readyAfterRetiredProcess = false): string | undefined {
   if (backgroundTaskTracker.hasQueuedTaskWake()
     || backgroundAuthorityHold.phase() === 'WAKE_PENDING' || backgroundAuthorityHold.isWakeActive()) return 'background-wake';
-  if (!steer && !backgroundTaskTracker.canStartForegroundTurn()) return 'foreground-turn-open';
+  if (!steer && !readyAfterRetiredProcess && !backgroundTaskTracker.canStartForegroundTurn()) return 'foreground-turn-open';
   if ((idleDetector?.programStatusBlock?.() ?? null) !== null || tuiPromptBlocking) return 'prompt-blocked';
   if (queuedTypeAheadTurns.some(turn => turn.inputConsumed !== true
     && !(steer && claudeSteerReceipts.some(receipt => receipt.status === 'held'
@@ -39364,15 +39365,20 @@ async function flushPending(): Promise<void> {
     claudeForegroundParkedDraft = undefined;
   }
   const replayHead = serialClaude ? replayingClaudeSteer(head) : undefined;
-  const passiveForeground = serialClaude && (!isPromptReady || replayHead) && head && !head.content?.trimStart().startsWith('/')
-    && backgroundTaskTracker.canStartForegroundTurn();
+  // The resumed transcript may still end in an open request belonging to
+  // the dead process. A proven unconsumed replay can use the new process's
+  // startup-ready edge, subject to the same empty composer and wake checks.
+  const readyAfterRetiredProcess = () => !!replayHead && isPromptReady && !activeTurnAuthority.snapshot()?.started;
+  const passiveForeground = serialClaude && head && !head.content?.trimStart().startsWith('/')
+    && ((!isPromptReady && backgroundTaskTracker.canStartForegroundTurn()) || readyAfterRetiredProcess());
   if (serialClaude && ((typeof claudeSteerJournalUnreadable !== 'undefined' && claudeSteerJournalUnreadable)
     || !refreshClaudeSteerReceipts() || claudeSteerWaitingForFingerprint())) return;
   const steerCandidate = serialClaude && head && claudePromptMaySteer(head);
   const foregroundRuntime = passiveForeground || steerCandidate ? claudeForegroundRuntime() : undefined;
   const claudeSteerReady = !!steerCandidate && !!foregroundRuntime && !claudeForegroundHold(false, true);
   if (head?.activeClaudeSteer && !claudeSteerReady) return;
-  const foregroundHold = foregroundRuntime ? claudeForegroundHold() : 'unverified-native-session';
+  const foregroundHold = foregroundRuntime
+    ? claudeForegroundHold(false, false, false, readyAfterRetiredProcess()) : 'unverified-native-session';
   const foregroundReady = !!passiveForeground && !!foregroundRuntime && !foregroundHold;
   if (replayHead && !foregroundReady && !claudeSteerReady) return;
   const claudeSteerAdmits = (candidate: PendingCliInput | undefined): boolean =>
@@ -40207,7 +40213,8 @@ async function flushPending(): Promise<void> {
         const ownership = steer
           ? !!claudeSteerHost && activeTurnAuthority.matches(claudeSteerHost) && claudePromptMaySteer(item)
           : !activeTurnAuthority.snapshot() || canSupersedeIdleHoldFor(item);
-        return ownsForegroundRuntime() && !claudeForegroundHold(ownedDraft, steer, ownedDraft && claudeSteering)
+        return ownsForegroundRuntime()
+          && !claudeForegroundHold(ownedDraft, steer, ownedDraft && claudeSteering, readyAfterRetiredProcess())
           && (statSafe(foregroundRuntime!.path)?.size ?? -1) === bridgeOffset && ownership;
       };
       const requireForegroundBeforeWrite = (): void => {
