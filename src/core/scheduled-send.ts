@@ -208,6 +208,10 @@ export function settleScheduledSend(
   if (!run || !session.larkAppId || run.turnId !== turnId || parseScheduledTurnId(turnId) !== run.taskId) {
     return { state: 'ignored' };
   }
+  // A folded run shares the host's output. Looking for a final keyed by the
+  // member would report false silence, while a host send alone cannot prove
+  // that it published on behalf of this specific task.
+  if (run.absorbedIntoTurnId) return { state: 'ignored' };
   const ledger = new TurnSendLedger(dataDir);
   const key = { sessionId: session.sessionId, larkAppId: session.larkAppId, turnId };
   const unknown = (error: string): ScheduledSendSettlement => ({ state: 'failed', taskId: run.taskId,
