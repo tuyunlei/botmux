@@ -1,3 +1,4 @@
+import { formatAgentTime } from '../utils/agent-time.js';
 /**
  * Secretary v2 宿主接线（SPEC r6 §2.3–§2.6）。
  *
@@ -75,6 +76,7 @@ export interface SecretaryV2HostDeps {
   dataDir: string;
   /** 本 daemon 的秘书 App。 */
   appId: string;
+  agentTimeZone?: string;
   isBotInChat(chatId: string): Promise<boolean>;
   /** 授权级：`openId` 是否是 `chatId` 当前的真人成员（读不完整名单时抛错）。 */
   isUserInChat(chatId: string, openId: string): Promise<boolean>;
@@ -734,11 +736,13 @@ function field(value: unknown): string {
   return escapeUntrustedText(String(value ?? ''), MAX_TEXT_CHARS);
 }
 
-function formatTask(task: SecretaryTask, node: SecretaryNode): string {
+function formatTask(task: SecretaryTask, node: SecretaryNode, timeZone?: string): string {
   const lines = [`${field(task.ref)} [${field(task.status)}] ${field(task.title)} — ${field(task.assignee.name)}(${field(task.assignee.appId)}) @ ${field(node.name)} (${field(node.id)})`];
-  if (task.deliveredAt) lines.push(`  交付：${field(task.deliveredAt)}${task.autoCompleteAfter ? `，自动完成截止 ${field(task.autoCompleteAfter)}` : ''}`);
+  const deliveredAt = formatAgentTime(task.deliveredAt, timeZone);
+  const autoCompleteAfter = formatAgentTime(task.autoCompleteAfter, timeZone);
+  if (deliveredAt) lines.push(`  交付：${deliveredAt}${autoCompleteAfter ? `，自动完成截止 ${autoCompleteAfter}` : ''}`);
   for (const [key, value] of Object.entries(task.artifacts)) if (value) lines.push(`  ${field(key)}: ${field(value)}`);
-  for (const entry of task.log.slice(-5)) lines.push(`  · ${field(entry.at)} ${field(entry.by)}: ${field(entry.text)}`);
+  for (const entry of task.log.slice(-5)) lines.push(`  · ${formatAgentTime(entry.at, timeZone) ?? '?'} ${field(entry.by)}: ${field(entry.text)}`);
   return lines.join('\n');
 }
 
@@ -901,8 +905,7 @@ function stateWithPlannedNodes(state: SecretaryStateFile, plan: NewTaskNodePlan)
 
 function formatReadMessages(deps: SecretaryV2HostDeps, messages: any[]): string {
   const lines = messages.map(message => {
-    const ms = Number(message?.create_time ?? message?.createTime);
-    const at = Number.isFinite(ms) ? new Date(ms).toISOString() : '?';
+    const at = formatAgentTime(message?.create_time ?? message?.createTime, deps.agentTimeZone) ?? '?';
     const senderType = message?.sender?.sender_type ?? 'unknown';
     const sender = senderType === 'app' || senderType === 'bot' ? `bot:${message?.sender?.id ?? '?'}` : `${senderType}:${message?.sender?.id ?? '?'}`;
     // TRAE login material (callback command, daemon challenge, bare callback URL,
@@ -1224,7 +1227,7 @@ export async function executeSecretaryV2Action(
       for (const node of Object.values(run.state.nodes)) {
         if (!canViewNode(run.token, run.state, host, node)) continue;
         for (const task of node.tasks) {
-          if (matches(task.title) || matches(task.ref) || task.log.some(e => matches(e.text))) active.push(formatTask(task, node));
+          if (matches(task.title) || matches(task.ref) || task.log.some(e => matches(e.text))) active.push(formatTask(task, node, deps.agentTimeZone));
         }
       }
       const archived = filterVisibleArchiveItems(run.token, run.state, host, items)
