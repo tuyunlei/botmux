@@ -38788,14 +38788,17 @@ async function flushPending(): Promise<void> {
         return !!current && current.pid === foregroundRuntime.pid && current.birth === foregroundRuntime.birth
           && current.path === foregroundRuntime.path && current.nativeId === foregroundRuntime.nativeId;
       };
+      let replayDraftOffset: number | undefined;
       const foregroundAvailable = (ownedDraft = false, steer = claudeSteering): boolean => {
         if (!ownsForegroundRuntime()) return false;
         try { bridgeIngest(); } catch { return false; }
         const ownership = steer
           ? !!claudeSteerHost && activeTurnAuthority.matches(claudeSteerHost) && claudePromptMaySteer(item)
           : !activeTurnAuthority.snapshot() || canSupersedeIdleHoldFor(item);
+        const readyReplayDraft = ownedDraft && replayDraftOffset === bridgeOffset;
         return ownsForegroundRuntime()
-          && !claudeForegroundHold(ownedDraft, steer, ownedDraft && claudeSteering, readyAfterRetiredProcess())
+          && !claudeForegroundHold(ownedDraft, steer, ownedDraft && verifyClaudeTakeup,
+            readyAfterRetiredProcess() || readyReplayDraft)
           && (statSafe(foregroundRuntime!.path)?.size ?? -1) === bridgeOffset && ownership;
       };
       const requireForegroundBeforeWrite = (): void => {
@@ -39713,7 +39716,10 @@ async function flushPending(): Promise<void> {
                     return false;
                   },
                 } : foregroundReady ? {
-                  beforeSubmit: requireForegroundBeforeWrite,
+                  beforeSubmit: () => {
+                    requireForegroundBeforeWrite();
+                    if (replayReceipt && readyAfterRetiredProcess()) replayDraftOffset = bridgeOffset;
+                  },
                   beforeClaudeEnter: async () => {
                     // The draft belongs to this flush. If a task completion
                     // arrived during paste, let its native turn finish before
