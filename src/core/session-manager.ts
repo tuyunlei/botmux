@@ -1263,6 +1263,12 @@ function renderMentionBlock(mentions?: LarkMention[]): string {
   return `<mentions>\n${items.join('\n')}\n</mentions>`;
 }
 
+export function renderBufferedClaudeLarkMessage(content: string, location: InboundMessageLocation,
+  sender: ResolvedSender | undefined, mentions: LarkMention[] | undefined, larkAppId: string): string {
+  return [renderInboundMessageLocation(location), renderSenderTag(sender, larkAppId), renderMentionBlock(mentions),
+    `<user_message>\n${content}\n</user_message>`].filter(Boolean).join('\n');
+}
+
 function renderAvailableBotsBlock(
   availableBots: Array<{ name: string; displayName: string; openId: string }> | undefined,
   mentions: LarkMention[] | undefined,
@@ -1564,6 +1570,7 @@ type NewTopicOpts = {
   promptInjection?: PromptInjection;
   larkAppId?: string;
   chatId?: string;
+  messageLocation?: InboundMessageLocation;
   whiteboardId?: string;
   relatedTopics?: string;
   substituteTrigger?: SubstituteTrigger;
@@ -1596,7 +1603,21 @@ type NewTopicOpts = {
 type NewTopicBlockKey = 'routing' | 'skill' | 'identity' | 'credentials' | 'sessionId' | 'role'
   | 'summaryMemory' | 'formatting' | 'whiteboard' | 'groupJoin' | 'chatContextPolicy' | 'chatContext' | 'groupHistory'
   | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments'
-  | 'mentions' | 'availableBots';
+  | 'mentions' | 'availableBots' | 'messageLocation' | 'bufferedMessages';
+
+function claudeLarkMessageLocation(cliId: CliId | undefined,
+  opts: { turnId?: string; messageLocation?: InboundMessageLocation; chatId?: string; preformattedLarkMessages?: boolean } | undefined,
+  session?: Session,
+): InboundMessageLocation | undefined {
+  const messageId = opts?.messageLocation?.messageId ?? opts?.turnId;
+  if (cliId !== 'claude-code' || !messageId?.startsWith('om_') || opts?.preformattedLarkMessages) return;
+  return {
+    rootMessageId: session?.scope === 'thread' ? session.rootMessageId : undefined,
+    chatId: opts?.chatId ?? session?.chatId,
+    ...opts?.messageLocation,
+    messageId,
+  };
+}
 
 function buildCompactTraexRoutingHints(
   locale: Locale | undefined,
@@ -1719,6 +1740,7 @@ function buildNewTopicBlocks(
   const noTransport = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
   const replyDelivery: ReplyDelivery = noTransport ? 'send' : replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection);
   const session = sessionStore.getSession(sessionId);
+  const inlineMessageLocation = claudeLarkMessageLocation(cliId, opts, session);
   const attentionSupported = attentionSendSupported({
     noTransport,
     coordinationMode: process.env.BOTMUX_COORDINATION_MODE,
@@ -1888,10 +1910,12 @@ function buildNewTopicBlocks(
   // hook 模式（#794 后续）：PTY 文本只保留用户正文，不再包 <user_message> 外壳。
   // 理由同 follow-up：会话发现主防线是 collectBotmuxSessionIdentities 按文件名排除，
   // 标题提取有 ?? rawContent 兜底。inline 且非 bare 时保持原样。
+  const firstMessage = inlineMessageLocation ? userMessage : mergedMessage;
   const userBlock = bare
-    ? buildBridgeInputContent(mergedMessage, { attachments, mentions, selfMention: opts?.selfMention, locale })
-    : hookMode ? mergedMessage : `<user_message>\n${mergedMessage}\n</user_message>`;
-  recordTurnInputMessage(opts?.larkAppId, sessionId, opts?.turnId, bare ? userBlock : mergedMessage);
+    ? buildBridgeInputContent(firstMessage, { attachments, mentions, selfMention: opts?.selfMention, locale })
+    : hookMode && !inlineMessageLocation ? firstMessage : `<user_message>\n${firstMessage}\n</user_message>`;
+  recordTurnInputMessage(opts?.larkAppId, sessionId, opts?.turnId,
+    bare && inlineMessageLocation ? [userBlock, ...(followUps ?? [])].join('\n\n') : bare ? userBlock : mergedMessage);
   const blocks: Array<{ key: NewTopicBlockKey; text: string }> = [];
 
   // Put stable, instruction-like context before the user's first turn. This
@@ -1944,10 +1968,14 @@ function buildNewTopicBlocks(
   if (opts?.sharedGroupContext) blocks.push({ key: 'groupHistory', text: opts.sharedGroupContext });
   if (opts?.relatedTopics) blocks.push({ key: 'relatedTopics', text: opts.relatedTopics });
 
+  const senderBlock = !bare || inlineMessageLocation ? renderSenderTag(sender, opts?.larkAppId) : '';
+  if (inlineMessageLocation) {
+    blocks.push({ key: 'messageLocation', text: renderInboundMessageLocation(inlineMessageLocation) });
+    if (senderBlock) blocks.push({ key: 'sender', text: senderBlock });
+    if (mentionBlock) blocks.push({ key: 'mentions', text: mentionBlock });
+  }
   blocks.push({ key: 'userMessage', text: userBlock });
-
-  const senderBlock = bare ? '' : renderSenderTag(sender, opts?.larkAppId);
-  if (senderBlock) blocks.push({ key: 'sender', text: senderBlock });
+  if (senderBlock && !inlineMessageLocation) blocks.push({ key: 'sender', text: senderBlock });
 
   const substituteBlock = renderSubstituteTrigger(opts?.substituteTrigger);
   if (substituteBlock) blocks.push({ key: 'substitute', text: substituteBlock });
@@ -1960,8 +1988,9 @@ function buildNewTopicBlocks(
 
   // CLIs with injectsSessionContext (Claude Code) get Lark routing/identity
   // and session ID via system prompt, so skip those blocks here.
-  if (mentionBlock && !bare) blocks.push({ key: 'mentions', text: mentionBlock });
+  if (mentionBlock && !bare && !inlineMessageLocation) blocks.push({ key: 'mentions', text: mentionBlock });
   if (botBlock) blocks.push({ key: 'availableBots', text: botBlock });
+  if (inlineMessageLocation && followUps?.length) blocks.push({ key: 'bufferedMessages', text: followUps.join('\n\n') });
   // The per-session skill catalog block is appended later in the worker-pool
   // fork path (prepareSessionSkillPrompt), which also writes the manifest and
   // resolves delivery — keeping a single injection site avoids double-rendering.
@@ -2015,6 +2044,7 @@ export function buildNewTopicCliInput(
     promptInjection?: PromptInjection;
     larkAppId?: string;
     chatId?: string;
+    messageLocation?: InboundMessageLocation;
     whiteboardId?: string;
     relatedTopics?: string;
     substituteTrigger?: SubstituteTrigger;
@@ -2090,7 +2120,11 @@ export function buildNewTopicCliInput(
       userMessage, sessionId, cliId, cliPathOverride, attachments, mentions,
       availableBots, followUps, botIdentity, locale, sender, opts, true,
     );
-    const ENVELOPE_KEYS = new Set<NewTopicBlockKey>(['whiteboard', 'sender', 'mentions', 'availableBots', 'relatedTopics']);
+    const ENVELOPE_KEYS = new Set<NewTopicBlockKey>(['whiteboard', 'availableBots', 'relatedTopics']);
+    if (!claudeLarkMessageLocation(cliId, opts)) {
+      ENVELOPE_KEYS.add('sender');
+      ENVELOPE_KEYS.add('mentions');
+    }
     const ptyText = blocks
       .filter((b) => !ENVELOPE_KEYS.has(b.key))
       .map((b) => b.text)
@@ -2190,6 +2224,8 @@ type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'credentials'
 /** follow-up 构建选项。sessionBackendType 取会话冻结的后端类型（非当前 bot 配置，
  *  那些是 next-session 生效），用于判断该会话是否有本地 Claude hook 进程。 */
 type FollowUpOpts = {
+  /** Already-authored per-message envelopes from the daemon's opening buffer. */
+  preformattedLarkMessages?: boolean;
   messageLocation?: InboundMessageLocation;
   promptInjection?: PromptInjection;
   attachments?: LarkAttachment[];
@@ -2320,6 +2356,7 @@ function buildFollowUpBlocks(
   }
   const blocks: Array<{ key: FollowUpBlockKey; text: string }> = [];
   const session = sessionStore.getSession(sessionId);
+  const inlineMessageLocation = claudeLarkMessageLocation(opts?.cliId, opts, session);
   // replyDelivery=transcript（core/reply-delivery.ts）：最终回复由 daemon 从转写自动
   // 转发，续轮不再注入 <botmux_reminder>；noTransport 优先（HTTP 虚拟会话照旧走
   // reminder_no_transport）。bare = transcript + solo → 信封去壳。
@@ -2416,8 +2453,8 @@ function buildFollowUpBlocks(
   // to prevent replying to the wrong group, so they MUST be kept even in
   // transcript or bare mode. `send` mode keeps `<message_location>` unchanged.
   const hasCrossChatOrigin = Boolean(opts?.messageLocation?.crossChatOrigin);
-  const messageLocation = renderInboundMessageLocation(opts?.messageLocation);
-  if (messageLocation && (!transcript || hasCrossChatOrigin)) {
+  const messageLocation = renderInboundMessageLocation(inlineMessageLocation ?? opts?.messageLocation);
+  if (messageLocation && (inlineMessageLocation || !transcript || hasCrossChatOrigin)) {
     blocks.push({ key: 'messageLocation', text: messageLocation });
   }
 
@@ -2448,17 +2485,23 @@ function buildFollowUpBlocks(
       locale: opts?.locale,
     })
     : undefined;
+  const senderBlock = !bare || inlineMessageLocation ? renderSenderTag(opts?.sender, opts?.larkAppId) : '';
+  const mentionBlock = !bare || inlineMessageLocation ? renderMentionBlock(opts?.mentions) : '';
+  if (inlineMessageLocation) {
+    if (senderBlock) blocks.push({ key: 'sender', text: senderBlock });
+    if (mentionBlock) blocks.push({ key: 'mentions', text: mentionBlock });
+  }
   recordTurnInputMessage(opts?.larkAppId, sessionId, opts?.turnId, bareMessage ?? content);
   blocks.push({
     key: 'userMessage',
-    text: bareMessage ?? (hookMode ? content : `<user_message>\n${content}\n</user_message>`),
+    text: bareMessage ?? (opts?.preformattedLarkMessages || (hookMode && !inlineMessageLocation)
+      ? content : `<user_message>\n${content}\n</user_message>`),
   });
   // transcript + solo keeps the historical contract that visible content starts
   // with the user's text. Hook mode still extracts this block into its sidecar.
   if (formattingBlock && bare) blocks.push({ key: 'formatting', text: formattingBlock });
 
-  const senderBlock = bare ? '' : renderSenderTag(opts?.sender, opts?.larkAppId);
-  if (senderBlock) blocks.push({ key: 'sender', text: senderBlock });
+  if (senderBlock && !inlineMessageLocation) blocks.push({ key: 'sender', text: senderBlock });
 
   const substituteBlock = renderSubstituteTrigger(opts?.substituteTrigger);
   if (substituteBlock) blocks.push({ key: 'substitute', text: substituteBlock });
@@ -2471,8 +2514,7 @@ function buildFollowUpBlocks(
     : '';
   if (attachHint) blocks.push({ key: 'attachments', text: attachHint });
 
-  const mentionBlock = bare ? '' : renderMentionBlock(opts?.mentions);
-  if (mentionBlock) blocks.push({ key: 'mentions', text: mentionBlock });
+  if (mentionBlock && !inlineMessageLocation) blocks.push({ key: 'mentions', text: mentionBlock });
 
   return blocks;
 }
@@ -2983,9 +3025,14 @@ function buildFollowUpCliInputUnmarked(
     && !startsWithCliComposerPrefix(content)
     && resolveEnvelopeInjectionMode({ ...opts, sessionId }) === 'hook') {
     const blocks = buildFollowUpBlocks(content, sessionId, opts, true);
-    // messageLocation 是宿主元数据，与 sender 同类：hook 模式下进 envelope，
-    // 输入框与 transcript 仍只有用户正文。
-    const ENVELOPE_KEYS = new Set<FollowUpBlockKey>(['formatting', 'reminder', 'whiteboard', 'sender', 'mentions', 'messageLocation', 'relatedTopics']);
+    // Claude can absorb a prompt without running UserPromptSubmit. Physical
+    // Lark turn identity therefore travels in its own prompt in either mode.
+    const ENVELOPE_KEYS = new Set<FollowUpBlockKey>(['formatting', 'reminder', 'whiteboard', 'relatedTopics']);
+    if (!claudeLarkMessageLocation(opts?.cliId, opts)) {
+      ENVELOPE_KEYS.add('sender');
+      ENVELOPE_KEYS.add('mentions');
+      ENVELOPE_KEYS.add('messageLocation');
+    }
     const ptyText = blocks
       .filter((b) => !ENVELOPE_KEYS.has(b.key))
       .map((b) => b.text)
