@@ -207,6 +207,7 @@ describe('managed Claude foreground FIFO', () => {
     const scheduled = h.pendingMessages[0];
     const human = h.pendingMessages[1];
     h.isPromptReady = false;
+    h.durableTurnInFlight = true;
     Object.assign(h.lastInitConfig, { pluginTurnContext });
     Object.assign(h, {
       currentBotmuxTurnId: 'old-attribution',
@@ -215,7 +216,21 @@ describe('managed Claude foreground FIFO', () => {
       claudeForegroundBoundary: 0,
       claudeForegroundParkedDraft: undefined,
       promptReadyEdges: 0,
-      backgroundTaskTracker: { backgroundWait: () => 0, hasQueuedTaskWake: () => false },
+      isolatedClaudeSteerAttempts: new Set(),
+      claudeSteerAttemptKey: () => 'fixture',
+      replayingClaudeSteer: () => undefined,
+      refreshClaudeSteerReceipts: () => true,
+      claudeSteerWaitingForFingerprint: () => false,
+      claudeForegroundRuntime: () => ({ nativeId: 'same-native-session' }),
+      claudeForegroundHold: (_owned: boolean, steer: boolean) => steer ? undefined : 'foreground-turn-active',
+      backgroundTaskTracker: {
+        canStartForegroundTurn: () => false,
+        hasOpenForegroundTurn: () => true,
+        hasQueuedTaskWake: () => false,
+      },
+      backgroundAuthorityHold: { isIdleWaiting: () => false, isWakeActive: () => false, phase: () => 'NONE' },
+      isDutyTurn: () => false,
+      privateTurnBlocksSuccessor: () => false,
       parseScheduledTurnId: (turnId: string) => turnId === scheduled.turnId ? { taskId: 'task' } : undefined,
       automaticScheduledInputTask: () => undefined,
       requestScheduledWriteAdmission: vi.fn(async () => 'allow'),
@@ -227,8 +242,10 @@ describe('managed Claude foreground FIFO', () => {
         return undefined;
       }) },
     });
+    h.claudePromptMaySteer = loadWorkerFunction('claudePromptMaySteer', h);
     await h.flushPending();
 
+    expect(h.prepareWorkerTurnInput).toHaveBeenCalledTimes(pluginTurnContext ? 1 : 0);
     expect(h.requestScheduledWriteAdmission).toHaveBeenCalledWith(scheduled);
     expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
     expect(h.pendingMessages).toEqual([human]);
