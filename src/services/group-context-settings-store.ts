@@ -45,6 +45,10 @@ function effectiveSettings(settings: GroupContextSettings): GroupContextSettings
   };
 }
 
+function unconfiguredGroupSettings(enabled = config.groupContextDefaultEnabled === true): GroupContextSettings {
+  return { ...DEFAULT_GROUP_CONTEXT_SETTINGS, enabled: enabled === true };
+}
+
 export interface GroupContextSettingsRegistry {
   schemaVersion: 1;
   /** 旧版按群的设置，只读：某个机器人在该群还没有自己的设置时沿用它，升级不改变任何群的现状。 */
@@ -60,12 +64,13 @@ function resolveStoredSettings(
   const bots = registry.botConfigs;
   const own = bots && Object.hasOwn(bots, appId) ? bots[appId] : undefined;
   if (own && Object.hasOwn(own, chatId)) return own[chatId]!;
-  return Object.hasOwn(registry.configs, chatId) ? registry.configs[chatId]! : DEFAULT_GROUP_CONTEXT_SETTINGS;
+  return Object.hasOwn(registry.configs, chatId) ? registry.configs[chatId]! : unconfiguredGroupSettings();
 }
 
 interface GroupContextSettingsReadSnapshot {
   path: string;
-  read: () => GroupContextSettingsRegistry;
+  /** Undefined while no valid settings snapshot is available. */
+  read: () => GroupContextSettingsRegistry | undefined;
   /** Receives the registry a same-process write just committed. */
   publish?: (registry: GroupContextSettingsRegistry) => void;
 }
@@ -193,6 +198,7 @@ export function getGroupContextSettings(
   try {
     const path = groupContextSettingsStorePath(dataDir);
     const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    if (!registry) return { ...DEFAULT_GROUP_CONTEXT_SETTINGS };
     return effectiveSettings(resolveStoredSettings(registry, appId, chatId));
   } catch (error) {
     logger.warn(
@@ -212,6 +218,7 @@ export function groupContextSharingStatus(
   try {
     const path = groupContextSettingsStorePath(dataDir);
     const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    if (!registry) return undefined;
     const settings = effectiveSettings(resolveStoredSettings(registry, appId, chatId));
     return !settings.enabled ? 'off' : settings.allowHistoryLookup === true ? 'on' : 'strict';
   } catch {
@@ -227,6 +234,7 @@ export function groupContextConfiguredAppIds(
   try {
     const path = groupContextSettingsStorePath(dataDir);
     const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    if (!registry) return [];
     return Object.entries(registry.botConfigs ?? {})
       .filter(([, chats]) => Object.hasOwn(chats, chatId)).map(([appId]) => appId);
   } catch {
@@ -244,7 +252,7 @@ function readStateFromRegistry(
   registry: GroupContextSettingsRegistry, appId: string | undefined, chatId: string,
 ): GroupContextReadState {
   const settings = effectiveSettings(appId === undefined
-    ? (Object.hasOwn(registry.configs, chatId) ? registry.configs[chatId]! : DEFAULT_GROUP_CONTEXT_SETTINGS)
+    ? (Object.hasOwn(registry.configs, chatId) ? registry.configs[chatId]! : unconfiguredGroupSettings())
     : resolveStoredSettings(registry, appId, chatId));
   const policy = !settings.enabled ? 'normal' : settings.allowHistoryLookup === true ? 'on-demand' : 'strict';
   return { policy, generation: settings.progressGeneration };
@@ -257,6 +265,7 @@ export function groupContextReadState(
   try {
     const path = groupContextSettingsStorePath(dataDir);
     const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    if (!registry) return { policy: 'strict' };
     return readStateFromRegistry(registry, appId, chatId);
   } catch { return { policy: 'strict' }; }
 }
@@ -266,6 +275,7 @@ function legacyGroupContextReadState(chatId: string, dataDir: string): GroupCont
   try {
     const path = groupContextSettingsStorePath(dataDir);
     const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    if (!registry) return { policy: 'strict' };
     return readStateFromRegistry(registry, undefined, chatId);
   } catch { return { policy: 'strict' }; }
 }
@@ -300,6 +310,7 @@ export function listEnabledGroupContextChatIds(appId: string, dataDir: string = 
   try {
     const path = groupContextSettingsStorePath(dataDir);
     const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    if (!registry) return [];
     const own = registry.botConfigs && Object.hasOwn(registry.botConfigs, appId) ? registry.botConfigs[appId]! : {};
     return [...new Set([...Object.keys(registry.configs), ...Object.keys(own)])]
       .filter(chatId => resolveStoredSettings(registry, appId, chatId).enabled);
