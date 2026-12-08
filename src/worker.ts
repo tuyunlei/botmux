@@ -37970,6 +37970,7 @@ function claudeRecallWriteWasRecorded(path: string, digest: string, startedAt: n
   }
   return jsonlContainsFingerprint(path, digest, {
     minEventTimestampMs: startedAt,
+    unwrapTerminalPaste: true,
     candidateMatcher: candidate => claudeRecallDraftFingerprint(candidate) === digest,
   });
 }

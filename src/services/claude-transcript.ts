@@ -2954,6 +2954,7 @@ export function jsonlContainsFingerprint(
   fingerprint: string,
   opts?: {
     includeQueueOperations?: boolean;
+    unwrapTerminalPaste?: boolean;
     minEventTimestampMs?: number;
     candidateMatcher?: (candidate: string) => boolean;
   },
@@ -3011,7 +3012,8 @@ export function jsonlContainsFingerprint(
     } else {
       continue;
     }
-    const candidates = normaliseTranscriptFingerprintCandidates(lineText);
+    const prompt = opts?.unwrapTerminalPaste ? extractClaudeTerminalPasteBody(lineText) ?? lineText : lineText;
+    const candidates = normaliseTranscriptFingerprintCandidates(prompt);
     if (opts?.candidateMatcher
       ? candidates.some(opts.candidateMatcher)
       : candidates.some(candidate => candidate.length > 0 && candidate.includes(fingerprint))) return true;

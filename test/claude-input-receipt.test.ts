@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { claudeRawCommandFingerprint, claudeRawCommandWasRecorded, claudeSteerAttemptKey, claudeSteerJournalDirectory, finishClaudeSteerAttempt, inspectRetiredClaudeSteer, observeClaudeInputReceipt,
   persistClaudeSteerAttempt, readClaudeSteerAttempts, type ManagedClaudeSteerAttempt } from '../src/services/claude-input-receipt.js';
-import { drainTranscript, fingerprintPromptText, type TranscriptEvent } from '../src/services/claude-transcript.js';
+import { drainTranscript, fingerprintPromptText, jsonlContainsFingerprint, type TranscriptEvent } from '../src/services/claude-transcript.js';
 
 const prompt = 'Use the latest clarification.';
 const fingerprint = fingerprintPromptText(prompt);
@@ -52,6 +52,22 @@ describe('Claude input receipts', () => {
     expect(observeClaudeInputReceipt('held', key, 'terminal', [fold(recorded.replace('/pasted_content id="b8a1"', '/pasted_content id="b8a2"'))])).toBe('held');
     expect(observeClaudeInputReceipt('unseen', key, 'inbox', [fold(recorded, true)])).toBe('unseen');
   });
+});
+
+it('confirms ordinary terminal writes through the same complete paste frame', () => {
+  const home = mkdtempSync(join(tmpdir(), 'claude-recall-command-'));
+  try {
+    const path = join(home, 'session.jsonl');
+    const content = 'actual input';
+    const row = { type: 'user', message: { role: 'user',
+      content: '\n\n<pasted_content id="83a5">\n' + content + '\n</pasted_content id="83a5">\n' } };
+    writeFileSync(path, JSON.stringify(row) + '\n');
+    expect(jsonlContainsFingerprint(path, content, {
+      unwrapTerminalPaste: true, candidateMatcher: candidate => candidate === content,
+    })).toBe(true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 describe('Claude native slash command execution receipt', () => {
