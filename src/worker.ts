@@ -31371,7 +31371,8 @@ let ownerChooserPermit: { id: string; turnId: string; generation: number; used: 
 let ownerChooserViewportChecks = 0;
 
 function claudeQuotaHumanInput() {
-  return pendingMessages.find(isClaudeOrdinaryImPrompt);
+  return pendingMessages.find(item => isClaudeOrdinaryImPrompt(item)
+    && item.trustedCaller?.senderType === 'user' && item.trustedCaller.source === undefined);
 }
 
 function claudeQuotaCanWrite(item: PendingCliInput): boolean {

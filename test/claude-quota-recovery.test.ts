@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { admitSessionCommand } from '../src/services/session-command-gateway.js';
 import { advanceClaudeQuota, type ClaudeQuotaRefusal } from '../src/services/claude-quota-recovery.js';
 
@@ -14,6 +15,20 @@ describe('Claude quota recovery in the daemon session record', () => {
   it('accepts the daemon quota receipt while the same worker rebinds its runtime', () => {
     expect(admitSessionCommand('claude_quota_state', undefined)).toEqual({ allowed: true });
   });
+  it('chooses only a host-verified human for a recovery grant', () => {
+    const trusted = { turnId: 'om_human', trustedCaller: { senderType: 'user' } };
+    const pick = loadWorkerFunction<() => typeof trusted | undefined>('claudeQuotaHumanInput', {
+      pendingMessages: [
+        { turnId: 'om_unknown' },
+        { turnId: 'om_bot', trustedCaller: { senderType: 'bot' } },
+        { turnId: 'om_recovery', trustedCaller: { senderType: 'user', source: 'failed_turn_recovery' } },
+        trusted,
+      ],
+      isClaudeOrdinaryImPrompt: () => true,
+    });
+    expect(pick()).toBe(trusted);
+  });
+
   it('survives a restart and permits one named human attempt after the deadline', () => {
     const initial = advanceClaudeQuota(undefined, { kind: 'refused', refusal: a }, a.at);
     const restored = JSON.parse(JSON.stringify(initial));
