@@ -1,3 +1,5 @@
+import { formatAgentTime } from '../utils/agent-time.js';
+import { agentTimeZone } from '../services/agent-time-zone.js';
 import { getQuotedMessageDetail, renderQuotedMessage, type ExpandMergeForwardFn, type ResolveMergedCardFn, type RenderedQuotedMessage } from './quoted-render.js';
 import { mapHistoryReads } from './history-read.js';
 import { withMessageReadContext } from '../im/lark/message-read-context.js';
@@ -54,6 +56,7 @@ export async function readQuotedMessages(
     isChatBlocked?: (chatId: string | undefined) => boolean | Promise<boolean>;
   },
 ) {
+  const timeZone = agentTimeZone(appId);
   return withMessageReadContext(async () => {
     const results = await mapHistoryReads(options.messageIds, async messageId => {
       try {
@@ -71,6 +74,7 @@ export async function readQuotedMessages(
         const message: QuotedReadMessage = await renderQuotedMessage(
           appId, rawMessage, deps.expandMergeForward, deps.resolveMergedCard, detail, undefined, format,
         );
+        message.createTime = formatAgentTime(message.createTime, timeZone) ?? '';
         if (options.raw) {
           if (message.mergedStructuredContent !== undefined) {
             try { message.cardJson = JSON.parse(message.mergedStructuredContent); }
