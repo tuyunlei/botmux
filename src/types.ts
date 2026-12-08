@@ -2734,6 +2734,8 @@ type DaemonToWorkerBase =
    * outbox, or superseded by a newer report; the worker may stop reporting it. */
   | { type: 'cli_launch_notice_ack'; key: string }
   | { type: 'scheduled_input_admitted'; requestId: string; decision: import('./core/scheduled-input-admission.js').ScheduledInputAdmission }
+  | { type: 'active_claude_steer'; requestId: string; request: import('./core/active-claude-steer.js').ActiveClaudeSteerRequest }
+  | { type: 'active_claude_steer_source_checked'; requestId: string; decision: 'valid' | 'withdrawn' | 'closed' | 'source-unverified' }
   | { type: 'deployment_continuation_cancelled'; requestId: string; ok: boolean }
   | { type: 'codex_cli_effort'; requestId: string; effort: string; deadline: number }
   | { type: 'codex_cli_effort_cancel'; requestId: string }
@@ -3145,6 +3147,8 @@ export type WorkerToDaemonBase =
   | { type: 'traex_model_load_abort'; requestId: string }
   | import('./services/final-output-handoff.js').FinalOutputOffer
   | { type: 'admit_scheduled_input'; requestId: string; turnId: string }
+  | { type: 'active_claude_steer_result'; requestId: string; route?: import('./core/active-claude-steer.js').ActiveClaudeSteerRoute; result?: import('./core/active-claude-steer.js').ActiveClaudeSteerResult }
+  | { type: 'check_active_claude_steer_source'; requestId: string; source: import('./core/active-claude-steer.js').ActiveClaudeSteerSource }
   | { type: 'cancel_deployment_continuation'; requestId: string }
   | { type: 'protected_mcp_secret_channel_request'; requestId: string; capabilityId: string }
   | ({ type: 'codex_app_effort_result'; requestId: string } & CodexAppEffortResult)
