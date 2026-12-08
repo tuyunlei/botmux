@@ -247,7 +247,11 @@ import {
 import { rawCommandWriteOptionsFor } from './core/raw-command-write-options.js';
 import { classifyRawDispatchFailure, rewrapSubmissionFailure } from './core/raw-dispatch-failure.js';
 import { publishCliSessionIdToDaemon } from './core/cli-session-id-publisher.js';
-import { observeClaudeInputReceipt, type ClaudeInputReceipt } from './services/claude-input-receipt.js';
+import {
+  claudeSteerJournalDirectory, finishClaudeSteerAttempt, observeClaudeInputReceipt,
+  persistClaudeSteerAttempt, readClaudeSteerAttempts,
+  type ClaudeInputReceipt, type ManagedClaudeSteerAttempt,
+} from './services/claude-input-receipt.js';
 import { ActiveTurnAuthority, compatibleAuthorityPrincipal, type TurnAuthorityIdentity } from './core/active-turn-authority.js';
 import { isValidMarkerIdentityTurnId } from './core/turn-id-shape.js';
 import {
@@ -5398,6 +5402,14 @@ function notifyNativeTranscriptConsumedLarkTurn(
 ): void {
   if (!evidence.fullContentMatch || turn.isLocal || (turn.isScheduled && !turn.absorbedIntoTurnId)) return;
   if (!cliAdapter?.claudeDataDir || lastInitConfig?.adoptMode) return;
+  const exactAttempt = typeof claudeSteerReceipts === 'undefined' ? undefined
+    : claudeSteerReceipts.find(receipt => receipt.item.turnId === turn.turnId
+      && receipt.item.dispatchAttempt === turn.dispatchAttempt);
+  if (exactAttempt) {
+    if (exactAttempt.path !== evidence.sourceJsonlPath) return;
+    refreshClaudeSteerReceipt(exactAttempt);
+    if (exactAttempt.status !== 'consumed') return;
+  }
   const base = evidence.sourceJsonlPath ? basename(evidence.sourceJsonlPath) : '';
   const nativeSessionId = base.endsWith('.jsonl') && /^[A-Za-z0-9-]{8,128}\.jsonl$/.test(base)
     ? base.slice(0, -'.jsonl'.length)
@@ -16439,6 +16451,7 @@ function observeClaudeBackgroundTasks(
   events: readonly TranscriptEvent[],
   opts?: { feedAuthorityHold?: readonly TranscriptEvent[] },
 ): void {
+  const foregroundWasClosed = backgroundTaskTracker.canStartForegroundTurn();
   for (const ev of events) backgroundTaskTracker.observe(ev);
   const holdEvents = opts?.feedAuthorityHold ?? events;
   const now = Date.now();
@@ -16453,7 +16466,8 @@ function observeClaudeBackgroundTasks(
     queueMicrotask(() => { void flushPending(); });
   }
   if (typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo()
-    && holdEvents.some(isClaudeTurnDurationEvent)) {
+    && (holdEvents.some(isClaudeTurnDurationEvent)
+      || (!foregroundWasClosed && backgroundTaskTracker.canStartForegroundTurn()))) {
     claudeForegroundBoundary++;
     if (pendingMessages.length > 0) queueMicrotask(() => { void flushPending(); });
   }
@@ -41337,18 +41351,29 @@ function usesClaudeForegroundFifo(): boolean {
 }
 
 let claudeForegroundBoundary = 0;
-type ManagedClaudeSteerReceipt = {
-  item: PendingCliInput;
-  path: string;
-  file: string;
+type ManagedClaudeSteerReceipt = ManagedClaudeSteerAttempt & {
   offset: number;
-  fingerprint: string;
-  transport: 'terminal' | 'inbox';
   status: ClaudeInputReceipt;
 };
 const claudeSteerReceipts: ManagedClaudeSteerReceipt[] = [];
+let claudeSteerJournal: string | undefined;
+let claudeSteerJournalUnreadable = false;
+
+function restoreManagedClaudeSteerAttempts(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
+  if (cfg.cliId !== 'claude-code' || cfg.adoptMode || !process.env.SESSION_DATA_DIR) return;
+  try {
+    claudeSteerJournal = claudeSteerJournalDirectory(process.env.SESSION_DATA_DIR, cfg.larkAppId, cfg.sessionId);
+    for (const attempt of readClaudeSteerAttempts(claudeSteerJournal)) {
+      claudeSteerReceipts.push({ ...attempt, offset: attempt.startOffset, status: 'unseen' });
+    }
+  } catch (error) {
+    claudeSteerJournalUnreadable = true;
+    log(`Holding Claude input because its pending steer receipts are unreadable: ${(error as Error).message}`);
+  }
+}
 
 function refreshClaudeSteerReceipt(receipt: ManagedClaudeSteerReceipt): void {
+  if (receipt.status === 'consumed') return;
   const stat = statSafe(receipt.path);
   if (!stat || `${stat.dev}:${stat.ino}` !== receipt.file || stat.size < receipt.offset) return;
   const delta = drainTranscript(receipt.path, receipt.offset);
@@ -41358,6 +41383,12 @@ function refreshClaudeSteerReceipt(receipt: ManagedClaudeSteerReceipt): void {
   receipt.status = observeClaudeInputReceipt(receipt.status, receipt.fingerprint, receipt.transport, delta.events);
   if (receipt.status === 'consumed') {
     log(`CLI input receipt turn=${shortCorrelationId(receipt.item.turnId)} transport=${receipt.transport} status=consumed`);
+    const item = receipt.item;
+    recordStructuredInput(item.turnId, item.content, item.structuredSourceTurnIds, receipt.nativeSessionId);
+    if (deferTurnInputCommitUntilSubmission(item.dispatchAttempt, item.durablePrimaryInbox)) {
+      acknowledgeTurnInputCommitted(item.turnId, item.dispatchAttempt);
+    }
+    if (item.queuedActivationToken) acknowledgeQueuedActivation(item);
   }
 }
 
@@ -41365,9 +41396,21 @@ function refreshClaudeSteerReceipts(): boolean {
   for (let index = claudeSteerReceipts.length - 1; index >= 0; index--) {
     const receipt = claudeSteerReceipts[index]!;
     refreshClaudeSteerReceipt(receipt);
-    if (receipt.status === 'consumed') claudeSteerReceipts.splice(index, 1);
+    if (receipt.status !== 'consumed') continue;
+    try {
+      if (claudeSteerJournal) finishClaudeSteerAttempt(claudeSteerJournal, receipt);
+      claudeSteerReceipts.splice(index, 1);
+    } catch (error) {
+      log(`Retained the Claude steer receipt after journal cleanup failed: ${(error as Error).message}`);
+    }
   }
-  return claudeSteerReceipts.every(receipt => receipt.status === 'held');
+  if (claudeSteerReceipts.length === 0) return true;
+  // A queued payload is owned by a particular live process. A resumed CLI
+  // with the same transcript cannot be assumed to inherit its native queue.
+  const runtime = claudeForegroundRuntime();
+  return !!runtime && claudeSteerReceipts.every(receipt => receipt.status === 'held'
+    && receipt.nativeSessionId === runtime.nativeId && receipt.pid === runtime.pid
+    && receipt.processStart === runtime.birth);
 }
 
 function claudePromptMaySteer(item: PendingCliInput): boolean {
@@ -41383,8 +41426,7 @@ function redriveClaudeForegroundAfterPaint(): void {
   if (claudeForegroundRedrive || isFlushing || !pendingMessages.length || !usesClaudeForegroundFifo()) return;
   if (!claudeForegroundParkedDraft && claudeSteerReceipts.length === 0
     && !(pendingMessages[0] && claudePromptMaySteer(pendingMessages[0]))
-    && (isPromptReady || !backgroundTaskTracker.canStartForegroundTurn()
-      || !backgroundTaskTracker.backgroundWait())) return;
+    && (isPromptReady || !backgroundTaskTracker.canStartForegroundTurn())) return;
   const generation = cliSpawnGeneration;
   claudeForegroundRedrive = setTimeout(() => {
     claudeForegroundRedrive = undefined;
@@ -41402,7 +41444,7 @@ function claudeForegroundRuntime() {
   return { pid: bridgeCliPid, birth, path: runtime.path, nativeId: runtime.cliSessionId };
 }
 
-function claudeForegroundHold(allowOwnedDraft = false, steer = false): string | undefined {
+function claudeForegroundHold(allowOwnedDraft = false, steer = false, requireDraft = false): string | undefined {
   if (backgroundTaskTracker.hasQueuedTaskWake()
     || backgroundAuthorityHold.phase() === 'WAKE_PENDING' || backgroundAuthorityHold.isWakeActive()) return 'background-wake';
   if (!steer && !backgroundTaskTracker.canStartForegroundTurn()) return 'foreground-turn-open';
@@ -41420,6 +41462,7 @@ function claudeForegroundHold(allowOwnedDraft = false, steer = false): string | 
     cliId: 'claude-code',
     allowOwnedDraft,
     allowBusy: steer,
+    requireDraft,
   });
   return composerOpen ? undefined : 'composer-not-open';
 }
@@ -41802,8 +41845,9 @@ async function flushPending(): Promise<void> {
     claudeForegroundParkedDraft = undefined;
   }
   const passiveForeground = serialClaude && !isPromptReady && head && !head.content?.trimStart().startsWith('/')
-    && backgroundTaskTracker.backgroundWait() > 0;
-  if (serialClaude && !refreshClaudeSteerReceipts()) return;
+    && backgroundTaskTracker.canStartForegroundTurn();
+  if (serialClaude && ((typeof claudeSteerJournalUnreadable !== 'undefined' && claudeSteerJournalUnreadable)
+    || !refreshClaudeSteerReceipts())) return;
   const steerCandidate = serialClaude && head && claudePromptMaySteer(head);
   const foregroundRuntime = passiveForeground || steerCandidate ? claudeForegroundRuntime() : undefined;
   const claudeSteerReady = !!steerCandidate && !!foregroundRuntime && !claudeForegroundHold(false, true);
@@ -42668,7 +42712,7 @@ async function flushPending(): Promise<void> {
         const ownership = claudeSteering
           ? !!claudeSteerHost && activeTurnAuthority.matches(claudeSteerHost) && claudePromptMaySteer(item)
           : !activeTurnAuthority.snapshot() || canSupersedeIdleHoldFor(item);
-        return ownsForegroundRuntime() && !claudeForegroundHold(ownedDraft, claudeSteering)
+        return ownsForegroundRuntime() && !claudeForegroundHold(ownedDraft, claudeSteering, ownedDraft && claudeSteering)
           && (statSafe(foregroundRuntime!.path)?.size ?? -1) === bridgeOffset && ownership;
       };
       const requireForegroundBeforeWrite = (): void => {
@@ -43531,13 +43575,36 @@ async function flushPending(): Promise<void> {
                 const path = foregroundRuntime!.path;
                 const stat = statSafe(path);
                 if (!stat) throw new SubmissionWriteError('Claude transcript unavailable before steer', undefined, false);
-                prepareNormalWrite();
-                item.noReplay = true;
-                steerReceipt = {
-                  item, path, file: `${stat.dev}:${stat.ino}`, offset: stat.size,
+                const attempt: ManagedClaudeSteerReceipt = {
+                  attemptId: randomBytes(16).toString('hex'),
+                  item, path, file: `${stat.dev}:${stat.ino}`, startOffset: stat.size, offset: stat.size,
+                  nativeSessionId: foregroundRuntime!.nativeId, pid: foregroundRuntime!.pid,
+                  processStart: foregroundRuntime!.birth,
                   fingerprint: fingerprintPromptText(text), transport, status: 'unseen',
                 };
-                claudeSteerReceipts.push(steerReceipt);
+                try {
+                  if (!claudeSteerJournal) throw new Error('Claude steer journal unavailable');
+                  persistClaudeSteerAttempt(claudeSteerJournal, attempt);
+                } catch (error) {
+                  foregroundRevokedBeforeWrite = true;
+                  if (transport === 'terminal') {
+                    claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
+                  }
+                  throw new SubmissionWriteError(`Claude steer journal refused input: ${(error as Error).message}`, undefined, false);
+                }
+                const priorNoReplay = item.noReplay;
+                claudeSteerReceipts.push(attempt);
+                try {
+                  item.noReplay = true;
+                  prepareNormalWrite();
+                } catch (error) {
+                  item.noReplay = priorNoReplay;
+                  foregroundRevokedBeforeWrite = true;
+                  finishClaudeSteerAttempt(claudeSteerJournal!, attempt);
+                  claudeSteerReceipts.splice(claudeSteerReceipts.indexOf(attempt), 1);
+                  throw error;
+                }
+                steerReceipt = attempt;
               };
               const terminal = async () => {
               const terminalReceipt = await writeAdapter.writeInput(
@@ -43552,12 +43619,19 @@ async function flushPending(): Promise<void> {
                   beforeSubmit: requireForegroundBeforeWrite,
                   claudeWorkerVerifiesSubmit: true,
                   beforeClaudeEnter: async () => {
-                    if (!foregroundAvailable(true)) {
-                      foregroundEnterVetoed = true;
-                      return false;
+                    // A tmux paste and Enter can both reach the kernel while
+                    // Claude is stalled. Wait for the paste to be painted in
+                    // this composer before sending the one irreversible key.
+                    while (ownsForegroundRuntime()) {
+                      if (foregroundAvailable(true)) {
+                        armClaudeSteerReceipt('terminal', sanitizeClaudeInput(msg));
+                        return true;
+                      }
+                      if (!claudePromptMaySteer(item) || claudeOwnerChooserHoldsInput('Steer')) break;
+                      await new Promise(resolve => setTimeout(resolve, 250));
                     }
-                    armClaudeSteerReceipt('terminal', sanitizeClaudeInput(msg));
-                    return true;
+                    foregroundEnterVetoed = true;
+                    return false;
                   },
                 } : foregroundReady ? {
                   beforeSubmit: requireForegroundBeforeWrite,
@@ -43749,7 +43823,12 @@ async function flushPending(): Promise<void> {
           pendingMessages.unshift(item);
           break;
         }
-        if (claudeSteering && steerReceipt && !refreshClaudeSteerReceipts()) break;
+        if (claudeSteering && steerReceipt) {
+          // Attribute matching native records before releasing the receipt
+          // fence. The bridge's prefix heuristic alone cannot settle a steer.
+          bridgeIngest();
+          if (!refreshClaudeSteerReceipts()) break;
+        }
         if (typeAheadWriteId && item.turnId && result?.submitted !== false) {
           // Presentation evidence only. The earlier type_ahead_queued event is
           // intentionally pre-write for prompt-context claims; this receipt is
@@ -44209,7 +44288,7 @@ async function flushPending(): Promise<void> {
         && result?.submitted !== false) {
         rememberBounded(submittedCodexAppReplyTurnIds, item.turnId);
       }
-      if (result?.submitted === true
+      if (!claudeSteering && result?.submitted === true
         && deferTurnInputCommitUntilSubmission(
           item.dispatchAttempt,
           item.durablePrimaryInbox,
@@ -44285,7 +44364,7 @@ async function flushPending(): Promise<void> {
       // `&& backend`: if the CLI exited during this write (pane gone → onExit
       // nulled backend) the user already got a "CLI exited" notice; don't also
       // nag that the submit wasn't confirmed.
-      if (!writeRpcEngine && result?.submitted !== false) {
+      if (!claudeSteering && !writeRpcEngine && result?.submitted !== false) {
         recordStructuredInput(item.turnId, submittedText,
           item.structuredSourceTurnIds, result?.cliSessionId);
       }
@@ -44596,7 +44675,7 @@ async function flushPending(): Promise<void> {
           requeueUnsubmittedQueuedActivation(item);
         }
         if (deliveryQuarantine && !settledQueuedActivationImmediately) break;
-      } else if (item.queuedActivationToken) {
+      } else if (item.queuedActivationToken && !claudeSteering) {
         // The daemon keeps the exact journal and route reservation until this
         // adapter-level boundary. IPC loss may replay at-least-once; an early
         // worker/daemon crash can never silently consume the opening turn.
@@ -63285,6 +63364,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       }
       setWorkerSessionTempRoot(msg.sessionTmpRoot);
       lastInitConfig = msg;
+      if (typeof restoreManagedClaudeSteerAttempts === 'function') restoreManagedClaudeSteerAttempts(msg);
       resetFollowUpReplyStateForInit();
       resetFoldBackgroundUpdatesStateForInit();
       antigravityQuotaState.restore({
