@@ -14,6 +14,7 @@ import type { LinkRefMode } from '../services/link-ref-types.js';
 export interface PendingCliInput {
   /** Original user-visible text only. Never reconstruct from the prompt. */
   displayText?: string;
+  activeClaudeSteer?: Omit<import('../core/active-claude-steer.js').ActiveClaudeSteerInput, 'content' | 'reconcileOnly'>;
   scheduledRun?: Session['scheduledRun'];
   chatPrompt?: true;
   queueAfterActiveTurn?: true;
@@ -282,6 +283,7 @@ export function mergeQueuedCliInput(
   // per-message attribution/context, so concatenating only their visible text
   // would drop or mis-attach the sidecar.
   if (automaticScheduledInputTask(tail) || automaticScheduledInputTask(next)
+    || tail.activeClaudeSteer || next.activeClaudeSteer
     || tail.queueAfterActiveTurn || next.queueAfterActiveTurn
     || tail.dispatchAttempt !== undefined || next.dispatchAttempt !== undefined
     || tail.codexAppDispatchId || next.codexAppDispatchId
