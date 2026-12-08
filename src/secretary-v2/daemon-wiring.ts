@@ -1,3 +1,4 @@
+import { agentTimeZone } from '../services/agent-time-zone.js';
 /**
  * Secretary v2 与 daemon 的接线：把宿主现有能力（飞书客户端、联邦名册、会话群记录、
  * 授权判定）包成 `SecretaryV2HostDeps`，并把当前会话整理成 `SecretaryTurnFacts`。
@@ -32,6 +33,7 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
   return {
     dataDir,
     appId: larkAppId,
+    agentTimeZone: agentTimeZone(larkAppId),
     isBotInChat: chatId => isBotInChat(larkAppId, chatId),
     isUserInChat: async (chatId, openId) => (await findCurrentChatUserMembers(larkAppId, chatId, [openId])).has(openId),
     topicRoot: async messageId => {

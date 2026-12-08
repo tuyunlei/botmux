@@ -1542,6 +1542,7 @@ function relatedTopicsForInput(sessionId: string): string | undefined {
     const visibleSessionIds = new Set(visible.map(session => session.sessionId));
     return relatedTopicsHintForSession(ds, {
       enabled: true,
+      timeZone: botConfig.env?.TZ,
       promptInjection,
       anchor: sessionAnchorId(ds),
       visibleSessionIds,

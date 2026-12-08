@@ -123,12 +123,12 @@ describe('related topic hint assembly', () => {
     const topics = [0, -1, Number.NaN, Number.POSITIVE_INFINITY].map((lastActiveAt, index) => ({
       ...summary(`om_invalid_${index}`, `s_invalid_${index}`), lastActiveAt,
     }));
-    const block = buildRelatedTopicsHint('proj-a', [...topics, summary('om_valid', 's_valid')]);
+    const block = buildRelatedTopicsHint('proj-a', [...topics, summary('om_valid', 's_valid')], 'America/New_York');
     expect(block).not.toContain('last_active_at="1970-01-01T00:00:00.000Z"');
     for (const line of block.split('\n').filter(line => line.includes('om_invalid_'))) {
       expect(line).not.toContain('last_active_at');
     }
-    expect(block.split('\n').find(line => line.includes('om_valid'))).toContain('last_active_at="1970-01-01T00:00:01.000Z"');
+    expect(block.split('\n').find(line => line.includes('om_valid'))).toContain('last_active_at="1969-12-31T19:00:01-05:00"');
   });
 
   it('injects on the first eligible turn and once after each tag sequence change', () => {

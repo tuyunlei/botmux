@@ -1,3 +1,4 @@
+import { formatAgentTime } from '../utils/agent-time.js';
 import { existsSync,lstatSync,readdirSync,rmSync } from 'node:fs';
 import { resolveBotmuxDataDir } from '../core/data-dir.js';
 import { parseTopicQuery,searchTopics,showTopic,TopicQueryError,type SearchRequest } from '../services/topic-search/query.js';
@@ -57,6 +58,15 @@ function localTime(value: number | null | undefined): string {
   const pad = (part: number) => String(part).padStart(2,'0');
   return `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
+/** The standalone CLI JSON schema keeps its machine-readable numeric fields.
+ * Sessions receive the same results with presentation timestamps. */
+function agentTopicJson(key: string, value: unknown): unknown {
+  if (typeof value === 'number' && (key === 'lastActiveAt' || key === 'time' || key === 'time_ms')) {
+    return formatAgentTime(value) ?? null;
+  }
+  return value;
+}
+
 function prepareRebuild(dataDir: string): void {
   const path = topicIndexPath(dataDir);
   if (!existsSync(path)) return;
@@ -92,18 +102,21 @@ export async function topicSearchCommand(args: readonly string[], io: {
     if (!topicSearchEnabled()) throw new TopicIndexError('话题检索已关闭');
     const status = readTopicStatus(dataDir,'query');
     if (!status.available) throw new TopicIndexError('索引尚未建立或不可用：确认 botmux status 里有 topic-index，或执行 botmux topic reindex --rebuild');
+    const forAgent = Boolean(process.env.BOTMUX_SESSION_ID?.trim());
+    const timestamp = forAgent ? (value: number | null | undefined) => formatAgentTime(value ?? undefined) ?? '' : localTime;
+    const timeProjection = forAgent ? agentTopicJson : undefined;
     if (parsed.command === 'search') {
       const value = searchTopics(dataDir,parsed.request);
-      if (parsed.format === 'json') io.out(JSON.stringify({ schema: 'botmux.topic-search.v1',...value,index: status.index,coverage: status.coverage })+'\n');
+      if (parsed.format === 'json') io.out(JSON.stringify({ schema: 'botmux.topic-search.v1',...value,index: status.index,coverage: status.coverage }, timeProjection)+'\n');
       else for (const result of value.results) {
-        io.out(`${result.title}\t${result.chatName ?? ''}\t${localTime(result.lastActiveAt)}\t${result.status}\n${result.link ?? ''}\n`);
-        for (const hit of result.hits.items) io.out(`  ${localTime(hit.time)} ${hit.bot ?? hit.senderType ?? ''} ${hit.snippet}\n`);
+        io.out(`${result.title}\t${result.chatName ?? ''}\t${timestamp(result.lastActiveAt)}\t${result.status}\n${result.link ?? ''}\n`);
+        for (const hit of result.hits.items) io.out(`  ${timestamp(hit.time)} ${hit.bot ?? hit.senderType ?? ''} ${hit.snippet}\n`);
       }
       return value.results.length ? 0 : 1;
     }
     const value = showTopic(dataDir,parsed.target,parsed.limit);
-    if (parsed.format === 'json') io.out(JSON.stringify({ schema: 'botmux.topic-search.v1',...value,index: status.index,coverage: status.coverage })+'\n');
-    else if (value) for (const doc of value.documents) io.out(`${localTime(doc.time_ms)} ${doc.kind} ${doc.sender_name ?? doc.sender_type ?? ''}\n${doc.text}\n`);
+    if (parsed.format === 'json') io.out(JSON.stringify({ schema: 'botmux.topic-search.v1',...value,index: status.index,coverage: status.coverage }, timeProjection)+'\n');
+    else if (value) for (const doc of value.documents) io.out(`${timestamp(doc.time_ms)} ${doc.kind} ${doc.sender_name ?? doc.sender_type ?? ''}\n${doc.text}\n`);
     return value ? 0 : 1;
   } catch (error) {
     if (error instanceof TopicQueryError) { io.err(error.message+'\n'); return 2; }
