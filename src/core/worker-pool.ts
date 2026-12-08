@@ -166,12 +166,7 @@ import { updateCardJson } from '../im/lark/client.js';
 import { currentGatewayCallerOpenId } from './gateway-turn-caller.js';
 export { currentGatewayCallerOpenId } from './gateway-turn-caller.js';
 import { handoffCardClosed, handoffCardBlocksStreaming, applyHandoffCardEvent, type HandoffCardEvent } from './handoff-card-lifecycle.js';
-import { assertMessageTopicAvailable, assertSendTopicsAvailable, createTopicMessageLookupCache, TopicSendError, type TopicMessageLookup } from '../cli/topic-send-guard.js';
-import { activeClaudeSteerRefusal, requestActiveClaudeSteer, sameActiveClaudeDelivery, validActiveClaudeDeliveryId,
-  type ActiveClaudeSteerInput, type ActiveClaudeSteerResult, type ActiveClaudeSteerRoute,
-  type ActiveClaudeSteerScope, type ActiveClaudeSteerSource } from './active-claude-steer.js';
-import { claudeSteerJournalDirectory, readActiveClaudeDelivery, readClaudeSteerAttempts } from '../services/claude-input-receipt.js';
-import { getGroupContextMessage } from '../services/group-context-store.js';
+import { assertSendTopicsAvailable, createTopicMessageLookupCache, TopicSendError, type TopicMessageLookup } from '../cli/topic-send-guard.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from '../im/lark/reply-card-footer-signature.js';
 import { messageCardContent } from '../im/lark/message-card-content.js';
 import { editableSuggestionIsCurrentForSession, noteNextStepCard, noteNextStepSuggestion } from './next-step-suggestion.js';
@@ -407,7 +402,7 @@ import { readGroupContextAuthorOrigin } from '../services/group-context-publicat
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, readPreparedGroupContext, hasPreparedGroupContext, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 import { groupContextEpoch, commitGroupContextDispatchIntoPayload } from '../services/group-context-prompt.js';
 import { hasExplicitReplyForTurn } from '../services/bridge-reply-marker.js';
-import { TURN_INPUT_BUDGET, TURN_INPUT_UNAVAILABLE, turnInputResourceHandles } from './plugins/turn-input/contract.js';
+import { TURN_INPUT_BUDGET, TURN_INPUT_UNAVAILABLE, turnInputResourceHandles, turnInputFeishuSources } from './plugins/turn-input/contract.js';
 import { turnInputConfigured } from './plugins/turn-input/config.js';
 import { turnInputForTurn, type TurnInputSegmentText } from './plugins/turn-input/runtime.js';
 import { hasAppTurnHookSnapshots, readTurnMessage, validTurnHookIdentity } from './plugins/turn-input/store.js';
@@ -529,7 +524,7 @@ import { FinalOutputHandoffStore, type StoredFinalOutput } from '../services/fin
 import { FinalOutputHandoffHost, FinalOutputRejectedError, type FinalOutputDeliveryControl } from '../services/final-output-handoff-host.js';
 import { readBridgeTurnJournal } from '../services/bridge-turn-journal.js';
 import { isHumanInboundTurnId, setFinalOutputOriginRecorder } from './reply-target.js';
-import { durableImRepliesEnabled, LARK_REQUEST_TIMEOUT_MS } from '../bot-registry.js';
+import { durableImRepliesEnabled } from '../bot-registry.js';
 import { outputSnapshot } from '../services/universal-output-handoff.js';
 import { nativeFinalPublicationContent, outputDeliveryJournal, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
 import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
@@ -1456,6 +1451,7 @@ import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { publishTurnFinished, turnFinishedSenderOpenId } from './turn-finished-event.js';
 import { publishTurnLifecycle } from './plugins/events/lifecycle.js';
+import { LarkTurnRecall, isRecallTurnId, larkRecallSource, matchesRecallRoute, recallRoute } from '../services/lark-turn-recall.js';
 import {
   mergeAtomcodeLiveUsage,
   mergeAtomcodeLiveUsageWithSnapshot,
@@ -3196,79 +3192,6 @@ export async function publishDutyReply(sessionId: string, text: string, uuid: st
  *  callers should prefer listActiveSessions / findActiveBySessionId. */
 export function getActiveSessionsRegistry(): Map<string, DaemonSession> | undefined {
   return activeSessionsRegistry;
-}
-
-export function matchesActiveClaudeSteerSession(ds: DaemonSession, scope: ActiveClaudeSteerScope): boolean {
-  return ds.larkAppId === scope.appId && ds.session.sessionId === scope.sessionId && ds.chatId === scope.chatId
-    && (ds.scope === 'thread' ? ds.session.larkThreadId : undefined) === scope.threadId;
-}
-
-export async function checkActiveClaudeSteerSource(ds: DaemonSession, source: ActiveClaudeSteerSource): Promise<
-  'valid' | 'withdrawn' | 'closed' | 'source-unverified'> {
-  if (!matchesActiveClaudeSteerSession(ds, source) || ds.session.status !== 'active') return 'closed';
-  const sourceId = source.sourceMessageId ?? (source.turnId.startsWith('om_') ? source.turnId : undefined);
-  if (!sourceId) return 'valid';
-  try {
-    if (getGroupContextMessage(source.appId, source.chatId, sourceId)?.deleted) return 'withdrawn';
-    await assertMessageTopicAvailable(source.appId, sourceId, async (app, id) => {
-      const detail = await getTopicMessageDetail(app, id, { userCardContent: false, timeoutMs: LARK_REQUEST_TIMEOUT_MS });
-      const message = detail?.items?.find((item: { message_id?: string }) => item.message_id === id);
-      if (message?.chat_id && message.chat_id !== source.chatId) throw new Error('Claude steer source chat changed');
-      if (message?.thread_id && source.threadId && message.thread_id !== source.threadId) throw new Error('Claude steer source topic changed');
-      return detail;
-    });
-    return ds.session.status === 'active' ? 'valid' : 'closed';
-  } catch (error) {
-    return error instanceof TopicSendError && error.code === 'TOPIC_SEND_BLOCKED' ? 'withdrawn' : 'source-unverified';
-  }
-}
-
-/** Host-only adapter for the authorized recall runtime. Append uses the
- * live worker's native foreground, without the generic trigger/open path. */
-export function createManagedClaudeRecallSteer(dataDir: string, registry: ReadonlyMap<string, DaemonSession>) {
-  const findSession = (scope: ActiveClaudeSteerScope) => Array.from(registry.values())
-    .find(ds => matchesActiveClaudeSteerSession(ds, scope) && ds.session.status === 'active');
-  const directory = (scope: ActiveClaudeSteerScope) => claudeSteerJournalDirectory(dataDir, scope.appId, scope.sessionId);
-  const deliver = async (input: ActiveClaudeSteerInput): Promise<ActiveClaudeSteerResult> => {
-    if (!validActiveClaudeDeliveryId(input.deliveryId)) return activeClaudeSteerRefusal('source-unverified');
-    try {
-      const journal = directory(input);
-      const existing = readActiveClaudeDelivery(journal, input.deliveryId);
-      if (existing) return sameActiveClaudeDelivery(existing.binding, input)
-        ? { status: 'consumed', receipt: existing.receipt } : activeClaudeSteerRefusal('delivery-conflict');
-      const inFlight = readClaudeSteerAttempts(journal).find(attempt => attempt.item.activeClaudeSteer?.deliveryId === input.deliveryId);
-      if (inFlight?.item.activeClaudeSteer && !sameActiveClaudeDelivery(inFlight.item.activeClaudeSteer, input)) {
-        return activeClaudeSteerRefusal('delivery-conflict');
-      }
-      const ds = findSession(input);
-      if (!ds?.worker?.connected || ds.worker.killed) {
-        return inFlight ? { status: 'accepted' } : activeClaudeSteerRefusal(ds ? 'not-active' : 'closed');
-      }
-      const response = await requestActiveClaudeSteer(ds.worker, { op: 'append', input });
-      return response?.result ?? { status: 'accepted' };
-    } catch {
-      return activeClaudeSteerRefusal('source-unverified');
-    }
-  };
-  return {
-    async route(source: ActiveClaudeSteerSource): Promise<ActiveClaudeSteerRoute> {
-      const ds = findSession(source);
-      if (!ds) return 'closed';
-      const validity = await checkActiveClaudeSteerSource(ds, source);
-      if (validity !== 'valid') return validity === 'source-unverified' ? 'pending' : validity;
-      if (!ds.worker?.connected || ds.worker.killed) return ds.initialStartPending || ds.pendingRepo ? 'pending' : 'ended';
-      return (await requestActiveClaudeSteer(ds.worker, { op: 'route', source }))?.route ?? 'pending';
-    },
-    async append(input: ActiveClaudeSteerInput): Promise<ActiveClaudeSteerResult['status']> {
-      return (await deliver(input)).status;
-    },
-    deliver,
-    receipt(scope: ActiveClaudeSteerScope, deliveryId: string) {
-      const record = readActiveClaudeDelivery(directory(scope), deliveryId);
-      if (!record || record.binding.chatId !== scope.chatId || record.binding.threadId !== scope.threadId) return;
-      return record.receipt;
-    },
-  };
 }
 
 // ─── "Real relayable session" predicate ─────────────────────────────────────
@@ -12214,7 +12137,7 @@ function clearTransferWorkerState(
  */
 export async function detachWorkerForTransfer(
   ds: DaemonSession,
-  opts: { timeoutMs?: number } = {},
+  opts: { timeoutMs?: number; preserveRecallInput?: true } = {},
 ): Promise<boolean> {
   const w = ds.worker;
   if (!w) {
@@ -12260,6 +12183,10 @@ export async function detachWorkerForTransfer(
   const onMessage = (raw: unknown): void => {
     const msg = raw as Partial<WorkerToDaemon>;
     if (msg.type !== 'transfer_detached' || msg.requestId !== requestId) return;
+    if (msg.refused) {
+      finish(false);
+      return;
+    }
     acked = true;
     armPostAckKill();
     maybeFinish();
@@ -12276,7 +12203,8 @@ export async function detachWorkerForTransfer(
 
   // Do not await ChildProcess.send() itself: its callback can stall forever.
   // The independent completion timer is the authority for this bounded fence.
-  void sendWorkerIpc(w, { type: 'detach_for_transfer', requestId })
+  void sendWorkerIpc(w, { type: 'detach_for_transfer', requestId,
+    ...(opts.preserveRecallInput ? { preserveRecallInput: true } : {}) })
     .catch(() => finish(false));
   const completed = await completion;
   if (postAckKillTimer) { clearTimeout(postAckKillTimer); postAckKillTimer = undefined; }
@@ -12285,7 +12213,7 @@ export async function detachWorkerForTransfer(
   // arrive later. Never hand new input back to that uncertain worker. SIGKILL
   // skips its ordinary process-exit cleanup, preserving sandbox state and the
   // persistent backing for a source-route cold reattach.
-  if (!completed && !exited) {
+  if (!completed && !exited && !opts.preserveRecallInput) {
     logger.warn(`[${tag(ds)}] Transfer detach timed out; hard-retiring old worker`);
     const forcedExit = new Promise<boolean>((resolve) => {
       let settled = false;
@@ -12311,6 +12239,7 @@ export async function detachWorkerForTransfer(
   w.off('exit', onExit);
   if (!completed || (ds.worker !== w && ds.worker !== null)) {
     if (exited) clearTransferWorkerState(ds, w, 'detachWorkerForTransfer:forced_exit');
+    else if (opts.preserveRecallInput) transferRetiringWorkers.delete(w);
     logger.warn(
       `[${tag(ds)}] Transfer detach fence failed; source routing remains unchanged`,
     );
@@ -20292,6 +20221,7 @@ function sendOrdinaryImDeliveryTracked(
   // execution rather than acquiring a new one on every transport attempt.
   const controller = controllerForSession(ds);
   if (controller && !controller.acceptsUserInput()) return false;
+  if (typeof stageLarkRecallInput === 'function') stageLarkRecallInput(ds, turnId);
   const scoped = controller && !message.sessionCommand?.execution
     ? { ...message, sessionCommand: { ...message.sessionCommand, version: 2 as const,
       execution: controller.admitInput(turnId, message.dispatchAttempt) } }
@@ -20678,6 +20608,22 @@ function withTurnCaller(ds: DaemonSession, message: TransferBufferedInput): Tran
   return { ...message, turnCallerOpenId: openId } as TransferBufferedInput;
 }
 
+function larkRecipientRoute(ds: DaemonSession) {
+  return recallRoute(ds.chatId, ds.scope, ds.session.rootMessageId, ds.session.projectRouteRevision);
+}
+
+function updateLarkRecallRoute(ds: DaemonSession): void {
+  new LarkTurnRecall(config.session.dataDir, ds.larkAppId).updateRoute(ds.session.sessionId, larkRecipientRoute(ds));
+}
+
+function stageLarkRecallInput(ds: DaemonSession, turnId: string | undefined): void {
+  if (!turnId) return;
+  const context = ds.session.turnReplyContexts?.[turnId];
+  const source = larkRecallSource(context?.crossChatOrigin?.sourceChatId ?? ds.chatId, context?.sourceMessageId);
+  if (source) new LarkTurnRecall(config.session.dataDir, ds.larkAppId)
+    .stage({ ...source, sessionId: ds.session.sessionId, turnId, route: larkRecipientRoute(ds) });
+}
+
 /** Content input must be re-authorized at the actual IPC boundary. Control-only
  * messages deliberately avoid getBot: teardown and unregistered-app IPC rely on
  * their cheap no-registry path. */
@@ -20772,6 +20718,10 @@ export function sendWorkerSessionInput(
     : message;
   const annotated = withTurnCaller(ds, scoped);
   if (!assistantTransferInputDeliveryAllowed(ds, annotated, 'worker session input')) return false;
+  if ((annotated.type === 'message' || annotated.type === 'raw_input')
+    && typeof stageLarkRecallInput === 'function') {
+    stageLarkRecallInput(ds, annotated.turnId);
+  }
   const noteAcceptedNonSilentDirectInput = (): void => {
     if (
       (message.type === 'raw_input' || message.type === 'inject_command')
@@ -22542,6 +22492,7 @@ export async function transferSession(
       return { ok: false, error: 'session_not_active' };
     }
   }
+  if (typeof updateLarkRecallRoute === 'function') updateLarkRecallRoute(ds);
   routingCommitted = true;
   noteProjectAssociationChanged(ds.session);
   // The route is now durable and the source card identity has been cleared.
@@ -24505,6 +24456,16 @@ function sendWorkerInputUnmetered(
   } = {},
   executionCapacityReceipt?: ExecutionCapacityReceipt,
 ): boolean {
+  // Coalesce before mutating caller, reply or queue bookkeeping. A sweep
+  // can pass its pending check and then yield while the prior worker consumes
+  // and settles the same notice, so read the consumption receipt here too.
+  if (typeof isRecallTurnId === 'function' && isRecallTurnId(turnId)) {
+    if (ds.session.queuedActivationTurnId === turnId
+      || ds.session.queuedActivationTail?.some(entry => entry.turnId === turnId)
+      || ds.session.codexAppDispatchLedger?.some(entry => entry.turnId === turnId)) return true;
+    const store = new LarkTurnRecall(config.session.dataDir, ds.larkAppId);
+    if (!store.canConsume(ds.session.sessionId, turnId)) return true;
+  }
   cancelDeploymentContinuation(ds.session, previous => sessionStore.updateDeploymentContinuation(ds.session, previous));
   if (feedbackMaintenanceActive(config.session.dataDir)) return false;
   const remoteRetirementPhase = remoteRetirementAdmissionPhase(ds);
@@ -29217,6 +29178,7 @@ function forkWorkerPrepared(
       commitAcceptedInputTitle(ds, initTitlePlan);
     }
   } else {
+    if (initMsg.prompt && typeof stageLarkRecallInput === 'function') stageLarkRecallInput(ds, initMsg.turnId);
     afterWorkerIpcBootstrap(worker, () => {
       if (ds.worker !== worker || ds.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
       // Bootstrap may wait while a human stops, supersedes the task, or rebinds
@@ -29829,6 +29791,7 @@ function setupWorkerHandlers(
   // The live worker produced an answer the contract will not post. Without the
   // notice the card stays "working" and the user never learns the reply is gone.
   const undeliveredFinalNotices = new Set<string>();
+  const absorbedMemberFinalsInFlight = new Map<string, Array<(owned: boolean) => void>>();
   const archivedUndeliveredFinals = new Map<string, import('../services/undelivered-reply-archive.js').ArchivedUndeliveredReply | null>();
   const reportUndeliveredFinal = (final: Extract<WorkerToDaemon, { type: 'final_output' }>, reason: string): void => {
     if (ds.worker !== worker || isTriggerOutputSuppressed(ds, final)) return;
@@ -31688,7 +31651,23 @@ function setupWorkerHandlers(
           if (sessionController && ownsWorkerSession() && !isSessionTransferring(ds) && !sessionController.currentAuthority()) {
             reportUndeliveredFinal(msg, 'superseded_runtime');
           }
-          deliverFinalOutputWithShutdownDrain(ds, msg, t, ownsLifecycleMutation, answerPersisted);
+          if (!msg.absorbedHost) {
+            deliverFinalOutputWithShutdownDrain(ds, msg, t, ownsLifecycleMutation, answerPersisted);
+            return undefined;
+          }
+          // The first provider write may still be awaiting its receipt when
+          // a duplicate member final arrives. Share that attempt and its ACK.
+          const inFlight = absorbedMemberFinalsInFlight.get(dedupeKey);
+          if (inFlight) {
+            inFlight.push(answerPersisted);
+            return undefined;
+          }
+          const acknowledgements = [answerPersisted];
+          absorbedMemberFinalsInFlight.set(dedupeKey, acknowledgements);
+          deliverFinalOutputWithShutdownDrain(ds, msg, t, ownsLifecycleMutation, owned => {
+            absorbedMemberFinalsInFlight.delete(dedupeKey);
+            acknowledgements.forEach(acknowledge => acknowledge(owned));
+          });
           return undefined;
         }
         try {
@@ -32156,6 +32135,46 @@ function setupWorkerHandlers(
         } satisfies DaemonToWorker);
         break;
       }
+      case 'claude_recall_rebind': {
+        if (!ownsWorkerSession() || ds.session.status !== 'active' || !ds.adoptedFrom
+          || ds.initConfig?.cliId !== 'claude-code' || !ds.initConfig.adoptMode) break;
+        const sid = ds.session.sessionId;
+        const store = new LarkTurnRecall(config.session.dataDir, ds.larkAppId);
+        const attempt = store.getAttempt(sid, msg.turnId);
+        if (attempt?.id !== msg.attemptId || !attempt.target.startsWith('claude:')
+          || !store.checkInput(sid, msg.turnId).length) break;
+        const gate = beginTransferInputGate(ds);
+        if (!gate) break;
+        try {
+          // The detached pane stays alive. A distinct native thread lets its
+          // human owner keep their composer without exposing it to BotMux.
+          if (!await detachWorkerForTransfer(ds, { preserveRecallInput: true })) break;
+          gate.needsWorker = true;
+          const prior = ds.session.adoptedFrom;
+          const priorFork = ds.session.pendingForkSession;
+          const priorBacking = ds.session.persistentBackendTarget;
+          const sourceThread = ds.session.cliSessionId ?? ds.adoptedFrom.sessionId;
+          const priorThread = ds.session.cliSessionId;
+          ds.session.cliSessionId = sourceThread;
+          ds.session.pendingForkSession = Boolean(sourceThread);
+          delete ds.session.adoptedFrom;
+          delete ds.session.persistentBackendTarget;
+          try {
+            sessionStore.updateSession(ds.session);
+          } catch (error) {
+            ds.session.adoptedFrom = prior;
+            ds.session.pendingForkSession = priorFork;
+            ds.session.cliSessionId = priorThread;
+            ds.session.persistentBackendTarget = priorBacking;
+            throw error;
+          }
+          ds.adoptedFrom = undefined;
+          ds.initConfig = undefined;
+        } finally {
+          releaseTransferInputGate(ds, gate, forkWorker);
+        }
+        break;
+      }
       case 'turn_input_request': {
         if (typeof msg.requestId !== 'string' || msg.requestId.length > 64) break;
         const unavailable = JSON.stringify({ context: TURN_INPUT_UNAVAILABLE, replacements: [] });
@@ -32184,8 +32203,8 @@ function setupWorkerHandlers(
         }
         let result = unavailable;
         const controller = new AbortController();
-        const recall = new AbortController();
-        const waiting = { turnId: msg.turnId, lifecycle: controller, recall };
+        const skipWorkspaceRecall = new AbortController();
+        const waiting = { turnId: msg.turnId, lifecycle: controller, recall: skipWorkspaceRecall };
         const disconnected = () => controller.abort(new Error('turn_input_worker_disconnected'));
         const waits = workerTurnInputs.get(worker) ?? new Set<WorkerTurnInputWait>();
         waits.add(waiting);
@@ -32195,6 +32214,7 @@ function setupWorkerHandlers(
         if (!worker.connected) disconnected();
         try {
           const scope = pluginTurnScope(ds, msg.turnId);
+          const recipient = larkRecipientRoute(ds);
           const frozen = ds.session.turnReplyContexts?.[msg.turnId];
           const target = frozenReplyContextForTurn(ds, msg.turnId).target;
           const sourceMessageIds = [...new Set([
@@ -32205,17 +32225,27 @@ function setupWorkerHandlers(
             ? readGroupContextDeliveryBinding(ds.larkAppId, ds.chatId, msg.turnId) : undefined;
           const history = binding?.sessionId === ds.session.sessionId
             ? readPreparedGroupContext(ds.larkAppId, ds.chatId, msg.turnId, undefined, binding.epoch)?.dispatch?.body : undefined;
+          const larkRecall = new LarkTurnRecall(config.session.dataDir, ds.larkAppId);
+          const historySourceIds = history ? renderedGroupContextMessageIds(history) : [];
+          larkRecall.stageMany(historySourceIds.flatMap(id => {
+            const source = larkRecallSource(scope.chatId, id);
+            return source ? [{ ...source, sessionId: ds.session.sessionId, turnId: msg.turnId,
+              route: recipient, context: true }] : [];
+          }));
           const message = readTurnMessage(config.session.dataDir, turn);
           const segments: TurnInputSegmentText[] = [
             ...(message ? [{ id: 'message', kind: 'message' as const, text: message }] : []),
-            ...(history ? [{ id: 'group-history', kind: 'group_history' as const, text: history }] : []),
+            ...(history ? [{ id: 'group-history', kind: 'group_history' as const, text: history,
+              feishuSourceMessageIds: historySourceIds }] : []),
           ];
           result = await turnInputForTurn(config.session.dataDir, getBot(ds.larkAppId).config, turn, {
             schemaVersion: 1, ...scope, appId: ds.larkAppId, turnId: msg.turnId,
+            sessionId: ds.session.sessionId, routeRevision: recipient.revision, recipientTopicId: recipient.topicId,
             dispatchAttempt: msg.dispatchAttempt,
             query: Array.from((message ?? '').trim()).slice(0, 2048).join(''),
             sourceMessageIds,
-            nativeMessageIds: history ? renderedGroupContextMessageIds(history) : [],
+            hostRecallMessageIds: larkRecall.ownedRecalls(ds.chatId, ds.session.sessionId, recipient),
+            nativeMessageIds: history ? renderedGroupContextMessageIds(history, 64) : [],
             maxBytes: TURN_INPUT_BUDGET,
             transport: {
               writeBytes: transport.writeBytes, files: transport.files,
@@ -32223,7 +32253,21 @@ function setupWorkerHandlers(
               ...(transport.inlineBudgetMs !== undefined ? { inlineBudgetMs: transport.inlineBudgetMs } : {}),
             },
             ...(history ? { resources: turnInputResourceHandles(history) } : {}),
-          }, segments, worker, controller.signal, recall.signal);
+          }, segments, worker, controller.signal, skipWorkspaceRecall.signal, prepared => {
+            if (!ownsWorkerSession() || !matchesRecallRoute(recipient, larkRecipientRoute(ds))) {
+              return { context: TURN_INPUT_UNAVAILABLE, replacements: [] };
+            }
+            const provenance = turnInputFeishuSources(prepared);
+            // The trusted local Router can report a tombstone retained in its
+            // store from before this host began recording recall events.
+            for (const id of provenance.recalls) larkRecall.recall(scope.chatId, id);
+            larkRecall.stageMany([...new Set([...provenance.sources, ...provenance.recalls])].flatMap(id => {
+              const source = larkRecallSource(scope.chatId, id);
+              return source ? [{ ...source, sessionId: ds.session.sessionId, turnId: msg.turnId,
+                route: recipient, context: true }] : [];
+            }));
+            return prepared;
+          });
         } catch { logger.warn(`[${t}] plugin turn input unavailable`); }
         finally {
           waits.delete(waiting);
@@ -32578,14 +32622,6 @@ function setupWorkerHandlers(
           `[${t}] Settled superseded input turn=${msg.turnId.substring(0, 12)} `
           + `attempt=${msg.dispatchAttempt ?? '-'} reason=${msg.reason}`,
         );
-        break;
-      }
-      case 'check_active_claude_steer_source': {
-        const current = () => ds.worker === worker && ds.workerGeneration === workerGeneration
-          && ds.session.workerGeneration === workerGeneration && ds.session.status === 'active';
-        let decision = current() ? await checkActiveClaudeSteerSource(ds, msg.source) : 'closed' as const;
-        if (!current()) decision = 'closed';
-        if (worker.connected) worker.send({ type: 'active_claude_steer_source_checked', requestId: msg.requestId, decision } satisfies DaemonToWorker);
         break;
       }
       case 'admit_scheduled_input': {
@@ -34433,6 +34469,7 @@ function setupWorkerHandlers(
           // Native /clear or /resume is a new execution episode, not another
           // import into this project. It invalidates stale attachment proofs.
           ds.session.projectImportPending = false;
+          if (typeof updateLarkRecallRoute === 'function') updateLarkRecallRoute(ds);
         }
         if (nativeEpisodeChanged) {
           ds.qoderLiveUsage = undefined;
@@ -40476,7 +40513,7 @@ function setupWorkerHandlers(
           ? matchCodexAppSettlementActivationToken(
               cancelledEntry,
               next.ledger,
-              cancelledEntry?.dispatchAttempt !== undefined,
+              cancelledEntry?.dispatchAttempt !== undefined && msg.reason !== 'lark_message_recalled',
             )
           : undefined;
         const priorActivationJournal = cancelMatchesActivationToken
@@ -40896,10 +40933,6 @@ function setupWorkerHandlers(
       || msg.type === 'traex_model_load_abort'
       || msg.type === 'admit_scheduled_input'
       || msg.type === 'turn_input_request') return handleLegacyWorkerMessage(msg);
-    // The pre-write source lookup only returns a scoped validity decision to
-    // the current worker. The handler checks generation and session again,
-    // including after the lookup, so a runtime rotation cannot strand the ACK.
-    if (msg.type === 'check_active_claude_steer_source') return handleLegacyWorkerMessage(msg);
     // V1 recovery authenticates its frozen offer/token in the existing host
     // store. It cannot acquire executor control from a new worker envelope.
     if (msg.type === 'final_output_offer') return handleLegacyWorkerMessage(msg);
@@ -44651,6 +44684,13 @@ function commitGroupContextDispatch(ds: DaemonSession, payload: CliTurnPayload, 
       epoch: groupContextEpoch(ds.session.sessionId, ds.session.cliSessionId, cliId, turnId),
       ...(ds.session.workerGeneration !== undefined ? { workerGeneration: ds.session.workerGeneration } : {}),
     });
+    if (committed) {
+      const store = new LarkTurnRecall(config.session.dataDir, ds.larkAppId);
+      const route = larkRecipientRoute(ds);
+      store.stageMany(renderedGroupContextMessageIds(committed.dispatched.body).map(messageId => ({
+        chatId: ds.chatId, messageId, sessionId: ds.session.sessionId, turnId, route, context: true,
+      })));
+    }
     if (committed && payload.linkRefs?.sources) {
       const sources = payload.linkRefs.sources.flatMap(source => {
         if (source.sourceType !== 'group_context' || source.kind !== 'text') return [source];
@@ -45197,6 +45237,9 @@ function forkAdoptWorkerUnmetered(
   initializeWorkerIpcBootstrap(worker);
   afterWorkerIpcBootstrap(worker, () => {
     if (ds.worker !== worker || ds.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
+    if (initMsg.type === 'init' && initMsg.prompt && typeof stageLarkRecallInput === 'function') {
+      stageLarkRecallInput(ds, initMsg.turnId);
+    }
     opts?.onIpcDispatchAttempted?.();
     worker.send(initMsg);
     if (initMsg.type === 'init' && ds.session.oncallTraceDir) {

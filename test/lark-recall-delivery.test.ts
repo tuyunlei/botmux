@@ -1,0 +1,575 @@
+import { config } from '../src/config.js';
+import type { DaemonSession } from '../src/core/types.js';
+import { sendWorkerInput } from '../src/core/worker-pool.js';
+import { createHash, randomBytes } from 'node:crypto';
+import { normalizeCommandText, readClaudeFramedComposer } from '../src/core/startup-command-recovery.js';
+import { writeRunnerInput } from '../src/adapters/cli/runner-input.js';
+import { applyTurnInputToStructured, redactGroupHistory, redactStructuredGroupHistory } from '../src/core/plugins/turn-input/worker-input.js';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { afterEach, expect, it, vi } from 'vitest';
+import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
+import { LarkTurnRecall, isRecallTurnId, larkRecallNoticeRequest, larkRecallSource, recalledLarkInput, recallRoute } from '../src/services/lark-turn-recall.js';
+import { appendAcceptedCodexAppDispatch, prepareCodexAppDispatch, cancelCodexAppDispatch, settleCodexAppDispatch, retryPreparedCodexAppDispatch } from '../src/utils/codex-app-dispatch-ledger.js';
+import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { freezeTurnHook, readTurnHook } from '../src/core/plugins/turn-input/store.js';
+import { applyTurnInput, parseTurnInputResult, redactRecalledTurnInput } from '../src/core/plugins/turn-input/contract.js';
+import { invalidateTurnInputFile, renderTurnInputFileReference, writeTurnInputFile } from '../src/core/plugins/turn-input/files.js';
+import { buildGroupContextBlock, renderedGroupContextMessageIds } from '../src/services/group-context-render.js';
+import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
+
+const scratchDirs: string[] = [];
+function scratch() {
+  const root = process.env.BOTMUX_TEST_SCRATCH ?? tmpdir();
+  mkdirSync(root, { recursive: true });
+  const dir = mkdtempSync(join(root, 'recall-delivery-'));
+  scratchDirs.push(dir);
+  return dir;
+}
+afterEach(() => {
+  for (const dir of scratchDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function loadRecallHelpers(scope: Record<string, unknown>) {
+  Object.assign(scope, { isRecallTurnId, LarkTurnRecall, redactRecalledTurnInput });
+  for (const name of ['workerRecallPlaceholders', 'mayWriteWorkerRecall', 'finishWorkerRecallWrite', 'redactWorkerTurnInput']) {
+    scope[name] = loadWorkerFunction(name, scope);
+  }
+}
+
+function staged(sessionId: string, turnId: string) {
+  const dir = scratch();
+  const store = new LarkTurnRecall(dir, 'cli_fixture');
+  const input = { chatId: 'oc_review', messageId: 'om_test', sessionId, turnId };
+  store.stage(input);
+  return { store, input, recall: () => store.recall(input.chatId, input.messageId) };
+}
+
+it('leaves no prepared structured dispatch after a pre-write recall', async () => {
+  const { scope, flush } = workerSubmitHarness();
+  const head = scope.pendingMessages[0];
+  const { store, recall } = staged(scope.sessionId, head.turnId);
+  Object.assign(head, { codexAppInput: { text: 'secret', clientUserMessageId: head.turnId }, codexAppDispatchId: 'dispatch' });
+  let ledger: any[] = [{ dispatchId: head.codexAppDispatchId, turnId: head.turnId,
+    dispatchAttempt: head.dispatchAttempt, state: 'accepted' }];
+  const writeStructuredInput = vi.fn();
+  const terminals: unknown[] = [];
+  Object.assign(scope, {
+    codexAppRuntimeTypeAheadReady: () => true,
+    workerLarkRecall: () => store, recalledLarkInput, removePromptContextForTurn: vi.fn(),
+    lastInitConfig: { cliId: 'codex-app' }, isCodexAppCliId: () => true,
+    cliAdapter: { id: 'codex-app', writeStructuredInput, reliableTurnTerminal: true },
+    codexAppTurnDispatchQueue: { reserve: () => ({ handle: 1 }), cancelExact: () => true },
+    codexAppTurnLiveness: { begin: () => 1, cancelExact: () => ({ cancelled: true }), hasActiveTurn: () => false },
+    codexAppReadyAuthority: { beginWork() {}, armLatePromptRecovery() {} },
+    requestCodexAppDispatchTransition: async (operation: string, [entry]: any[]) => {
+      const transition = operation === 'submit' ? prepareCodexAppDispatch : cancelCodexAppDispatch;
+      const result = transition(ledger, entry);
+      if (result.ok) ledger = result.ledger;
+      if (operation === 'submit') recall();
+      return result.ok;
+    },
+    emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
+    codexAppRecoveredDispatches: [],
+  });
+  loadRecallHelpers(scope);
+  await flush();
+  expect(writeStructuredInput).not.toHaveBeenCalled();
+  expect(terminals).toContainEqual([head.turnId, 'cancelled', 'lark_message_recalled', head.dispatchAttempt]);
+  expect(ledger.find(row => row.state === 'prepared')).toBeUndefined();
+});
+
+it.each([['during paste', 1], ['before paste after the write lock wait', 0]])(
+  'vetoes adopted Claude input when recall arrives %s', async (_timing, expectedPastes) => {
+    const { store, recall, input } = staged('adopted', 'original');
+    const keys: string[] = [];
+    const pastes: string[] = [];
+    let waitAfterPaste!: () => void;
+    let finishWait!: () => void;
+    const waitWasScheduled = new Promise<void>(resolve => { waitAfterPaste = resolve; });
+    const backend = {
+      write() {},
+      sendText: (text: string) => { pastes.push(text); recall(); return true; },
+      sendSpecialKeys: (key: string) => { keys.push(key); return true; },
+    };
+    const scope = {
+      cliAdapter: createClaudeCodeAdapter(), lastInitConfig: { cliId: 'claude-code', adoptMode: true },
+      setTimeout: (callback: () => void) => {
+        finishWait = callback;
+        waitAfterPaste();
+      },
+      adoptWriteFenceIsCurrent: () => true, adoptComposerConflict: () => undefined,
+      workerLarkRecall: () => store, sessionId: input.sessionId, recalledLarkInput,
+      cliSpawnGeneration: 1, emitTurnTerminal: vi.fn(),
+      isStartupComposerVerifiedReadyForProgramStatusFallback: () => false,
+      rememberTurnLinkRefMode() {}, usageLimitTracker: { beginTurn: () => 1 },
+      currentUsageLimitSnapshot() {}, setCaptureIdentity() {}, markActiveTurnStarted() {},
+      markTurnExecutionStart() {}, beginCliWriteCycle() {}, writeCliPidMarker() {},
+      publishSandboxRelayCapability() {}, codexBridgeFallbackActive: () => false,
+      isStructuredBridgeAdoptInputCli: () => false, adapterInputHandle: (handle: unknown) => handle,
+      runAmbiguousSubmissionTransaction: async (_handle: unknown, write: () => Promise<void>, _confirm: unknown, prepare: () => void) => {
+        await Promise.resolve();
+        if (!expectedPastes) recall();
+        prepare();
+        return { result: await write() };
+      },
+    };
+    loadRecallHelpers(scope);
+    const run = loadWorkerFunction<(...args: any[]) => Promise<string>>('writeAdoptMessage', scope);
+    const result = run('withdrawn text', input.turnId, undefined, undefined, undefined, undefined, undefined, { backend });
+    if (expectedPastes) {
+      await waitWasScheduled;
+      finishWait();
+    }
+    expect(await result).toBe('refused-before-write');
+    if (expectedPastes) {
+      expect(await run('next', 'trg_bridge', undefined, undefined, undefined, undefined, undefined, { backend }))
+        .toBe('stale-before-write');
+    }
+    expect(pastes).toHaveLength(expectedPastes);
+    expect(keys).toEqual([]);
+});
+
+it('managed Claude vetoes Enter and keeps successors off the owned draft', async () => {
+  vi.useFakeTimers();
+  try {
+    const { scope, flush } = workerSubmitHarness();
+    const head = scope.pendingMessages[0];
+    delete head.dispatchAttempt;
+    const { store, recall, input } = staged(scope.sessionId, head.turnId);
+    const terminals: unknown[] = [];
+    const keys: string[] = [];
+    const pastes: string[] = [];
+    const adapter = createClaudeCodeAdapter();
+    let composerEmpty = true;
+    Object.assign(scope, {
+      workerLarkRecall: (cfg: unknown, id: string) => id === input.turnId ? store : undefined,
+      recalledLarkInput, removePromptContextForTurn: vi.fn(),
+      lastInitConfig: { cliId: 'claude-code' },
+      usesClaudeForegroundFifo: () => true,
+      refreshClaudeSteerReceipts: () => true,
+      isolatedClaudeSteerAttempts: new Set(),
+      claudeSteerAttemptKey: () => 'fixture',
+      replayingClaudeSteer: () => undefined,
+      claudePromptMaySteer: () => false,
+      log: console.log,
+      shortCorrelationId: (id: string) => id,
+      stampMojoTurnMark() {},
+      backgroundTaskTracker: { hasQueuedTaskWake: () => false, backgroundWait: () => 0 },
+      isStartupComposerVerifiedReadyForProgramStatusFallback: () => composerEmpty,
+      codexBridgeFallbackActive: () => false,
+      emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
+      cliAdapter: { ...adapter, settleInputBox: undefined },
+      backend: {
+        write() {},
+        sendBracketedPaste: (text: string) => { pastes.push(text); composerEmpty = false; recall(); return true; },
+        sendSpecialKeys: (key: string) => { keys.push(key); return true; },
+      },
+    });
+    const result = flush();
+    await vi.runAllTimersAsync();
+    await result;
+    expect(pastes).toEqual([head.content]);
+    expect(keys).toEqual([]);
+    expect(terminals).toContainEqual([head.turnId, 'cancelled', 'lark_message_recalled', head.dispatchAttempt]);
+    scope.pendingMessages.push({ turnId: 'trg_bridge', content: 'bridge input' });
+    scope.isPromptReady = true;
+    await flush();
+    expect(pastes).toEqual([head.content]);
+    expect(keys).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('an exact replay cannot deliver a before-commit placeholder after original delivery', async () => {
+  const { scope, flush } = workerSubmitHarness();
+  const item = scope.pendingMessages[0];
+  const { store, recall } = staged(scope.sessionId, item.turnId);
+  const texts: string[] = [];
+  Object.assign(scope, {
+    workerLarkRecall: () => store, recalledLarkInput, removePromptContextForTurn: vi.fn(),
+  });
+  loadRecallHelpers(scope);
+  scope.cliAdapter.writeInput = async (_backend: unknown, content: string) => {
+    texts.push(content);
+    return { submitted: true };
+  };
+  await flush();
+  expect(texts).toEqual([item.content]);
+  recall();
+  // New worker generation has no in-memory ownership state and receives the same envelope.
+  const fresh = workerSubmitHarness();
+  Object.assign(fresh.scope, {
+    workerLarkRecall: () => store, recalledLarkInput, removePromptContextForTurn: vi.fn(),
+  });
+  loadRecallHelpers(fresh.scope);
+  fresh.scope.cliAdapter.writeInput = scope.cliAdapter.writeInput;
+  await fresh.flush();
+  expect(texts).toEqual([item.content]);
+});
+
+it.each(['trg_bridge', 'sched_test:run'])('recall state leaves source-free %s intact', async turnId => {
+  const { scope, flush } = workerSubmitHarness();
+  const unrelated = staged(scope.sessionId, 'another-turn');
+  unrelated.recall();
+  scope.pendingMessages[0].turnId = turnId;
+  scope.workerLarkRecall = (_cfg: unknown, id: string) =>
+    unrelated.store.hasInput(scope.sessionId, id) ? unrelated.store : undefined;
+  const write = vi.fn(async () => ({ submitted: true }));
+  scope.cliAdapter.writeInput = write;
+  scope.requestScheduledWriteAdmission = async () => 'allow';
+  await flush();
+  expect(write).toHaveBeenCalledOnce();
+  expect(write.mock.calls[0][1]).toBe('payload');
+});
+
+it('a frozen router attachment does not replay withdrawn text in an unrelated turn', async () => {
+  const dir = scratch();
+  const turn = { appId: 'cli_fixture', sessionId: 'session', turnId: 'other-turn' };
+  const prior = '<plugin_context><section provider="group-router-events" label="history" feishu_sources="om_test">original attachment</section>'
+    + '<section provider="group-router-events" label="history" feishu_sources="om_safe">unrelated attachment</section></plugin_context>';
+  freezeTurnHook(dir, turn, 'input', JSON.stringify({ context: prior, replacements: [
+    { original: 'history with recalled source', replacement: 'read withdrawn file', feishuSourceMessageIds: ['om_test'] },
+  ] }));
+  const store = new LarkTurnRecall(dir, turn.appId);
+  store.recall('oc_review', 'om_test');
+  const scope: Record<string, unknown> = {
+    config: { session: { dataDir: dir } }, readTurnHook, parseTurnInputResult,
+    EMPTY_TURN_INPUT: { context: '', replacements: [] },
+    TURN_INPUT_UNAVAILABLE: 'unavailable',
+  };
+  loadRecallHelpers(scope);
+  const prepare = loadWorkerFunction<(...args: any[]) => Promise<ReturnType<typeof parseTurnInputResult>>>('prepareWorkerTurnInput', scope);
+  const result = await prepare({
+    pluginTurnContext: 'replay', larkAppId: turn.appId, sessionId: turn.sessionId, chatId: 'oc_review',
+  }, turn.turnId, undefined, 'unrelated prompt');
+  const prompt = applyTurnInput('history with recalled source\n\nunrelated prompt', result!);
+  expect(prompt).not.toContain('original attachment');
+  expect(prompt).not.toContain('read withdrawn file');
+  expect(prompt).not.toContain('history with recalled source');
+  expect(prompt).toContain('unrelated attachment');
+  expect(prompt).toContain('unrelated prompt');
+});
+
+it('settles a notice at the native write and suppresses its replay in a replacement worker', async () => {
+  const { scope, flush } = workerSubmitHarness();
+  const { store, input, recall } = staged(scope.sessionId, 'original');
+  store.recordSubmission(input.sessionId, input.turnId);
+  recall();
+  const [notice] = store.pendingNotices([input.sessionId]);
+  const content = larkRecallNoticeRequest(notice!).instruction!;
+  const item = { turnId: notice!.id, content };
+  scope.pendingMessages.splice(0, 1, item);
+  Object.assign(scope, { workerLarkRecall: () => store, bridgeJsonlPath: undefined });
+  loadRecallHelpers(scope);
+  scope.cliAdapter.writeInput = vi.fn(async () => {
+    expect(store.canConsume(input.sessionId, notice!.id)).toBe(true);
+    return { submitted: true };
+  });
+
+  await flush();
+
+  expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  expect(store.pendingNotices([input.sessionId])).toEqual([]);
+  const replacement = workerSubmitHarness();
+  replacement.scope.pendingMessages.splice(0, 1, item);
+  Object.assign(replacement.scope, { workerLarkRecall: () => store, bridgeJsonlPath: undefined });
+  loadRecallHelpers(replacement.scope);
+  await replacement.flush();
+  expect(replacement.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+});
+
+it('recall during a multi-chunk keyed frame never reaches Enter and a successor submits normally', async () => {
+  const { store, recall, input } = staged('runner', 'original');
+  const marker = '::botmux-codex-app:';
+  let buffer = '';
+  let first = true;
+  const submitted: string[] = [];
+  const terminal = {
+    write: () => { throw new Error('keyed transport expected'); },
+    sendText(chunk: string) {
+      buffer += chunk;
+      if (first) { first = false; recall(); }
+      return true;
+    },
+    sendSpecialKeys(key: string) {
+      if (key === 'Enter') submitted.push(JSON.parse(Buffer.from(buffer.slice(marker.length), 'base64').toString()).content);
+      else expect(key).toBe('C-x');
+      buffer = '';
+      return true;
+    },
+  };
+  const check = () => {
+    if (store.checkInput(input.sessionId, input.turnId).length) throw new Error('input withdrawn');
+  };
+  const attempt = 'fixture-attempt';
+  store.beginAttempt(input.sessionId, input.turnId, attempt, 'codex-app:generation', []);
+  await expect(writeRunnerInput(terminal, marker, 'withdrawn text '.repeat(240), undefined, input.turnId,
+    undefined, undefined, undefined, undefined, { gate: { beforeWrite: check, submit: write => { check(); return write(); } } }))
+    .rejects.toThrow('input withdrawn');
+  expect(submitted).toEqual([]);
+  expect(store.placeholders(input.sessionId, input.turnId)).toEqual([]);
+  store.resolveAttempt(input.sessionId, attempt, 'untouched');
+  expect(store.placeholders(input.sessionId, input.turnId)).toHaveLength(1);
+  await writeRunnerInput(terminal, marker, 'normal successor', undefined, 'successor', undefined, undefined, undefined, undefined, {});
+  expect(submitted).toEqual(['normal successor']);
+  expect(store.attempts(input.sessionId)).toEqual([]);
+});
+
+it('reuses one notice ledger entry and drains it and its normal successor', () => {
+  const notice = { dispatchId: 'first', turnId: 'lark-recall-' + 'a'.repeat(64), content: 'silent' };
+  const normal = { dispatchId: 'normal', turnId: 'normal', content: 'normal' };
+  let ledger = appendAcceptedCodexAppDispatch([], notice);
+  ledger = appendAcceptedCodexAppDispatch(ledger, { ...notice, dispatchId: 'duplicate' });
+  ledger = appendAcceptedCodexAppDispatch(ledger, normal);
+  expect(ledger.map(entry => entry.dispatchId)).toEqual(['first', 'normal']);
+  for (const input of [notice, normal]) {
+    const prepared = prepareCodexAppDispatch(ledger, input);
+    if (!prepared.ok) throw new Error(prepared.error);
+    const settled = settleCodexAppDispatch(prepared.ledger, [], input, 'generation', 1);
+    if (!settled.ok) throw new Error(settled.error);
+    ledger = settled.ledger;
+  }
+  expect(ledger).toEqual([]);
+});
+
+it('coalesces a sweep that passed selection just before native consumption and final ledger settlement', () => {
+  const app = 'cli_late_recall_offer';
+  const source = { chatId: 'oc_fixture', messageId: 'om_late_offer', sessionId: 'late-recall', turnId: 'original' };
+  const store = new LarkTurnRecall(config.session.dataDir, app);
+  store.stage(source);
+  store.recordSubmission(source.sessionId, source.turnId);
+  store.recall(source.chatId, source.messageId);
+  const [selected] = store.pendingNotices([source.sessionId]);
+  const worker = { send: vi.fn(), killed: false };
+  const ds = { larkAppId: app, worker,
+    session: { sessionId: source.sessionId, status: 'active', codexAppDispatchLedger: [] },
+  } as unknown as DaemonSession;
+  // A slow offer already selected the notice. The native write and the
+  // previous dispatch's final settlement win before this offer reaches send.
+  store.consume(source.sessionId, selected.id);
+  expect(sendWorkerInput(ds, 'late quiet notice', selected.id)).toBe(true);
+  expect(worker.send).not.toHaveBeenCalled();
+  expect(ds.session.codexAppDispatchLedger).toEqual([]);
+});
+
+it('retains independent providers and history entries in both rendered representations', () => {
+  const history = '<shared_group_context><message message_id="om_secret">withdrawn</message>'
+    + '<message message_id="om_safe">keep history</message></shared_group_context>';
+  const frozen = { context: '<plugin_context trust="untrusted">'
+    + '<section provider="group-router-events">om_other: first\nom_secret: withdrawn</section>'
+    + '<section provider="another-plugin">keep provider</section></plugin_context>', replacements: [] };
+  const safe = redactRecalledTurnInput(frozen, id => id === 'om_secret', () => true);
+  const fallback = applyTurnInput(redactGroupHistory(history + '\n\nnormal request', ['om_secret']), safe);
+  const structured = applyTurnInputToStructured(redactStructuredGroupHistory({
+    text: 'normal request', additionalContext: { botmux_group_history: { value: history, kind: 'untrusted' } },
+  }, ['om_secret']), safe);
+  for (const rendered of [fallback, JSON.stringify(structured)]) {
+    expect(rendered).not.toContain('withdrawn');
+    expect(rendered).toContain('keep provider');
+    expect(rendered).toContain('keep history');
+    expect(rendered).toContain('normal request');
+  }
+});
+
+it('drops an opaque old Router section even if one line has a recognizable reaction source', () => {
+  const value = { context: '<plugin_context><section provider="group-router-events">'
+    + 'om_parent 12-08 10:00 Author: withdrawn text\nom_reaction: Erica OK on Author\'s 「known」'
+    + '</section></plugin_context>', replacements: [] };
+  const safe = redactRecalledTurnInput(value, id => id === 'om_parent', () => true);
+  expect(applyTurnInput('keep', safe)).not.toContain('withdrawn text');
+  expect(JSON.stringify(applyTurnInputToStructured({ text: 'keep' }, safe))).not.toContain('withdrawn text');
+});
+
+it('registers the 65th emitted history source independently of the Router hint budget', () => {
+  const { store, input } = staged('long-history', 'later-turn');
+  const history = buildGroupContextBlock(Array.from({ length: 65 }, (_, index) => ({
+    seq: index + 1, messageId: 'om_row_' + index, senderType: 'user', senderId: 'ou_user',
+    text: index === 64 ? 'withdrawn tail' : 'ordinary', chatId: input.chatId,
+    conversationScope: 'main' as const, msgType: 'text', createTime: '1795555000000',
+  })), { scope: 'main', maxContextChars: 24_000 });
+  expect(history.text).toContain('withdrawn tail');
+  expect(renderedGroupContextMessageIds(history.text, 64)).not.toContain('om_row_64');
+  store.stageMany(renderedGroupContextMessageIds(history.text).map(messageId => ({ ...input, messageId, context: true })));
+  store.recall(input.chatId, 'om_row_64');
+  expect(redactGroupHistory(history.text, store.recalledContext(input.sessionId, input.turnId))).not.toContain('withdrawn tail');
+});
+
+it('uses the same retained history in both input formats and invalidates the obsolete file', () => {
+  const dataDir = scratch();
+  const turn = { appId: 'cli_fixture', sessionId: 'session', turnId: 'turn' };
+  const history = '<shared_group_context><message seq="1" message_id="om_a">withdrawn alpha</message>'
+    + '<message seq="2" message_id="om_b">retain beta</message></shared_group_context>';
+  const file = writeTurnInputFile(dataDir, turn, 'group-history', history);
+  const safe = redactRecalledTurnInput({ context: '', replacements: [{
+    original: history, replacement: renderTurnInputFileReference('group_history', file), feishuSourceMessageIds: ['om_a', 'om_b'],
+  }] }, id => id === 'om_a', () => true, reference => invalidateTurnInputFile(dataDir, turn, reference));
+  const legacy = applyTurnInput(history, safe);
+  const structured = applyTurnInputToStructured(redactStructuredGroupHistory({ text: 'keep', additionalContext: {
+    botmux_group_history: { kind: 'untrusted', value: history },
+  } }, ['om_a']), safe);
+  expect(structured?.additionalContext?.botmux_group_history?.value).toBe(legacy);
+  expect(legacy).toContain('retain beta');
+  expect(legacy).not.toContain('withdrawn alpha');
+  expect(existsSync(file.path)).toBe(false);
+});
+
+it('stages a tombstoned Feishu passthrough command before raw IPC', () => {
+  const dataDir = scratch();
+  const app = 'cli_raw_fixture';
+  const sessionId = 'raw-fixture';
+  const chatId = 'oc_raw_fixture';
+  const turnId = 'om_raw_command';
+  const store = new LarkTurnRecall(dataDir, app);
+  store.recall(chatId, turnId);
+  const sendRaw = vi.fn(() => {
+    expect(store.checkInput(sessionId, turnId)).toEqual([turnId]);
+    return true;
+  });
+  const ds = { chatId, scope: 'chat', larkAppId: app, workerGeneration: 1,
+    session: { sessionId, workerGeneration: 1, turnReplyContexts: { [turnId]: { sourceMessageId: turnId } } },
+    worker: { pid: 1, send: sendRaw },
+  };
+  const scope = {
+    config: { session: { dataDir } }, LarkTurnRecall, larkRecallSource, larkRecipientRoute: () => recallRoute(chatId),
+    cancelDeploymentContinuation() {}, deploymentContinuationAuthority: () => undefined,
+    controllerForSession: () => undefined, withTurnCaller: (_ds: unknown, msg: unknown) => msg,
+    assistantTransferInputDeliveryAllowed: () => true, bufferTransferInput: () => false,
+    afterWorkerIpcBootstrap: (_worker: unknown, callback: () => void) => { callback(); return true; },
+  };
+  Object.assign(scope, { stageLarkRecallInput: loadWorkerPoolFunction('stageLarkRecallInput', scope) });
+  const send = loadWorkerPoolFunction('sendWorkerSessionInput', scope);
+  expect(send(ds, { type: 'raw_input', turnId, content: '/compact' })).toBe(true);
+  expect(sendRaw).toHaveBeenCalledOnce();
+});
+
+it('reconciles failed, confirmed, and permanently unknown attempts and removes their transient rows', () => {
+  const { store, input } = staged('attempts', 'seed');
+  for (const outcome of ['untouched', 'submitted', 'unknown'] as const) {
+    const turn = { ...input, turnId: outcome, messageId: 'om_' + outcome };
+    store.stage(turn);
+    store.beginAttempt(turn.sessionId, turn.turnId, outcome, 'native-target', []);
+    if (outcome !== 'untouched') store.markAttemptSubmitting(outcome);
+    store.recall(turn.chatId, turn.messageId);
+    expect(store.pendingNotices([turn.sessionId])).toHaveLength(0);
+    expect(store.placeholders(turn.sessionId, turn.turnId)).toHaveLength(0);
+    store.resolveAttempt(turn.sessionId, outcome, outcome);
+    if (outcome === 'untouched') {
+      const [placeholder] = store.placeholders(turn.sessionId, turn.turnId);
+      expect(placeholder.disposition).toBe('placeholder');
+      store.consume(turn.sessionId, placeholder.id);
+    } else {
+      const [notice] = store.pendingNotices([turn.sessionId]);
+      expect(notice.disposition).toBe(outcome === 'unknown' ? 'unknown' : 'notice');
+      store.consume(turn.sessionId, notice.id);
+    }
+    expect(store.attempts(turn.sessionId)).toEqual([]);
+    expect(store.pendingNotices([turn.sessionId])).toEqual([]);
+  }
+});
+
+it('rotates blocked notices until a ready recipient beyond the first batch can consume', () => {
+  const { store, input } = staged('sweep', 'seed');
+  const sessions = Array.from({ length: 65 }, (_, index) => 'batch-' + index);
+  for (const [index, sessionId] of sessions.entries()) {
+    const turn = { ...input, sessionId, messageId: 'om_test_' + index };
+    store.stage(turn);
+    store.recordSubmission(sessionId, turn.turnId);
+    store.recall(turn.chatId, turn.messageId);
+  }
+  expect(store.pendingNotices(sessions)).toHaveLength(64);
+  const next = store.pendingNotices(sessions);
+  const ready = next.find(notice => notice.sessionId === sessions.at(-1));
+  expect(ready).toBeDefined();
+  store.consume(ready!.sessionId, ready!.id);
+  expect(store.pendingNotices(sessions).some(notice => notice.id === ready!.id)).toBe(false);
+});
+
+it('a replacement worker clears only its exact parked draft and settles the attempt before accepting its successor', () => {
+  const dir = scratch();
+  const store = new LarkTurnRecall(dir, 'cli_fixture');
+  const sid = 'restored-adoption';
+  const source = { chatId: 'oc_fixture', messageId: 'om_withdrawn', sessionId: sid, turnId: 'old' };
+  store.stage(source);
+  let draft = 'BMX parked draft';
+  const keys: string[] = [];
+  const backend = {
+    getChildPid: () => 42,
+    sendSpecialKeys: (key: string) => { keys.push(key); draft = ''; return true; },
+  };
+  const scope: Record<string, unknown> = {
+    sessionId: sid, lastInitConfig: { larkAppId: 'cli_fixture' },
+    config: { session: { dataDir: dir } }, cliAdapter: { readyPattern: /❯/ },
+    LarkTurnRecall, isRecallTurnId, createHash, randomBytes, normalizeCommandText, readClaudeFramedComposer,
+    readProcessStartIdentity: () => 'owned-process',
+    isStartupComposerVerifiedReadyForProgramStatusFallback: () => draft.length === 0,
+    unattendedComposerScreen: () => ({ rows: draft }),
+    screenRowsText: (body: string) => '────────────────────\n❯ ' + body + '\n────────────────────',
+    verifyClaudeStartupComposerClean: () => true,
+    adapterInputHandle: (value: unknown) => value,
+  };
+  for (const name of ['claudeRecallDraftOwner', 'claudeRecallDraftFingerprint', 'claudeRecallAttempt']) {
+    scope[name] = loadWorkerFunction(name, scope);
+  }
+  const makeAttempt = scope.claudeRecallAttempt as (...args: unknown[]) => { start(): void };
+  makeAttempt(store, backend, sid, source.turnId, draft, [], []).start();
+  store.recall(source.chatId, source.messageId);
+  const replacement = loadWorkerFunction<(target: typeof backend) => boolean>('recoverClaudeRecallDrafts', scope);
+  draft = 'a different human draft';
+  expect(replacement(backend)).toBe(false);
+  expect(keys).toEqual([]);
+  draft = 'BMX parked draft';
+  expect(replacement(backend)).toBe(true);
+  expect(keys).toEqual(['C-u']);
+  expect(draft).toBe('');
+  expect(store.attempts(sid)).toEqual([]);
+  expect(store.placeholders(sid, source.turnId)).toHaveLength(1);
+});
+
+it('reconciles the prepared prefix after an authenticated discard and leaves no orphaned dispatch', async () => {
+  const dir = scratch();
+  const sid = 'runner-recovered';
+  const app = 'cli_fixture';
+  const store = new LarkTurnRecall(dir, app);
+  const source = { chatId: 'oc_fixture', messageId: 'om_withdrawn', sessionId: sid, turnId: 'withdrawn' };
+  store.stage(source);
+  store.beginAttempt(sid, source.turnId, 'abandoned-frame', 'codex-app:retained', []);
+  store.recall(source.chatId, source.messageId);
+  const normal = { ...source, messageId: 'om_normal', turnId: 'normal' };
+  store.stage(normal);
+  store.beginAttempt(sid, normal.turnId, 'normal-frame', 'codex-app:retained', []);
+  const reservations = [
+    { dispatchId: 'withdrawn-dispatch', turnId: source.turnId, handle: 1 },
+    { dispatchId: 'normal-dispatch', turnId: normal.turnId, handle: 2 },
+  ];
+  let ledger = reservations.map(entry => ({ dispatchId: entry.dispatchId, turnId: entry.turnId,
+    state: 'prepared' as const, content: entry.turnId + ' body' }));
+  const scope = {
+    sessionId: sid, config: { session: { dataDir: dir } }, lastInitConfig: { larkAppId: app },
+    LarkTurnRecall, isRecallTurnId, codexAppRecoveredDispatches: [...ledger], pendingMessages: [],
+    emitTurnTerminal: vi.fn(), acknowledgeQueuedActivationToken: vi.fn(),
+    codexAppTurnDispatchQueue: {
+      recoveredPrefix: () => [...reservations],
+      cancelExact: (handle: number) => !!reservations.splice(reservations.findIndex(entry => entry.handle === handle), 1),
+    },
+    requestCodexAppDispatchTransition: async (operation: string, [entry]: typeof reservations) => {
+      const transition = operation === 'cancel' ? cancelCodexAppDispatch(ledger, entry) : retryPreparedCodexAppDispatch(ledger, entry);
+      if (transition.ok) ledger = transition.ledger as typeof ledger;
+      return transition.ok;
+    },
+  };
+  const recover = loadWorkerFunction<() => Promise<boolean>>('recoverIdleCodexAppRecallDispatches', scope);
+  expect(await recover()).toBe(true);
+  expect(reservations).toEqual([]);
+  expect(store.attempts(sid)).toEqual([]);
+  expect(scope.pendingMessages).toEqual([expect.objectContaining({ content: 'normal body', turnId: 'normal' })]);
+  expect(ledger).toEqual([expect.objectContaining({ dispatchId: 'normal-dispatch', state: 'accepted' })]);
+  const prepared = prepareCodexAppDispatch(ledger, ledger[0]!);
+  if (!prepared.ok) throw new Error(prepared.error);
+  const settled = settleCodexAppDispatch(prepared.ledger, [], ledger[0]!, 'retained', 1);
+  if (!settled.ok) throw new Error(settled.error);
+  expect(settled.ledger).toEqual([]);
+});

@@ -2865,6 +2865,12 @@ export function fingerprintPromptText(text: string): string {
   return createHash('sha256').update(normalisePromptKeyText(text), 'utf8').digest('hex');
 }
 
+/** Claude Code stores a multiline terminal paste in one numbered native frame,
+ * sometimes padded by line breaks outside the complete frame. */
+export function extractClaudeTerminalPasteBody(text: string): string | undefined {
+  return /^<pasted_content id="([0-9a-f]{4})">\r?\n([\s\S]*)\r?\n<\/pasted_content id="\1">(?![\s\S])/.exec(text.trim())?.[2];
+}
+
 /**
  * Normalisation candidates for input read back from a CLI transcript.
  * The first two candidates preserve the original raw-text contract: legacy
@@ -3041,6 +3047,7 @@ export function jsonlContainsFingerprint(
   fingerprint: string,
   opts?: {
     includeQueueOperations?: boolean;
+    unwrapTerminalPaste?: boolean;
     minEventTimestampMs?: number;
     candidateMatcher?: (candidate: string) => boolean;
   },
@@ -3098,7 +3105,8 @@ export function jsonlContainsFingerprint(
     } else {
       continue;
     }
-    const candidates = normaliseTranscriptFingerprintCandidates(lineText);
+    const prompt = opts?.unwrapTerminalPaste ? extractClaudeTerminalPasteBody(lineText) ?? lineText : lineText;
+    const candidates = normaliseTranscriptFingerprintCandidates(prompt);
     if (opts?.candidateMatcher
       ? candidates.some(opts.candidateMatcher)
       : candidates.some(candidate => candidate.length > 0 && candidate.includes(fingerprint))) return true;

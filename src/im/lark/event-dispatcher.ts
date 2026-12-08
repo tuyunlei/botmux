@@ -5822,6 +5822,7 @@ export interface RootlessTopicRoute {
 
 export interface EventHandlers {
   pluginProposals?: ProposalHost;
+  observeMessageRecall?: (chatId: string, messageId: string) => void;
   pluginNative?: NonNullable<ReturnType<typeof startBotEventObservers>>['native'];
   /** Exact host-installed capture. Must synchronously persist before returning
    * true; thrown persistence errors must not fall through to ordinary routing. */
@@ -10695,13 +10696,16 @@ export function createLarkEventDispatcherRuntime(
     // 消息编辑（修改已发送消息）。只在编辑后补 @ 了本 bot 且该消息从未触发过任务时
     // 当作延迟首次 @ 处理，见 processMessageUpdatedEvent。投递层用 event_id 去重，
     // 刻意不走 message_id claim（原消息已 claim 过同 id）。
-    // 消息撤回：只给群聊上下文共享记录写 tombstone（group-context-ingest 自带开关与
-    // 错误隔离），不影响任何会话 / 任务状态。recall 幂等，无需 message_id claim。
+    // Record the tombstone as soon as this daemon observes it. A durable Inbox
+    // replay repeats this operation before acknowledging the claimed event.
     'im.message.recalled_v1': async (data: any) => {
       const ev = data?.event ?? data;
       const chatId = ev?.chat_id ?? ev?.message?.chat_id;
       const messageId = ev?.message_id ?? ev?.message?.message_id;
       const recallTime = ev?.recall_time;
+      if (typeof chatId === 'string' && typeof messageId === 'string') {
+        handlers.observeMessageRecall?.(chatId, messageId);
+      }
       if (runtimeOptions.enqueuePrimary) {
         if (typeof chatId !== 'string' || !chatId || typeof messageId !== 'string' || !messageId) return;
         const eventKey = `im.message.recalled_v1:${larkAppId}:${eventIdForKey(data) ?? messageId}`;
@@ -11191,6 +11195,8 @@ export function createLarkEventDispatcherRuntime(
               throw new Error('durable primary recall is missing chat/message identity');
             }
             threadPositionCache.markMessageRecalled(larkAppId, messageId);
+            handlers.observeMessageRecall?.(chatId, messageId);
+            native?.recall(messageId, chatId);
             if (isGroupContextEnabled(larkAppId, chatId)) {
               if (!runtimeOptions.persistPrimaryGroupContextRecall) {
                 throw new Error('durable primary recall persistence is not configured');

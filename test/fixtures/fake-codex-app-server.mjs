@@ -397,7 +397,7 @@ function completeTurn(request) {
       // exercising the B3 gate — a non-steerable input parked behind it must
       // start its OWN turn only after this completion, never merge into it.
       if (behavior === 'goal-autocomplete') {
-        setTimeout(() => {
+        const completeGoal = () => {
           const finishedGoal = goalTurn;
           if (!finishedGoal) return;
           goalTurn = null;
@@ -411,7 +411,14 @@ function completeTurn(request) {
               items: finishedGoal.items,
             },
           });
-        }, 200);
+        };
+        if (process.env.FAKE_CODEX_GOAL_FINISH_GATE) {
+          const gate = setInterval(() => {
+            if (!existsSync(process.env.FAKE_CODEX_GOAL_FINISH_GATE)) return;
+            clearInterval(gate);
+            completeGoal();
+          }, 10);
+        } else setTimeout(completeGoal, 200);
       }
     }
     if (responseLast) respond(request.id, { turn: { id: turnId } });
