@@ -213,6 +213,10 @@ describe('claudeComposerHoldsExactCommand & classifyStartupCommandComposer', () 
       ...options, screenCells: rowsFromLines(painted, { dimRow: 2, dimFromCol: 2 }),
     })).toBe(false);
     expect(verifyClaudeStartupComposerClean({ ...options, screenCells: rowsFromLines(painted) })).toBe(true);
+    const multiLine = ['Claude', RULE, '❯ <message_location message_id="om_fixture" />',
+      '  <sender type="user" />', '  <user_message>Follow-up</user_message>', RULE, lines.at(-1)!];
+    expect(verifyClaudeStartupComposerClean({ ...options, screenCells: rowsFromLines(multiLine) })).toBe(true);
+    expect(verifyClaudeStartupComposerClean({ ...options, screenCells: rowsFromLines(multiLine.filter(line => line !== RULE)) })).toBe(false);
   });
 
   it('matches exact startup command on plain rules, titled top rules, and paste-burst trailing newlines', () => {
