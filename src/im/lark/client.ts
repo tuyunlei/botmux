@@ -33,6 +33,7 @@ import { prepareLocalAddressContent, sanitizeLocalAddressNode } from './local-ad
 import { prepareLarkMentionContent, prepareLarkMentionNode } from './mention-policy.js';
 import { linkFieldContext } from './local-address-context.js';
 import { executeWithLarkGate } from './api-gate.js';
+import { deliveryContent } from './delivery-content.js';
 import { readMessageWithinContext } from './message-read-context.js';
 import { ProtectedResultStore } from '../../services/protected-result-store.js';
 import {
@@ -484,6 +485,7 @@ export async function sendMessage(
     await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId,
       chatId: deliveryChatId, threadId: res.data?.thread_id,
       messageType: msgType, correlation: deliveryChatId === chatId ? options?.receiptCorrelation : undefined,
+      ...await deliveryContent(body, msgType, res.data?.update_time ?? res.data?.create_time),
       ...(options?.receiptPublicationOrigin ? { publicationOrigin: options.receiptPublicationOrigin } : {}),
       ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
@@ -579,6 +581,7 @@ export async function replyMessage(
     }
     await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId: replyId, parentId: messageId,
       chatId: res.data?.chat_id, threadId: res.data?.thread_id, messageType: msgType,
+      ...await deliveryContent(body, msgType, res.data?.update_time ?? res.data?.create_time),
       correlation: options?.receiptCorrelation,
       ...(options?.receiptPublicationOrigin ? { publicationOrigin: options.receiptPublicationOrigin } : {}),
       ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
@@ -1081,6 +1084,7 @@ export async function sendUserMessageReceipt(
       if (!messageId) throw new Error('No message_id in response');
       await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId,
         chatId: res.data?.chat_id, messageType: msgType,
+        ...await deliveryContent(body, msgType, res.data?.update_time ?? res.data?.create_time),
         ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
       logger.info(`Sent DM ${messageId} to user ${openId}`);
       return { messageId, chatId: res.data?.chat_id };
@@ -1818,7 +1822,8 @@ export async function updateMessage(
     }
     recordCardSnapshot(messageId, stampedContent, { larkAppId });
     await publishDeliveryConfirmed({ appId: larkAppId, operation: 'update', messageId,
-      operationId: operationId ??= randomUUID(), revision: res.data?.update_time,
+      operationId: operationId ??= randomUUID(), messageType: 'interactive',
+      ...await deliveryContent(stampedContent, 'interactive', res.data?.update_time),
       correlation: typeof optionsOrAck === 'object' ? optionsOrAck.receiptCorrelation : undefined });
     if (returnAcknowledgement) return res.data;
   }, typeof optionsOrAck === 'object' && optionsOrAck.retry === false ? { retryMaxAttempts: 0 } : undefined);
@@ -1913,7 +1918,8 @@ export async function updateCardJson(larkAppId: string, cardId: string, messageI
     }
     updateCardSnapshotByCardId(cardId, content, messageId);
     await publishDeliveryConfirmed({ appId: larkAppId, operation: 'update', messageId,
-      operationId: uuid, revision: sequence, messageType: 'interactive',
+      operationId: uuid, messageType: 'interactive',
+      ...await deliveryContent(content, 'interactive', sequence),
       correlation: options?.receiptCorrelation });
   });
 }

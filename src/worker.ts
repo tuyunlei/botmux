@@ -62,10 +62,10 @@ import { secureAtomcodeHome, seedIsolatedAtomcodeHome } from './services/atomcod
 import { atomcodeDataDir } from './services/atomcode-models.js';
 import { supportsZeroPromptInjection } from './core/prompt-injection.js';
 import {
-  EMPTY_TURN_INPUT, TURN_INPUT_BUDGET, TURN_INPUT_UNAVAILABLE, TURN_INPUT_WAIT_MS,
+  EMPTY_TURN_INPUT, TURN_INPUT_BUDGET, TURN_INPUT_UNAVAILABLE,
   applyTurnInput, parseTurnInputResult, redactRecalledTurnInput, type TurnInputResult,
 } from './core/plugins/turn-input/contract.js';
-import { freezeTurnHook, readTurnHook } from './core/plugins/turn-input/store.js';
+import { readTurnHook } from './core/plugins/turn-input/store.js';
 import { applyTurnInputToStructured, recalledGroupHistoryFiles, redactGroupHistory, redactStructuredGroupHistory } from './core/plugins/turn-input/worker-input.js';
 import { invalidateTurnInputFile } from './core/plugins/turn-input/files.js';
 import { SCHEDULE_PROMPT_UNDELIVERED_ERROR_CODE } from './core/deferred-schedule-settlement.js';
@@ -57805,32 +57805,33 @@ async function prepareWorkerTurnInput(
     const value = await new Promise<string>(resolve => {
       const fallback = JSON.stringify(unavailable);
       const finish = (text: string) => {
+        if (!pendingTurnInput.has(requestId)) return;
         pendingTurnInput.delete(requestId);
-        clearTimeout(timer);
+        process.off('disconnect', onDisconnect);
         resolve(typeof text === 'string' && parseTurnInputResult(text) ? text : fallback);
       };
-      // Only a lost host reply hits this; the host answers once every
-      // provider has answered or reached its own deadline.
-      const timer = setTimeout(() => finish(fallback), TURN_INPUT_WAIT_MS);
+      const onDisconnect = () => finish(fallback);
       pendingTurnInput.set(requestId, finish);
+      process.once('disconnect', onDisconnect);
       try {
+        if (!process.connected) return finish(fallback);
         send({ type: 'turn_input_request', requestId, turnId, dispatchAttempt, transport: {
           writeBytes: Buffer.byteLength(writeText), files: turnInputFilesReadable(cfg),
           ...(estimatedInputMs !== undefined ? { estimatedInputMs: Math.round(estimatedInputMs) } : {}),
           ...(inlineBudgetMs !== undefined ? { inlineBudgetMs } : {}),
-        } });
+        } }, undefined, error => { if (error) finish(fallback); });
       } catch { finish(fallback); }
     });
-    // An IPC timeout can race a host response. Whichever candidate was
-    // committed first is the one every retry and replacement receives.
-    const frozen = parseTurnInputResult(freezeTurnHook(dataDir, turn, 'input', value)) ?? unavailable;
-    return typeof redactWorkerTurnInput === 'function' ? redactWorkerTurnInput(cfg, frozen, turnId, dispatchAttempt) : frozen;
+    // Only the daemon freezes a completed attempt. IPC loss or a cancelled
+    // owner must not store fallback under the replacement worker's attempt.
+    const result = parseTurnInputResult(value) ?? unavailable;
+    return typeof redactWorkerTurnInput === 'function' ? redactWorkerTurnInput(cfg, result, turnId, dispatchAttempt) : result;
   } catch {
     return unavailable;
   }
 }
 
-function send(msg: WorkerToDaemon, origin?: CapturedSessionOrigin): void {
+function send(msg: WorkerToDaemon, origin?: CapturedSessionOrigin, callback?: (error: Error | null) => void): void {
   // A native conversation ID is read from the live CLI when the callback runs.
   // Pollers and timers keep the binding they were created under, and an
   // in-process rebind (the relay or session scope resolving the real CLI
@@ -57871,6 +57872,7 @@ function send(msg: WorkerToDaemon, origin?: CapturedSessionOrigin): void {
     && (lastInitConfig?.finalOutputHandoff?.frozenImOnly
       ? frozenImReplyTurn(payload.turnId)
       : lastInitConfig?.finalOutputHandoff?.admitNew === true)) universalOutputHandoff.publish(payload);
+  else if (callback) process.send?.(payload, callback);
   else process.send?.(payload);
   if (isWorkflowWorker() && payload.type === 'final_output') workflowFinalOutputSent = true;
 }

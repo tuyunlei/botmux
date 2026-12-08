@@ -36,7 +36,9 @@ import {
 import { PLUGIN_WEBHOOK_TOKEN_ENV } from './webhooks/protocol.js';
 import { loadPluginServiceDefinition, type PluginServiceDefinition } from './runtime.js';
 import { changePluginService, readPluginProcesses, shutdownPluginSupervisor, type PluginProcessInfo } from './supervisor-client.js';
-import { ensurePluginServicePreload, pluginServiceName, type PluginServiceSpec } from './supervisor-store.js';
+import { ensurePluginServicePreload, pluginServiceName, readPluginSupervisorDesired,
+  readPluginSupervisorState, type PluginServiceSpec } from './supervisor-store.js';
+import { signalAttestedFleetProcess } from '../fleet-process-identity.js';
 import { isStandaloneBinary } from '../self-spawn.js';
 import type { InstalledPluginRecord, PluginServiceMode, PluginServiceState } from './types.js';
 
@@ -364,6 +366,27 @@ export function readPluginServiceState(pluginId: string): PluginServiceState | u
   } catch {
     return undefined;
   }
+}
+
+export function capturePluginServiceProcess(pluginId: string, port?: number) {
+  if (port !== undefined && parseValidTcpPort(readPluginSupervisorDesired().services[pluginId]?.spec.external.env?.PORT) !== port) return;
+  const name = pluginServiceName(pluginId);
+  const process = readPluginSupervisorState()?.procs.find(row => row.name === name && row.status === 'online');
+  if (process && process.pid > 1 && process.processStart) {
+    return { pid: process.pid, processStart: process.processStart, port };
+  }
+}
+
+/** Let the builtin supervisor's normal exit/restart policy handle the same
+ * child that stopped making progress. A replacement is never signaled. */
+export function recoverUnresponsivePluginService(pluginId: string, expected: { pid: number; processStart: string; port?: number }) {
+  return withPluginServiceLock(() => {
+    const desired = readPluginSupervisorDesired().services[pluginId];
+    if (!desired?.running || desired.spec.external.autorestart === false) return false;
+    const current = capturePluginServiceProcess(pluginId, expected.port);
+    if (current?.pid !== expected.pid || current.processStart !== expected.processStart) return false;
+    return signalAttestedFleetProcess(expected, 'SIGKILL');
+  });
 }
 
 function writeServiceState(record: InstalledPluginRecord, definition: PluginServiceDefinition, app: PluginProcessInfo | undefined): PluginServiceState {
