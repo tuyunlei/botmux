@@ -1,3 +1,4 @@
+import { formatAgentTime } from '../../../utils/agent-time.js';
 import { createHash } from 'node:crypto';
 import { realpathSync, mkdirSync } from 'node:fs';
 import { resolve, dirname, isAbsolute } from 'node:path';
@@ -83,7 +84,7 @@ export function wecomObservedSummary(
       '请总结以下本地已观测的机器人对话。范围仅限平台已投递且通过授权的当前会话消息，不含未投递的全群历史；不要推断遗漏消息。',
       memory ? `先前已观测范围摘要（游标 ${memory.cursor ?? 'unknown'}）：\n${memory.content}` : '',
       ...remaining.map(([, task]) =>
-        `[${new Date(task.createdAt!).toISOString()}] 用户 ${task.message.userId}：${task.message.text}\n机器人：${observedBotLine(task)}`),
+        `[${formatAgentTime(task.createdAt)}] 用户 ${task.message.userId}：${task.message.text}\n机器人：${observedBotLine(task)}`),
     ].join('\n\n'),
     cursor: tasks.at(-1)?.[0],
   };
@@ -206,5 +207,5 @@ export async function platformReceive(ctx: {
 export function rememberWecomSummary(state: WecomPlatformState, route: string, content: string, now = Date.now()): string {
   const cursor = state.summaryCursors?.[route];
   (state.summaryMemoryByRoute ??= {})[route] = { content, cursor, updatedAt: now };
-  return `# 企业微信已观测对话摘要\n\n覆盖范围：仅当前已授权机器人会话；不含未投递群消息。\n来源会话键：${route}\n最后消费游标：${cursor ?? '无'}\n更新时间：${new Date(now).toISOString()}\n\n${content}`;
+  return `# 企业微信已观测对话摘要\n\n覆盖范围：仅当前已授权机器人会话；不含未投递群消息。\n来源会话键：${route}\n最后消费游标：${cursor ?? '无'}\n更新时间：${formatAgentTime(now)}\n\n${content}`;
 }

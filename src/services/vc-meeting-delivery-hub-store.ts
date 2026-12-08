@@ -98,6 +98,7 @@ export interface VcMeetingHubDeliveryEntryRef {
 
 export interface VcMeetingHubRenderContext {
   timeZone: string;
+  timeFormat?: 'iso8601';
   /** Sorted unique identity list used only for deterministic trust labels. */
   authorizedActorIds: string[];
 }
@@ -438,7 +439,8 @@ function validObservation(value: unknown): value is VcMeetingHubReceiverObservat
 
 function validRenderContext(value: unknown): value is VcMeetingHubRenderContext {
   if (!isRecord(value)
-    || !hasOnlyKeys(value, ['timeZone', 'authorizedActorIds'])
+    || !hasOnlyKeys(value, ['timeZone', 'timeFormat', 'authorizedActorIds'])
+    || (value.timeFormat !== undefined && value.timeFormat !== 'iso8601')
     || !isNonEmpty(value.timeZone)
     || !Array.isArray(value.authorizedActorIds)
     || !value.authorizedActorIds.every(isNonEmpty)) return false;
@@ -1120,6 +1122,7 @@ function assignmentMetadataEquals(a: VcMeetingHubFrozenAssignment, b: VcMeetingH
     && a.batchId === b.batchId
     && a.final === b.final
     && a.renderContext.timeZone === b.renderContext.timeZone
+    && a.renderContext.timeFormat === b.renderContext.timeFormat
     && a.renderContext.authorizedActorIds.length === b.renderContext.authorizedActorIds.length
     && a.renderContext.authorizedActorIds.every((id, index) => id === b.renderContext.authorizedActorIds[index])
     && a.instructionVersion === b.instructionVersion
@@ -1284,6 +1287,7 @@ export function freezeVcMeetingHubDeliveryAssignment(
       })),
       renderContext: {
         timeZone: input.renderContext.timeZone,
+        ...(input.renderContext.timeFormat ? { timeFormat: input.renderContext.timeFormat } : {}),
         authorizedActorIds: [...input.renderContext.authorizedActorIds],
       },
       instructionVersion: input.instructionVersion,
