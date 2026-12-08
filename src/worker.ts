@@ -15658,8 +15658,12 @@ function observeClaudeBackgroundTasks(
     );
   }
   refreshBackgroundWait();
+  let receiptProgress = false;
   if (typeof claudeSteerReceipts !== 'undefined' && claudeSteerReceipts.length > 0
-    && refreshClaudeSteerReceipts() && pendingMessages.length > 0 && !claudeSteerWaitingForFingerprint()) {
+    && refreshClaudeSteerReceipts(() => { receiptProgress = true; })
+    && (events.length > 0 || receiptProgress) && pendingMessages.length > 0 && !claudeSteerWaitingForFingerprint()) {
+    // flushPending drains the transcript again. An empty drain without a
+    // receipt transition must yield to native IO, timers and parent IPC.
     queueMicrotask(() => { void flushPending(); });
   }
   if (typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo()
@@ -39519,8 +39523,10 @@ function refreshClaudeSteerReceipt(receipt: ManagedClaudeSteerReceipt): void {
   else receipt.status = status;
 }
 
-function refreshClaudeSteerReceipts(): boolean {
-  if (!claudeSteerReceipts.length) return true;
+function refreshClaudeSteerReceipts(onProgress?: () => void): boolean {
+  const originalCount = claudeSteerReceipts.length;
+  if (!originalCount) return true;
+  let progress = false;
   const runtime = claudeForegroundRuntime();
   const belongsToCurrentRuntime = (receipt: ManagedClaudeSteerReceipt) => !!runtime
     && receipt.nativeSessionId === runtime.nativeId && receipt.pid === runtime.pid
@@ -39528,6 +39534,8 @@ function refreshClaudeSteerReceipts(): boolean {
   const replay: ManagedClaudeSteerReceipt[] = [];
   for (let index = claudeSteerReceipts.length - 1; index >= 0; index--) {
     let receipt = claudeSteerReceipts[index]!;
+    const previousStatus = receipt.status;
+    const wasReadyToReplay = receipt.replayReady;
     try {
       if (!receipt.replayReady) refreshClaudeSteerReceipt(receipt);
       if (!receipt.replayReady && receipt.status !== 'consumed' && claudeSteerJournal
@@ -39570,12 +39578,15 @@ function refreshClaudeSteerReceipts(): boolean {
       claudeSteerReceipts.splice(index, 1);
     } catch (error) {
       log(`Retained Claude input ownership after reconciliation failed: ${(error as Error).message}`);
+    } finally {
+      progress ||= receipt.status !== previousStatus || receipt.replayReady !== wasReadyToReplay;
     }
   }
   if (replay.length) {
     replay.sort((left, right) => (left.armedAt ?? 0) - (right.armedAt ?? 0) || left.startOffset - right.startOffset);
     pendingMessages.unshift(...replay.map(receipt => ({ ...receipt.item })));
   }
+  if (progress || replay.length > 0 || claudeSteerReceipts.length !== originalCount) onProgress?.();
   // Current Claude may retain multiple distinct queued prompts. All other
   // unconfirmed writes keep their original owner until a receipt or exit.
   return claudeSteerReceipts.every(receipt => receipt.replayReady || receipt.status === 'consumed'

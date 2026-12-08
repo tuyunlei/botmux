@@ -565,3 +565,36 @@ describe('seedBackgroundTasksFromTranscript seeds BridgeTurnQueue for re-attache
     expect(resetCalls).toHaveLength(1);
   });
 });
+
+describe('Claude receipt queue redrive', () => {
+  it('yields to IPC and timers after draining an empty transcript batch', () => {
+    const schedule = vi.fn();
+    const refresh = vi.fn();
+    refresh.mockReturnValue(true);
+    const observe = loadWorkerFunction<(events: TranscriptEvent[]) => void>('observeClaudeBackgroundTasks', {
+      backgroundTaskTracker: { canStartForegroundTurn: () => false, observe: () => {} },
+      refreshBackgroundWait: () => {},
+      applyBackgroundAuthorityTransition: () => {},
+      applyClaudeTranscriptEventToAuthorityHold: () => {},
+      backgroundAuthorityHold: {},
+      legacyAgentAckPairer: {},
+      claudeSteerReceipts: [{}],
+      refreshClaudeSteerReceipts: refresh,
+      pendingMessages: [{}],
+      claudeSteerWaitingForFingerprint: () => false,
+      queueMicrotask: schedule,
+    });
+
+    observe([]);
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(schedule).not.toHaveBeenCalled();
+
+    observe([prompt(1_000)]);
+    expect(schedule).toHaveBeenCalledOnce();
+
+    schedule.mockClear();
+    refresh.mockImplementation((onProgress: () => void) => { onProgress(); return true; });
+    observe([]);
+    expect(schedule).toHaveBeenCalledOnce();
+  });
+});
