@@ -14,6 +14,8 @@
  *    (an `enqueue` line without content) and opens the chooser; after the copy
  *    Claude runs the queued message in the new session. BotMux must not type
  *    it a second time.
+ *  - steering: after the same copy, the exact native receipt settles the
+ *    already-attempted steer and releases the next queued prompt.
  *
  * The fake draws "Copied to …" wrapped over two lines, as in the 12-04 replay
  * of a narrow pane. Two more cases draw no copied line at all (the 12-05
@@ -68,6 +70,7 @@ let focus = 0;
 let composer = '';
 let copied = false;
 let queued = '';
+let opened = false;
 let transcript = cfg.oldTranscript;
 const rule = '─'.repeat(48);
 const show = text => process.stdout.write('\\x1b[2J\\x1b[H' + text.split('\\n').join('\\r\\n'));
@@ -84,8 +87,10 @@ const finishCopy = () => {
   fs.mkdirSync(path.dirname(cfg.newTranscript), { recursive: true });
   let body = fs.readFileSync(cfg.oldTranscript, 'utf8').split('\\n').filter(l => l && !l.includes('queue-operation')).join('\\n') + '\\n';
   if (queued) {
+    if (cfg.mode === 'steering') body += line({ type: 'system', subtype: 'turn_duration', timestamp: ts(), durationMs: 10 });
     body += line({ type: 'queue-operation', operation: 'dequeue', timestamp: ts() });
-    body += line({ type: 'user', timestamp: ts(), message: { role: 'user', content: queued } });
+    body += line({ type: 'user', timestamp: ts(), uuid: require('node:crypto').randomUUID(), message: { role: 'user', content: queued } });
+    if (cfg.mode === 'steering') body += line({ type: 'system', subtype: 'turn_duration', timestamp: ts(), durationMs: 10 });
   }
   fs.writeFileSync(cfg.newTranscript, body);
   pidState(cfg.newSession);
@@ -125,6 +130,12 @@ const onData = buf => {
     if (!text) return;
     composer = '';
     if (!copied) {
+      if (cfg.mode === 'steering' && !opened) {
+        opened = true;
+        fs.appendFileSync(transcript, line({ type: 'user', timestamp: ts(), uuid: require('node:crypto').randomUUID(), message: { role: 'user', content: text } }));
+        ev({ kind: 'submit', text });
+        return render();
+      }
       // The session belongs to the previous account: queue it, open the chooser.
       queued = text;
       fs.appendFileSync(transcript, line({ type: 'queue-operation', operation: 'enqueue', timestamp: ts() }));
@@ -150,7 +161,7 @@ setInterval(() => {}, 1000);
 type TimeoutCase = { forkSignal: boolean };
 
 async function runOwnerChooserCase(
-  mode: 'startup' | 'running',
+  mode: 'startup' | 'running' | 'steering',
   backendType: 'tmux' | 'hc' = 'tmux',
   timeout?: TimeoutCase,
 ): Promise<void> {
@@ -186,6 +197,7 @@ async function runOwnerChooserCase(
 
   const prompt = 'owner-chooser-probe: first message';
   const queuedMessage = 'owner-chooser-probe: message sent while the session belongs to the old account';
+  const followingMessage = 'owner-chooser-probe: message sent after the copy';
   const messages: WorkerToDaemon[] = [];
   const logs: string[] = [];
   let child: ChildProcess | undefined;
@@ -225,9 +237,14 @@ async function runOwnerChooserCase(
     // Real Claude runs its SessionStart hooks with the chooser up.
     child.send({ type: 'session_ready', source: 'startup' } satisfies DaemonToWorker);
 
-    if (mode === 'running') {
+    if (mode !== 'startup') {
       await waitFor(() => logs.join('').includes('Claude is ready for input') || messages.some(m => m.type === 'prompt_ready' as never), 30_000, 'the composer to be ready');
       await new Promise(r => setTimeout(r, 1_000));
+      if (mode === 'steering') {
+        child.send({ type: 'message', content: prompt, turnId: 'om_opening' } satisfies DaemonToWorker);
+        await waitFor(() => messages.some(m => m.type === 'native_input_consumed' && m.turnId === 'om_opening'),
+          20_000, 'the native foreground to start');
+      }
       child.send({ type: 'message', content: queuedMessage, turnId: 'om_second' } as DaemonToWorker);
       await waitFor(() => events().some(e => e.kind === 'queued'), 30_000, 'Claude to queue the message and open the chooser');
     }
@@ -248,8 +265,14 @@ async function runOwnerChooserCase(
     await waitFor(() => publishedIds().includes(newSession), 20_000, 'the new CLI session id to be published');
     const expected = mode === 'startup' ? prompt : queuedMessage;
     await waitFor(() => events().some(e => e.kind === 'submit' && e.text === expected), 60_000, 'the turn input to run in the copy');
-    if (mode === 'running') {
+    if (mode !== 'startup') {
       await waitFor(() => logs.join('').includes('input=ran_from_queue'), 30_000, 'the queued input to be confirmed');
+    }
+    if (mode === 'steering') {
+      expect(logs.join(''), context()).toContain('CLI input receipt turn=om_second transport=terminal status=consumed');
+      child.send({ type: 'message', content: followingMessage, turnId: 'om_third' } satisfies DaemonToWorker);
+      await waitFor(() => events().some(e => e.kind === 'submit' && e.text === followingMessage),
+        20_000, 'the next input to run after the steer receipt');
     }
     // A late retry Enter or a second write would surface here.
     await new Promise(r => setTimeout(r, 3_000));
@@ -258,7 +281,8 @@ async function runOwnerChooserCase(
     expect(events().filter(e => e.kind === 'dialog-text'), context()).toEqual([]);
     expect(events().filter(e => e.kind === 'exit' || e.kind === 'login'), context()).toEqual([]);
     expect(dialogKeys, context()).toEqual(['down', 'down', 'enter', 'up', 'enter']);
-    expect(events().filter(e => e.kind === 'submit').map(e => e.text), context()).toEqual([expected]);
+    expect(events().filter(e => e.kind === 'submit').map(e => e.text), context())
+      .toEqual(mode === 'steering' ? [prompt, expected, followingMessage] : [expected]);
     const copyLines = readFileSync(newTranscript, 'utf8').split('\n').filter(l => l.includes(expected));
     expect(copyLines.filter(l => l.includes('"type":"user"')), context()).toHaveLength(1);
     expect(notices(), context()).toEqual([]);
@@ -278,6 +302,8 @@ it.skipIf(!tmuxAvailable)('answers the startup chooser of a resumed session and 
   () => runOwnerChooserCase('startup'), 180_000);
 it.skipIf(!tmuxAvailable)('answers the chooser a running session opens on submit and lets Claude run the queued message once',
   () => runOwnerChooserCase('running'), 180_000);
+it.skipIf(!tmuxAvailable)('settles a steer in the authenticated account copy and drains its successor once',
+  () => runOwnerChooserCase('steering'), 180_000);
 it.skipIf(!tmuxAvailable)('copied screen not recognised, fork reported and session moved: no notice, held prompt delivered once',
   () => runOwnerChooserCase('startup', 'tmux', { forkSignal: true }), 180_000);
 it.skipIf(!tmuxAvailable)('copied screen not recognised and no fork reported: notice as before, held prompt delivered once',
