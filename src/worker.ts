@@ -21462,7 +21462,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     const offerAbsorbedTriggerReply = (): void => {
       if (lastInitConfig?.cliId !== 'claude-code' || adoptMode || requiresHttpResult || turn.isLocal
         || !turn.turnId.startsWith('trg_') || isDutyTurn(turn.turnId)) return;
-      for (const member of absorbedMembers.toReversed()) {
+      for (const member of [...absorbedMembers].reverse()) {
         if (!member.turnId.startsWith('om_') || !member.absorbedAtUuid || member.sourceJsonlPath !== path) continue;
         const queued = queuedTypeAheadTurns.find(item => item.turnId === member.turnId && item.dispatchAttempt === member.dispatchAttempt);
         if (queued?.trustedCaller && queued.trustedCaller.senderType !== 'user') continue;
