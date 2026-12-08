@@ -176,6 +176,31 @@ function installRealQueueWriteDrain(h: Record<string, any>, written: string[]): 
 }
 
 describe('managed Claude foreground FIFO', () => {
+  it('admits ordinary IM ahead of the end of a live independent Claude turn', async () => {
+    const h = harness('claude-code');
+    const head = { turnId: 'om_followup', content: 'clarification' };
+    h.pendingMessages = [head];
+    h.isPromptReady = false;
+    Object.assign(h, {
+      currentBotmuxTurnId: 'old-attribution',
+      currentTurnHasFinalEvidence: () => false,
+      usesClaudeForegroundFifo: () => true,
+      isClaudeOrdinaryImPrompt: loadWorkerFunction('isClaudeOrdinaryImPrompt', {}),
+      claudeForegroundBoundary: 0,
+      claudeForegroundParkedDraft: undefined,
+      promptReadyEdges: 0,
+      backgroundTaskTracker: { backgroundWait: () => 0, hasQueuedTaskWake: () => false },
+      directRpcTurnBlocksTypeAhead: () => false,
+      programStatusBlockedHoldsTypeAhead: () => false,
+      freshnessInputQueue: { takeNormal: vi.fn(() => undefined) },
+    });
+    await h.flushPending();
+    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
+    const isOrdinary = h.isClaudeOrdinaryImPrompt;
+    expect(isOrdinary({ ...head, trustedCaller: { senderType: 'bot' } })).toBe(false);
+    expect(isOrdinary({ ...head, turnId: 'trg_proposal_test' })).toBe(false);
+  });
+
   it.each(['trg_proposal_test', 'schedule:test'])('waits for foreground evidence, then selects a %s head ahead of a human IM', async turnId => {
     const h = harness('claude-code');
     h.activeTurnAuthority.clear();
