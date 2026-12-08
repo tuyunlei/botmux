@@ -166,7 +166,12 @@ import { updateCardJson } from '../im/lark/client.js';
 import { currentGatewayCallerOpenId } from './gateway-turn-caller.js';
 export { currentGatewayCallerOpenId } from './gateway-turn-caller.js';
 import { handoffCardClosed, handoffCardBlocksStreaming, applyHandoffCardEvent, type HandoffCardEvent } from './handoff-card-lifecycle.js';
-import { assertSendTopicsAvailable, createTopicMessageLookupCache, TopicSendError, type TopicMessageLookup } from '../cli/topic-send-guard.js';
+import { assertMessageTopicAvailable, assertSendTopicsAvailable, createTopicMessageLookupCache, TopicSendError, type TopicMessageLookup } from '../cli/topic-send-guard.js';
+import { activeClaudeSteerRefusal, requestActiveClaudeSteer, sameActiveClaudeDelivery, validActiveClaudeDeliveryId,
+  type ActiveClaudeSteerInput, type ActiveClaudeSteerResult, type ActiveClaudeSteerRoute,
+  type ActiveClaudeSteerScope, type ActiveClaudeSteerSource } from './active-claude-steer.js';
+import { claudeSteerJournalDirectory, readActiveClaudeDelivery, readClaudeSteerAttempts } from '../services/claude-input-receipt.js';
+import { getGroupContextMessage } from '../services/group-context-store.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from '../im/lark/reply-card-footer-signature.js';
 import { messageCardContent } from '../im/lark/message-card-content.js';
 import { editableSuggestionIsCurrentForSession, noteNextStepCard, noteNextStepSuggestion } from './next-step-suggestion.js';
@@ -3159,6 +3164,74 @@ export async function publishDutyReply(sessionId: string, text: string, uuid: st
  *  callers should prefer listActiveSessions / findActiveBySessionId. */
 export function getActiveSessionsRegistry(): Map<string, DaemonSession> | undefined {
   return activeSessionsRegistry;
+}
+
+export function matchesActiveClaudeSteerSession(ds: DaemonSession, scope: ActiveClaudeSteerScope): boolean {
+  return ds.larkAppId === scope.appId && ds.session.sessionId === scope.sessionId && ds.chatId === scope.chatId
+    && (ds.scope === 'thread' ? ds.session.larkThreadId : undefined) === scope.threadId;
+}
+
+export async function checkActiveClaudeSteerSource(ds: DaemonSession, source: ActiveClaudeSteerSource): Promise<
+  'valid' | 'withdrawn' | 'closed' | 'source-unverified'> {
+  if (!matchesActiveClaudeSteerSession(ds, source) || ds.session.status !== 'active') return 'closed';
+  const sourceId = source.sourceMessageId ?? (source.turnId.startsWith('om_') ? source.turnId : undefined);
+  if (!sourceId) return 'valid';
+  try {
+    if (getGroupContextMessage(source.appId, source.chatId, sourceId)?.deleted) return 'withdrawn';
+    await assertMessageTopicAvailable(source.appId, sourceId, (app, id) =>
+      getTopicMessageDetail(app, id, { userCardContent: false, signal: AbortSignal.timeout(3_500) }));
+    return ds.session.status === 'active' ? 'valid' : 'closed';
+  } catch (error) {
+    return error instanceof TopicSendError && error.code === 'TOPIC_SEND_BLOCKED' ? 'withdrawn' : 'source-unverified';
+  }
+}
+
+/** Host-only adapter for the authorized recall runtime. Append uses the
+ * live worker's native foreground, without the generic trigger/open path. */
+export function createManagedClaudeRecallSteer(dataDir: string, registry: ReadonlyMap<string, DaemonSession>) {
+  const findSession = (scope: ActiveClaudeSteerScope) => Array.from(registry.values())
+    .find(ds => matchesActiveClaudeSteerSession(ds, scope) && ds.session.status === 'active');
+  const directory = (scope: ActiveClaudeSteerScope) => claudeSteerJournalDirectory(dataDir, scope.appId, scope.sessionId);
+  const deliver = async (input: ActiveClaudeSteerInput): Promise<ActiveClaudeSteerResult> => {
+    if (!validActiveClaudeDeliveryId(input.deliveryId)) return activeClaudeSteerRefusal('source-unverified');
+    try {
+      const journal = directory(input);
+      const existing = readActiveClaudeDelivery(journal, input.deliveryId);
+      if (existing) return sameActiveClaudeDelivery(existing.binding, input)
+        ? { status: 'consumed', receipt: existing.receipt } : activeClaudeSteerRefusal('delivery-conflict');
+      const inFlight = readClaudeSteerAttempts(journal).find(attempt => attempt.item.activeClaudeSteer?.deliveryId === input.deliveryId);
+      if (inFlight?.item.activeClaudeSteer && !sameActiveClaudeDelivery(inFlight.item.activeClaudeSteer, input)) {
+        return activeClaudeSteerRefusal('delivery-conflict');
+      }
+      const ds = findSession(input);
+      if (!ds?.worker?.connected || ds.worker.killed) {
+        return inFlight ? { status: 'accepted' } : activeClaudeSteerRefusal(ds ? 'not-active' : 'closed');
+      }
+      const response = await requestActiveClaudeSteer(ds.worker, { op: 'append', input });
+      return response?.result ?? { status: 'accepted' };
+    } catch {
+      return activeClaudeSteerRefusal('source-unverified');
+    }
+  };
+  return {
+    async route(source: ActiveClaudeSteerSource): Promise<ActiveClaudeSteerRoute> {
+      const ds = findSession(source);
+      if (!ds) return 'closed';
+      const validity = await checkActiveClaudeSteerSource(ds, source);
+      if (validity !== 'valid') return validity === 'source-unverified' ? 'pending' : validity;
+      if (!ds.worker?.connected || ds.worker.killed) return 'ended';
+      return (await requestActiveClaudeSteer(ds.worker, { op: 'route', source }))?.route ?? 'pending';
+    },
+    async append(input: ActiveClaudeSteerInput): Promise<ActiveClaudeSteerResult['status']> {
+      return (await deliver(input)).status;
+    },
+    deliver,
+    receipt(scope: ActiveClaudeSteerScope, deliveryId: string) {
+      const record = readActiveClaudeDelivery(directory(scope), deliveryId);
+      if (!record || record.binding.chatId !== scope.chatId || record.binding.threadId !== scope.threadId) return;
+      return record.receipt;
+    },
+  };
 }
 
 // ─── "Real relayable session" predicate ─────────────────────────────────────
@@ -32471,6 +32544,14 @@ function setupWorkerHandlers(
           `[${t}] Settled superseded input turn=${msg.turnId.substring(0, 12)} `
           + `attempt=${msg.dispatchAttempt ?? '-'} reason=${msg.reason}`,
         );
+        break;
+      }
+      case 'check_active_claude_steer_source': {
+        const current = () => ds.worker === worker && ds.workerGeneration === workerGeneration
+          && ds.session.workerGeneration === workerGeneration && ds.session.status === 'active';
+        let decision = current() ? await checkActiveClaudeSteerSource(ds, msg.source) : 'closed' as const;
+        if (!current()) decision = 'closed';
+        if (worker.connected) worker.send({ type: 'active_claude_steer_source_checked', requestId: msg.requestId, decision } satisfies DaemonToWorker);
         break;
       }
       case 'admit_scheduled_input': {
