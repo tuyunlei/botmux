@@ -134,7 +134,9 @@ export class LarkTurnRecall {
       const currentRoute = db.prepare('INSERT OR IGNORE INTO recall_current_routes VALUES (?,?)');
       const original = db.prepare('INSERT OR IGNORE INTO inputs (sessionId,turnId,chatId,messageId) VALUES (?,?,?,?)');
       const delivery = db.prepare(`INSERT INTO recall_input_routes VALUES (?,?,?,?,?,?)
-        ON CONFLICT(sessionId,turnId,chatId,messageId) DO UPDATE SET context=MIN(context,excluded.context)`);
+        ON CONFLICT(sessionId,turnId,chatId,messageId) DO UPDATE SET context=MIN(context,excluded.context),
+          route=CASE WHEN (SELECT state FROM inputs i WHERE i.sessionId=excluded.sessionId AND i.turnId=excluded.turnId
+            AND i.chatId=excluded.chatId AND i.messageId=excluded.messageId)='pending' THEN excluded.route ELSE route END`);
       for (const { sessionId, turnId, chatId, messageId, route = recallRoute(chatId), context } of inputs) {
         const key = routeKey(route);
         currentRoute.run(sessionId, key);
@@ -402,6 +404,35 @@ export class LarkTurnRecall {
         .run(sessionId, chatId, messageId, sessionId, turnId, chatId, messageId);
       this.classify(db, chatId, messageId);
     }
+  }
+
+  /** A route revision can advance while an input is still unwritten: a native
+   * /clear or /resume, an adopt or an import in the same chat or topic. Such an
+   * input still belongs to that destination and moves to its current revision.
+   * An input whose chat or topic changed stays on its original route. Returns
+   * whether every source of the turn is now on the current route. */
+  bindUnwrittenInputToCurrentRoute(sessionId: string, turnId: string): boolean {
+    if (this.routeIsCurrent(sessionId, turnId)) return true;
+    return this.transaction(db => {
+      const current = db.prepare('SELECT route FROM recall_current_routes WHERE sessionId=?')
+        .get(sessionId) as { route: string } | undefined;
+      if (!current) return true;
+      const [chatId, topicId] = JSON.parse(current.route) as [string, string | null, number];
+      const stale = db.prepare(`SELECT r.chatId, r.messageId, r.route, i.state FROM recall_input_routes r
+        JOIN inputs i USING(sessionId,turnId,chatId,messageId) WHERE r.sessionId=? AND r.turnId=? AND r.route!=?`)
+        .all(sessionId, turnId, current.route) as { chatId: string; messageId: string; route: string; state: string }[];
+      const movable = stale.filter(row => {
+        const [rowChat, rowTopic] = JSON.parse(row.route) as [string, string | null, number];
+        return row.state === 'pending' && rowChat === chatId && (rowTopic ?? null) === (topicId ?? null);
+      });
+      if (movable.length !== stale.length) return false;
+      const update = db.prepare('UPDATE recall_input_routes SET route=? WHERE sessionId=? AND turnId=? AND chatId=? AND messageId=?');
+      for (const row of movable) {
+        update.run(current.route, sessionId, turnId, row.chatId, row.messageId);
+        this.classify(db, row.chatId, row.messageId);
+      }
+      return true;
+    });
   }
 
   routeIsCurrent(sessionId: string, turnId: string): boolean {
