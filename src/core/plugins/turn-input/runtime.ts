@@ -8,9 +8,10 @@ import { resolveEffectivePluginIds } from '../effective.js';
 import { grantAllows, type PluginCapability } from '../grants.js';
 import { turnInputConfigured, type TurnInputBot } from './config.js';
 export { turnInputConfigured, turnInputGranted } from './config.js';
-import { readPluginServiceState } from '../service-manager.js';
+import { capturePluginServiceProcess, readPluginServiceState, recoverUnresponsivePluginService } from '../service-manager.js';
 import {
   TURN_INPUT_BUDGET, TURN_INPUT_DEFAULT_TIMEOUT_MS, TURN_INPUT_ENDPOINT, TURN_INPUT_UNAVAILABLE,
+  TURN_INPUT_PROGRESS_IDLE_MS, TURN_INPUT_PROGRESS_TYPE,
   readTurnInputContribution, type TurnInputRequestV1, type TurnInputResult, type TurnInputSectionV1,
   type TurnInputSegmentKind,
 } from './contract.js';
@@ -39,7 +40,8 @@ function providers(bot: HookBot, chatId: string): Provider[] {
   }).slice(0, 16);
 }
 
-export type TurnInputProvider = (plugin: string, request: TurnInputRequestV1, signal: AbortSignal) => Promise<unknown>;
+export type TurnInputProvider = (plugin: string, request: TurnInputRequestV1, signal: AbortSignal,
+  waitForResponse?: true) => Promise<unknown>;
 
 async function readResponse(response: Response): Promise<unknown> {
   if (!response.ok || !response.body || Number(response.headers.get('content-length')) > 16_384) {
@@ -64,18 +66,77 @@ async function readResponse(response: Response): Promise<unknown> {
   }
 }
 
-const callService: TurnInputProvider = async (plugin, request, signal) => {
+async function readProgressResponse(response: Response, onProgress: (phase: string) => void): Promise<unknown> {
+  if (!response.ok || !response.body || response.headers.get('content-type') !== TURN_INPUT_PROGRESS_TYPE) {
+    await response.body?.cancel();
+    throw new Error('plugin_turn_input_progress_protocol_unavailable');
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let pending = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error('plugin_turn_input_progress_ended');
+      pending += decoder.decode(value, { stream: true });
+      const frames = pending.split('\n');
+      pending = frames.pop()!;
+      if (Buffer.byteLength(pending) > 16_384) throw new Error('plugin_turn_input_response_too_large');
+      for (const frame of frames) {
+        if (Buffer.byteLength(frame) > 16_384) throw new Error('plugin_turn_input_response_too_large');
+        const message = JSON.parse(frame);
+        if (message?.type === 'result') return message.value;
+        if (message?.type !== 'progress' || !['received', 'context', 'rank', 'jev', 'render'].includes(message.phase)) {
+          throw new Error('plugin_turn_input_invalid_progress');
+        }
+        onProgress(message.phase);
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+const callService: TurnInputProvider = async (plugin, request, signal, waitForResponse) => {
   const service = readPluginServiceState(plugin);
   const port = service?.port;
   if (service?.pluginId !== plugin || service.status !== 'online'
     || typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('plugin_turn_input_service_unavailable');
   }
-  return readResponse(await loopbackFetch(`http://127.0.0.1:${port}${TURN_INPUT_ENDPOINT}`, {
+  const endpoint = `http://127.0.0.1:${port}${TURN_INPUT_ENDPOINT}`;
+  const init = {
     method: 'POST',
     headers: { authorization: `Bearer ${readPluginCardActionToken(plugin)}`, 'content-type': 'application/json' },
     signal, body: JSON.stringify(request),
-  }));
+  };
+  if (!waitForResponse) return readResponse(await loopbackFetch(endpoint, init));
+  let serviceProcess: ReturnType<typeof capturePluginServiceProcess>;
+  try { serviceProcess = capturePluginServiceProcess(plugin, port); }
+  catch { logger.warn(`[turn-input] plugin=${plugin} progress recovery identity unavailable`); }
+  const idle = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const arm = (phase: string) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => idle.abort(new Error(`plugin_turn_input_heartbeat_lost:${phase}`)), TURN_INPUT_PROGRESS_IDLE_MS);
+  };
+  arm('connecting');
+  try {
+    const response = await loopbackFetch(endpoint, { ...init,
+      headers: { ...init.headers, accept: TURN_INPUT_PROGRESS_TYPE },
+      signal: AbortSignal.any([signal, idle.signal]),
+    });
+    return await readProgressResponse(response, arm);
+  } catch (error) {
+    if (!idle.signal.aborted) throw error;
+    if (serviceProcess) void recoverUnresponsivePluginService(plugin, serviceProcess).then(recovered => {
+      logger.warn(`[turn-input] plugin=${plugin} heartbeat recovery=${recovered ? 'supervisor_restart' : 'skipped'}`);
+    }).catch(() => logger.warn(`[turn-input] plugin=${plugin} heartbeat recovery failed`));
+    throw idle.signal.reason;
+  } finally {
+    clearTimeout(timer);
+  }
 };
 
 interface ProviderAnswer { sections: TurnInputSectionV1[]; externalize: string[] }
@@ -158,7 +219,7 @@ export async function collectTurnInput(
       const expired = entry.waitForResponse ? undefined : new Promise<'timeout'>(resolve => {
         timers.push(setTimeout(() => { controller.abort(); resolve('timeout'); }, deadline));
       });
-      const work = Promise.resolve().then(() => provider(entry.id, scoped, controller.signal))
+      const work = Promise.resolve().then(() => provider(entry.id, scoped, controller.signal, entry.waitForResponse))
         .then(value => readAnswer(value, scoped, entry))
         .catch((error: unknown) => error instanceof Error ? error.message.slice(0, 80) : 'error');
       const answer = await (expired ? Promise.race([work, expired]) : work);

@@ -13,6 +13,7 @@ import { isEventType } from '../src/core/plugins/events/contract.js';
 import { readPluginGrants } from '../src/core/plugins/grants.js';
 import {
   TURN_INPUT_BUDGET, TURN_INPUT_DEFAULT_TIMEOUT_MS, TURN_INPUT_ENDPOINT, TURN_INPUT_MAX_TIMEOUT_MS,
+  TURN_INPUT_PROGRESS_IDLE_MS, TURN_INPUT_PROGRESS_TYPE,
   applyTurnInput, parseTurnInputResult,
   type TurnInputRequestV1,
 } from '../src/core/plugins/turn-input/contract.js';
@@ -58,7 +59,7 @@ function plugin(id: string, contributions: object) {
   return installLocalPlugin(path).record;
 }
 
-async function serve(id: string, answer: (body: TurnInputRequestV1) => object | Promise<object | undefined>) {
+async function serve(id: string, answer: (body: TurnInputRequestV1) => object) {
   const auth = getOrCreatePluginCardActionToken(id);
   const received: TurnInputRequestV1[] = [];
   const server = createServer(async (req, res) => {
@@ -70,9 +71,7 @@ async function serve(id: string, answer: (body: TurnInputRequestV1) => object | 
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString()) as TurnInputRequestV1;
     received.push(body);
-    const result = await answer(body);
-    if (result === undefined) res.destroy();
-    else res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer(body)));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -99,21 +98,45 @@ it('validates the turn-input contribution and grant rules', () => {
   });
 });
 
-it('waits beyond the former recall deadline and continues after a broken connection', async () => {
+it('renews the recall wait on progress, and releases it on lost progress or a broken connection',
+  { timeout: 16_000 }, async () => {
   const root = temp();
   const id = 'fixture-input-wait-for-response';
   plugin(id, { service: { mode: 'manual' }, turnInput: { ...manifest, waitForResponse: true } });
-  await serve(id, async body => {
-    if (body.query === 'disconnect') return undefined;
-    await new Promise<void>(resolve => setTimeout(resolve, 1600));
-    return { schemaVersion: 1, sections: [{ label: 'late recall', text: 'keep this record' }] };
+  const auth = getOrCreatePluginCardActionToken(id);
+  const server = createServer(async (req, res) => {
+    expect(req.headers.accept).toBe(TURN_INPUT_PROGRESS_TYPE);
+    expect(req.headers.authorization).toBe(`Bearer ${auth}`);
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { query } = JSON.parse(Buffer.concat(chunks).toString());
+    res.writeHead(200, { 'content-type': TURN_INPUT_PROGRESS_TYPE });
+    res.write('{"type":"progress","phase":"received"}\n');
+    if (query === 'disconnect') return res.destroy();
+    if (query === 'stall') return;
+    const pulse = setInterval(() => res.write('{"type":"progress","phase":"jev"}\n'), 1000);
+    const result = setTimeout(() => res.end(JSON.stringify({ type: 'result', value: {
+      schemaVersion: 1, sections: [{ label: 'late recall', text: 'keep this record' }],
+    } }) + '\n'), TURN_INPUT_PROGRESS_IDLE_MS + 400);
+    res.on('close', () => { clearInterval(pulse); clearTimeout(result); });
   });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  cleanup.push(() => new Promise<void>(done => {
+    server.close(() => done());
+    server.closeAllConnections();
+  }));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('expected TCP address');
+  writeFileSync(pluginServiceStatePath(id), JSON.stringify({ pluginId: id, status: 'online', port: address.port }));
   const bot = { plugins: [id], pluginGrants: grants(id, ['turn.input']) };
-  const slow = parseTurnInputResult(await turnInputForTurn(root, bot, turn, request, []));
+  const run = async (query: string) => {
+    const attempt = { ...turn, turnId: `om_${query}` };
+    return parseTurnInputResult(await turnInputForTurn(root, bot, attempt, { ...request, turnId: attempt.turnId, query }, []));
+  };
+  const [slow, stalled, disconnected] = await Promise.all([run('slow'), run('stall'), run('disconnect')]);
   expect(slow?.context).toContain('keep this record');
-  const next = { ...turn, turnId: 'om_next' };
-  const disconnected = parseTurnInputResult(await turnInputForTurn(root, bot, next,
-    { ...request, turnId: next.turnId, query: 'disconnect' }, []));
+  expect(stalled?.context).toContain(`provider="${id}" reason="unavailable"`);
   expect(disconnected?.context).toContain(`provider="${id}" reason="unavailable"`);
 });
 

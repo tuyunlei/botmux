@@ -9,6 +9,8 @@ import { PLUGIN_CARD_ACTION_TIMEOUT_MS } from '../card-actions/protocol.js';
 import { PLUGIN_COMMAND_TIMEOUT_MS } from '../commands/protocol.js';
 
 export const TURN_INPUT_ENDPOINT = '/botmux/turn-input/v1';
+export const TURN_INPUT_PROGRESS_TYPE = 'application/x-botmux-turn-input-progress+ndjson';
+export const TURN_INPUT_PROGRESS_IDLE_MS = 8_000;
 /** Bytes of plugin sections added to one turn, all providers together. */
 export const TURN_INPUT_BUDGET = 8192;
 export const TURN_INPUT_UNAVAILABLE = '<plugin_context trust="untrusted"><omitted reason="unavailable"/></plugin_context>';
@@ -30,7 +32,7 @@ export interface TurnInputContribution {
   endpoint: typeof TURN_INPUT_ENDPOINT;
   /** The provider's own answer deadline (1 ms to TURN_INPUT_MAX_TIMEOUT_MS). */
   timeoutMs?: number;
-  /** Wait for a response or transport failure, without a provider deadline. */
+  /** Wait while the provider emits progress frames, without a work deadline. */
   waitForResponse?: true;
 }
 
