@@ -44,7 +44,8 @@ export type TurnInputProvider = (plugin: string, request: TurnInputRequestV1, si
   waitForResponse?: true, onDelivery?: (ack: () => void) => void) => Promise<unknown>;
 
 async function readResponse(response: Response): Promise<unknown> {
-  if (!response.ok || !response.body || Number(response.headers.get('content-length')) > 16_384) {
+  await requireSuccess(response);
+  if (!response.body || Number(response.headers.get('content-length')) > 16_384) {
     await response.body?.cancel();
     throw new Error('plugin_turn_input_bad_response');
   }
@@ -66,9 +67,16 @@ async function readResponse(response: Response): Promise<unknown> {
   }
 }
 
+async function requireSuccess(response: Response): Promise<void> {
+  if (response.ok) return;
+  await response.body?.cancel();
+  throw new Error(`plugin_turn_input_http_${response.status}`);
+}
+
 async function readProgressResponse(response: Response, onProgress: (phase: string) => void):
   Promise<{ value: unknown; recallReceipt?: unknown }> {
-  if (!response.ok || !response.body || response.headers.get('content-type') !== TURN_INPUT_PROGRESS_TYPE) {
+  await requireSuccess(response);
+  if (!response.body || response.headers.get('content-type') !== TURN_INPUT_PROGRESS_TYPE) {
     await response.body?.cancel();
     throw new Error('plugin_turn_input_progress_protocol_unavailable');
   }
@@ -134,6 +142,12 @@ const callService: TurnInputProvider = async (plugin, request, signal, waitForRe
     }, TURN_INPUT_PROGRESS_IDLE_MS);
   };
   arm('connecting');
+  const startedAt = performance.now();
+  const observation = setInterval(() => {
+    const minutes = Math.floor((performance.now() - startedAt) / 60_000);
+    logger.warn(`[turn-input] plugin=${plugin} turn=${request.turnId.slice(0, 16)} 已等待 ${minutes} 分钟`);
+  }, 60_000);
+  observation.unref?.();
   try {
     const response = await loopbackFetch(endpoint, { ...init,
       headers: { ...init.headers, accept: TURN_INPUT_PROGRESS_TYPE },
@@ -155,6 +169,7 @@ const callService: TurnInputProvider = async (plugin, request, signal, waitForRe
     throw idle.signal.reason;
   } finally {
     disarm();
+    clearInterval(observation);
   }
 };
 
@@ -234,6 +249,7 @@ export async function collectTurnInput(
   dataDir: string, turn: TurnHookIdentity, plugins: readonly Provider[], request: TurnInputRequestV1,
   segments: readonly TurnInputSegmentText[], provider: TurnInputProvider = callService,
   signal?: AbortSignal, onDelivery?: (ack: () => void) => void,
+  skipRecall?: AbortSignal,
 ): Promise<TurnInputResult> {
   if (!plugins.length) return { context: '', replacements: [] };
   const timers: Array<ReturnType<typeof setTimeout>> = [];
@@ -246,7 +262,10 @@ export async function collectTurnInput(
       const expired = entry.waitForResponse ? undefined : new Promise<'timeout'>(resolve => {
         timers.push(setTimeout(() => { controller.abort(); resolve('timeout'); }, deadline));
       });
-      const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+      const signals = [controller.signal];
+      if (signal) signals.push(signal);
+      if (skipRecall && entry.id === 'workspace-recall') signals.push(skipRecall);
+      const requestSignal = AbortSignal.any(signals);
       const work = Promise.resolve().then(() => provider(entry.id, scoped, requestSignal, entry.waitForResponse,
         ack => acknowledgements.set(index, ack)))
         .then(value => readAnswer(value, scoped, entry))
@@ -287,6 +306,7 @@ export async function turnInputForTurn(
   dataDir: string, bot: HookBot, turn: TurnHookIdentity, request: TurnInputRequestV1,
   segments: readonly TurnInputSegmentText[],
   owner?: object, signal?: AbortSignal,
+  skipRecall?: AbortSignal,
 ): Promise<string> {
   if (!validTurnHookIdentity(turn)) return JSON.stringify({ context: '', replacements: [] });
   const frozen = readTurnHook(dataDir, turn, 'input');
@@ -310,7 +330,7 @@ export async function turnInputForTurn(
         ...request, segments: usable.length ? usable.map(segment => ({
           id: segment.id, kind: segment.kind, bytes: Buffer.byteLength(segment.text), lines: segment.text.split('\n').length,
         })) : undefined,
-      }, usable, callService, requestSignal, ack => acknowledgements.push(ack));
+      }, usable, callService, requestSignal, ack => acknowledgements.push(ack), skipRecall);
     } catch { value = { context: TURN_INPUT_UNAVAILABLE, replacements: [] }; }
     if (requestSignal.aborted) return JSON.stringify({ context: TURN_INPUT_UNAVAILABLE, replacements: [] });
     const encoded = JSON.stringify(value);

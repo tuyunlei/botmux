@@ -1,5 +1,6 @@
 import './helpers/require-fenced-data-dir.js';
 import { once } from 'node:events';
+import { logger } from '../src/utils/logger.js';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -162,6 +163,71 @@ it('leaves the turn and state untouched without a granted provider', async () =>
   const structured = { text: 'plain message' };
   expect(applyTurnInputToStructured(structured, result)).toBe(structured);
   expect(readdirSync(root)).toEqual(['turn-plugin-snapshots']);
+});
+
+it('abandons recall on new input and keeps the other provider result in the frozen turn', async () => {
+  const root = temp();
+  const recall = 'workspace-recall';
+  const other = 'fixture-other-input';
+  plugin(recall, { service: { mode: 'manual' }, turnInput: { ...manifest, waitForResponse: true } });
+  plugin(other, { service: { mode: 'manual' }, turnInput: manifest });
+  await serve(other, () => ({ schemaVersion: 1, sections: [{ label: 'other', text: 'other provider result' }] }));
+  const auth = getOrCreatePluginCardActionToken(recall);
+  let started: () => void = () => {};
+  const accepted = new Promise<void>(resolve => { started = resolve; });
+  const server = createServer(async (req, res) => {
+    expect(req.headers.authorization).toBe(`Bearer ${auth}`);
+    for await (const _chunk of req) { /* drain request */ }
+    res.writeHead(200, { 'content-type': TURN_INPUT_PROGRESS_TYPE });
+    res.write('{"type":"progress"}\n');
+    started();
+    // Keep the stream open until the host cancels.
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  cleanup.push(() => new Promise<void>(done => {
+    server.close(() => done());
+    server.closeAllConnections();
+  }));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('expected TCP address');
+  writeFileSync(pluginServiceStatePath(recall), JSON.stringify({ pluginId: recall, status: 'online', port: address.port }));
+  const bot = { plugins: [recall, other], pluginGrants: {
+    ...grants(recall, ['turn.input']), ...grants(other, ['turn.input']),
+  } };
+  const skip = new AbortController();
+  const work = turnInputForTurn(root, bot, turn, request, [], {}, undefined, skip.signal);
+  await accepted;
+  skip.abort(new Error('turn_input_new_input'));
+  const result = await work;
+  expect(parseTurnInputResult(result)?.context).toContain('other provider result');
+  expect(parseTurnInputResult(result)?.context).toContain('provider="workspace-recall" reason="unavailable"');
+  expect(readTurnHook(root, turn, 'input')).toBe(result);
+});
+
+it('reports the HTTP status before processing progress or JSON response formats', async () => {
+  const root = temp();
+  const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+  try {
+    for (const streamed of [true, false]) {
+      const id = streamed ? 'fixture-http-stream' : 'fixture-http-json';
+      plugin(id, { service: { mode: 'manual' }, turnInput: { ...manifest, ...(streamed ? { waitForResponse: true } : {}) } });
+      getOrCreatePluginCardActionToken(id);
+      const server = createServer((req, res) => { req.resume(); res.writeHead(403).end(); });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      cleanup.push(() => new Promise<void>(done => server.close(() => done())));
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('expected TCP address');
+      writeFileSync(pluginServiceStatePath(id), JSON.stringify({ pluginId: id, status: 'online', port: address.port }));
+      const attempt = { ...turn, turnId: `om_${id}` };
+      const bot = { plugins: [id], pluginGrants: grants(id, ['turn.input']) };
+      await turnInputForTurn(root, bot, attempt, { ...request, turnId: attempt.turnId }, []);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`plugin=${id} .*reason=plugin_turn_input_http_403`)));
+    }
+  } finally {
+    warn.mockRestore();
+  }
 });
 
 it('starts providers together and isolates expired, offline and out-of-scope answers under one budget', async () => {

@@ -730,11 +730,19 @@ export function workerForkExecArgv(bun: boolean = Boolean(process.versions.bun))
  *  stays bounded by in-flight retirements. */
 const lifecycleRetiringBySessionId = new Map<string, Set<ChildProcess>>();
 
-const workerTurnInputs = new WeakMap<ChildProcess, Set<AbortController>>();
+type WorkerTurnInputWait = { turnId: string; lifecycle: AbortController; recall: AbortController };
+const workerTurnInputs = new WeakMap<ChildProcess, Set<WorkerTurnInputWait>>();
 
 export function cancelWorkerTurnInputs(worker: ChildProcess | undefined | null, reason: string): void {
   if (!worker) return;
-  for (const request of workerTurnInputs.get(worker) ?? []) request.abort(new Error(reason));
+  for (const request of workerTurnInputs.get(worker) ?? []) request.lifecycle.abort(new Error(reason));
+}
+
+function supersedeWorkerRecall(worker: ChildProcess | undefined | null, incomingTurnId?: string): void {
+  if (!worker) return;
+  for (const waiting of workerTurnInputs.get(worker) ?? []) {
+    if (waiting.turnId !== incomingTurnId) waiting.recall.abort(new Error('turn_input_new_input'));
+  }
 }
 
 function trackLifecycleRetirement(ds: DaemonSession, worker: ChildProcess): void {
@@ -19553,7 +19561,9 @@ function sendOrdinaryImDeliveryTracked(
   };
   pendingOrdinaryImDeliveries.set(key, record);
   onIpcDispatchAttempted?.();
-  return sendOrdinaryImDeliveryAttempt(record);
+  const accepted = sendOrdinaryImDeliveryAttempt(record);
+  if (accepted && message.type === 'message') supersedeWorkerRecall(worker, message.turnId);
+  return accepted;
 }
 
 /**
@@ -20022,6 +20032,9 @@ export function sendWorkerSessionInput(
     }
   };
   const admitted = () => {
+    if (message.type === 'message' || message.type === 'raw_input' || message.type === 'inject_command') {
+      supersedeWorkerRecall(ds.worker, 'turnId' in message ? message.turnId : undefined);
+    }
     if ((message.type === 'message' || message.type === 'raw_input') && message.turnId
       && typeof publishTurnLifecycle === 'function') {
       publishTurnLifecycle(ds, 'admitted', {
@@ -22810,6 +22823,7 @@ function recordAdmittedOrdinaryUserTurn(
   turnId: string,
   opts: { beginRecovery: boolean; dispatchAttempt?: number; input?: OrdinaryTurnRetryInput },
 ): void {
+  supersedeWorkerRecall(ds.worker, turnId);
   publishTurnLifecycle(ds, 'admitted', { turnId, dispatchAttempt: opts.dispatchAttempt });
   const priorRecoveryStatus = ds.session.ordinaryTurnRecovery?.status;
   const priorReadonlyStatus = ds.session.readonlyTaskContinuation?.status;
@@ -23668,7 +23682,10 @@ function sendWorkerInputUnmetered(
       logger.warn(`[${tag(ds)}] Execution capacity input rejected: ${admission.reason}`);
       return false;
     }
-    if (admission && admission.kind !== 'dispatch') return true;
+    if (admission && admission.kind !== 'dispatch') {
+      supersedeWorkerRecall(ds.worker, turnId);
+      return true;
+    }
     if (admission?.kind === 'dispatch') {
       executionCapacityReceipt = { token: admission.token, requestId: request.id, ownerEpoch: admission.ownerEpoch };
       turnId = request.turnId;
@@ -31016,9 +31033,11 @@ function setupWorkerHandlers(
         }
         let result = unavailable;
         const controller = new AbortController();
+        const recall = new AbortController();
+        const waiting = { turnId: msg.turnId, lifecycle: controller, recall };
         const disconnected = () => controller.abort(new Error('turn_input_worker_disconnected'));
-        const waits = workerTurnInputs.get(worker) ?? new Set<AbortController>();
-        waits.add(controller);
+        const waits = workerTurnInputs.get(worker) ?? new Set<WorkerTurnInputWait>();
+        waits.add(waiting);
         workerTurnInputs.set(worker, waits);
         worker.once('disconnect', disconnected);
         worker.once('exit', disconnected);
@@ -31053,10 +31072,10 @@ function setupWorkerHandlers(
               ...(transport.inlineBudgetMs !== undefined ? { inlineBudgetMs: transport.inlineBudgetMs } : {}),
             },
             ...(history ? { resources: turnInputResourceHandles(history) } : {}),
-          }, segments, worker, controller.signal);
+          }, segments, worker, controller.signal, recall.signal);
         } catch { logger.warn(`[${t}] plugin turn input unavailable`); }
         finally {
-          waits.delete(controller);
+          waits.delete(waiting);
           worker.off('disconnect', disconnected);
           worker.off('exit', disconnected);
         }
