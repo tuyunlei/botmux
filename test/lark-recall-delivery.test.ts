@@ -19,6 +19,10 @@ import { applyTurnInput, parseTurnInputResult, redactRecalledTurnInput } from '.
 import { invalidateTurnInputFile, renderTurnInputFileReference, writeTurnInputFile } from '../src/core/plugins/turn-input/files.js';
 import { buildGroupContextBlock, renderedGroupContextMessageIds } from '../src/services/group-context-render.js';
 import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
+import { replaceQueuedCliInputMembers } from '../src/utils/pending-input-queue.js';
+import { finalizeRawCommandDelivery } from '../src/core/raw-command-writer.js';
+import { classifyRawDispatchFailure } from '../src/core/raw-dispatch-failure.js';
+import { claudeSwitchKindForCommand } from '../src/utils/claude-switch-confirm.js';
 
 const scratchDirs: string[] = [];
 function scratch() {
@@ -572,4 +576,141 @@ it('reconciles the prepared prefix after an authenticated discard and leaves no 
   const settled = settleCodexAppDispatch(prepared.ledger, [], ledger[0]!, 'retained', 1);
   if (!settled.ok) throw new Error(settled.error);
   expect(settled.ledger).toEqual([]);
+});
+
+async function routeChangeFlush(nextRoute: ReturnType<typeof recallRoute>) {
+  const { scope, flush } = workerSubmitHarness();
+  const head = scope.pendingMessages[0];
+  const dir = scratch();
+  const store = new LarkTurnRecall(dir, 'cli_fixture');
+  store.stage({ chatId: 'oc_route', messageId: 'om_old_route', sessionId: scope.sessionId, turnId: head.turnId,
+    route: recallRoute('oc_route', undefined, undefined, 1) });
+  store.updateRoute(scope.sessionId, nextRoute);
+  store.stage({ chatId: 'oc_route', messageId: 'om_new_route', sessionId: scope.sessionId, turnId: 'successor', route: nextRoute });
+  scope.pendingMessages.push({ turnId: 'successor', content: 'successor payload' });
+  const terminals: unknown[][] = [];
+  Object.assign(scope, {
+    workerLarkRecall: () => store, recalledLarkInput, removePromptContextForTurn: vi.fn(),
+    emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
+  });
+  await flush();
+  const written = scope.cliAdapter.writeInput.mock.calls.map((call: unknown[]) => JSON.stringify(call));
+  return { scope, head, store, terminals, written };
+}
+
+it('settles a head whose session moved to another chat and drains the next input', async () => {
+  const { scope, head, terminals, written } = await routeChangeFlush(recallRoute('oc_transferred', undefined, undefined, 2));
+  expect(terminals).toContainEqual([head.turnId, 'cancelled', 'lark_recall_route_changed', head.dispatchAttempt]);
+  expect(written.some((call: string) => call.includes('successor payload'))).toBe(true);
+  expect(written.some((call: string) => call.includes('"payload"'))).toBe(false);
+  expect(scope.pendingMessages).toEqual([]);
+});
+
+it('moves an unwritten head to the new revision of the same chat and delivers it', async () => {
+  // A native /clear, an adopt or an import advances the revision in place.
+  const { scope, head, store, terminals, written } = await routeChangeFlush(recallRoute('oc_route', undefined, undefined, 2));
+  expect(terminals.some(args => args[0] === head.turnId)).toBe(false);
+  expect(written.some((call: string) => call.includes('"payload"'))).toBe(true);
+  expect(store.routeIsCurrent(scope.sessionId, head.turnId)).toBe(true);
+});
+
+it('a redelivered unsent input takes the current route when it is staged again', () => {
+  const dir = scratch();
+  const store = new LarkTurnRecall(dir, 'cli_fixture');
+  const input = { chatId: 'oc_route', messageId: 'om_redelivered', sessionId: 'route-session', turnId: 'om_redelivered' };
+  store.stage({ ...input, route: recallRoute('oc_route', undefined, undefined, 1) });
+  store.updateRoute(input.sessionId, recallRoute('oc_route', undefined, undefined, 2));
+  expect(store.routeIsCurrent(input.sessionId, input.turnId)).toBe(false);
+  store.stage({ ...input, route: recallRoute('oc_route', undefined, undefined, 2) });
+  expect(store.routeIsCurrent(input.sessionId, input.turnId)).toBe(true);
+  // A submitted input keeps the route it was delivered under.
+  const sent = { ...input, messageId: 'om_sent', turnId: 'om_sent' };
+  store.stage({ ...sent, route: recallRoute('oc_route', undefined, undefined, 2) });
+  store.recordSubmission(sent.sessionId, sent.turnId);
+  store.updateRoute(sent.sessionId, recallRoute('oc_route', undefined, undefined, 3));
+  store.stage({ ...sent, route: recallRoute('oc_route', undefined, undefined, 3) });
+  expect(store.routeIsCurrent(sent.sessionId, sent.turnId)).toBe(false);
+});
+
+it('a deferred passthrough recalled before submission still drains the queued message behind it', async () => {
+  const dir = scratch();
+  const store = new LarkTurnRecall(dir, 'cli_fixture');
+  const input = { chatId: 'oc_raw', messageId: 'om_deferred_command', sessionId: 'raw-session', turnId: 'om_deferred_command' };
+  store.stage(input);
+  store.recall(input.chatId, input.messageId);
+  class SubmissionWriteError extends Error {
+    constructor(message: string, readonly recoveryFailureReason?: string,
+      readonly submissionStarted = true, readonly runnerGenerationUnsafe = false) { super(message); }
+  }
+  const backend = { write: vi.fn(() => true), sendText: vi.fn(() => true), sendSpecialKeys: vi.fn(() => true) };
+  const terminals: unknown[][] = [];
+  const drains: boolean[] = [];
+  const scope: Record<string, any> = {
+    sessionId: input.sessionId, cliAdapter: { id: 'fixture' }, SubmissionWriteError,
+    commandLineWriteTail: Promise.resolve(), commandLineWritesPending: 0,
+    backend, lastInitConfig: { cliId: 'fixture', adoptMode: false }, isPromptReady: true,
+    isFlushing: true, cliRestartInProgress: false, currentBotmuxTurnId: undefined,
+    pendingRawInputs: [], captureRevision: 0, captureIdentityAnnounced: false,
+    renderer: undefined, usageLimitTracker: { beginTurn() {} }, currentUsageLimitSnapshot: () => undefined,
+    applyMojoLivePatch() {}, tmuxScrolledHalfPages: 0, traexAutoModelController: undefined,
+    activeTurnAuthority: { inheritOrStartControl: () => true },
+    setCaptureIdentity() {}, markTurnRetired() {},
+    markTurnExecutionStart() {}, stampMojoTurnMark() {}, writeCliPidMarker() {}, publishSandboxRelayCapability() {},
+    isEffortLevelCommand: () => false, claudeBtwQuestion: () => undefined,
+    classifyRawDispatchFailure, isWorkflowWorker: () => false, claudeSwitchKindForCommand, disarmSwitchConfirm() {}, disarmBtwCapture() {},
+    emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
+    send: vi.fn(), sendFatalWorkerErrorAndExit: async () => { throw new Error('generation fenced'); },
+    finalizeRawCommandDelivery, idleDetector: { reset() {} },
+    log() {}, t: (s: string) => s, cliName: () => 'Fixture',
+    workerLarkRecall: () => store,
+    flushPending: async () => { drains.push(scope.isFlushing); },
+  };
+  for (const name of ['sendRawCommandLine', 'runAmbiguousSubmissionTransaction', 'sendRawCommandLineWithRecoveryFence', 'deliverRawInput']) {
+    scope[name] = loadWorkerFunction(name, scope);
+  }
+  await scope.deliverRawInput({ type: 'raw_input', content: '/model fixture', turnId: input.turnId }, true);
+  expect(backend.sendText).not.toHaveBeenCalled();
+  expect(backend.write).not.toHaveBeenCalled();
+  expect(terminals).toContainEqual([input.turnId, 'cancelled', 'lark_message_recalled']);
+  // Nothing reached the CLI, so no ready edge follows: the queue must be
+  // drained once the outer flush releases its mutex.
+  scope.isFlushing = false;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(drains).toEqual([false]);
+});
+
+it('a key member recalled after pruning sends the batch back to be pruned and keeps the survivor', async () => {
+  const { scope, flush } = workerSubmitHarness();
+  const dir = scratch();
+  const store = new LarkTurnRecall(dir, 'cli_fixture');
+  for (const id of ['om_member_a', 'om_member_b']) {
+    store.stage({ chatId: 'oc_batch', messageId: id, sessionId: scope.sessionId, turnId: id });
+  }
+  scope.pendingMessages.splice(0, 1, {
+    turnId: 'om_member_b', content: 'member A\n\nmember B',
+    mergedInputs: [{ content: 'member A', turnId: 'om_member_a' }, { content: 'member B', turnId: 'om_member_b' }],
+    structuredSourceTurnIds: ['om_member_a', 'om_member_b'],
+  });
+  const terminals: unknown[][] = [];
+  let raced = false;
+  Object.assign(scope, {
+    config: { session: { dataDir: dir } }, lastInitConfig: { cliId: 'traex', larkAppId: 'cli_fixture' },
+    LarkTurnRecall, replaceQueuedCliInputMembers,
+    workerLarkRecall: () => store, recalledLarkInput, removePromptContextForTurn: vi.fn(),
+    emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
+    // The tombstone for the key member lands after pruning, before the write check.
+    mayWriteWorkerRecall: () => {
+      if (!raced) { raced = true; store.recall('oc_batch', 'om_member_b'); }
+      return true;
+    },
+  });
+  scope.pruneRecalledQueuedBatch = loadWorkerFunction('pruneRecalledQueuedBatch', scope);
+  await flush();
+  expect(raced).toBe(true);
+  expect(terminals).toContainEqual(['om_member_b', 'cancelled', 'lark_message_recalled']);
+  expect(terminals.some(args => args[0] === 'om_member_a')).toBe(false);
+  const written = scope.cliAdapter.writeInput.mock.calls.map((call: unknown[]) => JSON.stringify(call));
+  expect(written.some((call: string) => call.includes('member A'))).toBe(true);
+  expect(written.some((call: string) => call.includes('member B'))).toBe(false);
+  expect(store.placeholders(scope.sessionId, 'om_member_b')).toEqual([]);
 });
