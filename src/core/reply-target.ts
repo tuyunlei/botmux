@@ -135,9 +135,8 @@ export const REPLY_TARGETS_MAX = 32;
 
 /** Prune `targets` down to REPLY_TARGETS_MAX oldest-first, IN PLACE, and return
  *  the new prune high-water mark = max(existing watermark, latest `updatedAt`
- *  among the entries actually evicted). Both replyTargets writers
- *  (beginReplyTargetTurn + trigger-final-suppression's inheritTriggerReplyAnchor)
- *  MUST route eviction through here so a pruned sibling can never silently
+ *  among the entries actually evicted). Reply target writers must route
+ *  eviction through here so a pruned sibling can never silently
  *  under-count a turn's participant window — `botmux send` compares the returned
  *  watermark against the turn window to decide incompleteness.
  *
