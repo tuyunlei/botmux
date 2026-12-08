@@ -39289,7 +39289,15 @@ async function flushPending(): Promise<void> {
                 if (!stat) throw new SubmissionWriteError('Claude transcript unavailable before steer', undefined, false);
                 const attempt: ManagedClaudeSteerReceipt = {
                   attemptId: randomBytes(16).toString('hex'),
-                  item, path, file: `${stat.dev}:${stat.ino}`, startOffset: stat.size, offset: stat.size,
+                  item: {
+                    turnId: item.turnId,
+                    content: item.content,
+                    dispatchAttempt: item.dispatchAttempt,
+                    durablePrimaryInbox: item.durablePrimaryInbox,
+                    structuredSourceTurnIds: item.structuredSourceTurnIds,
+                    queuedActivationToken: item.queuedActivationToken,
+                  },
+                  path, file: `${stat.dev}:${stat.ino}`, startOffset: stat.size, offset: stat.size,
                   nativeSessionId: foregroundRuntime!.nativeId, pid: foregroundRuntime!.pid,
                   processStart: foregroundRuntime!.birth,
                   fingerprint: fingerprintPromptText(text), transport, status: 'unseen',

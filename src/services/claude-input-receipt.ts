@@ -44,7 +44,8 @@ export function observeClaudeInputReceipt(
 
 export interface ManagedClaudeSteerAttempt {
   attemptId: string;
-  item: PendingCliInput;
+  item: Pick<PendingCliInput, 'turnId' | 'content' | 'dispatchAttempt'
+    | 'durablePrimaryInbox' | 'structuredSourceTurnIds' | 'queuedActivationToken'>;
   path: string;
   file: string;
   /** The first byte Claude could have written for this attempt. */
