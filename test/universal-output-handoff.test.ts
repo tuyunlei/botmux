@@ -32,6 +32,35 @@ function database(dir = directory()) { const journal = new OutputDeliveryJournal
 function receipt(sent: WorkerFinalOutput): OutputHandoffReceipt { return { type: 'final_output_settled', ...sent.handoff! }; }
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); for (const db of dbs.splice(0)) try { db.close(); } catch {} for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
+it.each([false, true])('retires a cold internal final without proving IM ownership (accepted=%s)', async accepted => {
+  const dir = directory();
+  const db = database(dir);
+  const internal = { ...output, turnId: 'trg_internal' };
+  const snapshot = outputSnapshot(app, internal);
+  const sink = { kind: 'im', chatId: 'oc_fixture', chatType: 'group', answerRequired: true,
+    context: { target: { mode: 'thread', rootMessageId: 'om_fixture' } } } as const;
+  db.rememberSink(internal.sessionId!, internal.turnId, sink);
+  if (accepted) db.accept(snapshot, sink);
+  const producer = new WorkerOutputJournal(dir, app, internal.sessionId!);
+  producer.save(snapshot);
+  const notify = vi.fn();
+  const prove = vi.fn();
+  const recover = loadWorkerPoolFunction<(ds: unknown) => Promise<void>>('recoverColdImReplies', deliveryScope({
+    config: { session: { dataDir: dir } }, WorkerOutputJournal, OutputDeliveryCoordinator,
+    outputDeliveryJournal: () => db, isSessionTransferring: () => false,
+    controllerForSession: () => ({ outputOrigin: prove }),
+    raiseDaemonAttention: notify, publishScopedImDeliveryStatus: notify, deliverFinalOutputWithOutputControl: notify,
+    FINAL_HANDOFF_DELIVERY_REASON, OutputDeliveryTerminalError,
+  }));
+  await recover({ larkAppId: app, session: { sessionId: internal.sessionId, status: 'active',
+    suppressedTriggerFailureTurns: { [internal.turnId]: Date.now() } } });
+  expect(producer.readPending()).toEqual([]);
+  expect(prove).not.toHaveBeenCalled();
+  expect(notify).not.toHaveBeenCalled();
+  if (accepted) expect(db.read(snapshot.id)?.receipt).toEqual({ status: 'suppressed' });
+  else expect(db.read(snapshot.id)).toBeUndefined();
+});
+
 function deliveryScope(scope: Record<string, any>) {
   Object.assign(scope, { MessageWithdrawnError, INTERNAL_BRIDGE_FINAL_REJECTION, REUSED_IM_FINAL_RECEIPT, isInternalBridgeFinal });
   scope.TurnSendLedger ??= TurnSendLedger;
