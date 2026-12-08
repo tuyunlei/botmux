@@ -1,3 +1,6 @@
+import { config } from '../src/config.js';
+import type { DaemonSession } from '../src/core/types.js';
+import { sendWorkerInput } from '../src/core/worker-pool.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { normalizeCommandText, readClaudeFramedComposer } from '../src/core/startup-command-recovery.js';
 import { writeRunnerInput } from '../src/adapters/cli/runner-input.js';
@@ -318,6 +321,26 @@ it('reuses one notice ledger entry and drains it and its normal successor', () =
     ledger = settled.ledger;
   }
   expect(ledger).toEqual([]);
+});
+
+it('coalesces a sweep that passed selection just before native consumption and final ledger settlement', () => {
+  const app = 'cli_late_recall_offer';
+  const source = { chatId: 'oc_fixture', messageId: 'om_late_offer', sessionId: 'late-recall', turnId: 'original' };
+  const store = new LarkTurnRecall(config.session.dataDir, app);
+  store.stage(source);
+  store.recordSubmission(source.sessionId, source.turnId);
+  store.recall(source.chatId, source.messageId);
+  const [selected] = store.pendingNotices([source.sessionId]);
+  const worker = { send: vi.fn(), killed: false };
+  const ds = { larkAppId: app, worker,
+    session: { sessionId: source.sessionId, status: 'active', codexAppDispatchLedger: [] },
+  } as unknown as DaemonSession;
+  // A slow offer already selected the notice. The native write and the
+  // previous dispatch's final settlement win before this offer reaches send.
+  store.consume(source.sessionId, selected.id);
+  expect(sendWorkerInput(ds, 'late quiet notice', selected.id)).toBe(true);
+  expect(worker.send).not.toHaveBeenCalled();
+  expect(ds.session.codexAppDispatchLedger).toEqual([]);
 });
 
 it('retains independent providers and history entries in both rendered representations', () => {
