@@ -8,11 +8,12 @@ import { parseSendInvocation, validateClientSendInvocation } from '../src/cli/se
 import { buildImageCardElements } from '../src/im/lark/md-card.js';
 
 const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
-function run(args: string[]) {
+function run(args: string[], sendImageMode?: string) {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-image-mode-'));
   try {
     return spawnSyncTsScript(cli, args, {
-      env: { PATH: process.env.PATH, HOME: dir, SESSION_DATA_DIR: join(dir, 'data'), BOTS_CONFIG: join(dir, 'bots.json') },
+      env: { PATH: process.env.PATH, HOME: dir, SESSION_DATA_DIR: join(dir, 'data'),
+        BOTS_CONFIG: join(dir, 'bots.json'), BOTMUX_GLOBAL_CONFIG_FILE: configFile(dir, sendImageMode) },
       encoding: 'utf8', timeout: 30_000,
     });
   } finally {
@@ -20,7 +21,27 @@ function run(args: string[]) {
   }
 }
 
+function configFile(dir: string, sendImageMode?: string): string {
+  const path = join(dir, 'config.json');
+  if (sendImageMode !== undefined) writeFileSync(path, JSON.stringify({ sendImageMode }));
+  return path;
+}
+
 describe('send --image-mode validation', () => {
+  it.each(['fit_horizontal', 'tiny'])('shows the machine default %s in help', mode => {
+    for (const args of [['send', '--help'], ['--help']]) {
+      const result = run(args, mode === 'tiny' ? mode : undefined);
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain(`（默认：${mode}）`);
+    }
+  });
+
+  it('renders a standalone Markdown image in dry-run using the machine setting', () => {
+    const result = run(['send', '--dry-run', '![截图](img_v3_test_upload)'], 'tiny');
+    expect(result.status, String(result.stderr)).toBe(0);
+    expect(JSON.parse(String(result.stdout)).card.body.elements[0].columns).toHaveLength(4);
+  });
+
   it.each([
     ['--image-mode', 'invalid'], ['--image-mode=SMALL'], ['--image-mode'],
     ['--image-mode='], ['--image-mode', 'large'], ['--image-mode=crop_center'], ['--image-mode', '--images', '/tmp/screenshot.png'],
@@ -80,47 +101,68 @@ describe('cmdSend outbound card JSON for --image-mode', () => {
     }
   });
 
-  it.each([
-    { mode: 'medium', upload: true, columnCount: 2 },
-    { mode: 'fit_horizontal', upload: false, columnCount: 0 },
-  ])('delivers $mode (upload=$upload) through the real CLI capture harness', ({ mode, upload, columnCount }) => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-image-card-'));
-    try {
-      const path = join(dir, 'screenshot.png');
-      writeFileSync(path, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=', 'base64'));
-      const result = spawnSyncTsScript(fileURLToPath(new URL('./fixtures/send-image-mode-capture.ts', import.meta.url)), [
-        'send', '--image-mode', mode, '--no-mention', '--top-level',
-        ...(upload ? ['--images', path, '截图'] : ['![截图](img_v3_test_upload)']),
-      ], {
-        env: {
-          PATH: process.env.PATH, HOME: dir, SESSION_DATA_DIR: join(dir, 'data'), BOTS_CONFIG: join(dir, 'bots.json'),
-          BOTMUX_LARK_APP_ID: 'cli_test', BOTMUX_LARK_APP_SECRET: 'test',
-          BOTMUX_SESSION_ID: 'test-image-mode', BOTMUX_CHAT_ID: 'oc_test', BOTMUX_SESSION_SCOPE: 'chat',
-        },
-        encoding: 'utf8', timeout: 30_000,
-      });
-      expect(result.status, String(result.stderr)).toBe(0);
-      const captured = String(result.stdout).split('\n').find(line => line.startsWith('CAPTURE_CARD='));
-      expect(captured, String(result.stdout)).toBeTruthy();
-      const card = JSON.parse(captured!.slice('CAPTURE_CARD='.length));
-      expect(card.schema).toBe('2.0');
-      const row = card.body.elements.find((e: any) => e.tag === 'column_set');
-      if (columnCount) {
-        expect(row).toMatchObject({ flex_mode: 'none', horizontal_spacing: '0px' });
-        expect(row.columns).toHaveLength(columnCount);
-        expect(row.columns[0].elements).toEqual([{
-          tag: 'img',
-          img_key: 'img_v3_test_upload',
-          alt: { tag: 'plain_text', content: '' },
-          scale_type: 'fit_horizontal',
-          preview: true,
-        }]);
-      } else {
-        expect(row).toBeUndefined();
-        expect(card.body.elements.some((e: any) => e.tag === 'markdown' && e.content.includes('(img_v3_test_upload)'))).toBe(true);
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+  it('keeps the two-image row with a sized default', () => {
+    const images = ['img_v3_left', 'img_v3_right'];
+    const row = buildImageCardElements('![](img:0,1)', images, process.cwd(), 'filesystem', 'tiny')[0];
+    expect(row).toEqual(buildImageCardElements('![](img:0,1)', images)[0]);
+    expect(row.columns.map((column: { elements: { img_key: string }[] }) => column.elements[0].img_key)).toEqual(images);
   });
+
+  it.each([
+    { defaultMode: undefined, mode: undefined, upload: true, body: '截图', columnCount: 0 },
+    { defaultMode: 'tiny', mode: undefined, upload: true, body: '截图', columnCount: 4 },
+    { defaultMode: 'tiny', mode: undefined, upload: true, body: undefined, columnCount: 4 },
+    { defaultMode: 'tiny', mode: undefined, upload: false, body: '![截图](img_v3_test_upload)', columnCount: 4 },
+    { defaultMode: 'tiny', mode: undefined, upload: true, body: '截图', columnCount: 4, route: '--quote' },
+    { defaultMode: 'tiny', mode: undefined, upload: true, body: '截图', columnCount: 4, route: '--into' },
+    { defaultMode: 'tiny', mode: 'medium', upload: true, body: '截图', columnCount: 2 },
+    { defaultMode: 'tiny', mode: 'fit_horizontal', upload: false, body: '![截图](img_v3_test_upload)', columnCount: 0 },
+  ])('delivers the effective mode (default=$defaultMode, override=$mode, upload=$upload, body=$body, route=$route)',
+    ({ defaultMode, mode, upload, body, columnCount, route }) => {
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-image-card-'));
+      try {
+        const path = join(dir, 'screenshot.png');
+        writeFileSync(path, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=', 'base64'));
+        const result = spawnSyncTsScript(fileURLToPath(new URL('./fixtures/send-image-mode-capture.ts', import.meta.url)), [
+          'send', '--no-mention',
+          ...(route ? [route, 'om_test_target'] : ['--top-level']),
+          ...(mode ? ['--image-mode', mode] : []),
+          ...(upload ? ['--images', path] : []),
+          ...(body ? [body] : []),
+        ], {
+          env: {
+            PATH: process.env.PATH, HOME: dir, SESSION_DATA_DIR: join(dir, 'data'), BOTS_CONFIG: join(dir, 'bots.json'),
+            BOTMUX_GLOBAL_CONFIG_FILE: configFile(dir, defaultMode),
+            BOTMUX_LARK_APP_ID: 'cli_test', BOTMUX_LARK_APP_SECRET: 'test',
+            BOTMUX_SESSION_ID: 'test-image-mode', BOTMUX_CHAT_ID: 'oc_test', BOTMUX_SESSION_SCOPE: 'chat',
+          },
+          encoding: 'utf8', timeout: 30_000,
+        });
+        expect(result.status, String(result.stderr)).toBe(0);
+        expect(String(result.stdout)).toContain('CAPTURE_TARGET=' + JSON.stringify({
+          reply: route !== undefined, inThread: route === '--into',
+        }));
+        const captured = String(result.stdout).split('\n').find(line => line.startsWith('CAPTURE_CARD='));
+        expect(captured, String(result.stdout)).toBeTruthy();
+        const card = JSON.parse(captured!.slice('CAPTURE_CARD='.length));
+        expect(card.schema).toBe('2.0');
+        const row = card.body.elements.find((e: any) => e.tag === 'column_set');
+        if (columnCount) {
+          expect(row).toMatchObject({ flex_mode: 'none', horizontal_spacing: '0px' });
+          expect(row.columns).toHaveLength(columnCount);
+          expect(row.columns[0].elements).toEqual([{
+            tag: 'img',
+            img_key: 'img_v3_test_upload',
+            alt: { tag: 'plain_text', content: upload ? '' : '截图' },
+            scale_type: 'fit_horizontal',
+            preview: true,
+          }]);
+        } else {
+          expect(row).toBeUndefined();
+          expect(card.body.elements.some((e: any) => e.tag === 'markdown' && e.content.includes('(img_v3_test_upload)'))).toBe(true);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
 });

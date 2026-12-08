@@ -1,3 +1,4 @@
+import { isSendImageMode, type SendImageMode } from './im/lark/image-mode.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { detectSandboxContext } from './cli/sandbox-host-hint.js';
 import { parseBytedcliMachineProfile } from './core/bytedcli-broker-credentials.js';
@@ -431,6 +432,8 @@ export interface GlobalConfig {
   groupOwnerNotice?: boolean;
   /** Enable context sharing in groups without an explicit group setting. */
   groupContextDefaultEnabled?: boolean;
+  /** Default width of standalone images sent by any bot via `botmux send`. */
+  sendImageMode?: SendImageMode;
   /** Machine-wide repo picker display mode. Missing / 'all' preserves legacy
    *  behavior (repos + linked worktrees). 'repos' lists only main worktrees in
    *  selection cards; explicit /repo /abs/path/to/worktree still works. */
@@ -1503,6 +1506,7 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   const groupNamePrefix = normalizeGroupNamePrefix(raw.groupNamePrefix);
   if (groupNamePrefix) out.groupNamePrefix = groupNamePrefix;
   if (typeof raw.groupOwnerNotice === 'boolean') out.groupOwnerNotice = raw.groupOwnerNotice;
+  if (isSendImageMode(raw.sendImageMode)) out.sendImageMode = raw.sendImageMode;
   if (typeof raw.groupContextDefaultEnabled === 'boolean') out.groupContextDefaultEnabled = raw.groupContextDefaultEnabled;
   const repoPickerMode = readRepoPickerMode(raw.repoPickerMode);
   if (repoPickerMode) out.repoPickerMode = repoPickerMode;
