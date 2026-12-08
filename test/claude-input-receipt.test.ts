@@ -37,6 +37,19 @@ describe('Claude input receipts', () => {
     expect(observeClaudeInputReceipt('unseen', fingerprint, 'inbox', [fold(prompt)])).toBe('unseen');
     expect(observeClaudeInputReceipt('unseen', fingerprint, 'inbox', [fold(prompt, true)])).toBe('consumed');
   });
+
+  it('matches the full body of one native multiline terminal paste frame', () => {
+    const text = '<message_location message_id="om_fixture" />\n<user_message>clarify</user_message>';
+    const key = fingerprintPromptText(text);
+    const recorded = `<pasted_content id="8112">\n${text}\n</pasted_content id="8112">`;
+    const queue = { type: 'queue-operation', operation: 'enqueue', content: recorded } as TranscriptEvent;
+    expect(observeClaudeInputReceipt('unseen', key, 'terminal', [queue])).toBe('held');
+    expect(observeClaudeInputReceipt('held', key, 'terminal', [fold(recorded)])).toBe('consumed');
+    expect(observeClaudeInputReceipt('held', key, 'terminal', [fold(recorded + '\nextra')])).toBe('held');
+    expect(observeClaudeInputReceipt('held', key, 'terminal', [fold(recorded.replace('clarify', 'changed'))])).toBe('held');
+    expect(observeClaudeInputReceipt('held', key, 'terminal', [fold(recorded.replace('/pasted_content id="8112"', '/pasted_content id="8113"'))])).toBe('held');
+    expect(observeClaudeInputReceipt('unseen', key, 'inbox', [fold(recorded, true)])).toBe('unseen');
+  });
 });
 
 describe('pending Claude steer journal', () => {
