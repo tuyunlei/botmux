@@ -16,7 +16,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { projectCoreOnlyProgress, rememberCoreOnlyLimit } from '../src/core/core-only-progress.js';
-import { apiErrorMessageText, classifyClaudeTerminalEvent, eventTimeMs, isTranscriptRateLimitEvent, type TranscriptEvent } from '../src/services/claude-transcript.js';
+import { apiErrorMessageText, classifyClaudeTerminalEvent, eventTimeMs, isClaudeUserInterruptEvent, isTranscriptRateLimitEvent, type TranscriptEvent } from '../src/services/claude-transcript.js';
 import { drainCodexRollout, isCodexRateLimitEvent, type CodexBridgeEvent } from '../src/services/codex-transcript.js';
 import { isClaudeQuotaRejection } from '../src/services/claude-quota-recovery.js';
 import { structuredCodexLimitState, structuredRateLimitState, isTransientRateLimit } from '../src/utils/cli-usage-limit.js';
@@ -87,7 +87,7 @@ describe('a structured limit the worker emits is a limit of the turn on the core
       ...emitterScope([]), claudeLimitEvidenceAfterMs: Date.parse('2026-12-04T02:00:00Z'),
       claudeLimitRecoveryRevision: 0, cliRestartInProgress: false,
       bridgeJsonlPath: '/test/current.jsonl', sessionIdFromJsonlPath: () => 'current',
-      isTranscriptRateLimitEvent, classifyClaudeTerminalEvent, eventTimeMs,
+      isTranscriptRateLimitEvent, classifyClaudeTerminalEvent, isClaudeUserInterruptEvent, eventTimeMs,
       apiErrorMessageText, structuredRateLimitState, isClaudeQuotaRejection, releaseClaudeQuotaAttempt: () => {},
       ownerChooserLastLogin: { key: 'active' },
       sendClaudeQuota: (signal: unknown) => seen.push(signal),
@@ -110,6 +110,35 @@ describe('a structured limit the worker emits is a limit of the turn on the core
       message: { role: 'assistant', content: [{ type: 'text', text: 'API Error: 429 rate_limit_error' }] } }]);
     expect(seen.map(s => s.kind)).toEqual(['answered', 'refused']);
     expect(seen[1].refusal).toMatchObject({ id: 'new-refusal', nativeId: 'current', login: 'active' });
+  });
+
+  it('ends a recovery attempt on its first model output, or on an interrupt before it', () => {
+    const seen: any[] = [];
+    const released: string[] = [];
+    const scope = {
+      ...emitterScope([]), claudeLimitEvidenceAfterMs: Date.parse('2026-12-04T02:00:00Z'),
+      claudeLimitRecoveryRevision: 0, cliRestartInProgress: false,
+      bridgeJsonlPath: '/test/current.jsonl', sessionIdFromJsonlPath: () => 'current',
+      isTranscriptRateLimitEvent, classifyClaudeTerminalEvent, isClaudeUserInterruptEvent, eventTimeMs,
+      apiErrorMessageText, structuredRateLimitState, isClaudeQuotaRejection,
+      releaseClaudeQuotaAttempt: (reason: string) => released.push(reason),
+      ownerChooserLastLogin: { key: 'active' },
+      sendClaudeQuota: (signal: unknown) => seen.push(signal),
+      claudeQuotaState: { active: { id: 'known' } }, claudeQuotaRefusalPending: false,
+    };
+    const emit = loadWorkerFunction<(events: readonly TranscriptEvent[]) => void>('maybeEmitStructuredRateLimit', scope);
+    emit([{
+      type: 'user', sessionId: 'current', timestamp: '2026-12-04T02:00:01Z',
+      message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] },
+    }]);
+    expect(released).toEqual(['interrupted']);
+    emit([{
+      type: 'assistant', sessionId: 'current', timestamp: '2026-12-04T02:00:03Z',
+      message: { role: 'assistant', model: 'claude-test', stop_reason: 'tool_use',
+        content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'sleep 5' } }] },
+    }]);
+    expect(seen.map(s => s.kind)).toEqual(['answered']);
+    expect(seen[0].at).toBe(Date.parse('2026-12-04T02:00:03Z'));
   });
 
   it('Codex rollout usage-limit terminal', () => {

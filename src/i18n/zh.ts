@@ -359,6 +359,7 @@ export const messages: Record<string, string> = {
   'worker.claude_quota_refused': '⚠️ {cliName} 已达使用限额（{retryLabel}），这一轮被拒绝、没有执行。之后排队的消息已保留，额度恢复后自动继续，无需重发。',
   'worker.claude_quota_ready_blocked': '⚠️ {cliName} 的额度已到恢复时间，但终端停在无法安全操作的界面，排队的消息仍保留。请打开 Web 终端处理，或发一条新消息让我重新检查。',
   'worker.claude_quota_identity_unverified': '⚠️ 这个会话无法核实 {cliName} 当前登录的账号，换号不会立即生效；额度刷新后（{retryLabel}）排队的消息会自动继续。如已切换到有额度的账号，执行 /restart 重启会话即可重新确认。',
+  'worker.claude_quota_stalled': '⚠️ {cliName} 的额度已到恢复时间，但自动恢复的那次尝试没有拿到结果（失败、被中断或遇到重启），为免重复消耗，定时任务先暂停。发一条消息即可继续，排队的任务会随后执行。',
   'worker.claude_quota_raw_held': '⚠️ {cliName} 已达使用限额，{command} 已保留，额度恢复后自动执行，无需重发。在输入框可用时，/model 等本地命令会照常执行。',
   'worker.agy_rotate.switching': '🔄 Antigravity 账号 {fromAccount} 已达限额，已自动轮换至 {toAccount}，正在重启会话并重试本轮消息…',
   'worker.agy_rotate.switching_no_replay': '🔄 Antigravity 账号 {fromAccount} 已达限额，已自动轮换至 {toAccount}，正在重启会话…',

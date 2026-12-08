@@ -578,6 +578,18 @@ export function promoteInteractiveInputPastSchedules(
     });
 }
 
+/** A Claude quota grant names one input; everything queued in front of it is
+ * held by the same quota (scheduled runs, a restart note on one), so the
+ * granted person moves to the head instead of waiting behind them. */
+export function promoteQuotaGrantPastHeldInputs(
+  pending: PendingCliInput[],
+  granted: (input: PendingCliInput) => boolean,
+  mayControlActiveTurn: (input: PendingCliInput) => boolean,
+): boolean {
+  return promoteInteractiveInputPastPrefix(pending, input => granted(input) && mayControlActiveTurn(input),
+    item => !granted(item), false);
+}
+
 /** A quota hold applies only to automatic ticks, not to an owner's urgent input.
  * Promote across precisely the inputs that the quota gate would hold. */
 export function promoteInteractiveInputPastQuotaSchedules(

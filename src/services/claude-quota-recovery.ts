@@ -28,6 +28,9 @@ export interface ClaudeQuotaEpisode extends ClaudeQuotaRefusal {
   automaticAttempted?: true;
   /** Latest written recovery attempt; a refusal after it is a new episode. */
   lastAttemptAt?: number;
+  /** The owner was told that the spent automatic attempt left automatic
+   * inputs waiting for a person. */
+  stalledNotified?: true;
 }
 
 export interface ClaudeQuotaRecovery {
@@ -47,7 +50,10 @@ export type ClaudeQuotaSignal =
   /** The claim was not used, or its attempt ended without model evidence.
    * `requeued` means the attempted input is back in the queue unwritten. */
   | { kind: 'released'; episodeId: string; claimId: string; requeued?: true }
-  | { kind: 'answered'; nativeId?: string; turnId?: string; at: number };
+  | { kind: 'answered'; nativeId?: string; turnId?: string; at: number }
+  /** Past the reset, the automatic attempt is spent without a result (it
+   * failed, was stopped or a restart cut it off) and only automatic inputs wait. */
+  | { kind: 'stalled'; episodeId: string; inputTurnId: string };
 
 /** Only a refusal with quota meaning opens an episode: a quota phrase or a
  * stated reset. Claude's own "not your usage limit" 429s and bare 429s stay on
@@ -135,5 +141,9 @@ export function advanceClaudeQuota(
       // the live CLI now writes; unsolicited output must be in the refused one.
       if (!claim && active.nativeId && signal.nativeId !== active.nativeId) return current;
       return { retiredBefore: signal.at };
+    case 'stalled':
+      if (!active || active.id !== signal.episodeId || claim || !active.automaticAttempted
+        || active.stalledNotified || !claudeQuotaRetryReady(active, now)) return current;
+      return { active: { ...active, stalledNotified: true } };
   }
 }

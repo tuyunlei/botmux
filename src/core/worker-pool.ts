@@ -30167,14 +30167,16 @@ function setupWorkerHandlers(
       || admitScheduledInput(ds.session, ds.larkAppId, signal.inputTurnId, callbacks?.loadScheduledTaskForInput,
         (taskId, runId) => scheduledRunTriggerForWorker(ds, taskId, runId)) === 'allow';
     let next = claimAllowed ? advanceClaudeQuota(input, signal, now) : input;
-    const target = signal.kind === 'menu' ? signal.inputTurnId : turnId;
+    const target = signal.kind === 'menu' || signal.kind === 'stalled' ? signal.inputTurnId : turnId;
     const grant = signal.kind === 'menu' && next?.active?.claim?.id === signal.requestId;
-    // A silent scheduled run stays silent except for this blocking notice: it
+    // A silent scheduled run stays silent except for these blocking notices: it
     // has nobody else to tell that the run is waiting on Claude's limit.
     const visible = !!target && !isSilentMessageListenerSession(ds.session)
       && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })
       && (!managedAuxUiSuppressed(target, undefined)
         || (isSilentScheduledTurn(ds, target) && !isDutyTurn(target) && !isDutyOwnerTurn(target)));
+    const stalled = signal.kind === 'stalled' && visible && !!next?.active?.stalledNotified
+      && !previous?.active?.stalledNotified;
     const notify = visible && next?.active && !next.active.notified && !grant
       && (signal.kind === 'refused' || signal.kind === 'menu');
     if (notify && next?.active) next = { active: { ...next.active, notified: true } };
@@ -30216,6 +30218,13 @@ function setupWorkerHandlers(
         syncUsageRefreshTimer(ds);
         scheduleUsageLimitCardPatch(ds);
       }
+    }
+    if (stalled && next?.active) {
+      const body = tr('worker.claude_quota_stalled', { cliName: sessionCliDisplayName(ds, botCfg) }, loc);
+      const ownerOpenId = ds.session.ownerOpenId;
+      scopedReply(ownerOpenId ? `<at id=${ownerOpenId}></at> ${body}` : body, 'text', target).catch((err: any) => {
+        logger.debug(`[${t}] Failed to deliver Claude quota stall notice: ${err?.message ?? err}`);
+      });
     }
     if (notify && next?.active) {
       const episode = next.active;

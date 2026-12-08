@@ -150,10 +150,21 @@ it('lets the scheduled head make one attempt after the reset and tells a silent 
     // Once written, the grant cannot admit the head again.
     await receive({ type: 'admit_scheduled_input', requestId: 'again', turnId });
     expect(worker.send).toHaveBeenLastCalledWith({ type: 'scheduled_input_admitted', requestId: 'again', decision: 'retain' });
+    // A restart cuts the attempt off: the new worker takes the claim back,
+    // the spent chance stays spent, and the silent run is told once.
+    await receive({ type: 'claude_quota', signal: { kind: 'observe', runtime: 'w:2' } });
+    expect(session.claudeQuotaRecovery?.active).toMatchObject({ automaticAttempted: true });
+    expect(session.claudeQuotaRecovery?.active?.claim).toBeUndefined();
+    const stalled = { kind: 'stalled', episodeId: 'silent-refusal', inputTurnId: turnId } as const;
+    await receive({ type: 'claude_quota', signal: stalled });
+    await receive({ type: 'claude_quota', signal: stalled });
+    expect(reply).toHaveBeenCalledTimes(2);
+    expect(String(reply.mock.calls[1]![1])).toContain('定时任务先暂停');
+    expect(session.claudeQuotaRecovery?.active?.stalledNotified).toBe(true);
     await vi.advanceTimersByTimeAsync(1);
     await receive({ type: 'claude_quota', signal: { kind: 'answered', nativeId: 'native', at: Date.now() } });
     expect(session.claudeQuotaRecovery?.active).toBeUndefined();
-    expect(reply).toHaveBeenCalledTimes(1);
+    expect(reply).toHaveBeenCalledTimes(2);
   } finally {
     vi.clearAllTimers();
     vi.useRealTimers();

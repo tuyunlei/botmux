@@ -225,7 +225,7 @@ import { applySessionTempEnv, ensureSessionTempDir } from './core/session-temp.j
 // Central no-transport predicate. Aliased because a local `const larkTransportEnabled`
 // (the role-library gate) already binds that name in one function scope.
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
-import { drainTranscript, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, classifyClaudeTerminalEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, jsonlContainsFingerprint, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
+import { drainTranscript, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, classifyClaudeTerminalEvent, isClaudeUserInterruptEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, jsonlContainsFingerprint, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
 import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
 import { updateClaudeStateFile } from './core/claude-folder-trust.js';
 import { localTurnFailureNotice } from './services/local-turn-failure.js';
@@ -337,6 +337,7 @@ import {
   pendingInputMayFlush,
   promoteInteractiveInputPastSchedules,
   promoteInteractiveInputPastQuotaSchedules,
+  promoteQuotaGrantPastHeldInputs,
   heldBotInputAllowsTypeAhead,
   isHeldBotInput,
   pendingInputAllowsTypeAhead,
@@ -15786,10 +15787,14 @@ function deliverRestartInterruptionNote(promptConfirmed = true): void {
     }
   }
   log(`Restart interruption note ${delivered ? 'queued for the resumed CLI' : 'not deliverable — notice only'}`);
+  // A Claude quota episode whose automatic attempt is spent keeps automatic
+  // inputs queued until a person writes: the CLI was not asked to continue.
+  const quotaHeld = delivered && !!claudeLimitEvidenceAfterMs && !!claudeQuotaState?.active?.automaticAttempted
+    && claudeQuotaBlocksAutomatic() && !claudeQuotaHumanInput();
   send({
     type: 'user_notify',
     kind: 'restart_interruption',
-    message: restartInterruptionNotice(work, { cliName: cliName(), noteDelivered: delivered }),
+    message: restartInterruptionNotice(work, { cliName: cliName(), noteDelivered: delivered && !quotaHeld }),
     ...(noticeTurnId ? { turnId: noticeTurnId } : {}),
   });
 }
@@ -20510,7 +20515,10 @@ function maybeEmitStructuredRateLimit(events: readonly TranscriptEvent[]): void 
       if (ev.isSidechain || (ev.sessionId && ev.sessionId !== nativeId)) continue;
       const outcome = classifyClaudeTerminalEvent(ev);
       const at = eventTimeMs(ev) ?? 0;
-      if (ev.message?.model && ev.message.model !== '<synthetic>' && outcome?.status === 'completed') {
+      // The first real model output (a tool call included) proves the login
+      // has quota; the turn need not finish first.
+      if (ev.type === 'assistant' && ev.message?.model && ev.message.model !== '<synthetic>'
+        && ev.isApiErrorMessage !== true && outcome?.status !== 'rate_limited') {
         if (at > claudeLimitEvidenceAfterMs) {
           claudeLimitEvidenceAfterMs = at;
           if (claudeQuotaState || claudeQuotaRefusalPending) {
@@ -20518,6 +20526,8 @@ function maybeEmitStructuredRateLimit(events: readonly TranscriptEvent[]): void 
             sendClaudeQuota({ kind: 'answered', nativeId, turnId: currentBotmuxTurnId, at }, currentBotmuxTurnId);
           }
         }
+      } else if (at > claudeLimitEvidenceAfterMs && isClaudeUserInterruptEvent(ev)) {
+        releaseClaudeQuotaAttempt('interrupted', at);
       } else if (outcome && outcome.status !== 'completed' && outcome.status !== 'rate_limited'
         && at > claudeLimitEvidenceAfterMs) {
         releaseClaudeQuotaAttempt(outcome.status, at);
@@ -31384,6 +31394,9 @@ let ownerChooserLoginProbe: (() => Promise<ClaudeChooserLogin | undefined>) | un
 let ownerChooserLastLogin: ClaudeChooserLogin | undefined;
 let ownerChooserCurrentLogin: ClaudeChooserLogin | undefined;
 let ownerChooserLoginProbePending = false;
+/** The running `claude auth status`: it settles when it exits, and a new CLI
+ * generation stops it rather than letting it answer for the wrong process. */
+let ownerChooserProbeChild: ReturnType<typeof execFile> | undefined;
 /** Login probes during an episode follow a new human intent or a changed
  * viewport, at most one per episode per minute. Triggers inside that window
  * merge into one deferred check; a quiet wait runs no probe at all. */
@@ -31506,7 +31519,8 @@ function configureOwnerChooserLogin(bin: string, cwd: string, env: NodeJS.Proces
       resolve(undefined);
       return;
     }
-    execFile(bin, ['auth', 'status', '--json'], { cwd, env, timeout: 3_000, maxBuffer: 8192 }, (err, out) => {
+    const child = execFile(bin, ['auth', 'status', '--json'], { cwd, env, maxBuffer: 8192 }, (err, out) => {
+      if (ownerChooserProbeChild === child) ownerChooserProbeChild = undefined;
       if (err) { resolve(undefined); return; }
       try {
         const status = JSON.parse(out);
@@ -31521,6 +31535,7 @@ function configureOwnerChooserLogin(bin: string, cwd: string, env: NodeJS.Proces
         resolve({ email, key: createHash('sha256').update(JSON.stringify([accountId, organizationId])).digest('hex') });
       } catch { resolve(undefined); }
     });
+    ownerChooserProbeChild = child;
   });
 }
 
@@ -31534,6 +31549,8 @@ function refreshOwnerChooserLogin(onLogin?: (login: ClaudeChooserLogin | undefin
     ownerChooserLoginProbePending = false;
     ownerChooserCurrentLogin = login;
     onLogin?.(login);
+    // An intent that arrived while this probe ran was skipped; recheck once.
+    if (claudeQuotaState?.active && !claudeQuotaState.active.claim) scheduleOwnerChooserCheck();
   });
 }
 
@@ -31560,7 +31577,17 @@ function requestClaudeQuotaRecovery(screen: ReturnType<typeof parseClaudeOwnerSc
   const now = Date.now();
   const ready = claudeQuotaRetryReady(episode, now);
   const choice = claudeQuotaRecoveryInput(episode, now);
-  if (!choice) return;
+  if (!choice) {
+    // The automatic attempt is spent without a result and nobody is waiting:
+    // the owner is told once that a message continues the queue.
+    const turnId = pendingMessages[0]?.turnId;
+    if (!turnId || !ready || !episode.automaticAttempted || episode.stalledNotified) return;
+    if (ownerChooserNotices?.episode !== episode.id) ownerChooserNotices = { episode: episode.id, sent: new Set() };
+    if (ownerChooserNotices.sent.has('stalled')) return;
+    ownerChooserNotices.sent.add('stalled');
+    sendClaudeQuota({ kind: 'stalled', episodeId: episode.id, inputTurnId: turnId }, turnId);
+    return;
+  }
   const canEscape = screen?.kind !== 'rate_limit_menu' || screen.canEscape !== false;
   const generation = cliSpawnGeneration;
   const webInput = webTerminalInputGeneration;
@@ -31685,6 +31712,11 @@ function authorizeClaudeQuotaGrant(request: NonNullable<typeof ownerChooserMenuR
   if (!menu && !(!screen && hasClaudeOwnerComposer(raw))) return false;
   if (menu && sendTermActionOnce(target, 'esc') === false) return false;
   ownerChooserPermit = { id: claim.id, turnId: claim.turnId, generation: cliSpawnGeneration, used: false };
+  // The granted person goes first: inputs in front of it are held by this quota.
+  if (pendingMessages[0]?.turnId !== claim.turnId) {
+    promoteQuotaGrantPastHeldInputs(pendingMessages, input => input.turnId === claim.turnId,
+      input => !activeTurnAuthority.blocks(turnAuthorityIdentity(input)));
+  }
   log(`Claude quota recovery authorized (viewportChecks=${ownerChooserViewportChecks}, menu=${menu}, automatic=${!!claim.automatic})`);
   ownerChooserViewportChecks = 0;
   if (claim.changedLogin && ownerChooserCurrentLogin?.key === claim.changedLogin) ownerChooserLastLogin = ownerChooserCurrentLogin;
@@ -37696,6 +37728,11 @@ function promotePendingHumanInterruption(): boolean {
   if (durableTurnInFlight || directRpcTurnBlocksTypeAhead()) return false;
   const queue = lastInitConfig?.adoptMode && pendingAdoptMessages.length > 0 ? pendingAdoptMessages : pendingMessages;
   const head = queue[0] ?? {};
+  const permit = ownerChooserPermit;
+  if (serialClaude && isPromptReady && permit && !permit.used && permit.generation === cliSpawnGeneration
+    && permit.turnId && head.turnId !== permit.turnId
+    && promoteQuotaGrantPastHeldInputs(queue, input => input.turnId === permit.turnId,
+      input => !activeTurnAuthority.blocks(turnAuthorityIdentity(input)))) return true;
   const quotaBlockedAutomaticHead = isPromptReady && automaticScheduledInputTask(head) !== undefined
     && claudeQuotaBlocksAutomatic();
   if (quotaBlockedAutomaticHead) {
@@ -38659,7 +38696,10 @@ async function flushPending(): Promise<void> {
       }
       // Plugin context is prepared for the write that actually happens; an
       // input held by a quota episode may be delivered days later.
-      if (catalogAdmissionHead && !claudeQuotaCanWrite(catalogAdmissionHead)) break;
+      if (catalogAdmissionHead && !claudeQuotaCanWrite(catalogAdmissionHead)) {
+        keepPromptReadyAfterHold();
+        break;
+      }
       let turnInput: TurnInputResult | undefined;
       if (lastInitConfig?.pluginTurnContext && catalogAdmissionHead?.turnId) {
         const contextBackend: SessionBackend = backend;
@@ -38680,7 +38720,12 @@ async function flushPending(): Promise<void> {
           && !(serialClaude && canSupersedeIdleHoldFor(catalogAdmissionHead)))
           || hookReviewHoldsQueuedWrite()) break;
       }
-      if (claudeOwnerChooserHoldsInput('Flush') || !claudeQuotaCanWrite(pendingMessages[0]!)) break;
+      if (claudeOwnerChooserHoldsInput('Flush') || !claudeQuotaCanWrite(pendingMessages[0]!)) {
+        // A quota or dialog hold wrote nothing: an open composer stays ready,
+        // so the grant that later arrives for it still finds a ready prompt.
+        keepPromptReadyAfterHold();
+        break;
+      }
       const item = freshnessInputQueue.takeNormal();
       if (!item) break;
       // A follow-up turn must never be written onto a degraded model while the
@@ -49558,6 +49603,8 @@ async function spawnCliBody(
     }
     ownerChooserLoginProbe = undefined;
     ownerChooserLoginProbePending = false;
+    ownerChooserProbeChild?.kill();
+    ownerChooserProbeChild = undefined;
     ownerChooserLastLogin = ownerChooserCurrentLogin = undefined;
     ownerChooserProbeDomain = undefined;
     if (cfg.cliId === 'claude-code' && !cfg.adoptMode && !cfg.wrapperCli
@@ -62037,6 +62084,7 @@ process.on('exit', () => {
   }
   stopNativeSessionTitleSync();
   stopLocalSessionReadyChannel();
+  try { ownerChooserProbeChild?.kill(); } catch { /* the probe exits on its own */ }
   teardownSandboxBestEffort();
   stopCodexRpcEngine();
 });

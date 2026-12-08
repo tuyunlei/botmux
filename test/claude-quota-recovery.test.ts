@@ -129,6 +129,17 @@ describe('Claude quota recovery in the daemon session record', () => {
     const requeued = advanceClaudeQuota(attempted, { kind: 'released', episodeId: a.id, claimId: 'permit-a', requeued: true }, 5_200);
     expect(requeued?.active?.automaticAttempted).toBeUndefined();
     expect(advanceClaudeQuota(requeued, { ...auto, requestId: 'again' }, 5_300)?.active?.claim?.id).toBe('again');
+    // A spent chance with only automatic inputs waiting is reported once,
+    // including when a new worker took the attempt's claim back.
+    const stalled = { kind: 'stalled', episodeId: a.id, inputTurnId: 'schedule:a1b2c3d4:y' } as const;
+    expect(advanceClaudeQuota(attempted, stalled, 5_300)).toBe(attempted);
+    expect(advanceClaudeQuota(requeued, stalled, 5_300)).toBe(requeued);
+    const taken = advanceClaudeQuota(attempted, { kind: 'observe', runtime: 'next-worker:1' }, 5_300);
+    expect(taken?.active?.claim).toBeUndefined();
+    const told = advanceClaudeQuota(taken, stalled, 5_400);
+    expect(told?.active?.stalledNotified).toBe(true);
+    expect(advanceClaudeQuota(told, stalled, 5_500)).toBe(told);
+    expect(advanceClaudeQuota(told, { ...menu, requestId: 'person' }, 5_500)?.active?.claim?.id).toBe('person');
   });
 
   it('opens an episode only for a refusal with quota meaning', () => {

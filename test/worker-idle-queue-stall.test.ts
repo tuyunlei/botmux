@@ -1450,6 +1450,26 @@ describe('scheduled admission at the real worker drain', () => {
     expect(h.pendingMessages.map(item => item.turnId)).toEqual(['om_human', turnId]);
   });
 
+  it('moves the granted person past a restart note the quota holds on a scheduled turn', () => {
+    const h = ready();
+    h.usesClaudeForegroundFifo = () => true;
+    h.claudeQuotaState = { active: { id: 'limit' } };
+    h.claudeQuotaBlocksAutomatic = () => true;
+    h.cliSpawnGeneration = 3;
+    // fork.72's restart note carries the scheduled turn id but no scheduled run.
+    h.pendingMessages.splice(0, h.pendingMessages.length, { turnId, content: 'restart note' });
+    const human = { turnId: 'om_human', content: 'recover', trustedCaller: {
+      requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const,
+    } };
+    h.pendingMessages.push(human);
+    const promote = loadWorkerFunction<() => boolean>('promotePendingHumanInterruption', h);
+    h.ownerChooserPermit = { id: 'grant', turnId: 'om_human', generation: 2, used: false };
+    expect(promote()).toBe(false);
+    h.ownerChooserPermit = { id: 'grant', turnId: 'om_human', generation: 3, used: false };
+    expect(promote()).toBe(true);
+    expect(h.pendingMessages.map(item => item.turnId)).toEqual(['om_human', turnId]);
+  });
+
   it('STOP clears the associated automatic backlog while ordinary, manual and other-task inputs stay usable', async () => {
     const h = ready(); h.currentBotmuxTurnId = turnId;
     const manual = { ...scheduled(), turnId: 'schedule:a1b2c3d4:aaaaaaaa-1234-1234-1234-123456789abc',
