@@ -597,4 +597,50 @@ describe('Claude receipt queue redrive', () => {
     observe([]);
     expect(schedule).toHaveBeenCalledOnce();
   });
+
+  it('returns a dead Claude process’s held input to the queue once and lets IPC run', () => {
+    const held = { turnId: 'old-held', content: 'retained follow-up' };
+    const newer = { turnId: 'new-arrival', content: 'subsequent input' };
+    const pendingMessages = [newer];
+    const scheduled: Array<() => void> = [];
+    const persist = vi.fn();
+    const scope = {
+      backgroundTaskTracker: { canStartForegroundTurn: () => false },
+      refreshBackgroundWait: () => {},
+      claudeSteerReceipts: [{ item: held, status: 'held' }],
+      claudeSteerJournal: 'fixture-journal',
+      claudeForegroundRuntime: () => undefined,
+      refreshClaudeSteerReceipt: () => {},
+      claudeSteerProcessGone: () => true,
+      inspectRetiredClaudeSteer: () => 'unconsumed',
+      dropFailedBridgeMark: () => {},
+      dropQueuedTurnRecord: () => {},
+      turnTerminalEmitted: () => false,
+      persistClaudeSteerAttempt: persist,
+      shortCorrelationId: (turnId: string) => turnId,
+      log: () => {},
+      closeRequested: false,
+      cliSubmissionInFlight: undefined,
+      pendingMessages,
+      claudeSteerWaitingForFingerprint: () => false,
+      queueMicrotask: (callback: () => void) => scheduled.push(callback),
+      flushPending: () => observe([]),
+    };
+    const observe = loadWorkerFunction<(events: TranscriptEvent[]) => void>('observeClaudeBackgroundTasks', {
+      ...scope,
+      refreshClaudeSteerReceipts: loadWorkerFunction('refreshClaudeSteerReceipts', scope),
+    });
+
+    observe([]);
+    expect(persist).toHaveBeenCalledOnce();
+    expect(persist).toHaveBeenCalledWith('fixture-journal', expect.objectContaining({ item: held, replayReady: true }),
+      expect.objectContaining({ item: held, status: 'held' }));
+    expect(pendingMessages).toEqual([held, newer]);
+    expect(scheduled).toHaveLength(1);
+
+    scheduled.shift()!();
+    expect(scheduled).toHaveLength(0);
+    expect(persist).toHaveBeenCalledOnce();
+    expect(pendingMessages).toEqual([held, newer]);
+  });
 });
