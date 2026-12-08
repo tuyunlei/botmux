@@ -324,8 +324,10 @@ describe('Feishu observe subscriptions', () => {
     publishTurnLifecycle({ ...ds, chatId: 'oc_other' }, 'committed', { turnId: 'om_other' });
     publishTurnFinished(ds, { ...correlation, status: 'completed' });
     publishTurnFinished(ds, { ...correlation, status: 'failed' });
-    publishDeliveryConfirmed({ appId, chatId, operation: 'send', messageId: 'om_out', correlation, needsAttentionFrom: 'ou_recipient' });
-    publishDeliveryConfirmed({ appId, operation: 'update', messageId: 'om_out', operationId: 'fixture-update', correlation });
+    publishDeliveryConfirmed({ appId, chatId, operation: 'send', messageId: 'om_out', correlation,
+      needsAttentionFrom: 'ou_recipient', content: 'the final sent text', revision: '1234' });
+    publishDeliveryConfirmed({ appId, operation: 'update', messageId: 'om_out', operationId: 'fixture-update',
+      correlation, content: 'the updated text', revision: '1235' });
     const journal = openEventJournal(dir, appId);
     cleanup.push(() => journal.close());
     const events: EventV1[] = [];
@@ -335,8 +337,9 @@ describe('Feishu observe subscriptions', () => {
       && event.scope.kind === 'chat' && event.scope.id === chatId)).toBe(true);
     expect(events[1]?.data).toEqual({ evidence: 'worker_queue_commit' });
     expect(events[2]?.data).toEqual({ status: 'completed' });
-    expect(events[3]?.data).toMatchObject({ operation: 'send', needsAttentionFrom: 'ou_recipient' });
-    expect(events[4]?.data).toMatchObject({ operation: 'update' });
+    expect(events[3]?.data).toMatchObject({ operation: 'send', needsAttentionFrom: 'ou_recipient',
+      content: 'the final sent text', revision: '1234' });
+    expect(events[4]?.data).toMatchObject({ operation: 'update', content: 'the updated text', revision: '1235' });
     expect(events[4]?.data).not.toHaveProperty('needsAttentionFrom');
   });
 
