@@ -1,3 +1,4 @@
+import { formatAgentTime } from '../utils/agent-time.js';
 import type { Session } from '../types.js';
 import type { PromptInjection } from '../core/prompt-injection.js';
 import { escapeXmlAttr } from '../utils/xml.js';
@@ -24,6 +25,7 @@ export interface RelatedTopicsLookupInput {
 
 export interface RelatedTopicsHintOptions {
   enabled: boolean;
+  timeZone?: string;
   promptInjection?: PromptInjection;
   anchor: string;
   visibleSessionIds: ReadonlySet<string>;
@@ -43,17 +45,12 @@ function shortTitle(value: string): string {
   return points.length <= RELATED_TOPICS_TITLE_MAX ? points.join('') : `${points.slice(0, RELATED_TOPICS_TITLE_MAX - 1).join('')}…`;
 }
 
-function isoTime(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return '';
-  try { return new Date(value).toISOString(); } catch { return ''; }
-}
-
 /** Metadata only: historical message bodies never enter this render boundary. */
-export function buildRelatedTopicsHint(tag: string, topics: readonly TopicSummary[]): string {
+export function buildRelatedTopicsHint(tag: string, topics: readonly TopicSummary[], timeZone?: string): string {
   if (!topics.length) return '';
   const lines = [`<related_topics tag="${escapeXmlAttr(compact(tag))}">`];
   for (const topic of topics.slice(0, RELATED_TOPICS_MAX_ITEMS)) {
-    const lastActiveAt = isoTime(topic.lastActiveAt);
+    const lastActiveAt = topic.lastActiveAt > 0 ? formatAgentTime(topic.lastActiveAt, timeZone) : undefined;
     lines.push(`  <topic title="${escapeXmlAttr(shortTitle(topic.title))}" anchor="${escapeXmlAttr(compact(topic.anchor))}"`
       + ` status="${topic.status === 'closed' ? 'closed' : 'open'}"${lastActiveAt ? ` last_active_at="${lastActiveAt}"` : ''} />`);
   }
@@ -92,5 +89,5 @@ export function relatedTopicsHintForSession(target: RelatedTopicsHintTarget, opt
     assistantOwnerOpenId: options.assistantOwnerOpenId,
   }).filter(topic => topic.sessions.some(session => options.visibleSessionIds.has(session.sessionId)));
   target.lastInjectedRelatedTopicsTagSeq = seq;
-  return buildRelatedTopicsHint(tag, topics) || undefined;
+  return buildRelatedTopicsHint(tag, topics, options.timeZone) || undefined;
 }
