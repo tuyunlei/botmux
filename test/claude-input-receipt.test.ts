@@ -2,7 +2,7 @@ import { appendFileSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { claudeSteerJournalDirectory, finishClaudeSteerAttempt, observeClaudeInputReceipt,
+import { claudeSteerAttemptKey, claudeSteerJournalDirectory, finishClaudeSteerAttempt, inspectRetiredClaudeSteer, observeClaudeInputReceipt,
   persistClaudeSteerAttempt, readClaudeSteerAttempts, type ManagedClaudeSteerAttempt } from '../src/services/claude-input-receipt.js';
 import { drainTranscript, fingerprintPromptText, type TranscriptEvent } from '../src/services/claude-transcript.js';
 
@@ -55,12 +55,30 @@ describe('pending Claude steer journal', () => {
       const journal = claudeSteerJournalDirectory(home, 'cli_test', 'session_1');
       persistClaudeSteerAttempt(journal, attempt);
       expect(readClaudeSteerAttempts(journal)).toEqual([attempt]);
+      const damaged = 'd'.repeat(64);
+      writeFileSync(join(journal, damaged + '.json'), 'partial');
+      const invalid: string[] = [];
+      expect(readClaudeSteerAttempts(journal, key => invalid.push(key))).toEqual([attempt]);
+      expect(invalid).toEqual([damaged]);
+      expect(invalid).not.toContain(claudeSteerAttemptKey(attempt.item));
+      expect(inspectRetiredClaudeSteer(attempt)).toBe('unconsumed');
+      expect(inspectRetiredClaudeSteer({ ...attempt, accountCopyPending: true })).toBe('unknown');
+      const parked = { ...attempt, replayReady: true } as const;
+      persistClaudeSteerAttempt(journal, parked, attempt);
+      expect(readClaudeSteerAttempts(journal)).toEqual([parked]);
+      expect(() => persistClaudeSteerAttempt(journal, attempt, attempt)).toThrow('changed');
+      persistClaudeSteerAttempt(journal, attempt, parked);
+
       expect(() => persistClaudeSteerAttempt(journal, attempt)).toThrow('already exists');
       const [restored] = readClaudeSteerAttempts(journal);
       expect(drainTranscript(path, restored!.startOffset).events).toEqual([]);
       appendFileSync(path, JSON.stringify(fold(prompt, true)) + '\n');
       const delta = drainTranscript(path, restored!.startOffset);
       expect(observeClaudeInputReceipt('unseen', fingerprint, 'inbox', delta.events)).toBe('consumed');
+      expect(inspectRetiredClaudeSteer(attempt)).toBe('consumed');
+      expect(inspectRetiredClaudeSteer({ ...attempt, file: '0:0' })).toBe('unknown');
+      appendFileSync(path, '{');
+      expect(inspectRetiredClaudeSteer(attempt)).toBe('unknown');
       finishClaudeSteerAttempt(journal, restored!);
       expect(readClaudeSteerAttempts(journal)).toEqual([]);
       const nextAttempt = { ...attempt, attemptId: 'b'.repeat(32) };

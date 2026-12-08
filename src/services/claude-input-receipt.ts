@@ -1,11 +1,14 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import type { PendingCliInput } from '../utils/pending-input-queue.js';
 import { sameActiveClaudeDelivery, validActiveClaudeDeliveryId, type ActiveClaudeSteerInput,
   type ActiveClaudeSteerReceipt } from '../core/active-claude-steer.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import { pidNotProvablyGone } from '../utils/process-alive.js';
+import { readAttestedProcessStartIdentity, readLinuxBootIdentity } from '../utils/process-identity.js';
+import { scanJsonlFromOffset } from './jsonl-cursor.js';
 import {
   extractClaudeInboxPrompt,
   extractTurnStartText,
@@ -47,7 +50,9 @@ export function observeClaudeInputReceipt(
 export interface ManagedClaudeSteerAttempt {
   attemptId: string;
   item: Pick<PendingCliInput, 'turnId' | 'content' | 'dispatchAttempt'
-    | 'durablePrimaryInbox' | 'structuredSourceTurnIds' | 'queuedActivationToken' | 'activeClaudeSteer'>;
+    | 'durablePrimaryInbox' | 'structuredSourceTurnIds' | 'queuedActivationToken' | 'activeClaudeSteer'
+    | 'chatPrompt' | 'replyTurnId' | 'queueAfterActiveTurn' | 'foreignBotInput' | 'trustedCaller' | 'trustedController'
+    | 'turnCallerOpenId' | 'scheduledRun' | 'vcMeetingImTurnOrigin' | 'taskContinuation' | 'linkRefMode'>;
   path: string;
   file: string;
   /** The first byte Claude could have written for this attempt. */
@@ -57,6 +62,49 @@ export interface ManagedClaudeSteerAttempt {
   nativeSessionId: string;
   pid: number;
   processStart: string;
+  durableProcessIdentity?: string;
+  armedAt?: number;
+  replayReady?: true;
+  accountCopyPending?: true;
+}
+
+export function claudeSteerProcessIdentity(pid: number): string | undefined {
+  const identity = readAttestedProcessStartIdentity(pid);
+  if (!identity) return;
+  if (process.platform !== 'linux') return identity;
+  const boot = readLinuxBootIdentity();
+  return boot ? boot + ':' + identity : undefined;
+}
+
+export function claudeSteerProcessGone(attempt: ManagedClaudeSteerAttempt): boolean {
+  if (!pidNotProvablyGone(attempt.pid)) return true;
+  if (!attempt.durableProcessIdentity) return false;
+  const identity = claudeSteerProcessIdentity(attempt.pid);
+  return identity !== undefined && identity !== attempt.durableProcessIdentity;
+}
+
+/** An absence proof must cover the complete, unmodified file window. The
+ * normal live transcript reader deliberately skips malformed records. */
+export function inspectRetiredClaudeSteer(attempt: ManagedClaudeSteerAttempt): 'unconsumed' | 'consumed' | 'unknown' {
+  if (attempt.accountCopyPending) return 'unknown';
+  try {
+    const stamp = statSync(attempt.path);
+    if (stamp.size < attempt.startOffset || `${stamp.dev}:${stamp.ino}` !== attempt.file) return 'unknown';
+    let receipt: ClaudeInputReceipt = 'unseen';
+    const scan = scanJsonlFromOffset(attempt.path, attempt.startOffset, {
+      expectedStat: stamp, endOffset: stamp.size,
+      onLine: line => {
+        if (!line.trim()) return;
+        const event = JSON.parse(line) as TranscriptEvent;
+        if (!event || typeof event !== 'object' || Array.isArray(event)) throw new Error('Invalid Claude transcript row');
+        receipt = observeClaudeInputReceipt(receipt, attempt.fingerprint, attempt.transport, [event]);
+      },
+    });
+    if (!scan || scan.pendingTail || scan.newOffset !== stamp.size) return 'unknown';
+    return (receipt as ClaudeInputReceipt) === 'consumed' ? 'consumed' : 'unconsumed';
+  } catch {
+    return 'unknown';
+  }
 }
 
 export function claudeSteerJournalDirectory(dataDir: string, appId: string, sessionId: string): string {
@@ -66,11 +114,14 @@ export function claudeSteerJournalDirectory(dataDir: string, appId: string, sess
   return join(dataDir, 'turn-marks', `${appId}.${sessionId}.claude-steer`);
 }
 
-function attemptFile(directory: string, attempt: ManagedClaudeSteerAttempt): string {
-  const key = createHash('sha256')
-    .update(JSON.stringify([attempt.item.turnId, attempt.item.dispatchAttempt]))
+export function claudeSteerAttemptKey(item: Pick<PendingCliInput, 'turnId' | 'dispatchAttempt'>): string {
+  return createHash('sha256')
+    .update(JSON.stringify([item.turnId, item.dispatchAttempt]))
     .digest('hex');
-  return join(directory, key + '.json');
+}
+
+function attemptFile(directory: string, attempt: ManagedClaudeSteerAttempt): string {
+  return join(directory, claudeSteerAttemptKey(attempt.item) + '.json');
 }
 
 function validAttempt(value: unknown): value is ManagedClaudeSteerAttempt {
@@ -83,6 +134,10 @@ function validAttempt(value: unknown): value is ManagedClaudeSteerAttempt {
     && typeof record.nativeSessionId === 'string' && basename(record.path) === record.nativeSessionId + '.jsonl'
     && typeof record.pid === 'number' && Number.isSafeInteger(record.pid) && record.pid > 0
     && typeof record.processStart === 'string' && record.processStart.length > 0
+    && (record.durableProcessIdentity === undefined || typeof record.durableProcessIdentity === 'string')
+    && (record.armedAt === undefined || Number.isSafeInteger(record.armedAt))
+    && (record.replayReady === undefined || record.replayReady === true)
+    && (record.accountCopyPending === undefined || record.accountCopyPending === true)
     && /^[\da-f-]{36}$/i.test(record.nativeSessionId)
     && typeof record.file === 'string' && /^\d+:\d+$/.test(record.file)
     && typeof record.startOffset === 'number' && Number.isSafeInteger(record.startOffset) && record.startOffset >= 0
@@ -90,37 +145,41 @@ function validAttempt(value: unknown): value is ManagedClaudeSteerAttempt {
     && (record.transport === 'terminal' || record.transport === 'inbox');
 }
 
-export function readClaudeSteerAttempts(directory: string): ManagedClaudeSteerAttempt[] {
+export function readClaudeSteerAttempts(directory: string, invalidRecord?: (key: string) => void): ManagedClaudeSteerAttempt[] {
   const stat = lstatSync(directory, { throwIfNoEntry: false });
   if (!stat) return [];
   if (!stat.isDirectory()) throw new Error('Invalid Claude steer journal directory');
   return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
     if (!/^[0-9a-f]{64}\.json$/.test(entry.name)) return [];
-    if (!entry.isFile()) throw new Error('Invalid Claude steer journal record');
     const path = join(directory, entry.name);
-    let value: unknown;
     try {
-      value = JSON.parse(readFileSync(path, 'utf8'));
+      if (!entry.isFile()) throw new Error('Invalid Claude steer journal record');
+      const value: unknown = JSON.parse(readFileSync(path, 'utf8'));
+      if (!validAttempt(value) || attemptFile(directory, value) !== path) throw new Error('Invalid Claude steer attempt');
+      return [value];
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-      throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') invalidRecord?.(entry.name.slice(0, -5));
+      return [];
     }
-    if (!validAttempt(value) || attemptFile(directory, value) !== path) {
-      throw new Error('Invalid Claude steer attempt');
-    }
-    return [value];
   });
 }
 
 /** Commit ownership before the irreversible key or socket write. Absent proof
  * of consumption, a successor may observe this attempt but never repeat it. */
-export function persistClaudeSteerAttempt(directory: string, attempt: ManagedClaudeSteerAttempt): void {
+export function persistClaudeSteerAttempt(directory: string, attempt: ManagedClaudeSteerAttempt,
+  previous?: ManagedClaudeSteerAttempt): void {
   if (!validAttempt(attempt)) throw new Error('Invalid Claude steer attempt');
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (!lstatSync(directory).isDirectory()) throw new Error('Invalid Claude steer journal directory');
   const path = attemptFile(directory, attempt);
   withFileLockSync(path, () => {
-    if (lstatSync(path, { throwIfNoEntry: false })) throw new Error('Claude steer attempt already exists');
+    if (lstatSync(path, { throwIfNoEntry: false })) {
+      const current: unknown = previous && JSON.parse(readFileSync(path, 'utf8'));
+      if (!previous || !validAttempt(current) || current.attemptId !== previous.attemptId
+        || current.replayReady !== previous.replayReady || current.accountCopyPending !== previous.accountCopyPending) {
+        throw new Error('Claude steer attempt already exists or changed');
+      }
+    } else if (previous) throw new Error('Claude steer attempt disappeared');
     atomicWriteFileSync(path, JSON.stringify(attempt) + '\n', { mode: 0o600, durable: true, followTargetSymlink: false });
   }, { maxWaitMs: 0 });
 }
