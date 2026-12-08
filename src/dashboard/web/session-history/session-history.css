@@ -1042,6 +1042,11 @@
   align-items: flex-start;
 }
 
+.fh-card-columns.is-compact-row {
+  flex-direction: row;
+  gap: 0;
+}
+
 .fh-card-columns.is-flow {
   flex-wrap: wrap;
 }

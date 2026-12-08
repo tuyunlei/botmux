@@ -862,7 +862,7 @@ sandbox 内也可以用 \`--into <om_话题根消息id>\` 往已有话题追加�
 | (positional 或 stdin) | 消息文本（支持 markdown，自动选择卡片/文本模式） |
 | \`--content-file <path>\` | 从文件读取内容（优先于 stdin/positional） |
 | \`--images <path>\` | 内联图片，可重复多次 |
-| \`--image-mode <mode>\` | 独立单图尺寸：默认 \`fit_horizontal\` 全宽；\`medium\` / \`small\` / \`tiny\` 分别占宽 1/2、1/3、1/4 |
+| \`--image-mode <mode>\` | 独立单图尺寸：使用机器默认值（见 \`botmux send --help\`）；\`fit_horizontal\` 全宽；\`medium\` / \`small\` / \`tiny\` 分别占宽 1/2、1/3、1/4 |
 | \`--files <path>\` | 附件文件，可重复多次，每个单独发送 |
 | \`--videos <path>\` | 视频预览 MP4，可重复；每个必须有对应 \`--video-covers\` |
 | \`--video-covers <path>\` | 视频封面图片，可重复，按顺序对应 \`--videos\` |

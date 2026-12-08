@@ -1,3 +1,4 @@
+import { DEFAULT_SEND_IMAGE_MODE, type SendImageMode } from './im/lark/image-mode.js';
 import { networkInterfaces } from 'node:os';
 import type { BackendType } from './adapters/backend/types.js';
 import { normalizeHerdrBackendConfig } from './adapters/backend/types.js';
@@ -489,6 +490,7 @@ export const config = {
   // Callers compare `!== false` so a test double without the getter keeps the
   // default.
   get groupOwnerNotice(): boolean { return readGlobalConfig().groupOwnerNotice !== false; },
+  get sendImageMode(): SendImageMode { return readGlobalConfig().sendImageMode ?? DEFAULT_SEND_IMAGE_MODE; },
   get groupContextDefaultEnabled(): boolean { return readGlobalConfig().groupContextDefaultEnabled === true; },
 };
 
