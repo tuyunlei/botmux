@@ -1667,7 +1667,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         }
         // A foreground lease owns one Enter. Without a receipt, a retry
         // could attach to a task wake or a newly typed operator draft.
-        if (context?.beforeClaudeEnter || !sendSubmit()) break;
+        if (context?.beforeClaudeEnter || context?.beforeClaudeFirstEnter || !sendSubmit()) break;
       }
       // Final grace check.
       if (await confirmSubmit(800)) {

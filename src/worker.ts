@@ -63,7 +63,7 @@ import { atomcodeDataDir } from './services/atomcode-models.js';
 import { supportsZeroPromptInjection } from './core/prompt-injection.js';
 import {
   EMPTY_TURN_INPUT, TURN_INPUT_BUDGET, TURN_INPUT_UNAVAILABLE, TURN_INPUT_WAIT_MS,
-  applyTurnInput, parseTurnInputResult, type TurnInputResult,
+  applyTurnInput, parseTurnInputResult, redactRecalledTurnInput, type TurnInputResult,
 } from './core/plugins/turn-input/contract.js';
 import { freezeTurnHook, readTurnHook } from './core/plugins/turn-input/store.js';
 import { applyTurnInputToStructured } from './core/plugins/turn-input/worker-input.js';
@@ -353,7 +353,7 @@ import {
 } from './utils/pending-input-queue.js';
 import { parseScheduledTurnId } from './core/scheduled-turn-provenance.js';
 import { recordSessionTurnInput, updateSessionTurnNativeAnchor } from './services/session-turns.js';
-import { LarkTurnRecall, recalledLarkInput } from './services/lark-turn-recall.js';
+import { LarkTurnRecall, isRecallTurnId, recalledLarkInput } from './services/lark-turn-recall.js';
 import { remoteWorkerShutdownInputBlocker } from './core/remote-worker-shutdown-readiness.js';
 import { remoteRunnerPassthroughReplyKey } from './core/remote-runner-passthrough.js';
 import { detachIdleRemoteRunnerForTransfer } from './core/transfer-runner-detach.js';
@@ -2499,8 +2499,18 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       const turnInput = cfg.pluginTurnContext && cfg.turnId
         ? await prepareWorkerTurnInput(cfg, cfg.turnId, cfg.dispatchAttempt, initialPrompt) : undefined;
       assertRpcEngagementCurrent();
-      const recalled = commitWorkerLarkInput(cfg, cfg.turnId);
-      const firstTurnPrompt = recalled.length ? recalledLarkInput(recalled)
+      const openingRecall = typeof workerLarkRecall === 'function' ? workerLarkRecall(cfg, cfg.turnId) : undefined;
+      const contextRecalls = openingRecall && cfg.turnId ? openingRecall.recalledContext(cfg.sessionId, cfg.turnId) : [];
+      const recalled = openingRecall && cfg.turnId
+        ? openingRecall.commitInput(cfg.sessionId, cfg.turnId, contextRecalls)
+        : commitWorkerLarkInput(cfg, cfg.turnId);
+      const placeholders = typeof workerRecallPlaceholders === 'function' ? workerRecallPlaceholders(openingRecall, cfg.turnId) : [];
+      const placeholderIds = placeholders.map(notice => notice.id);
+      if ((recalled.length && !placeholderIds.length)
+        || (typeof mayWriteWorkerRecall === 'function' && !mayWriteWorkerRecall(openingRecall, cfg.turnId, placeholderIds))) {
+        return 'not-engaged';
+      }
+      const firstTurnPrompt = placeholders.length ? recalledLarkInput(placeholders.map(notice => notice.messageId))
         : turnInput ? applyTurnInput(initialPrompt, turnInput) : initialPrompt;
       const firstIdentity: CodexRpcTurnIdentity = {
         turnId: cfg.turnId ?? `codex-rpc-${randomBytes(8).toString('hex')}`,
@@ -2535,6 +2545,9 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         log('Codex RPC fresh first turn: frame not dispatched → falling back to paste (safe, single execution)');
         clearRpcEnginePidMarker();
         return 'not-engaged';
+      }
+      if (first.outcome === 'accepted' && typeof finishWorkerRecallWrite === 'function') {
+        finishWorkerRecallWrite(openingRecall, cfg.turnId, placeholderIds);
       }
       if (firstTurnCatalog && deferredPluginSkillCatalog === firstTurnCatalog) {
         // The frame left with the catalog inside it; never attach it again.
@@ -28403,6 +28416,13 @@ async function writeAdoptMessage(
     return 'stale-before-write';
   }
   const adoptBackend = executionFence.backend;
+  const adoptedClaude = cliAdapter?.id === 'claude-code' || lastInitConfig?.cliId === 'claude-code';
+  if (adoptedClaude && typeof claudeForegroundParkedDraft !== 'undefined') {
+    if (claudeForegroundParkedDraft.backend === adoptBackend
+      && claudeForegroundParkedDraft.generation === cliSpawnGeneration
+      && !isStartupComposerVerifiedReadyForProgramStatusFallback(adoptBackend)) return 'stale-before-write';
+    claudeForegroundParkedDraft = undefined;
+  }
   const adoptInterruptGeneration = cliInterruptGeneration;
   // Retry/requeue identity must be the original queue object. Rebuilding it here
   // makes the generation-fenced timer cancel itself when the head is compared by reference.
@@ -28444,11 +28464,42 @@ async function writeAdoptMessage(
     }
     cancelScheduledAdmissionRetry(item);
   }
+  let adoptTurnInput: TurnInputResult | undefined;
   if (lastInitConfig?.pluginTurnContext && turnId) {
-    const turnInput = await prepareWorkerTurnInput(lastInitConfig, turnId, dispatchAttempt, content);
+    adoptTurnInput = await prepareWorkerTurnInput(lastInitConfig, turnId, dispatchAttempt, content);
     if (!adoptWriteFenceIsCurrent(executionFence) || closeRequested) return 'stale-before-write';
-    content = applyTurnInput(content, turnInput);
   }
+
+  const recallStore = typeof workerLarkRecall === 'function' ? workerLarkRecall(lastInitConfig, turnId) : undefined;
+  const placeholders = typeof workerRecallPlaceholders === 'function' ? workerRecallPlaceholders(recallStore, turnId) : [];
+  const placeholderIds = placeholders.map(notice => notice.id);
+  const recalledContext = recallStore && sessionId && turnId ? recallStore.recalledContext(sessionId, turnId) : [];
+  if (adoptTurnInput) {
+    content = applyTurnInput(content, redactWorkerTurnInput(lastInitConfig, adoptTurnInput));
+  }
+  if (recalledContext.length) content = redactWorkerGroupHistory(content, recalledContext);
+  const hasRecall = !!(recallStore && sessionId && turnId && recallStore.recalledInput(sessionId, turnId).length);
+  if ((hasRecall && !placeholders.length)
+    || (typeof mayWriteWorkerRecall === 'function' && !mayWriteWorkerRecall(recallStore, turnId, placeholderIds))) return 'refused-before-write';
+  if (placeholders.length) content = recalledLarkInput(placeholders.map(notice => notice.messageId));
+  const adoptsRawDraft = 'sendText' in adoptBackend && 'sendSpecialKeys' in adoptBackend;
+  let recalledBeforeAdoptWrite = false;
+  let recalledOnlyAdoptContext = false;
+  const guardAdoptRecall = (ownsDraft = false) => {
+    if (!recallStore || !sessionId || !turnId) return;
+    if (!mayWriteWorkerRecall(recallStore, turnId, placeholderIds)
+      || (!hasRecall && recallStore.commitInput(sessionId, turnId, recalledContext).length)) {
+      recalledBeforeAdoptWrite = true;
+      recalledOnlyAdoptContext = !hasRecall && !recallStore.recalledInput(sessionId, turnId).length
+        && recallStore.recalledContext(sessionId, turnId).some(id => !recalledContext.includes(id));
+      recallStore.deferPlaceholders(sessionId, turnId);
+      if (ownsDraft) claudeForegroundParkedDraft = { backend: adoptBackend, generation: cliSpawnGeneration };
+      throw new SubmissionWriteError('Lark message recalled before adopt submission', undefined, false);
+    }
+  };
+  const finishAdoptRecall = () => {
+    if (typeof finishWorkerRecallWrite === 'function') finishWorkerRecallWrite(recallStore, turnId, placeholderIds);
+  };
 
   let turnSeq = isScheduledWrite ? usageLimitTracker.currentTurn() : 0;
   const beginAdoptTurn = (): void => {
@@ -28484,9 +28535,7 @@ async function writeAdoptMessage(
   let adoptWritePrepared = false;
   const prepareAdoptWrite = (): void => {
     if (adoptWritePrepared) return;
-    const recalled = typeof commitWorkerLarkInput === 'function'
-      ? commitWorkerLarkInput(lastInitConfig, turnId) : [];
-    if (recalled.length) content = recalledLarkInput(recalled);
+    if (!(adoptedClaude && adoptsRawDraft)) guardAdoptRecall();
     // A refused schedule must not acquire credentials, quota or active-turn ownership.
     if (isScheduledWrite) beginAdoptTurn();
     adoptWritePrepared = true;
@@ -28611,6 +28660,7 @@ async function writeAdoptMessage(
         codexBridgeQueue.finishSubmitVerification(adoptStructuredBridgeTurnId, undefined, dispatchAttempt);
       }
       redriveRejectedStructuredReady();
+      if (result?.submitted !== false && !recoveryFailureReason) finishAdoptRecall();
       if (result?.submitted === false || recoveryFailureReason) {
         if (recoveryFailureReason) {
           notifyAmbiguousSubmissionRecovery(recoveryFailureReason, { turnId, dispatchAttempt });
@@ -28644,6 +28694,11 @@ async function writeAdoptMessage(
         }
       }
     } catch (err: any) {
+      if (recalledBeforeAdoptWrite) {
+        if (recalledOnlyAdoptContext) return 'stale-before-write';
+        if (turnId) emitTurnTerminal(turnId, 'cancelled', 'lark_message_recalled', dispatchAttempt);
+        return 'refused-before-write';
+      }
       if (lateScheduledHold) {
         if (lateScheduledHold === 'reject') { discardUnwrittenScheduledInput(scheduledItem); return 'admission-rejected'; }
         return 'stale-before-write';
@@ -28693,7 +28748,9 @@ async function writeAdoptMessage(
           if (!adoptWriteFenceIsCurrent(executionFence)) {
             throw new Error('backend changed before adopt raw Enter');
           }
+          if (adoptedClaude) guardAdoptRecall(true);
           input.sendSpecialKeys!('Enter');
+          finishAdoptRecall();
         }, recordScheduledHold, false),
         undefined,
         isScheduledWrite ? undefined : prepareAdoptWrite,
@@ -28709,6 +28766,11 @@ async function writeAdoptMessage(
         );
       }
     } catch (err: any) {
+      if (recalledBeforeAdoptWrite) {
+        if (recalledOnlyAdoptContext) return 'stale-before-write';
+        if (turnId) emitTurnTerminal(turnId, 'cancelled', 'lark_message_recalled', dispatchAttempt);
+        return 'refused-before-write';
+      }
       if (lateScheduledHold) {
         if (lateScheduledHold === 'reject') { discardUnwrittenScheduledInput(scheduledItem); return 'admission-rejected'; }
         return 'stale-before-write';
@@ -28733,6 +28795,7 @@ async function writeAdoptMessage(
   } else {
     prepareAdoptWrite();
     adoptBackend.write(content + '\r');
+    finishAdoptRecall();
   }
   return 'completed';
 }
@@ -32217,6 +32280,7 @@ function waitForCodexAppDaemonPersistence(
 function requestCodexAppDispatchTransition(
   operation: 'submit' | 'cancel' | 'retry',
   entries: Array<{ dispatchId: string; turnId: string; dispatchAttempt?: number }>,
+  reason?: 'lark_message_recalled',
 ): Promise<boolean> {
   if (!sessionId || entries.length === 0) return Promise.resolve(entries.length === 0);
   const requestId = randomBytes(16).toString('hex');
@@ -32226,6 +32290,7 @@ function requestCodexAppDispatchTransition(
     requestId,
     operation,
     entries,
+    ...(reason ? { reason } : {}),
   }));
 }
 
@@ -38411,11 +38476,21 @@ async function flushPending(): Promise<void> {
       };
       // The turn-input result rewrites the text actually written (and its
       // logical record) the same way, so prompt matching sees what was typed.
+      const recalledContext = typeof workerLarkRecall === 'function' && item.turnId && sessionId
+        ? workerLarkRecall(lastInitConfig, item.turnId)?.recalledContext(sessionId, item.turnId) ?? [] : [];
+      if (turnInput && typeof redactWorkerTurnInput === 'function') turnInput = redactWorkerTurnInput(lastInitConfig, turnInput);
       const recallStore = typeof workerLarkRecall === 'function' ? workerLarkRecall(lastInitConfig, item.turnId) : undefined;
       const withdrawn = recallStore?.recalledInput(sessionId!, item.turnId!) ?? [];
-      const withdrawal = withdrawn.length ? recalledLarkInput(withdrawn) : undefined;
-      if (withdrawal && item.turnId && sessionId) removePromptContextForTurn(sessionId, item.turnId);
-      const turnInputText = withdrawal ?? (turnInput ? applyTurnInput(item.content, turnInput) : item.content);
+      const placeholders = typeof workerRecallPlaceholders === 'function'
+        ? workerRecallPlaceholders(recallStore, item.turnId) : [];
+      const placeholderIds = placeholders.map(notice => notice.id);
+      const withdrawal = placeholders.length ? recalledLarkInput(placeholders.map(notice => notice.messageId)) : undefined;
+      const recallWriteAllowed = () => typeof mayWriteWorkerRecall !== 'function'
+        || mayWriteWorkerRecall(recallStore, item.turnId, placeholderIds);
+      if ((withdrawal || recalledContext.length) && item.turnId && sessionId) removePromptContextForTurn(sessionId, item.turnId);
+      const appliedInput = turnInput ? applyTurnInput(item.content, turnInput) : item.content;
+      const turnInputText = withdrawal ?? (typeof redactWorkerGroupHistory === 'function'
+        ? redactWorkerGroupHistory(appliedInput, recalledContext) : appliedInput);
       // Like the host's other write-edge additions, the rewrite moves this
       // turn's prompt-hook sidecar to the new text, or inlines it when it cannot.
       const turnInputMsg = !withdrawal && turnInputText !== item.content && typeof sessionId === 'string' && sessionId && item.turnId
@@ -38424,7 +38499,8 @@ async function flushPending(): Promise<void> {
           }).content
         : turnInputText;
       const logicalMsg = withdrawal ?? (item.logicalContent && turnInput
-        ? applyTurnInput(item.logicalContent, turnInput) : item.logicalContent ?? turnInputMsg);
+        ? (recalledContext.length ? turnInputText : applyTurnInput(item.logicalContent, turnInput))
+        : item.logicalContent ?? turnInputMsg);
       // The raw Cursor PTY can rewrite soft newlines and share the same
       // prompt prefix across messages. Give each managed write its own
       // transcript marker, leaving zero-injection and native commands alone.
@@ -38472,13 +38548,21 @@ async function flushPending(): Promise<void> {
         && !(item.codexAppInput && writeAdapter.writeStructuredInput);
       let recallVetoed = false;
       let recallVetoedOwnedDraft = false;
+      let recallVetoedOnlyContext = false;
       const checkRecallSource = (at: 'before-draft' | 'handoff' | 'owned-draft'): void => {
-        if (withdrawal || !recallStore) return;
+        if (!recallStore) return;
+        if (!recallWriteAllowed() || (withdrawn.length && !withdrawal)) {
+          recallVetoed = true;
+          recallVetoedOwnedDraft = at === 'owned-draft';
+          throw new SubmissionWriteError('Recall input already settled or routed elsewhere', undefined, false);
+        }
+        if (withdrawal) return;
         const recalled = at === 'before-draft' ? recallStore.recalledInput(sessionId!, item.turnId!)
-          : recallStore.commitInput(sessionId!, item.turnId!);
+          : recallStore.commitInput(sessionId!, item.turnId!, recalledContext);
         if (recalled.length) {
           recallVetoed = true;
           recallVetoedOwnedDraft = at === 'owned-draft';
+          recallVetoedOnlyContext = !recallStore.recalledInput(sessionId!, item.turnId!).length;
           throw new SubmissionWriteError('Lark message recalled before native submission', undefined, false);
         }
       };
@@ -39373,6 +39457,9 @@ async function flushPending(): Promise<void> {
           if (item.turnId) emitTurnTerminal(item.turnId, 'ambiguous', 'claude_foreground_draft_held', item.dispatchAttempt);
           break;
         }
+        if (result?.submitted !== false && typeof finishWorkerRecallWrite === 'function') {
+          finishWorkerRecallWrite(recallStore, item.turnId, placeholderIds);
+        }
         if (typeAheadWriteId && item.turnId && result?.submitted !== false) {
           // Presentation evidence only. The earlier type_ahead_queued event is
           // intentionally pre-write for prompt-context claims; this receipt is
@@ -39401,15 +39488,35 @@ async function flushPending(): Promise<void> {
         if (recallVetoed && writeContinuationIsCurrent()) {
           if (rpcTurnIdentity && rpcTurnGeneration) clearAwaitingRpcActivation(rpcTurnIdentity, rpcTurnGeneration);
           if (tracksCodexAppLiveness) {
+            if (item.codexAppDispatchId && codexAppFrozenTurnId) {
+              const cancelled = await requestCodexAppDispatchTransition('cancel', [{
+                dispatchId: item.codexAppDispatchId, turnId: codexAppFrozenTurnId,
+                ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}),
+              }], 'lark_message_recalled');
+              if (!writeContinuationIsCurrent()) break;
+              if (!cancelled) {
+                failCodexAppControlGeneration('Daemon could not cancel a recalled prepared dispatch');
+                break;
+              }
+              codexAppRecoveredDispatches = codexAppRecoveredDispatches.filter(entry => entry.dispatchId !== item.codexAppDispatchId);
+            }
+            if (item.queuedActivationToken) acknowledgeQueuedActivationToken(item.queuedActivationToken);
             if (codexAppDispatchReservation) codexAppTurnDispatchQueue.cancelExact(codexAppDispatchReservation.handle);
             codexAppPromptReplay.cancelSubmission(codexAppTurnLiveness, codexAppReadyAuthority, codexAppLivenessHandle);
           }
-          if (recallVetoedOwnedDraft || tracksCodexAppLiveness) {
+          if (recallVetoedOwnedDraft || tracksCodexAppLiveness || (withdrawn.length && !withdrawal) || !recallWriteAllowed()) {
+            if (recallStore && sessionId && item.turnId && (recallVetoedOwnedDraft || tracksCodexAppLiveness)) {
+              recallStore.deferPlaceholders(sessionId, item.turnId);
+            }
             // Claude has a draft, but Enter was vetoed. Keep the draft isolated
             // until its normal readiness guard sees an empty composer.
             if (recallVetoedOwnedDraft) claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
             if (item.turnId && sessionId) removePromptContextForTurn(sessionId, item.turnId);
-            if (item.turnId) emitTurnTerminal(item.turnId, 'cancelled', 'lark_message_recalled', item.dispatchAttempt);
+            if (recallVetoedOwnedDraft && recallVetoedOnlyContext && !tracksCodexAppLiveness) {
+              if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
+            } else if (item.turnId) {
+              emitTurnTerminal(item.turnId, 'cancelled', 'lark_message_recalled', item.dispatchAttempt);
+            }
             break;
           }
           if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
@@ -56573,11 +56680,44 @@ const pendingTurnInput = new Map<string, (result: string) => void>();
 function workerLarkRecall(cfg: typeof lastInitConfig, turnId?: string): LarkTurnRecall | undefined {
   if (!cfg?.larkAppId || !sessionId || !turnId) return;
   const store = new LarkTurnRecall(config.session.dataDir, cfg.larkAppId);
-  if (store.hasInput(sessionId, turnId)) return store;
+  if (isRecallTurnId(turnId) || store.hasInput(sessionId, turnId)) return store;
 }
 
 function commitWorkerLarkInput(cfg: typeof lastInitConfig, turnId?: string): string[] {
   return workerLarkRecall(cfg, turnId)?.commitInput(sessionId!, turnId!) ?? [];
+}
+
+function finishWorkerRecallWrite(store: LarkTurnRecall | undefined, turnId: string | undefined, placeholderIds: readonly string[]): void {
+  if (!store || !sessionId || !turnId) return;
+  for (const id of isRecallTurnId(turnId) ? [turnId] : placeholderIds) store.consume(sessionId, id);
+}
+
+function mayWriteWorkerRecall(store: LarkTurnRecall | undefined, turnId: string | undefined, placeholderIds: readonly string[]): boolean {
+  if (!store || !sessionId || !turnId) return true;
+  if (isRecallTurnId(turnId) && store.canConsume(sessionId, turnId)
+    && bridgeJsonlPath && jsonlContainsFingerprint(bridgeJsonlPath, turnId, { includeQueueOperations: true })) {
+    store.consume(sessionId, turnId);
+    return false;
+  }
+  return (isRecallTurnId(turnId) ? [turnId] : placeholderIds).every(id => store.canConsume(sessionId!, id));
+}
+
+function workerRecallPlaceholders(store: LarkTurnRecall | undefined, turnId?: string) {
+  return store && sessionId && turnId ? store.placeholders(sessionId, turnId) : [];
+}
+
+function redactWorkerTurnInput(cfg: typeof lastInitConfig, input: TurnInputResult): TurnInputResult {
+  if (!cfg?.larkAppId || !cfg.chatId) return input;
+  const recall = new LarkTurnRecall(config.session.dataDir, cfg.larkAppId);
+  return redactRecalledTurnInput(input,
+    id => recall.isRecalled(cfg.chatId!, id),
+    () => recall.hasRecalls(cfg.chatId!));
+}
+
+function redactWorkerGroupHistory(text: string, recalled: readonly string[]): string {
+  if (!recalled.length) return text;
+  return text.replace(/<shared_group_context\b[^>]*>[\s\S]*?<\/shared_group_context>/g,
+    group => recalled.some(id => group.includes('message_id="' + id + '"')) ? '<omitted reason="feishu_recall"/>' : group);
 }
 
 /** Whether a host-owned file under the data directory is readable by this
@@ -56594,13 +56734,14 @@ async function prepareWorkerTurnInput(
   cfg: Extract<DaemonToWorker, { type: 'init' }>, turnId: string,
   dispatchAttempt: number | undefined, writeText: string,
 ): Promise<TurnInputResult> {
-  if (!cfg.pluginTurnContext || cfg.promptInjection === 'none') return EMPTY_TURN_INPUT;
+  if (!cfg.pluginTurnContext || cfg.promptInjection === 'none'
+    || (typeof isRecallTurnId === 'function' && isRecallTurnId(turnId))) return EMPTY_TURN_INPUT;
   const turn = { appId: cfg.larkAppId, sessionId: cfg.sessionId, turnId, dispatchAttempt };
   const dataDir = config.session.dataDir;
   const unavailable = { context: TURN_INPUT_UNAVAILABLE, replacements: [] };
   try {
     const prior = parseTurnInputResult(readTurnHook(dataDir, turn, 'input'));
-    if (prior) return prior;
+    if (prior) return typeof redactWorkerTurnInput === 'function' ? redactWorkerTurnInput(cfg, prior) : prior;
     if (cfg.pluginTurnContext === 'replay') return EMPTY_TURN_INPUT;
     const requestId = randomBytes(16).toString('hex');
     const inlineBudgetMs = cfg.inlineInputBudgetMs ?? cliAdapter?.inlineInputBudgetMs;
@@ -56627,7 +56768,8 @@ async function prepareWorkerTurnInput(
     });
     // An IPC timeout can race a host response. Whichever candidate was
     // committed first is the one every retry and replacement receives.
-    return parseTurnInputResult(freezeTurnHook(dataDir, turn, 'input', value)) ?? unavailable;
+    const frozen = parseTurnInputResult(freezeTurnHook(dataDir, turn, 'input', value)) ?? unavailable;
+    return typeof redactWorkerTurnInput === 'function' ? redactWorkerTurnInput(cfg, frozen) : frozen;
   } catch {
     return unavailable;
   }
@@ -59159,6 +59301,13 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'message': {
+      if (typeof isRecallTurnId === 'function' && isRecallTurnId(msg.turnId)) {
+        const recall = workerLarkRecall(lastInitConfig, msg.turnId);
+        if (!recall || !mayWriteWorkerRecall(recall, msg.turnId, [])
+          || pendingMessages.some(item => item.turnId === msg.turnId)
+          || pendingAdoptMessages.some(item => item.turnId === msg.turnId)
+          || cliSubmissionInFlight?.item.turnId === msg.turnId) break;
+      }
       if (fatalWorkerErrorPending) {
         // Preserve prior admission facts: a retry of an already accepted
         // input must not become a new "never admitted" rejection.

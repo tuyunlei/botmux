@@ -77,6 +77,8 @@ import { sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { entryCreationKey } from './thread-delivery-key.js';
 import { headlessChatId, isHeadlessId, newHeadlessId, saveHeadlessSession, updateHeadlessSession } from '../services/headless-session-store.js';
 
+import { matchesRecallRoute, recallRoute, type RecallNotice } from '../services/lark-turn-recall.js';
+
 export interface TriggerSessionDeps {
   larkAppId: string;
   activeSessions: Map<string, DaemonSession>;
@@ -87,6 +89,7 @@ export interface TriggerSessionDeps {
   /** Host-owned, quiet notice for this exact registered session. It does not
    * select a destination through Feishu or publish a reply there. */
   localSessionNotice?: DaemonSession;
+  recallNotice?: RecallNotice;
   /** Set by the signed webhook's dedicated host IPC route. */
   verifiedUserWebhook?: boolean;
   webhookCredentialProof?: string;
@@ -1439,7 +1442,7 @@ async function dispatchSessionTurn(
   // arming there would starve the HTTP caller until its timeout. The generic
   // /api/trigger endpoint accepts caller-supplied options without the webhook
   // route's filtering, so the guard belongs here rather than upstream.
-  const suppressLoudFinal = (!stableTurnId || internal?.atMostOnce === true)
+  const suppressLoudFinal = (!stableTurnId || internal?.atMostOnce === true || !!deps.recallNotice)
     && !req.options?.waitForFinalOutput
     && !req.options?.asyncReturnSessionId
     && req.options?.suppressFinalOutput === true;
@@ -1820,9 +1823,13 @@ async function dispatchSessionTurn(
   if (req.target.sessionId && !ds) {
     return { ok: false, errorCode: 'session_not_found', error: `active session not found: ${req.target.sessionId}` };
   }
+  const noticeRouteIsCurrent = (target: DaemonSession) => !deps.recallNotice
+    || (deps.recallNotice.sessionId === target.session.sessionId
+      && matchesRecallRoute(deps.recallNotice.route,
+        recallRoute(target.chatId, target.scope, target.session.rootMessageId, target.session.projectRouteRevision)));
   const localNotice = deps.localSessionNotice !== undefined;
   if (localNotice && (deps.externalRequest || !ds || ds !== deps.localSessionNotice
-      || ds.larkAppId !== larkAppId || ds.session.status !== 'active'
+      || ds.larkAppId !== larkAppId || ds.session.status !== 'active' || !noticeRouteIsCurrent(ds)
       || rootMessageId || req.target.chatId || ownerActor || runAs !== undefined
       || req.presentation?.topicMessage !== null || req.presentation.thinking !== 'hidden'
       || req.options?.suppressFinalOutput !== true)) {
@@ -2018,7 +2025,8 @@ async function dispatchSessionTurn(
       const targetKey = activeSessionKey(target);
       const stillRegistered = deps.activeSessions.get(targetKey) === target
         || [...deps.activeSessions.values()].includes(target);
-      if (!stillRegistered || target.session.status !== 'active' || ((owner || localNotice) && target.larkAppId !== larkAppId)) {
+      if (!stillRegistered || target.session.status !== 'active' || !noticeRouteIsCurrent(target)
+          || ((owner || localNotice) && target.larkAppId !== larkAppId)) {
         return {
           ok: false,
           triggerId,

@@ -18,7 +18,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { validateTriggerRequest, type TriggerRequest } from '../src/services/trigger-types.js';
-import { larkRecallNoticeRequest } from '../src/services/lark-turn-recall.js';
+import { LarkTurnRecall, larkRecallNoticeRequest, offerLarkRecallNotices, recallRoute } from '../src/services/lark-turn-recall.js';
 import { isInChat } from '../src/services/groups-store.js';
 import { buildOrchestratorReportTrigger, deliverReportSessionRelay, retryAutomaticDispatchReport } from '../src/core/report-session-relay.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -293,26 +293,68 @@ describe('turn-level idempotency — worker LIVE (sendWorkerInput) branch', () =
     expect(ds.asyncTriggerResults).toBeUndefined();
   });
 
-  it('dispatches a local recall notice to the exact session once, without a Feishu read or automatic reply', async () => {
+  function pendingRecall(ds: DaemonSession) {
+    const store = new LarkTurnRecall(tempDir, APP);
+    const source = { chatId: 'oc_cross_chat_source', messageId: 'om_withdrawn', sessionId: SID, turnId: 'original',
+      route: recallRoute(ds.chatId, ds.scope, ds.session.rootMessageId, ds.session.projectRouteRevision) };
+    store.stage(source);
+    store.commitInput(source.sessionId, source.turnId);
+    store.recall(source.chatId, source.messageId);
+    return { store, notice: store.pendingNotices([SID])[0]! };
+  }
+
+  it('refuses an old notice after its target session moves to another chat or topic', async () => {
     const ds = existingDs({ worker: { killed: false, send: vi.fn() } as any });
     mockGetBot.mockReturnValue({ config: { cliId: 'claude-code', apiOnly: false } });
-    ds.chatId = ds.session.chatId = 'oc_lead';
-    existingRows[0].chatId = 'oc_lead';
-    const req = larkRecallNoticeRequest({ chatId: ds.chatId, messageId: 'om_withdrawn', sessionId: SID, turnId: 'original' });
-    const deps = { larkAppId: APP, activeSessions: activeWith(ds), localSessionNotice: ds };
-    vi.mocked(isInChat).mockClear();
-    const rejected = await triggerSessionTurn(req, { ...deps, externalRequest: true });
-    expect(rejected.ok).toBe(false);
+    const { notice } = pendingRecall(ds);
+    ds.chatId = ds.session.chatId = 'oc_destination';
+    ds.scope = ds.session.scope = 'thread';
+    ds.session.rootMessageId = 'om_destination';
+    ds.session.projectRouteRevision = 2;
+    existingRows[0].chatId = ds.chatId;
+    const result = await triggerSessionTurn(larkRecallNoticeRequest(notice), {
+      larkAppId: APP, activeSessions: activeWith(ds), localSessionNotice: ds, recallNotice: notice,
+    }, { stableTurnId: notice.id });
+    expect(result.ok).toBe(false);
     expect(mockSendWorkerInput).not.toHaveBeenCalled();
-    const result = await triggerSessionTurn(req, deps);
-    const replay = await triggerSessionTurn(req, deps);
-    expect(result.ok).toBe(true);
-    expect(replay.triggerId).toBe(result.triggerId);
-    expect(mockSendWorkerInput).toHaveBeenCalledOnce();
-    expect(mockSendWorkerInput.mock.calls[0]?.[0]).toBe(ds);
+  });
+
+  it.each(['before IPC', 'after IPC acceptance'])('reoffers a local recall after a crash %s until the worker records consumption', async crashPoint => {
+    const ds = existingDs({ worker: { killed: false, send: vi.fn() } as any });
+    mockGetBot.mockReturnValue({ config: { cliId: 'claude-code', apiOnly: false } });
+    vi.mocked(isInChat).mockClear();
+    const { store, notice } = pendingRecall(ds);
+    const offer = (entry: typeof notice) => triggerSessionTurn(larkRecallNoticeRequest(entry), {
+      larkAppId: APP, activeSessions: activeWith(ds), localSessionNotice: ds, recallNotice: entry,
+    }, { stableTurnId: entry.id, queueAfterActiveTurn: true });
+    if (crashPoint === 'before IPC') mockSendWorkerInput.mockImplementationOnce(() => { throw new Error('host exited before IPC'); });
+    const ipc: string[] = [];
+    if (crashPoint === 'after IPC acceptance') mockSendWorkerInput.mockImplementationOnce((_ds, _payload, turnId) => {
+      ipc.push(turnId);
+      return true;
+    });
+    const first = await Promise.allSettled([offerLarkRecallNotices(store, [SID], offer)]);
+    if (crashPoint === 'after IPC acceptance') {
+      expect(first[0]?.status).toBe('fulfilled');
+      expect(ipc.splice(0)).toEqual([notice.id]); // worker and its queue are lost
+    }
+    const restarted = new LarkTurnRecall(tempDir, APP);
+    expect(restarted.pendingNotices([SID])).toMatchObject([{ id: notice.id }]);
+    const writes: string[] = [];
+    mockSendWorkerInput.mockImplementationOnce((_ds, _payload, turnId) => {
+      expect(restarted.canConsume(SID, turnId)).toBe(true);
+      writes.push(turnId);
+      restarted.consume(SID, turnId);
+      return true;
+    });
+    await offerLarkRecallNotices(restarted, [SID], offer);
+    await offerLarkRecallNotices(restarted, [SID], offer);
+    expect(writes).toEqual([notice.id]);
+    expect(mockSendWorkerInput).toHaveBeenCalledTimes(2);
+    expect(mockSendWorkerInput.mock.calls[1]?.[0]).toBe(ds);
     expect(isInChat).not.toHaveBeenCalled();
-    expect(ds.suppressedTriggerFinalTurns?.has(result.triggerId!)).toBe(true);
-    expect(ds.session.hiddenThinkingTurns).toContain(result.triggerId);
+    expect(ds.suppressedTriggerFinalTurns?.has(notice.id)).toBe(true);
+    expect(ds.session.hiddenThinkingTurns).toContain(notice.id);
   });
 
   it('same key + DIFFERENT payload → 409 idempotency_conflict, no second send', async () => {

@@ -3774,6 +3774,7 @@ export type WorkerToDaemonBase =
       sessionId: string;
       requestId: string;
       operation: 'submit' | 'cancel' | 'retry';
+      reason?: 'lark_message_recalled';
       entries: Array<Pick<CodexAppDispatchLedgerEntry, 'dispatchId' | 'turnId' | 'dispatchAttempt'>>;
     }
   | { type: 'codex_app_generation_active'; sessionId: string; generation: string; fresh: boolean }

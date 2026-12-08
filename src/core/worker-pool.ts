@@ -385,7 +385,7 @@ import { readGroupContextAuthorOrigin } from '../services/group-context-publicat
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, readPreparedGroupContext, hasPreparedGroupContext, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 import { groupContextEpoch, commitGroupContextDispatchIntoPayload } from '../services/group-context-prompt.js';
 import { hasExplicitReplyForTurn } from '../services/bridge-reply-marker.js';
-import { TURN_INPUT_BUDGET, TURN_INPUT_UNAVAILABLE, turnInputResourceHandles } from './plugins/turn-input/contract.js';
+import { TURN_INPUT_BUDGET, TURN_INPUT_UNAVAILABLE, turnInputResourceHandles, parseTurnInputResult, turnInputFeishuSources } from './plugins/turn-input/contract.js';
 import { turnInputConfigured } from './plugins/turn-input/config.js';
 import { turnInputForTurn, type TurnInputSegmentText } from './plugins/turn-input/runtime.js';
 import { hasAppTurnHookSnapshots, readTurnMessage, validTurnHookIdentity } from './plugins/turn-input/store.js';
@@ -1382,7 +1382,7 @@ import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { publishTurnFinished } from './turn-finished-event.js';
 import { publishTurnLifecycle } from './plugins/events/lifecycle.js';
-import { LarkTurnRecall, larkRecallSource } from '../services/lark-turn-recall.js';
+import { LarkTurnRecall, larkRecallSource, matchesRecallRoute, recallRoute } from '../services/lark-turn-recall.js';
 import {
   publishSessionPreviewCleared,
   takeSessionPreviewTarget,
@@ -19913,12 +19913,20 @@ function withTurnCaller(ds: DaemonSession, message: TransferBufferedInput): Tran
   return { ...message, turnCallerOpenId: openId } as TransferBufferedInput;
 }
 
+function larkRecipientRoute(ds: DaemonSession) {
+  return recallRoute(ds.chatId, ds.scope, ds.session.rootMessageId, ds.session.projectRouteRevision);
+}
+
+function updateLarkRecallRoute(ds: DaemonSession): void {
+  new LarkTurnRecall(config.session.dataDir, ds.larkAppId).updateRoute(ds.session.sessionId, larkRecipientRoute(ds));
+}
+
 function stageLarkRecallInput(ds: DaemonSession, turnId: string | undefined): void {
   if (!turnId) return;
   const context = ds.session.turnReplyContexts?.[turnId];
   const source = larkRecallSource(context?.crossChatOrigin?.sourceChatId ?? ds.chatId, context?.sourceMessageId);
   if (source) new LarkTurnRecall(config.session.dataDir, ds.larkAppId)
-    .stage({ ...source, sessionId: ds.session.sessionId, turnId });
+    .stage({ ...source, sessionId: ds.session.sessionId, turnId, route: larkRecipientRoute(ds) });
 }
 
 /** Content input must be re-authorized at the actual IPC boundary. Control-only
@@ -21717,6 +21725,7 @@ export async function transferSession(
       return { ok: false, error: 'session_not_active' };
     }
   }
+  if (typeof updateLarkRecallRoute === 'function') updateLarkRecallRoute(ds);
   routingCommitted = true;
   noteProjectAssociationChanged(ds.session);
   // The route is now durable and the source card identity has been cleared.
@@ -31007,6 +31016,7 @@ function setupWorkerHandlers(
             && (!Number.isSafeInteger(transport.estimatedInputMs) || transport.estimatedInputMs < 0))
           || typeof transport.files !== 'boolean') break;
         const scope = pluginTurnScope(ds, msg.turnId);
+        const recipient = larkRecipientRoute(ds);
         const frozen = ds.session.turnReplyContexts?.[msg.turnId];
         const target = frozenReplyContextForTurn(ds, msg.turnId).target;
         const sourceMessageIds = [...new Set([
@@ -31022,14 +31032,16 @@ function setupWorkerHandlers(
           const message = readTurnMessage(config.session.dataDir, turn);
           const segments: TurnInputSegmentText[] = [
             ...(message ? [{ id: 'message', kind: 'message' as const, text: message }] : []),
-            ...(history ? [{ id: 'group-history', kind: 'group_history' as const, text: history }] : []),
+            ...(history ? [{ id: 'group-history', kind: 'group_history' as const, text: history,
+              feishuSourceMessageIds: renderedGroupContextMessageIds(history) }] : []),
           ];
           result = await turnInputForTurn(config.session.dataDir, getBot(ds.larkAppId).config, turn, {
             schemaVersion: 1, ...scope, appId: ds.larkAppId, turnId: msg.turnId,
+            sessionId: ds.session.sessionId, routeRevision: recipient.revision, recipientTopicId: recipient.topicId,
             dispatchAttempt: msg.dispatchAttempt,
             query: Array.from((message ?? '').trim()).slice(0, 2048).join(''),
             sourceMessageIds,
-            hostRecallMessageIds: new LarkTurnRecall(config.session.dataDir, ds.larkAppId).submittedRecalls(ds.chatId),
+            hostRecallMessageIds: new LarkTurnRecall(config.session.dataDir, ds.larkAppId).ownedRecalls(ds.chatId, ds.session.sessionId, recipient),
             nativeMessageIds: history ? renderedGroupContextMessageIds(history) : [],
             maxBytes: TURN_INPUT_BUDGET,
             transport: {
@@ -31039,6 +31051,18 @@ function setupWorkerHandlers(
             },
             ...(history ? { resources: turnInputResourceHandles(history) } : {}),
           }, segments);
+          const prepared = parseTurnInputResult(result);
+          if (prepared && ownsWorkerSession() && matchesRecallRoute(recipient, larkRecipientRoute(ds))) {
+            const recall = new LarkTurnRecall(config.session.dataDir, ds.larkAppId);
+            recall.stageMany([...new Set([...turnInputFeishuSources(prepared), ...(history ? renderedGroupContextMessageIds(history) : [])])]
+              .flatMap(id => {
+                const source = larkRecallSource(scope.chatId, id);
+                return source ? [{ ...source, sessionId: ds.session.sessionId, turnId: msg.turnId,
+                  route: recipient, context: true }] : [];
+              }));
+          } else {
+            result = JSON.stringify({ context: TURN_INPUT_UNAVAILABLE, replacements: [] });
+          }
         } catch { logger.warn(`[${t}] plugin turn input unavailable`); }
         if (ownsWorkerSession() && worker.connected) worker.send({
           type: 'turn_input_result', requestId: msg.requestId, result,
@@ -33208,6 +33232,7 @@ function setupWorkerHandlers(
           // Native /clear or /resume is a new execution episode, not another
           // import into this project. It invalidates stale attachment proofs.
           ds.session.projectImportPending = false;
+          if (typeof updateLarkRecallRoute === 'function') updateLarkRecallRoute(ds);
         }
         ds.session.cliSessionId = msg.cliSessionId;
         try {
@@ -38726,7 +38751,7 @@ function setupWorkerHandlers(
           ? matchCodexAppSettlementActivationToken(
               cancelledEntry,
               next.ledger,
-              cancelledEntry?.dispatchAttempt !== undefined,
+              cancelledEntry?.dispatchAttempt !== undefined && msg.reason !== 'lark_message_recalled',
             )
           : undefined;
         const priorActivationJournal = cancelMatchesActivationToken

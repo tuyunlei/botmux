@@ -53,6 +53,9 @@ export interface TurnInputRequestV1 {
   scope: 'chat' | 'thread';
   rootMessageId?: string;
   turnId: string;
+  sessionId?: string;
+  routeRevision?: number;
+  recipientTopicId?: string;
   dispatchAttempt?: number;
   /** The speaker's message, cut to 2,048 characters. */
   query: string;
@@ -77,6 +80,8 @@ export interface TurnInputSectionV1 {
   label: string;
   text: string;
   messageIds?: string[];
+  feishuSourceMessageIds?: string[];
+  feishuRecall?: boolean;
   resourceHandles?: string[];
 }
 
@@ -91,7 +96,7 @@ export interface TurnInputResponseV1 {
  * and exact, once-only text replacements for externalized segments. */
 export interface TurnInputResult {
   context: string;
-  replacements: Array<{ original: string; replacement: string }>;
+  replacements: Array<{ original: string; replacement: string; feishuSourceMessageIds?: string[] }>;
 }
 
 export const EMPTY_TURN_INPUT: TurnInputResult = { context: '', replacements: [] };
@@ -145,4 +150,34 @@ export function applyTurnInput(text: string, input: TurnInputResult): string {
   }
   if (!input.context || out.startsWith(input.context + '\n\n')) return out;
   return `${input.context}\n\n${out}`;
+}
+
+/** Rendered text is XML-escaped before it is frozen. Source attributes are
+ * host-validated identifiers, so only complete section records are removed. */
+export function redactRecalledTurnInput(
+  input: TurnInputResult, isRecalled: (messageId: string) => boolean, hasRecalls: () => boolean,
+): TurnInputResult {
+  const legacySourceIds = [...input.context.matchAll(/(?:^|\n)(om_[a-zA-Z0-9_-]+):/g)].map(match => match[1]!);
+  const context = legacySourceIds.some(isRecalled) ? '' : input.context.replace(/<section\b([^>]*)>[\s\S]*?<\/section>/g, (section, attrs: string) => {
+    const sources = /\bfeishu_sources="([^"]+)"/.exec(attrs)?.[1] ?? /\bsources="([^"]+)"/.exec(attrs)?.[1];
+    if (sources) return sources.split(' ').some(isRecalled) && !/\bfeishu_recall="true"/.test(attrs) ? '' : section;
+    if (/provider="group-router-events"/.test(attrs) && hasRecalls()) return '';
+    return section;
+  });
+  const replacements = input.replacements.map(entry => {
+    const known = entry.feishuSourceMessageIds;
+    if (known ? known.some(isRecalled) : entry.original.includes('<shared_group_context') && hasRecalls()) {
+      return { ...entry, replacement: '<omitted reason="feishu_recall"/>' };
+    }
+    return entry;
+  });
+  return { context, replacements };
+}
+
+export function turnInputFeishuSources(input: TurnInputResult): string[] {
+  const sources = [...input.context.matchAll(/<section\b([^>]*)>/g)].flatMap(([, attrs]) => {
+    if (/\bfeishu_recall="true"/.test(attrs!)) return [];
+    return /\bfeishu_sources="([^"]+)"/.exec(attrs!)?.[1]?.split(' ') ?? [];
+  });
+  return [...new Set([...sources, ...input.replacements.flatMap(entry => entry.feishuSourceMessageIds ?? [])])];
 }

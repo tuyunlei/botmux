@@ -15,7 +15,7 @@ import { feishuProposalAction } from './core/plugins/events/feishu-actions.js';
 import { reactionProposalTarget } from './core/plugins/events/proposals.js';
 import { proposalTurnId, startDeliveryPlan } from './core/plugins/events/proposal-contract.js';
 import { publishTurnLifecycle } from './core/plugins/events/lifecycle.js';
-import { LarkTurnRecall, larkRecallNoticeRequest } from './services/lark-turn-recall.js';
+import { LarkTurnRecall, larkRecallNoticeRequest, offerLarkRecallNotices } from './services/lark-turn-recall.js';
 import { acceptHostEventRequest, claimEventJournal, HOST_EVENT_ROUTE } from './core/plugins/events/publisher.js';
 import { installPluginLarkReads } from './core/plugins/lark/install.js';
 import { withSeenMessages } from './im/lark/transport/hooks.js';
@@ -13357,21 +13357,15 @@ async function deliverLarkRecallNotices(appId: string): Promise<void> {
   try {
     const store = new LarkTurnRecall(config.session.dataDir, appId);
     const sessions = [...activeSessions.values()].filter(ds => ds.larkAppId === appId && ds.session.status === 'active');
-    for (const notice of store.pendingNotices(sessions.map(ds => ds.session.sessionId))) {
+    await offerLarkRecallNotices(store, sessions.map(ds => ds.session.sessionId), async notice => {
       const target = findActiveBySessionId(notice.sessionId);
-      if (!target || target.larkAppId !== appId || target.session.status !== 'active') continue;
-      const result = await triggerSessionTurn(larkRecallNoticeRequest(notice), {
-        larkAppId: appId, activeSessions, localSessionNotice: target,
-      });
-      if (result.ok && result.action !== 'ignored') {
-        store.settleNotice(notice, 'accepted');
-      } else if (result.idempotent) {
-        // The dispatch ledger owns any ambiguous post-barrier attempt. A
-        // fresh key here could send a second notice to the same session.
-        store.settleNotice(notice, 'uncertain');
-        logger.warn(`[lark-recall] notice handoff unconfirmed for ${notice.messageId} in ${notice.sessionId}`);
-      }
-    }
+      if (!target || target.larkAppId !== appId || target.session.status !== 'active') return;
+      // Acceptance just wakes the consumer. The worker persists the receipt
+      // after its native write, so either pre-consumption crash cut can retry.
+      await triggerSessionTurn(larkRecallNoticeRequest(notice), {
+        larkAppId: appId, activeSessions, localSessionNotice: target, recallNotice: notice,
+      }, { stableTurnId: notice.id, queueAfterActiveTurn: true });
+    });
   } catch (error) {
     logger.warn(`[lark-recall] ${error instanceof Error ? error.message : String(error)}`);
   } finally {
