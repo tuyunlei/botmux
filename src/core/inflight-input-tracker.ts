@@ -103,9 +103,12 @@ export class InflightInputTracker {
 
   /** The CLI's transcript shows this turn's input arrived (its user record).
    *  Inputs of an unknown turn stay unacked. */
-  onTurnStarted(turnId: string): void {
+  onTurnStarted(turnId: string, exact?: Pick<InflightItem, 'dispatchAttempt'>): void {
     const keep: InflightItem[] = [];
-    for (const item of this.unacked) (item.turnId === turnId ? this.started : keep).push(item);
+    for (const item of this.unacked) {
+      const matches = item.turnId === turnId && (!exact || item.dispatchAttempt === exact.dispatchAttempt);
+      (matches ? this.started : keep).push(item);
+    }
     this.unacked = keep;
   }
 
