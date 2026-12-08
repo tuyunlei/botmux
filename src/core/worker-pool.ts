@@ -2863,7 +2863,25 @@ function explicitSendOnly(ds: DaemonSession): boolean {
   } catch { return false; }
 }
 
+/** #1609: a suppressed trigger that failed for an explicit reason still posts
+ * its redacted failure notice, never its partial output. `turnFailureNotice:
+ * owner|off` keeps the failure with its caller; silent schedules stay silent. */
+function suppressedTriggerFailureNotice(ds: DaemonSession, output: Pick<Extract<WorkerToDaemon, { type: 'final_output' }>,
+  'turnId' | 'replyTurnId' | 'dispatchAttempt' | 'turnFailed' | 'turnFailureNotice' | 'codexAppSettlement'>): string | undefined {
+  if (output.turnFailed !== true || output.codexAppSettlement) return undefined;
+  const notice = output.turnFailureNotice?.trim();
+  if (!notice || !isTriggerOutputSuppressed(ds, output)) return undefined;
+  if (triggerFailureStaysWithCaller(getBot(ds.larkAppId).config.turnFailureNotice)) return undefined;
+  return notice;
+}
+
+/** Internal trigger output stays out of chat, except the #1609 failure notice. */
+function triggerOutputWithheld(ds: DaemonSession, output: Parameters<typeof suppressedTriggerFailureNotice>[1]): boolean {
+  return isTriggerOutputSuppressed(ds, output) && suppressedTriggerFailureNotice(ds, output) === undefined;
+}
+
 function freezeOutputSink(ds: DaemonSession, msg: Extract<WorkerToDaemon, { type: 'final_output' }>): OutputSink {
+  if (triggerOutputWithheld(ds, msg)) return { kind: 'suppressed', reason: 'admission_suppressed' };
   if (isSilentMessageListenerSession(ds.session)) return { kind: 'suppressed', reason: 'silent_message_listener' };
   const policyTurnId = finalOutputPolicyTurnId(msg);
   if (isDutyTurn(policyTurnId)) return { kind: 'http', mode: 'wait' };
@@ -34175,9 +34193,9 @@ function setupWorkerHandlers(
   ): boolean => {
     if (isSilentMessageListenerSession(ds.session)) return true;
     if (isSilentScheduledTurn(ds, turnId)) return true;
-    // Loud triggers suppress model replies, not a redacted runtime failure.
-    // Scheduled silence and managed/attempt ownership remain authoritative.
-    if (!terminalDiagnostic && isTriggerFinalSuppressed(ds, turnId)) return true;
+    // Internal triggers suppress model replies, not a redacted runtime failure
+    // (#1609). Scheduled silence and managed/attempt ownership stay authoritative.
+    if (!terminalDiagnostic && isTriggerFailureSuppressed(ds, turnId)) return true;
     // Only a genuinely meeting-driven turn is subject to the durable meeting-send
     // policy; a plain user turn on this session posts through the ordinary path
     // (see isMeetingDrivenTurn).
@@ -35753,13 +35771,7 @@ function setupWorkerHandlers(
         if (shouldDropMismatchedFinalOutput(ds, msg, t)) { answerPersisted(false); return undefined; }
         if (shouldDropMismatchedHermesFinalOutput(ds, msg, t)) { answerPersisted(true); return undefined; }
         const policyTurnId = finalOutputPolicyTurnId(msg);
-        // `turnFailureNotice: owner|off` opts out of this diagnostic and keeps
-        // the trigger's failure with its caller.
-        const triggerFailureNotice = msg.turnFailed === true
-          && isTriggerFinalSuppressed(ds, policyTurnId)
-          && !triggerFailureStaysWithCaller(getBot(ds.larkAppId).config.turnFailureNotice)
-          ? msg.turnFailureNotice?.trim()
-          : undefined;
+        const triggerFailureNotice = suppressedTriggerFailureNotice(ds, msg);
         if (managedFinalOutputSuppressed(policyTurnId, msg.dispatchAttempt, Boolean(triggerFailureNotice))
           || (triggerFailureNotice && managedAuxUiSuppressed(policyTurnId, msg.dispatchAttempt))) {
           logger.debug(`[${t}] final_output captured/discarded for silent turn ${msg.turnId.substring(0, 8)}`);
@@ -35879,6 +35891,7 @@ function setupWorkerHandlers(
     await coordinator.deliver(record, {
       owns: authority,
       process: async (record, control) => {
+        if (!record.output.codexAppSettlement && triggerOutputWithheld(ds, record.output)) return { status: 'suppressed' };
         if (control.record.sink.kind === 'im' && control.record.sink.recoverEmptyReply) {
           control = guardRecoveredImOutput(ds, control);
         }
@@ -46521,7 +46534,7 @@ function setupWorkerHandlers(
     // cannot make an intentionally internal output eligible for a group reply.
     if (msg.type === 'absorbed_reply' && !msg.progress && isTriggerOutputSuppressed(ds, msg)) return;
     if (msg.type === 'final_output' && !msg.codexAppSettlement
-      && (isTriggerOutputSuppressed(ds, msg) || (msg.absorbedTriggerHost && !allowsAbsorbedTriggerReply(ds, msg)))) {
+      && (triggerOutputWithheld(ds, msg) || (msg.absorbedTriggerHost && !allowsAbsorbedTriggerReply(ds, msg)))) {
       if (ds.worker !== worker || (msg.sessionId !== undefined && msg.sessionId !== ds.session.sessionId)) return;
       if (!msg.handoff) {
         finalOutputPersistAck(worker, msg, ds)(true);
