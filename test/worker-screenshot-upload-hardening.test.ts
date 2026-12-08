@@ -631,6 +631,8 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       // setCaptureIdentity gates runner-final reset via this predicate (PR #5578);
       // this queue/promotion harness uses dsh-tui and never resets a final receiver.
       const hasMinimaxFinalControl = () => false;
+      // This transport does not acquire a Claude foreground lease.
+      const foregroundReady = false, serialClaude = false;
       // Durable output handoff is negotiated per worker init; this queue-only
       // harness runs without one, so the fence write stays inert (the guard
       // short-circuits before TurnSendLedger is touched).
