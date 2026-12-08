@@ -47125,10 +47125,11 @@ async function flushPending(): Promise<void> {
       let opensForegroundFromSteerDraft = false;
       let foregroundRevokedBeforeWrite = false;
       let foregroundEnterVetoed = false;
+      const foregroundWireUnchanged = (): boolean => !webTerminalInputWireDirty()
+        && cliInterruptGeneration === writeInterruptGeneration && webTerminalInputGeneration === writeWebInputGeneration
+        && rawInputWriteGeneration === foregroundRawGeneration;
       const ownsForegroundRuntime = (): boolean => {
-        if (!foregroundRuntime || !writeContinuationIsCurrent() || webTerminalInputWireDirty()
-          || cliInterruptGeneration !== writeInterruptGeneration || webTerminalInputGeneration !== writeWebInputGeneration
-          || rawInputWriteGeneration !== foregroundRawGeneration
+        if (!foregroundRuntime || !writeContinuationIsCurrent() || !foregroundWireUnchanged()
           || (isScheduledWrite && cliSubmissionInFlight?.scheduledWriteCancelled)) return false;
         const current = claudeForegroundRuntime();
         return !!current && current.pid === foregroundRuntime.pid && current.birth === foregroundRuntime.birth
@@ -48066,10 +48067,15 @@ async function flushPending(): Promise<void> {
                 if (!deferredQueueOwned && !foregroundReady && !claudeSteering) prepareNormalWrite();
               } : () => {},
               () => {
-              const armClaudeSteerReceipt = (transport: 'terminal' | 'inbox', text: string): void => {
+              const captureClaudeSteerCursor = () => {
                 const path = foregroundRuntime!.path;
                 const stat = statSafe(path);
                 if (!stat) throw new SubmissionWriteError('Claude transcript unavailable before steer', undefined, false);
+                return { path, file: `${stat.dev}:${stat.ino}`, startOffset: stat.size };
+              };
+              let terminalPasteCursor: ReturnType<typeof captureClaudeSteerCursor> | undefined;
+              const armClaudeSteerReceipt = (transport: 'terminal' | 'inbox', text: string, possiblySubmittedByOperator = false): void => {
+                const cursor = possiblySubmittedByOperator ? terminalPasteCursor! : captureClaudeSteerCursor();
                 const attempt: ManagedClaudeSteerReceipt = {
                   attemptId: randomBytes(16).toString('hex'),
                   item: {
@@ -48080,7 +48086,7 @@ async function flushPending(): Promise<void> {
                     structuredSourceTurnIds: item.structuredSourceTurnIds,
                     queuedActivationToken: item.queuedActivationToken,
                   },
-                  path, file: `${stat.dev}:${stat.ino}`, startOffset: stat.size, offset: stat.size,
+                  ...cursor, offset: cursor.startOffset,
                   nativeSessionId: foregroundRuntime!.nativeId, pid: foregroundRuntime!.pid,
                   processStart: foregroundRuntime!.birth,
                   fingerprint: fingerprintPromptText(text), transport, status: 'unseen',
@@ -48089,6 +48095,13 @@ async function flushPending(): Promise<void> {
                   if (!claudeSteerJournal) throw new Error('Claude steer journal unavailable');
                   persistClaudeSteerAttempt(claudeSteerJournal, attempt);
                 } catch (error) {
+                  if (possiblySubmittedByOperator) {
+                    item.noReplay = true;
+                    claudeSteerReceipts.push(attempt);
+                    steerReceipt = attempt;
+                    log(`Retaining operator-interrupted Claude steer in memory: ${(error as Error).message}`);
+                    return;
+                  }
                   foregroundRevokedBeforeWrite = true;
                   if (transport === 'terminal') {
                     claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
@@ -48099,8 +48112,10 @@ async function flushPending(): Promise<void> {
                 claudeSteerReceipts.push(attempt);
                 try {
                   item.noReplay = true;
-                  if (opensForegroundFromSteerDraft) beginCliWriteCycle();
-                  prepareNormalWrite();
+                  if (!possiblySubmittedByOperator) {
+                    if (opensForegroundFromSteerDraft) beginCliWriteCycle();
+                    prepareNormalWrite();
+                  }
                 } catch (error) {
                   item.noReplay = priorNoReplay;
                   foregroundRevokedBeforeWrite = true;
@@ -48120,7 +48135,10 @@ async function flushPending(): Promise<void> {
                 ...(item.localImages?.length ? { localImages: item.localImages } : {}),
                 ...(item.displayText ? { displayText: item.displayText } : {}),
                 ...(claudeSteering ? {
-                  beforeSubmit: requireForegroundBeforeWrite,
+                  beforeSubmit: () => {
+                    requireForegroundBeforeWrite();
+                    terminalPasteCursor = captureClaudeSteerCursor();
+                  },
                   claudeWorkerVerifiesSubmit: true,
                   beforeClaudeEnter: async () => {
                     // A tmux paste and Enter can both reach the kernel while
@@ -48141,6 +48159,13 @@ async function flushPending(): Promise<void> {
                       }
                       if (claudeOwnerChooserHoldsInput('Steer')) break;
                       await new Promise(resolve => setTimeout(resolve, 250));
+                    }
+                    // A Web/terminal operator can press Enter while the paste
+                    // is visible. Preserve the original cursor and let the
+                    // transcript settle it before allowing any replay.
+                    if (terminalPasteCursor && !foregroundWireUnchanged()) {
+                      armClaudeSteerReceipt('terminal', sanitizeClaudeInput(msg), true);
+                      log(`Holding Claude steer turn=${shortCorrelationId(item.turnId)} after operator input`);
                     }
                     foregroundEnterVetoed = true;
                     return false;
@@ -48395,8 +48420,11 @@ async function flushPending(): Promise<void> {
           // No Enter was sent, but a partial draft may still be on screen.
           // Keep its successor off the composer until it is positively empty.
           claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
-          if (claudeSteering) pendingMessages.unshift(item);
-          else if (item.turnId) emitTurnTerminal(item.turnId, 'ambiguous', 'claude_foreground_draft_held', item.dispatchAttempt);
+          if (claudeSteering) {
+            if (!steerReceipt) pendingMessages.unshift(item);
+          } else if (item.turnId) {
+            emitTurnTerminal(item.turnId, 'ambiguous', 'claude_foreground_draft_held', item.dispatchAttempt);
+          }
           break;
         }
         if (claudeSteering && !normalWritePrepared) {
