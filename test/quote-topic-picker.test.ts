@@ -193,6 +193,13 @@ describe('groupChatMessagesIntoTopics', () => {
 });
 
 describe('renderQuoteTranscript', () => {
+  it('injects the quoted message time with the selected offset', () => {
+    const row = textMsg({ id: 'om_current', text: '引用正文', createTime: 1796734231098 });
+    const result = renderQuoteTranscript([row], '话题', undefined, false, 'Asia/Singapore');
+    expect(result.text).toContain('[2026-12-08T20:50:31+08:00]');
+    expect(result.text).not.toContain(row.create_time);
+  });
+
   const three = [
     textMsg({ id: 'om_1', text: '第一条', sender: '孙晓雪', createTime: 100 }),
     textMsg({ id: 'om_2', text: '第二条', sender: '李嘉瑞', createTime: 200 }),

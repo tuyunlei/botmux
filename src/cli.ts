@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { formatAgentTime } from './utils/agent-time.js';
+import { agentTimeZone } from './services/agent-time-zone.js';
 import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
 import { dutyPublicationTextHash, dutyPublicationUuid } from './services/duty-publication.js';
 import { scheduleCreatePlacement, scheduleSupportLines } from './core/schedule-followup.js';
@@ -11971,7 +11973,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
         ...(effectiveScope === 'ambient' ? {
           ambient: {
             source: 'chat',
-            beforeCreateTime: ambientBeforeCreateTime,
+            beforeCreateTime: formatAgentTime(ambientBeforeCreateTime, agentTimeZone(appId)),
             excludeRootMessageId: threadRootMessageId,
           },
         } : {}),

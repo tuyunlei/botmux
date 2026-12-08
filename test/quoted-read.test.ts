@@ -15,6 +15,7 @@ describe('quoted read execution', () => {
   it('retains normal single-message attachment downloads and raw body', async () => {
     const d = deps();
     const result = await readQuotedMessages('app', { messageIds: ['om_img'], batch: false, raw: true, download: true }, d);
+    expect(result.messages[0]).toHaveProperty('createTime', expect.stringMatching(/T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}$/));
     expect(result.messages[0]).toMatchObject({ messageId: 'om_img', attachments: [{ path: '/attachments/img.jpg' }], needLogin: true, rawContent: '{"image_key":"image_key"}' });
     expect(d.downloadResources).toHaveBeenCalledTimes(1);
   });

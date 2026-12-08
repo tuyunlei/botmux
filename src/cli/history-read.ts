@@ -1,3 +1,5 @@
+import { formatAgentTime } from '../utils/agent-time.js';
+import { agentTimeZone } from '../services/agent-time-zone.js';
 import type { LarkMessage } from '../types.js';
 import {
   parseApiMessage, extractResources, createImgNumberer, cardContentHasUpgradeFallback,
@@ -36,6 +38,7 @@ export async function readHistoryMessages(
   withCardJson: boolean,
   deps: { expandMergeForward: ExpandMergeForwardFn; resolveMergedCard: ResolveMergedCardFn },
 ) {
+  const timeZone = agentTimeZone(appId);
   const candidates = raw.filter(message => {
     const time = Number(message.create_time);
     if (options.since !== undefined && (!Number.isFinite(time) || time < options.since)) return false;
@@ -83,18 +86,19 @@ export async function readHistoryMessages(
     if (!matches && !deferred) return undefined;
     if (deferred) detailsDeferred.push(parsed.messageId);
     const queryMatch = !matches && deferred ? { queryMatch: 'deferred' as const } : {};
+    const createTime = formatAgentTime(parsed.createTime, timeZone) ?? '';
     if (options.view === 'index') {
       const chars = Array.from(parsed.content.replace(/\s+/g, ' ').trim());
       return {
         messageId: parsed.messageId, rootId: parsed.rootId, senderId: parsed.senderId,
         senderType: parsed.senderType, ...(parsed.senderName ? { senderName: parsed.senderName } : {}),
-        msgType: parsed.msgType, createTime: parsed.createTime,
+        msgType: parsed.msgType, createTime,
         preview: chars.slice(0, 240).join(''), previewTruncated: chars.length > 240,
         resourceCount: resources.length, resourceTypes: [...new Set(resources.map(resource => resource.type))],
         detailsDeferred: deferred, ...queryMatch,
       };
     }
-    return { ...parsed, ...(resources.length ? { resources } : {}), ...(cardJson !== undefined ? { cardJson } : {}), ...queryMatch } as HistoryMessage;
+    return { ...parsed, createTime, ...(resources.length ? { resources } : {}), ...(cardJson !== undefined ? { cardJson } : {}), ...queryMatch } as HistoryMessage;
   })).filter(message => message !== undefined);
   return {
     messages,
@@ -102,8 +106,8 @@ export async function readHistoryMessages(
       view: options.view, listedCount: raw.length, metadataMatchedCount: candidates.length,
       returnedCount: messages.length, detailsDeferred, detailFailures,
       filters: { ...(options.query ? { query: options.query } : {}), types: options.types,
-        ...(options.since !== undefined ? { since: new Date(options.since).toISOString() } : {}),
-        ...(options.until !== undefined ? { until: new Date(options.until).toISOString() } : {}) },
+        ...(options.since !== undefined ? { since: formatAgentTime(options.since, timeZone) } : {}),
+        ...(options.until !== undefined ? { until: formatAgentTime(options.until, timeZone) } : {}) },
       filterScope: 'fetched-window' as const,
     },
   };
