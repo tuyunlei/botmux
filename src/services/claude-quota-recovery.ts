@@ -31,6 +31,7 @@ export interface ClaudeQuotaRecovery {
 export type ClaudeQuotaSignal =
   | { kind: 'observe' }
   | { kind: 'refused'; refusal: ClaudeQuotaRefusal }
+  | { kind: 'refusal-login'; episodeId: string; login: string }
   | { kind: 'menu'; episodeId?: string; requestId: string; humanTurnId: string; login?: string; canEscape: boolean }
   | { kind: 'attempted'; episodeId: string; claimId: string; turnId: string; at: number }
   | { kind: 'login-recovered'; episodeId: string; claimId?: string; login?: string; copiedFromNativeId?: string; at: number }
@@ -59,6 +60,9 @@ export function advanceClaudeQuota(
         && (!active.login || !refusal.login || refusal.login === active.login)) return current;
       return { active: refusal };
     }
+    case 'refusal-login':
+      if (!active || active.id !== signal.episodeId || active.login || active.claim) return current;
+      return { active: { ...active, login: signal.login } };
     case 'menu': {
       if (!active || active.id !== signal.episodeId || active.claim || !signal.canEscape) return current;
       const changed = !!(active.login && signal.login && active.login !== signal.login);

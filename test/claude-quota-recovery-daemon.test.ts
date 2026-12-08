@@ -44,12 +44,15 @@ it('owns a Claude quota across replacement and releases scheduling only after ex
     const first = attach(session, 1);
     const observedAt = Date.now();
     await first.receive({ type: 'claude_quota', signal: { kind: 'refused', refusal: {
-      id: 'refusal', nativeId: 'native', at: observedAt, login: 'account-a',
+      id: 'refusal', nativeId: 'native', at: observedAt,
       limit: { limited: true, kind: 'usage', retryAtMs: observedAt + 10_000, retryLabel: 'later', retryReady: false },
     } }, turnId });
     expect(reply).not.toHaveBeenCalled();
     await first.receive({ type: 'admit_scheduled_input', requestId: 'still-spent', turnId });
     expect(first.worker.send).toHaveBeenLastCalledWith({ type: 'scheduled_input_admitted', requestId: 'still-spent', decision: 'retain' });
+    expect(sessionStore.getSessionFresh(session.sessionId)?.claudeQuotaRecovery?.active?.login).toBeUndefined();
+    await first.receive({ type: 'claude_quota', signal: { kind: 'refusal-login', episodeId: 'refusal', login: 'account-a' } });
+    expect(sessionStore.getSessionFresh(session.sessionId)?.claudeQuotaRecovery?.active?.login).toBe('account-a');
 
     const request = { kind: 'menu', episodeId: 'refusal', requestId: 'permit', humanTurnId: 'om_human',
       canEscape: true, login: 'account-b' } as const;

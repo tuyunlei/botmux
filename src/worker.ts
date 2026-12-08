@@ -20531,6 +20531,12 @@ function maybeEmitStructuredRateLimit(events: readonly TranscriptEvent[]): void 
       claudeQuotaRefusalPending = true;
       sendClaudeQuota({ kind: 'refused', refusal: { id: ev.uuid, nativeId, at: eventTimeMs(ev)!,
         login: ownerChooserLastLogin?.key, limit: usageLimit } }, currentBotmuxTurnId);
+      if (!ownerChooserLastLogin && !claudeQuotaState?.active) {
+        const episodeId = ev.uuid;
+        refreshOwnerChooserLogin(login => {
+          if (login) sendClaudeQuota({ kind: 'refusal-login', episodeId, login: login.key });
+        });
+      }
       return;
     }
     send({
@@ -31387,8 +31393,8 @@ let ownerChooserLastWrite: { content: string; atMs: number; generation: number }
 /** A write this recent before the chooser is the input that opened it. */
 const OWNER_CHOOSER_QUEUED_INPUT_WINDOW_MS = 60_000;
 
-function initOwnerChooserLogin(bin: string, cwd: string, env: NodeJS.ProcessEnv, generation: number): void {
-  const probe = () => new Promise<ClaudeChooserLogin | undefined>(resolve => {
+function configureOwnerChooserLogin(bin: string, cwd: string, env: NodeJS.ProcessEnv): void {
+  ownerChooserLoginProbe = () => new Promise<ClaudeChooserLogin | undefined>(resolve => {
     execFile(bin, ['auth', 'status', '--json'], { cwd, env, timeout: 3_000, maxBuffer: 8192 }, (err, out) => {
       if (err) { resolve(undefined); return; }
       try {
@@ -31405,14 +31411,6 @@ function initOwnerChooserLogin(bin: string, cwd: string, env: NodeJS.ProcessEnv,
       } catch { resolve(undefined); }
     });
   });
-  ownerChooserLoginProbe = probe;
-  ownerChooserLastLogin = ownerChooserCurrentLogin = undefined;
-  ownerChooserLoginProbePending = true;
-  void probe().then(login => {
-    if (generation !== cliSpawnGeneration) return;
-    ownerChooserLoginProbePending = false;
-    ownerChooserLastLogin = ownerChooserCurrentLogin = login;
-  });
 }
 
 function refreshOwnerChooserLogin(onLogin?: (login: ClaudeChooserLogin | undefined) => void): void {
@@ -31425,6 +31423,9 @@ function refreshOwnerChooserLogin(onLogin?: (login: ClaudeChooserLogin | undefin
     ownerChooserLoginProbePending = false;
     ownerChooserCurrentLogin = login;
     onLogin?.(login);
+    if (claudeQuotaState?.active && !claudeQuotaState.active.claim) {
+      scheduleOwnerChooserCheck(Math.max(300, ownerChooserNextMenuProbeAt - Date.now()));
+    }
   });
 }
 
@@ -31462,7 +31463,7 @@ function claudeOwnerChooserHoldsInput(source: string): boolean {
     const episode = claudeQuotaState?.active;
     if (human?.turnId && episode && (!episode.claim || (!episode.notified && !ownerChooserPermit)) && !ownerChooserMenuRequest) {
       const now = Date.now();
-      if (now >= ownerChooserNextMenuProbeAt) {
+      if (now >= ownerChooserNextMenuProbeAt && !ownerChooserLoginProbePending) {
         ownerChooserNextMenuProbeAt = now + 10_000;
         const generation = cliSpawnGeneration;
         const webInput = webTerminalInputGeneration;
@@ -31476,7 +31477,7 @@ function claudeOwnerChooserHoldsInput(source: string): boolean {
           sendClaudeQuota({ kind: 'menu', episodeId: episode.id, requestId, humanTurnId: human.turnId!,
             login: login?.key, canEscape: screen?.kind !== 'rate_limit_menu' || screen.canEscape !== false }, human.turnId);
         };
-        if (!episode.claim && ownerChooserLoginProbe && !ownerChooserLoginProbePending) refreshOwnerChooserLogin(ask);
+        if (!episode.claim && ownerChooserLoginProbe) refreshOwnerChooserLogin(ask);
         else ask();
       }
     }
@@ -31488,7 +31489,9 @@ function claudeOwnerChooserHoldsInput(source: string): boolean {
           message: t('worker.native_input_surface_held', { cliName: cliName() }) });
       }
       ownerChooserHoldLogged = true;
-      if (human && episode && !episode.claim) scheduleOwnerChooserCheck(Math.max(300, ownerChooserNextMenuProbeAt - Date.now()));
+      if (human && episode && !episode.claim && !ownerChooserLoginProbePending) {
+        scheduleOwnerChooserCheck(Math.max(300, ownerChooserNextMenuProbeAt - Date.now()));
+      }
       return true;
     }
   }
@@ -49393,12 +49396,13 @@ async function spawnCliBody(
       throw new CliSpawnSupersededError();
     }
     ownerChooserLoginProbe = undefined;
+    ownerChooserLoginProbePending = false;
     ownerChooserLastLogin = ownerChooserCurrentLogin = undefined;
     if (cfg.cliId === 'claude-code' && !cfg.adoptMode && !willReattachPersistent && !cfg.wrapperCli
       && !sandboxRequested && !credentialBoundaryActive && ['pty', 'tmux', 'hc'].includes(effectiveBackendType)) {
       const env = { ...spawnEnvPlan.childEnv, ...spawnEnvPlan.injectEnv };
       for (const key of spawnEnvPlan.unsetEnv ?? []) delete env[key];
-      initOwnerChooserLogin(spawnCliBin, spawnCwd, env, spawnGeneration);
+      configureOwnerChooserLogin(spawnCliBin, spawnCwd, env);
     }
     let spawnedAntigravityAccountReport: { accountId: string } | undefined;
     let antigravitySpawnStoreOptions: AntigravityAccountStoreOptions | undefined;

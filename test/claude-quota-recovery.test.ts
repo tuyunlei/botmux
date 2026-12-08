@@ -41,6 +41,20 @@ describe('Claude quota recovery in the daemon session record', () => {
       .toEqual({ retiredBefore: 6_100 });
   });
 
+  it('records a login only for the same still-unclaimed refusal', () => {
+    const refusal = { ...a, login: undefined };
+    const pending = advanceClaudeQuota(undefined, { kind: 'refused', refusal }, a.at);
+    expect(pending?.active).toEqual(refusal);
+    expect(advanceClaudeQuota(pending, { ...menu, login: 'b' }, 2_000)).toBe(pending);
+    const evidence = { kind: 'refusal-login', episodeId: a.id, login: 'a' } as const;
+    expect(advanceClaudeQuota(pending, { ...evidence, episodeId: 'previous' }, 2_000)).toBe(pending);
+    const backed = advanceClaudeQuota(pending, evidence, 2_000);
+    expect(backed?.active).toEqual(a);
+    const claim = advanceClaudeQuota(backed, { ...menu, login: 'b' }, 2_001);
+    expect(claim?.active?.claim?.changedLogin).toBe('b');
+    expect(advanceClaudeQuota(claim, { ...evidence, login: 'c' }, 2_001)).toBe(claim);
+  });
+
   it('replaces a settled refusal on the same native id and a second switch has its own claim', () => {
     const initial = advanceClaudeQuota(undefined, { kind: 'refused', refusal: a }, a.at);
     const claimed = advanceClaudeQuota(initial, { ...menu, login: 'b' }, 3_000);
