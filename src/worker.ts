@@ -207,12 +207,9 @@ import { classifyRawDispatchFailure, rewrapSubmissionFailure } from './core/raw-
 import { publishCliSessionIdToDaemon } from './core/cli-session-id-publisher.js';
 import {
   claudeSteerJournalDirectory, finishClaudeSteerAttempt, observeClaudeInputReceipt,
-  persistClaudeSteerAttempt, readClaudeSteerAttempts, readActiveClaudeDelivery, recordActiveClaudeDelivery,
+  persistClaudeSteerAttempt, readClaudeSteerAttempts,
   type ClaudeInputReceipt, type ManagedClaudeSteerAttempt,
 } from './services/claude-input-receipt.js';
-import { activeClaudeSteerRefusal, activeClaudeSteerTurnId, sameActiveClaudeDelivery, validActiveClaudeDeliveryId,
-  type ActiveClaudeSteerInput, type ActiveClaudeSteerRefusal, type ActiveClaudeSteerResult,
-  type ActiveClaudeSteerReceipt, type ActiveClaudeSteerRoute, type ActiveClaudeSteerScope } from './core/active-claude-steer.js';
 import { getGroupContextMessage } from './services/group-context-store.js';
 import { ActiveTurnAuthority, compatibleAuthorityPrincipal, type TurnAuthorityIdentity } from './core/active-turn-authority.js';
 import { isValidMarkerIdentityTurnId } from './core/turn-id-shape.js';
@@ -5173,16 +5170,6 @@ function notifyNativeTranscriptConsumedLarkTurn(
         : {}),
     }
     : undefined;
-  if (exactAttempt?.item.activeClaudeSteer && claudeSteerJournal && resolvedSessionId) {
-    const binding = exactAttempt.item.activeClaudeSteer;
-    exactAttempt.activeDelivery = {
-      deliveryId: binding.deliveryId, expectedTurnId: binding.expectedTurnId, expectedAttempt: binding.expectedAttempt,
-      actualTurnId: absorbedHost?.hostTurnId ?? turn.turnId,
-      actualAttempt: absorbedHost?.hostDispatchAttempt ?? turn.dispatchAttempt,
-      nativeSessionId: resolvedSessionId, nativeAnchor: turn.userUuid,
-    };
-    persistActiveClaudeNativeReceipt(exactAttempt);
-  }
   if (absorbedHost) {
     acknowledgeNativeInputConsumed(
       turn.turnId,
@@ -37618,120 +37605,10 @@ type ManagedClaudeSteerReceipt = ManagedClaudeSteerAttempt & {
   status: ClaudeInputReceipt;
   accountCopy?: { path: string; file: string; offset: number };
   notifyAfterAccountCopy?: () => void;
-  activeDelivery?: ActiveClaudeSteerReceipt;
-  activeDeliveryRecorded?: true;
 };
 const claudeSteerReceipts: ManagedClaudeSteerReceipt[] = [];
 let claudeSteerJournal: string | undefined;
 let claudeSteerJournalUnreadable = false;
-
-type ActiveClaudeBinding = NonNullable<PendingCliInput['activeClaudeSteer']>;
-type ActiveClaudeSourceCheck = Extract<DaemonToWorker, { type: 'active_claude_steer_source_checked' }>['decision'];
-const activeClaudeSourceChecks = new Map<string, (result: ActiveClaudeSourceCheck) => void>();
-const refusedActiveClaudeDeliveries = new Map<string, { binding: ActiveClaudeBinding; reason: ActiveClaudeSteerRefusal }>();
-
-function matchesActiveClaudeScope(target: ActiveClaudeSteerScope): boolean {
-  return target.appId === lastInitConfig?.larkAppId && target.sessionId === sessionId && target.chatId === lastInitConfig.chatId;
-}
-
-function activeClaudeRoute(target: ActiveClaudeSteerScope, turnId: string, attempt?: number): ActiveClaudeSteerRoute {
-  if (!matchesActiveClaudeScope(target) || closeRequested) return 'closed';
-  if (!usesClaudeForegroundFifo() || lastInitConfig?.claudeSteer === false || isDutyTurn(turnId)) return 'ended';
-  if (bridgeBaselineDone) bridgeIngest();
-  const terminal = emittedTurnTerminals.statusOf(sessionId, turnId, attempt);
-  if (terminal === 'cancelled') return 'cancelled';
-  if (terminal) return 'ended';
-  if (currentBotmuxTurnId === turnId && currentBotmuxDispatchAttempt === attempt) {
-    const authority = activeTurnAuthority.snapshot();
-    if (authority?.turnId === turnId && authority.dispatchAttempt === attempt && authority.started
-      && backgroundTaskTracker.hasOpenForegroundTurn() && claudeForegroundRuntime()
-      && !backgroundAuthorityHold.isWakeActive() && !backgroundTaskTracker.hasQueuedTaskWake()) return 'active';
-    return 'pending';
-  }
-  return pendingMessages.some(item => item.turnId === turnId && item.dispatchAttempt === attempt) ? 'pending' : 'ended';
-}
-
-function activeClaudeSourceWithdrawn(binding: ActiveClaudeBinding): boolean {
-  const id = binding.sourceMessageId ?? (binding.sourceTurnId.startsWith('om_') ? binding.sourceTurnId : undefined);
-  return !!id && (new LarkTurnRecall(config.session.dataDir, binding.appId).isRecalled(binding.chatId, id)
-    || getGroupContextMessage(binding.appId, binding.chatId, id)?.deleted === true);
-}
-
-function activeClaudeInputRefusal(binding: ActiveClaudeBinding): ActiveClaudeSteerRefusal | undefined {
-  if (!matchesActiveClaudeScope(binding) || closeRequested) return 'closed';
-  try {
-    if (activeClaudeSourceWithdrawn(binding)) return 'withdrawn';
-  } catch {
-    return 'source-unverified';
-  }
-  if (emittedTurnTerminals.statusOf(sessionId, binding.sourceTurnId) === 'cancelled') return 'cancelled';
-  const route = activeClaudeRoute(binding, binding.expectedTurnId, binding.expectedAttempt);
-  if (route !== 'active') return route === 'closed' || route === 'cancelled' ? route : 'not-active';
-}
-
-function rememberActiveClaudeRefusal(binding: ActiveClaudeBinding, reason: ActiveClaudeSteerRefusal): void {
-  refusedActiveClaudeDeliveries.set(binding.deliveryId, { binding, reason });
-  if (refusedActiveClaudeDeliveries.size > 1024) {
-    refusedActiveClaudeDeliveries.delete(refusedActiveClaudeDeliveries.keys().next().value!);
-  }
-}
-
-function admitActiveClaudeSteer(input: ActiveClaudeSteerInput): ActiveClaudeSteerResult {
-  if (!matchesActiveClaudeScope(input)) return activeClaudeSteerRefusal('closed');
-  if (!claudeSteerJournal || !validActiveClaudeDeliveryId(input.deliveryId)) return activeClaudeSteerRefusal('source-unverified');
-  const { content, reconcileOnly, ...binding } = input;
-  // Recall is an XML envelope. Keep it on a single logical composer line so
-  // a late veto can clear our own draft without interrupting the foreground.
-  const wireContent = content.replace(/\r\n?|\n/g, '&#10;');
-  const prior = readActiveClaudeDelivery(claudeSteerJournal, input.deliveryId);
-  if (prior) return sameActiveClaudeDelivery(prior.binding, binding)
-    ? { status: 'consumed', receipt: prior.receipt } : activeClaudeSteerRefusal('delivery-conflict');
-  const turnId = activeClaudeSteerTurnId(input.deliveryId);
-  const existing = claudeSteerReceipts.find(receipt => receipt.item.turnId === turnId)?.item
-    ?? (cliSubmissionInFlight?.item.turnId === turnId ? cliSubmissionInFlight.item : undefined)
-    ?? pendingMessages.find(item => item.turnId === turnId);
-  if (existing?.activeClaudeSteer) return sameActiveClaudeDelivery(existing.activeClaudeSteer, binding)
-    && (reconcileOnly || existing.content === wireContent)
-    ? { status: 'accepted' } : activeClaudeSteerRefusal('delivery-conflict');
-  const refused = refusedActiveClaudeDeliveries.get(input.deliveryId);
-  if (refused) {
-    if (!sameActiveClaudeDelivery(refused.binding, binding)) return activeClaudeSteerRefusal('delivery-conflict');
-    if (refused.reason !== 'source-unverified' || reconcileOnly) return activeClaudeSteerRefusal(refused.reason);
-    refusedActiveClaudeDeliveries.delete(input.deliveryId);
-  }
-  if (reconcileOnly) return activeClaudeSteerRefusal('not-active');
-  if (!content.trim() || content.trimStart().startsWith('/') || Buffer.byteLength(wireContent) > 16_384) {
-    return activeClaudeSteerRefusal('source-unverified');
-  }
-  const refusal = activeClaudeInputRefusal(binding);
-  if (refusal) return activeClaudeSteerRefusal(refusal);
-  const source = larkRecallSource(binding.chatId, binding.sourceMessageId ?? binding.sourceTurnId);
-  if (source) new LarkTurnRecall(config.session.dataDir, binding.appId).stageForCurrentRoute({
-    ...source, sessionId: binding.sessionId, turnId,
-  }, binding.threadId);
-  return sendToPty(wireContent, turnId, { chatPrompt: true, activeClaudeSteer: binding })
-    ? { status: 'accepted' } : activeClaudeSteerRefusal('closed');
-}
-
-async function checkActiveClaudeWriteSource(binding: ActiveClaudeBinding): Promise<ActiveClaudeSteerRefusal | undefined> {
-  const earlierRefusal = activeClaudeInputRefusal(binding);
-  if (earlierRefusal) return earlierRefusal;
-  const decision = await new Promise<ActiveClaudeSourceCheck>(resolve => {
-    const requestId = randomUUID();
-    const settle = (result: ActiveClaudeSourceCheck) => {
-      clearTimeout(timer);
-      activeClaudeSourceChecks.delete(requestId);
-      resolve(result);
-    };
-    const timer = setTimeout(() => settle('source-unverified'), 5_000);
-    activeClaudeSourceChecks.set(requestId, settle);
-    send({ type: 'check_active_claude_steer_source', requestId, source: {
-      appId: binding.appId, sessionId: binding.sessionId, chatId: binding.chatId, threadId: binding.threadId,
-      turnId: binding.sourceTurnId, sourceMessageId: binding.sourceMessageId,
-    } });
-  });
-  return decision === 'valid' ? activeClaudeInputRefusal(binding) : decision;
-}
 
 function restoreManagedClaudeSteerAttempts(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
   if (cfg.cliId !== 'claude-code' || cfg.adoptMode || !process.env.SESSION_DATA_DIR) return;
@@ -37759,16 +37636,6 @@ function settleClaudeSteerReceipt(receipt: ManagedClaudeSteerReceipt, nativeSess
     acknowledgeTurnInputCommitted(item.turnId, item.dispatchAttempt);
   }
   if (item.queuedActivationToken) acknowledgeQueuedActivation(item);
-}
-
-function persistActiveClaudeNativeReceipt(attempt: ManagedClaudeSteerReceipt): void {
-  if (!claudeSteerJournal || !attempt.item.activeClaudeSteer || !attempt.activeDelivery || attempt.activeDeliveryRecorded) return;
-  try {
-    recordActiveClaudeDelivery(claudeSteerJournal, attempt.item.activeClaudeSteer, attempt.activeDelivery);
-    attempt.activeDeliveryRecorded = true;
-  } catch (error) {
-    log(`Retaining active Claude delivery until its native receipt can be written: ${(error as Error).message}`);
-  }
 }
 
 /** The chooser calls this only after Copy → Continue and publication of a
@@ -37813,8 +37680,6 @@ function refreshClaudeSteerReceipts(): boolean {
     const receipt = claudeSteerReceipts[index]!;
     refreshClaudeSteerReceipt(receipt);
     if (receipt.status !== 'consumed') continue;
-    if (receipt.activeDelivery) persistActiveClaudeNativeReceipt(receipt);
-    if (receipt.item.activeClaudeSteer && !receipt.activeDeliveryRecorded) continue;
     try {
       if (claudeSteerJournal) finishClaudeSteerAttempt(claudeSteerJournal, receipt);
       claudeSteerReceipts.splice(index, 1);
@@ -38370,13 +38235,6 @@ async function flushPending(): Promise<void> {
   }
   const foregroundBoundaryAtEntry = serialClaude ? claudeForegroundBoundary : 0;
   const foregroundReadyEdgesAtEntry = serialClaude ? promptReadyEdges : 0;
-  while (serialClaude && pendingMessages[0]?.activeClaudeSteer) {
-    const binding = pendingMessages[0]!.activeClaudeSteer!;
-    const refusal = activeClaudeInputRefusal(binding);
-    if (!refusal) break;
-    pendingMessages.shift();
-    rememberActiveClaudeRefusal(binding, refusal);
-  }
   while (pendingMessages.length && typeof pruneRecalledQueuedBatch === 'function'
     && !pruneRecalledQueuedBatch(pendingMessages[0])) pendingMessages.shift();
   const head = pendingMessages[0];
@@ -38407,7 +38265,6 @@ async function flushPending(): Promise<void> {
   const foregroundRuntime = passiveForeground || steerCandidate ? claudeForegroundRuntime() : undefined;
   const claudeSteerReady = !!steerCandidate && !isPromptReady && effectiveSupportsTypeAhead
     && !!foregroundRuntime && !claudeForegroundHold(false, true);
-  if (head?.activeClaudeSteer && !claudeSteerReady) return;
   const foregroundHold = foregroundRuntime ? claudeForegroundHold() : 'unverified-native-session';
   const foregroundReady = !!passiveForeground && !!foregroundRuntime && !foregroundHold;
   const claudeSteerAdmits = (candidate: PendingCliInput | undefined): boolean =>
@@ -39058,11 +38915,6 @@ async function flushPending(): Promise<void> {
       if (catalogAdmissionHead?.turnId !== catalogAdmissionTurnId) continue;
       const item = freshnessInputQueue.takeNormal();
       if (!item) break;
-      if (item.activeClaudeSteer && !claudeSteerAdmits(item)) {
-        rememberActiveClaudeRefusal(item.activeClaudeSteer, 'not-active');
-        itemsDroppedInThisFlush++;
-        continue;
-      }
       // A follow-up turn must never be written onto a degraded model while the
       // pool is exhausted and the preferred-model reset is still pending. This
       // is checked on EVERY drain (not only the type-ahead branch, whose
@@ -39185,8 +39037,6 @@ async function flushPending(): Promise<void> {
       const durableWrite = item.dispatchAttempt !== undefined;
       const foregroundRawGeneration = foregroundReady || claudeSteering ? rawInputWriteGeneration : undefined;
       const claudeSteerHost = claudeSteering ? activeTurnAuthority.snapshot() : undefined;
-      const activeOnly = item.activeClaudeSteer;
-      let activeOnlyRefusal: ActiveClaudeSteerRefusal | undefined;
       let steerReceipt: ManagedClaudeSteerReceipt | undefined;
       let opensForegroundFromSteerDraft = false;
       let foregroundRevokedBeforeWrite = false;
@@ -39211,12 +39061,6 @@ async function flushPending(): Promise<void> {
           && (statSafe(foregroundRuntime!.path)?.size ?? -1) === bridgeOffset && ownership;
       };
       const requireForegroundBeforeWrite = (): void => {
-        if (activeOnly) {
-          activeOnlyRefusal = activeClaudeInputRefusal(activeOnly);
-          if (activeOnlyRefusal) {
-            throw new SubmissionWriteError('Active Claude delivery refused before input write', undefined, false);
-          }
-        }
         if (foregroundAvailable() && (!claudeSteering || !claudeSteerReceipts.some(receipt =>
           receipt.fingerprint === fingerprintPromptText(msg)
           || receipt.fingerprint === fingerprintPromptText(sanitizeClaudeInput(msg))))) return;
@@ -39392,7 +39236,7 @@ async function flushPending(): Promise<void> {
         if (!draft?.text) return !claudeSteering;
         const expected = claudeRecallDraftFingerprint(sanitizeClaudeInput(msg));
         return claudeRecallDraftFingerprint(draft.text) === expected
-          || (!activeOnly && /^\[Pasted text #[0-9]+ \+[0-9]+ lines?\]$/.test(draft.text));
+          || /^\[Pasted text #[0-9]+ \+[0-9]+ lines?\]$/.test(draft.text);
       };
       const vetoClaudeSubmission = (ownsDraft: boolean): never => {
         recallVetoed = true;
@@ -40142,7 +39986,6 @@ async function flushPending(): Promise<void> {
                     durablePrimaryInbox: item.durablePrimaryInbox,
                     structuredSourceTurnIds: item.structuredSourceTurnIds,
                     queuedActivationToken: item.queuedActivationToken,
-                    activeClaudeSteer: item.activeClaudeSteer,
                   },
                   ...cursor, offset: cursor.startOffset,
                   nativeSessionId: foregroundRuntime!.nativeId, pid: foregroundRuntime!.pid,
@@ -40211,23 +40054,14 @@ async function flushPending(): Promise<void> {
                     // this composer before sending the one irreversible key.
                     while (ownsForegroundRuntime()) {
                       if (foregroundAvailable(true)) {
-                        if (activeOnly) {
-                          activeOnlyRefusal = await checkActiveClaudeWriteSource(activeOnly);
-                          activeOnlyRefusal ??= foregroundAvailable(true) ? undefined : 'not-active';
-                          if (activeOnlyRefusal) break;
-                        }
                         checkRecallSource('owned-draft');
                         armClaudeSteerReceipt('terminal', sanitizeClaudeInput(msg));
                         return true;
                       }
-                      if (activeOnly) {
-                        activeOnlyRefusal = activeClaudeInputRefusal(activeOnly);
-                        if (activeOnlyRefusal) break;
-                      }
                       // A native foreground can close during the paste. Use
                       // this same painted draft to open the next foreground,
                       // with the same per-input native receipt requirement.
-                      if (!activeOnly && foregroundAvailable(true, false)) {
+                      if (foregroundAvailable(true, false)) {
                         opensForegroundFromSteerDraft = true;
                         checkRecallSource('owned-draft');
                         armClaudeSteerReceipt('terminal', sanitizeClaudeInput(msg));
@@ -40242,9 +40076,6 @@ async function flushPending(): Promise<void> {
                     if (terminalPasteCursor && !foregroundWireUnchanged()) {
                       armClaudeSteerReceipt('terminal', sanitizeClaudeInput(msg), true);
                       log(`Holding Claude steer turn=${shortCorrelationId(item.turnId)} after operator input`);
-                    } else if (activeOnlyRefusal && ownsForegroundRuntime()
-                      && !sanitizeClaudeInput(msg).includes('\n') && claudeRecallComposerCurrent()) {
-                      clearStartupCommandComposerLine(writeBackend);
                     }
                     foregroundEnterVetoed = true;
                     return false;
@@ -40338,12 +40169,6 @@ async function flushPending(): Promise<void> {
               return terminalReceipt;
               };
               if (!transport) return terminal();
-              if (activeOnly) {
-                activeOnlyRefusal = await checkActiveClaudeWriteSource(activeOnly);
-                if (activeOnlyRefusal) {
-                  throw new SubmissionWriteError('Active Claude delivery rejected by source check', undefined, false);
-                }
-              }
               const fingerprint = fingerprintPromptText(msg);
               let timeout: ReturnType<typeof setTimeout> | undefined;
               const accepted = new Promise<boolean>(resolve => {
@@ -40422,8 +40247,7 @@ async function flushPending(): Promise<void> {
           // Keep its successor off the composer until it is positively empty.
           if (!steerReceipt) claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
           if (claudeSteering) {
-            if (!steerReceipt && activeOnly && activeOnlyRefusal) rememberActiveClaudeRefusal(activeOnly, activeOnlyRefusal);
-            else if (!steerReceipt) pendingMessages.unshift(item);
+            if (!steerReceipt) pendingMessages.unshift(item);
           } else if (item.turnId) {
             emitTurnTerminal(item.turnId, 'ambiguous', 'claude_foreground_draft_held', item.dispatchAttempt);
           }
@@ -40491,17 +40315,6 @@ async function flushPending(): Promise<void> {
             claudeSteerReceipts.splice(claudeSteerReceipts.indexOf(steerReceipt), 1);
             item.noReplay = undefined;
           }
-          if (activeOnly) {
-            const reason = activeClaudeInputRefusal(activeOnly) ?? 'source-unverified';
-            rememberActiveClaudeRefusal(activeOnly, reason);
-            if (recallVetoedOwnedDraft) {
-              claudeForegroundParkedDraft = { backend: writeBackend, generation: writeGeneration };
-              scheduleClaudeRecallRecovery(writeBackend);
-            } else if (claudeAttempt && recallStore && sessionId) {
-              recallStore.resolveAttempt(sessionId, claudeAttempt.id, 'untouched');
-            }
-            break;
-          }
           if (rpcTurnIdentity && rpcTurnGeneration) clearAwaitingRpcActivation(rpcTurnIdentity, rpcTurnGeneration);
           if (tracksCodexAppLiveness) {
             if (item.codexAppDispatchId && codexAppFrozenTurnId) {
@@ -40552,11 +40365,6 @@ async function flushPending(): Promise<void> {
         }
         if (claudeSteering && steerReceipt) {
           log(`Holding Claude steer turn=${shortCorrelationId(item.turnId)} for native evidence after transport error`);
-          break;
-        }
-        if (activeOnly && activeOnlyRefusal) {
-          rememberActiveClaudeRefusal(activeOnly, activeOnlyRefusal);
-          itemsDroppedInThisFlush++;
           break;
         }
         if (foregroundRevokedBeforeWrite && writeContinuationIsCurrent()) {
@@ -41513,7 +41321,6 @@ function sendToPty(
   content: string,
   turnId?: string,
   opts: {
-    activeClaudeSteer?: ActiveClaudeBinding;
     scheduledRun?: import('./types.js').Session['scheduledRun'];
     queueAfterActiveTurn?: true;
     foreignBotInput?: true;
@@ -41556,7 +41363,6 @@ function sendToPty(
     activeTurnAuthority.snapshot()?.caller,
   );
   const next: PendingCliInput = {
-    activeClaudeSteer: opts.activeClaudeSteer,
     scheduledRun: opts.scheduledRun,
     content,
     turnId,
@@ -61930,25 +61736,6 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
 
     case 'scheduled_input_admitted': {
       scheduledInputReceipts.get(msg.requestId)?.(msg.decision);
-      break;
-    }
-
-    case 'active_claude_steer': {
-      try {
-        const response = msg.request.op === 'route'
-          ? { route: activeClaudeRoute(msg.request.source, msg.request.source.turnId, msg.request.source.attempt) }
-          : { result: admitActiveClaudeSteer(msg.request.input) };
-        send({ type: 'active_claude_steer_result', requestId: msg.requestId, ...response });
-      } catch (error) {
-        log(`Claude active delivery could not be verified: ${(error as Error).message}`);
-        send({ type: 'active_claude_steer_result', requestId: msg.requestId,
-          result: activeClaudeSteerRefusal('source-unverified') });
-      }
-      break;
-    }
-
-    case 'active_claude_steer_source_checked': {
-      activeClaudeSourceChecks.get(msg.requestId)?.(msg.decision);
       break;
     }
 
