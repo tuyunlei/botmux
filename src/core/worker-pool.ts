@@ -524,7 +524,7 @@ import { FinalOutputHandoffStore, type StoredFinalOutput } from '../services/fin
 import { FinalOutputHandoffHost, FinalOutputRejectedError, type FinalOutputDeliveryControl } from '../services/final-output-handoff-host.js';
 import { readBridgeTurnJournal } from '../services/bridge-turn-journal.js';
 import { isHumanInboundTurnId, setFinalOutputOriginRecorder } from './reply-target.js';
-import { durableImRepliesEnabled } from '../bot-registry.js';
+import { durableImRepliesEnabled, LARK_REQUEST_TIMEOUT_MS } from '../bot-registry.js';
 import { outputSnapshot } from '../services/universal-output-handoff.js';
 import { nativeFinalPublicationContent, outputDeliveryJournal, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
 import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
@@ -3184,7 +3184,7 @@ export async function checkActiveClaudeSteerSource(ds: DaemonSession, source: Ac
   try {
     if (getGroupContextMessage(source.appId, source.chatId, sourceId)?.deleted) return 'withdrawn';
     await assertMessageTopicAvailable(source.appId, sourceId, async (app, id) => {
-      const detail = await getTopicMessageDetail(app, id, { userCardContent: false, signal: AbortSignal.timeout(3_500) });
+      const detail = await getTopicMessageDetail(app, id, { userCardContent: false, timeoutMs: LARK_REQUEST_TIMEOUT_MS });
       const message = detail?.items?.find((item: { message_id?: string }) => item.message_id === id);
       if (message?.chat_id && message.chat_id !== source.chatId) throw new Error('Claude steer source chat changed');
       if (message?.thread_id && source.threadId && message.thread_id !== source.threadId) throw new Error('Claude steer source topic changed');
