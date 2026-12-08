@@ -28,7 +28,8 @@ it('routes only a live native foreground with the requested turn and attempt', (
     emittedTurnTerminals: { statusOf: vi.fn((): string | undefined => undefined) },
     currentBotmuxTurnId: input.expectedTurnId,
     currentBotmuxDispatchAttempt: input.expectedAttempt,
-    activeTurnAuthority: { snapshot: () => ({ turnId: input.expectedTurnId, dispatchAttempt: input.expectedAttempt, started: true }) },
+    activeTurnAuthority: { snapshot: vi.fn((): { turnId: string; dispatchAttempt?: number; started: boolean } => ({
+      turnId: input.expectedTurnId, dispatchAttempt: input.expectedAttempt, started: true })) },
     backgroundTaskTracker: { hasOpenForegroundTurn: () => true, hasQueuedTaskWake: () => false },
     claudeForegroundRuntime: vi.fn((): object | undefined => ({ nativeId: nativeSessionId })),
     backgroundAuthorityHold: { isWakeActive: () => false },
@@ -41,6 +42,14 @@ it('routes only a live native foreground with the requested turn and attempt', (
   expect(route(input, input.expectedTurnId, 3)).toBe('ended');
   expect(route(input, 'om_queued', 3)).toBe('pending');
   expect(route(input, 'om_other', input.expectedAttempt)).toBe('ended');
+  // The host bookkeeping names A while native authority already belongs to
+  // another turn or attempt: a delivery bound to A must not enter that turn.
+  scope.activeTurnAuthority.snapshot.mockReturnValueOnce({ turnId: 'om_other', dispatchAttempt: input.expectedAttempt, started: true });
+  expect(route(input, input.expectedTurnId, input.expectedAttempt)).toBe('pending');
+  scope.activeTurnAuthority.snapshot.mockReturnValueOnce({ turnId: input.expectedTurnId, dispatchAttempt: 3, started: true });
+  expect(route(input, input.expectedTurnId, input.expectedAttempt)).toBe('pending');
+  scope.activeTurnAuthority.snapshot.mockReturnValueOnce({ turnId: input.expectedTurnId, dispatchAttempt: input.expectedAttempt, started: false });
+  expect(route(input, input.expectedTurnId, input.expectedAttempt)).toBe('pending');
   scope.claudeForegroundRuntime.mockReturnValue(undefined);
   expect(route(input, input.expectedTurnId, input.expectedAttempt)).toBe('pending');
   scope.emittedTurnTerminals.statusOf.mockReturnValue('completed');
