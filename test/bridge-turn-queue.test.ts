@@ -2663,6 +2663,31 @@ function makeFingerprintFull(message: string): string {
 // conversation. Fingerprint-prefix and truncation binds still attribute the
 // reply but must not be reported as consumption evidence.
 describe('onLarkTurnStarted evidence', () => {
+  it('restores a Claude steer only at its verified native input record', () => {
+    const queue = new BridgeTurnQueue();
+    const started = vi.fn();
+    queue.onLarkTurnStarted = started;
+    const host = 'initial prompt';
+    const followUp = 'use the new instructions';
+    queue.mark('om_host', makeFingerprint(host), Date.now(), normaliseForFingerprint(host));
+    queue.mark('om_durable', makeFingerprint(followUp), Date.now(), normaliseForFingerprint(followUp), 7, {
+      restoredFromJournal: true,
+      recoveredNativeInputUuid: 'exact-native-input',
+    });
+    const folded = (uuid: string, prompt: string): TranscriptEvent => ({
+      type: 'attachment', uuid, renderedRole: 'system',
+      attachment: { type: 'queued_command', prompt },
+    });
+    queue.ingest([user('native-host', host), folded('unrelated-native-input', followUp + ' later')]);
+    expect(started).toHaveBeenCalledTimes(1);
+
+    queue.ingest([folded('exact-native-input', followUp)]);
+    expect(started).toHaveBeenCalledTimes(2);
+    expect(started).toHaveBeenLastCalledWith(expect.objectContaining({
+      turnId: 'om_durable', dispatchAttempt: 7, absorbedIntoTurnId: 'om_host', absorbedAtUuid: 'exact-native-input',
+    }), expect.objectContaining({ fullContentMatch: true }));
+  });
+
   const marked = '<shared_group_context>history</shared_group_context>\n<user_message>看一下图库</user_message>';
   function queueWith(record: (turn: { turnId: string }, evidence: { fullContentMatch: boolean; sourceJsonlPath?: string }) => void) {
     return new BridgeTurnQueue(undefined, undefined, record);
