@@ -58,7 +58,7 @@ function plugin(id: string, contributions: object) {
   return installLocalPlugin(path).record;
 }
 
-async function serve(id: string, answer: (body: TurnInputRequestV1) => object) {
+async function serve(id: string, answer: (body: TurnInputRequestV1) => object | Promise<object | undefined>) {
   const auth = getOrCreatePluginCardActionToken(id);
   const received: TurnInputRequestV1[] = [];
   const server = createServer(async (req, res) => {
@@ -70,7 +70,9 @@ async function serve(id: string, answer: (body: TurnInputRequestV1) => object) {
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString()) as TurnInputRequestV1;
     received.push(body);
-    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer(body)));
+    const result = await answer(body);
+    if (result === undefined) res.destroy();
+    else res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -83,6 +85,9 @@ async function serve(id: string, answer: (body: TurnInputRequestV1) => object) {
 
 it('validates the turn-input contribution and grant rules', () => {
   expect(parseBotmuxManifest({ id: 'fixture-input', turnInput: manifest })).toMatchObject({ turnInput: manifest });
+  const waiting = { ...manifest, waitForResponse: true };
+  expect(parseBotmuxManifest({ id: 'fixture-input', turnInput: waiting })).toMatchObject({ turnInput: waiting });
+  expect(() => parseBotmuxManifest({ id: 'fixture-input', turnInput: { ...waiting, timeoutMs: 1500 } })).toThrow();
   expect(() => parseBotmuxManifest({ id: 'fixture-input', turnInput: { ...manifest, endpoint: '//outside.test' } })).toThrow();
   // A rule with an unknown capability, a malformed ID or an event capability
   // without events is dropped whole.
@@ -92,6 +97,24 @@ it('validates the turn-input contribution and grant rules', () => {
   expect(grants('fixture-input', ['turn.input'], 'all')).toEqual({
     'fixture-input': [{ events: [], scope: { chats: 'all' }, capabilities: ['turn.input'] }],
   });
+});
+
+it('waits beyond the former recall deadline and continues after a broken connection', async () => {
+  const root = temp();
+  const id = 'fixture-input-wait-for-response';
+  plugin(id, { service: { mode: 'manual' }, turnInput: { ...manifest, waitForResponse: true } });
+  await serve(id, async body => {
+    if (body.query === 'disconnect') return undefined;
+    await new Promise<void>(resolve => setTimeout(resolve, 1600));
+    return { schemaVersion: 1, sections: [{ label: 'late recall', text: 'keep this record' }] };
+  });
+  const bot = { plugins: [id], pluginGrants: grants(id, ['turn.input']) };
+  const slow = parseTurnInputResult(await turnInputForTurn(root, bot, turn, request, []));
+  expect(slow?.context).toContain('keep this record');
+  const next = { ...turn, turnId: 'om_next' };
+  const disconnected = parseTurnInputResult(await turnInputForTurn(root, bot, next,
+    { ...request, turnId: next.turnId, query: 'disconnect' }, []));
+  expect(disconnected?.context).toContain(`provider="${id}" reason="unavailable"`);
 });
 
 it('leaves the turn and state untouched without a granted provider', async () => {

@@ -30980,27 +30980,40 @@ function setupWorkerHandlers(
         break;
       }
       case 'turn_input_request': {
-        if (!ownsWorkerSession() || ds.session.status === 'closed' || sessionPromptInjection(ds) === 'none') break;
+        if (typeof msg.requestId !== 'string' || msg.requestId.length > 64) break;
+        const unavailable = JSON.stringify({ context: TURN_INPUT_UNAVAILABLE, replacements: [] });
+        const reply = (result: string) => {
+          if (worker.connected) worker.send({
+            type: 'turn_input_result', requestId: msg.requestId, result,
+          } satisfies DaemonToWorker, () => {});
+        };
+        if (!ownsWorkerSession() || ds.session.status === 'closed' || sessionPromptInjection(ds) === 'none') {
+          reply(unavailable);
+          break;
+        }
         const turn = pluginTurnIdentity(ds, msg.turnId, msg.dispatchAttempt);
         const isMessageId = (value: unknown): value is string =>
           typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
         const transport = msg.transport;
-        if (!validTurnHookIdentity(turn) || typeof msg.requestId !== 'string' || msg.requestId.length > 64
+        if (!validTurnHookIdentity(turn)
           || !transport || !Number.isSafeInteger(transport.writeBytes) || transport.writeBytes < 0
           || (transport.inlineBudgetMs !== undefined
             && (!Number.isSafeInteger(transport.inlineBudgetMs) || transport.inlineBudgetMs < 1))
           || (transport.estimatedInputMs !== undefined
             && (!Number.isSafeInteger(transport.estimatedInputMs) || transport.estimatedInputMs < 0))
-          || typeof transport.files !== 'boolean') break;
-        const scope = pluginTurnScope(ds, msg.turnId);
-        const frozen = ds.session.turnReplyContexts?.[msg.turnId];
-        const target = frozenReplyContextForTurn(ds, msg.turnId).target;
-        const sourceMessageIds = [...new Set([
-          frozen?.sourceMessageId, frozen?.quoteTargetId, target.mode === 'plain' ? undefined : target.rootMessageId,
-          scope.rootMessageId,
-        ].filter(isMessageId))];
-        let result = JSON.stringify({ context: TURN_INPUT_UNAVAILABLE, replacements: [] });
+          || typeof transport.files !== 'boolean') {
+          reply(unavailable);
+          break;
+        }
+        let result = unavailable;
         try {
+          const scope = pluginTurnScope(ds, msg.turnId);
+          const frozen = ds.session.turnReplyContexts?.[msg.turnId];
+          const target = frozenReplyContextForTurn(ds, msg.turnId).target;
+          const sourceMessageIds = [...new Set([
+            frozen?.sourceMessageId, frozen?.quoteTargetId, target.mode === 'plain' ? undefined : target.rootMessageId,
+            scope.rootMessageId,
+          ].filter(isMessageId))];
           const binding = hasPreparedGroupContext(ds.larkAppId, ds.chatId, msg.turnId)
             ? readGroupContextDeliveryBinding(ds.larkAppId, ds.chatId, msg.turnId) : undefined;
           const history = binding?.sessionId === ds.session.sessionId
@@ -31025,9 +31038,7 @@ function setupWorkerHandlers(
             ...(history ? { resources: turnInputResourceHandles(history) } : {}),
           }, segments);
         } catch { logger.warn(`[${t}] plugin turn input unavailable`); }
-        if (ownsWorkerSession() && worker.connected) worker.send({
-          type: 'turn_input_result', requestId: msg.requestId, result,
-        } satisfies DaemonToWorker);
+        reply(ownsWorkerSession() ? result : unavailable);
         break;
       }
       case 'link_ref_resolve': {

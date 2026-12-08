@@ -21,7 +21,7 @@ type HookBot = TurnInputBot;
 
 const chatTarget = (chatId: string) => ({ scope: { kind: 'chat' as const, id: chatId } });
 
-export interface TurnInputProviderGrant { id: string; sections: boolean; externalize: boolean; timeoutMs?: number }
+export interface TurnInputProviderGrant { id: string; sections: boolean; externalize: boolean; timeoutMs?: number; waitForResponse?: true }
 type Provider = TurnInputProviderGrant;
 
 function providers(bot: HookBot, chatId: string): Provider[] {
@@ -34,7 +34,8 @@ function providers(bot: HookBot, chatId: string): Provider[] {
     if (!declared) return [];
     const sections = allowed(id, 'turn.input');
     const externalize = allowed(id, 'turn.input.externalize');
-    return sections || externalize ? [{ id, sections, externalize, timeoutMs: declared.timeoutMs }] : [];
+    return sections || externalize ? [{ id, sections, externalize, timeoutMs: declared.timeoutMs,
+      waitForResponse: declared.waitForResponse }] : [];
   }).slice(0, 16);
 }
 
@@ -154,13 +155,13 @@ export async function collectTurnInput(
       const scoped: TurnInputRequestV1 = entry.externalize ? request : { ...request, segments: undefined };
       const controller = new AbortController();
       const deadline = entry.timeoutMs ?? TURN_INPUT_DEFAULT_TIMEOUT_MS;
-      const expired = new Promise<'timeout'>(resolve => {
+      const expired = entry.waitForResponse ? undefined : new Promise<'timeout'>(resolve => {
         timers.push(setTimeout(() => { controller.abort(); resolve('timeout'); }, deadline));
       });
       const work = Promise.resolve().then(() => provider(entry.id, scoped, controller.signal))
         .then(value => readAnswer(value, scoped, entry))
         .catch((error: unknown) => error instanceof Error ? error.message.slice(0, 80) : 'error');
-      const answer = await Promise.race([work, expired]);
+      const answer = await (expired ? Promise.race([work, expired]) : work);
       if (typeof answer === 'string') {
         logger.warn(`[turn-input] plugin=${entry.id} turn=${request.turnId.slice(0, 16)} skipped `
           + `reason=${answer === 'timeout' ? `timeout after ${deadline}ms` : answer}`);

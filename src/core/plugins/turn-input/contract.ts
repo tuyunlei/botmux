@@ -24,15 +24,14 @@ export const TURN_INPUT_UNAVAILABLE = '<plugin_context trust="untrusted"><omitte
  */
 export const TURN_INPUT_DEFAULT_TIMEOUT_MS = PLUGIN_COMMAND_TIMEOUT_MS;
 export const TURN_INPUT_MAX_TIMEOUT_MS = PLUGIN_CARD_ACTION_TIMEOUT_MS;
-/** The worker's safety net for a lost host reply: twice the longest provider
- * deadline the host allows, so even then a turn is never held longer. */
-export const TURN_INPUT_WAIT_MS = 2 * TURN_INPUT_MAX_TIMEOUT_MS;
 
 export interface TurnInputContribution {
   schemaVersion: 1;
   endpoint: typeof TURN_INPUT_ENDPOINT;
   /** The provider's own answer deadline (1 ms to TURN_INPUT_MAX_TIMEOUT_MS). */
   timeoutMs?: number;
+  /** Wait for a response or transport failure, without a provider deadline. */
+  waitForResponse?: true;
 }
 
 /** A part of the turn's own input the host can move into a file. */
@@ -98,11 +97,14 @@ export function readTurnInputContribution(raw: unknown): TurnInputContribution |
   if (raw === undefined) return;
   const value = raw as Partial<TurnInputContribution> | null;
   if (value?.schemaVersion !== 1 || value.endpoint !== TURN_INPUT_ENDPOINT
+    || (value.waitForResponse !== undefined && (value.waitForResponse !== true || value.timeoutMs !== undefined))
     || (value.timeoutMs !== undefined && (!Number.isSafeInteger(value.timeoutMs)
       || value.timeoutMs < 1 || value.timeoutMs > TURN_INPUT_MAX_TIMEOUT_MS))) {
     throw new Error('invalid_plugin_turn_input');
   }
-  return { schemaVersion: 1, endpoint: TURN_INPUT_ENDPOINT, ...(value.timeoutMs ? { timeoutMs: value.timeoutMs } : {}) };
+  return { schemaVersion: 1, endpoint: TURN_INPUT_ENDPOINT,
+    ...(value.waitForResponse ? { waitForResponse: true } : {}),
+    ...(value.timeoutMs ? { timeoutMs: value.timeoutMs } : {}) };
 }
 
 /** Called only on the host's persisted dispatch body. Handles refer to
