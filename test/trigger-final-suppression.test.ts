@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 
 import {
@@ -7,9 +7,13 @@ import {
   inheritActiveTurnFinalSuppression,
   isTriggerFinalSuppressed,
   isTriggerFailureSuppressed,
+  isTriggerOutputSuppressed,
   recordTriggerFailureSuppression,
 } from '../src/core/trigger-final-suppression.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { outputSnapshot } from '../src/services/universal-output-handoff.js';
+import type { WorkerToDaemon } from '../src/types.js';
+import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
 
 function session(): DaemonSession {
   return {} as DaemonSession;
@@ -63,6 +67,68 @@ describe('trigger final-output suppression', () => {
     expect(isTriggerFinalSuppressed(ds, 'trg_0', now + 300)).toBe(false);
     // The most recent turns are still suppressed.
     expect(isTriggerFinalSuppressed(ds, 'trg_299', now + 300)).toBe(true);
+  });
+});
+
+describe('internal output at the worker delivery boundary', () => {
+  function restoredWorker() {
+    const initial = { session: { sessionId: 'session-recovered' } } as DaemonSession;
+    recordTriggerFailureSuppression(initial, 'trg_internal');
+    const worker = { send: vi.fn() };
+    const ds = {
+      larkAppId: 'cli_fixture', session: structuredClone(initial.session), worker,
+      initConfig: { finalOutputHandoff: { token: 'receipt-token' } },
+    } as unknown as DaemonSession;
+    const ingest = vi.fn(() => ({ kind: 'reject', reason: 'execution_scope_unproven' }));
+    const reportUndeliveredFinal = vi.fn();
+    const persist = vi.fn();
+    const handle = loadWorkerPoolClosure<(event: WorkerToDaemon) => Promise<void>>('handleWorkerMessage', {
+      ds, worker, contractWorker: {}, sessionController: { ingest },
+      reportUndeliveredFinal, finalOutputPersistAck: () => persist, outputSnapshot,
+    });
+    return { ds, worker, handle, ingest, reportUndeliveredFinal, persist };
+  }
+
+  it('does not check execution scope or open an alert for a restored internal final', async () => {
+    const h = restoredWorker();
+    const output = { type: 'final_output', sessionId: h.ds.session.sessionId,
+      turnId: 'trg_internal', lastUuid: 'native-final', content: 'internal receipt' } as const;
+    await h.handle(output);
+    expect(h.persist).toHaveBeenCalledWith(true);
+    expect(h.ingest).not.toHaveBeenCalled();
+    expect(h.reportUndeliveredFinal).not.toHaveBeenCalled();
+
+    const publicOutput = { ...output, turnId: 'om_unrelated' };
+    await h.handle(publicOutput);
+    expect(h.ingest).toHaveBeenCalledOnce();
+    expect(h.reportUndeliveredFinal).toHaveBeenCalledWith(publicOutput, 'execution_scope_unproven');
+  });
+
+  it('acknowledges only the authenticated output claim without checking origin', async () => {
+    const h = restoredWorker();
+    const output = { type: 'final_output', sessionId: h.ds.session.sessionId,
+      turnId: 'trg_internal', lastUuid: 'native-final', content: 'internal receipt' } as const;
+    const { id, fingerprint } = outputSnapshot(h.ds.larkAppId, output);
+    const claim = { version: 2, id, fingerprint, token: 'receipt-token' } as const;
+    await h.handle({ ...output, handoff: { ...claim, fingerprint: 'wrong' } });
+    expect(h.worker.send).not.toHaveBeenCalled();
+    await h.handle({ ...output, handoff: claim });
+    expect(h.worker.send).toHaveBeenCalledExactlyOnceWith({ type: 'final_output_settled', id, fingerprint, token: claim.token });
+    expect(h.ingest).not.toHaveBeenCalled();
+    expect(h.reportUndeliveredFinal).not.toHaveBeenCalled();
+  });
+
+  it('suppresses the internal input as a folded member and as the host of a final', async () => {
+    const h = restoredWorker();
+    await h.handle({ type: 'absorbed_reply', turnId: 'trg_internal', answer: 'private folded answer',
+      replyUuid: 'folded-reply', source: 'text', turnReply: true });
+    await h.handle({ type: 'final_output', sessionId: h.ds.session.sessionId,
+      turnId: 'trg_internal', lastUuid: 'host-final', content: 'host summary' });
+    expect(h.ingest).not.toHaveBeenCalled();
+    expect(h.reportUndeliveredFinal).not.toHaveBeenCalled();
+
+    expect(isTriggerOutputSuppressed(h.ds, { turnId: 'late-recovery-uuid', replyTurnId: 'trg_internal' })).toBe(true);
+    expect(isTriggerOutputSuppressed(h.ds, { turnId: 'om_visible_member' })).toBe(false);
   });
 });
 
