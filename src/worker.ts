@@ -17064,7 +17064,24 @@ function absorbedInputNeedsOwnAnswer(
   return member.turnId !== host.turnId && needsSeparateAbsorbedAnswer(
     turnReplyRoute(member.turnId, member.dispatchAttempt),
     turnReplyRoute(host.turnId, host.dispatchAttempt),
-  );
+  ) && !(typeof absorbedInputRecalled === 'function' && absorbedInputRecalled(member.turnId));
+}
+/** The sender recalled this absorbed input. It then gets no answer of its own:
+ *  no text from the host turn, no follow-up turn, no "not answered" notice. The
+ *  host settles it as it would any input it covers. */
+function absorbedInputRecalled(turnId: string): boolean {
+  if (typeof workerLarkRecall !== 'function' || typeof sessionId !== 'string' || !sessionId) return false;
+  try {
+    return (workerLarkRecall(lastInitConfig, turnId)?.recalledInput(sessionId, turnId).length ?? 0) > 0;
+  } catch {
+    return false;
+  }
+}
+/** A queued follow-up turn whose absorbed input was recalled before it was written. */
+function absorbedFollowUpRecalled(item: PendingCliInput | undefined): boolean {
+  return !!item?.turnId && item.content === absorbedReplyFollowUpPrompt(item.turnId)
+    && absorbedReplyFollowUpPending.has(turnReplyRouteKey(item.turnId, item.dispatchAttempt))
+    && absorbedInputRecalled(item.turnId);
 }
 /** The input already has its own delivered final, e.g. the model answered it
  *  with `botmux send --quote <its message>` during the host turn. */
@@ -17085,6 +17102,12 @@ function absorbedOwnFinalDelivered(turn: { turnId: string; dispatchAttempt?: num
 const absorbedReplyFollowUpPending = new Set<string>();
 function queueAbsorbedReplyFollowUp(member: BridgePendingTurn): void {
   const key = turnReplyRouteKey(member.turnId, member.dispatchAttempt);
+  // A recalled input ends as recalled, whether or not its follow-up ran.
+  if (typeof absorbedInputRecalled === 'function' && absorbedInputRecalled(member.turnId)) {
+    emitTurnTerminal(member.turnId, 'cancelled', 'lark_message_recalled', member.dispatchAttempt);
+    log(`Absorbed input ${member.turnId.substring(0, 12)} was recalled; no follow-up turn`);
+    return;
+  }
   if (absorbedReplyFollowUpPending.has(key)) {
     // Its follow-up was already written and ended inside another turn without
     // an answer of its own: one follow-up only, then visibly unanswered.
@@ -17113,8 +17136,11 @@ function absorbedFollowUpTerminal(
   dispatchAttempt: number | undefined,
   status: TurnTerminalStatus,
   outputDisposition: string | undefined,
+  errorCode?: string,
 ): { status: TurnTerminalStatus; errorCode: string } | undefined {
   if (!absorbedReplyFollowUpPending.delete(turnReplyRouteKey(turnId, dispatchAttempt))) return undefined;
+  // A recalled input ends as recalled: no visible "not answered" notice.
+  if (errorCode === 'lark_message_recalled' || errorCode === 'lark_recall_route_changed') return undefined;
   if (status === 'completed' && outputDisposition !== 'nothing_to_send' && outputDisposition !== 'empty_answer'
     && outputDisposition !== 'boundary_unobserved') return undefined;
   return { status: 'failed', errorCode: ABSORBED_REPLY_MISSING_CODE };
@@ -22365,6 +22391,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       && member.absorbedIntoTurnId === turn.turnId && member.absorbedIntoDispatchAttempt === turn.dispatchAttempt) ?? [];
     const answersOnItsOwn = (member: (typeof absorbedMembers)[number]): boolean => {
       if (adoptMode || requiresHttpResult || lastInitConfig?.cliId !== 'claude-code' || !member.absorbedAtUuid) return false;
+      if (typeof absorbedInputRecalled === 'function' && absorbedInputRecalled(member.turnId)) return false;
       if (absorbedInputNeedsOwnAnswer(member, turn)) return true;
       if (!turnReplyRoute(member.turnId, member.dispatchAttempt)?.needsReply || member.sourceJsonlPath !== path) return false;
       const reply = strictAbsorbedReplyText(hostEvents, member.absorbedAtUuid);
@@ -39495,6 +39522,7 @@ function claudeRecallWriteWasRecorded(path: string, digest: string, startedAt: n
   return jsonlContainsFingerprint(path, digest, {
     minEventTimestampMs: startedAt,
     unwrapTerminalPaste: true,
+    unwrapClaudeInbox: true,
     candidateMatcher: candidate => claudeRecallDraftFingerprint(candidate) === digest,
   });
 }
@@ -39503,6 +39531,12 @@ function claudeRecallWriteWasRecorded(path: string, digest: string, startedAt: n
  * attach. Only an exact framed composer owned by the same native process may
  * be cleared. A different draft is left intact until the target is empty or
  * a replacement target is established. */
+const claudeRecallUnrecognisedDraftLogged = new Set<string>();
+/** Recall attempt id → the parked draft as first recognised. Claude's C-u
+ * clears one visual row, so a wrapped draft is cleared over several retries;
+ * what is left is always a prefix of this text. */
+const claudeRecallDraftsClearing = new Map<string, string>();
+
 function recoverClaudeRecallDrafts(target: SessionBackend, restrictedTo?: readonly string[]): boolean {
   if (!sessionId || !lastInitConfig?.larkAppId) return true;
   const store = new LarkTurnRecall(config.session.dataDir, lastInitConfig.larkAppId);
@@ -39532,22 +39566,46 @@ function recoverClaudeRecallDrafts(target: SessionBackend, restrictedTo?: readon
     readyEdges?.delete(id);
     if (owner === current && !isStartupComposerVerifiedReadyForProgramStatusFallback(target)) {
       const screen = unattendedComposerScreen();
-      if (!screen || !verifyClaudeStartupComposerClean({
-        screenCells: screen.rows, cliId: 'claude-code', readyPattern: cliAdapter?.readyPattern,
-        busyPattern: cliAdapter?.busyPattern, allowOwnedDraft: true,
-      })) return false;
+      const composerCheck = { screenCells: screen?.rows, cliId: 'claude-code', readyPattern: cliAdapter?.readyPattern,
+        busyPattern: cliAdapter?.busyPattern };
+      // A draft that wraps over several rows has no bare prompt row; the
+      // steer path reads it the same way (requireDraft).
+      if (!screen || !(verifyClaudeStartupComposerClean({ ...composerCheck, allowOwnedDraft: true })
+        || verifyClaudeStartupComposerClean({ ...composerCheck, requireDraft: true }))) {
+        if (typeof claudeRecallUnrecognisedDraftLogged !== 'undefined' && !claudeRecallUnrecognisedDraftLogged.has(id)) {
+          claudeRecallUnrecognisedDraftLogged.add(id);
+          log(`Claude recall draft for ${turnId.substring(0, 12)} waits for a readable composer`);
+        }
+        return false;
+      }
       const draft = readClaudeFramedComposer(screenRowsText(screen.rows));
-      if (!draft?.text || claudeRecallDraftFingerprint(draft.text) !== digest) {
+      // Claude may show a long paste as its placeholder; the write check
+      // already treats that as this attempt's own draft (claudeRecallComposerCurrent).
+      const clearingFrom = typeof claudeRecallDraftsClearing === 'undefined' ? undefined : claudeRecallDraftsClearing.get(id);
+      const ownDraft = !!draft?.text && (claudeRecallDraftFingerprint(draft.text) === digest
+        || /^\[Pasted text #[0-9]+ \+[0-9]+ lines?\]$/.test(draft.text)
+        || (clearingFrom !== undefined && clearingFrom.startsWith(draft.text)));
+      if (!ownDraft) {
+        if (draft?.text && typeof claudeRecallUnrecognisedDraftLogged !== 'undefined' && !claudeRecallUnrecognisedDraftLogged.has(id)) {
+          claudeRecallUnrecognisedDraftLogged.add(id);
+          log(`Claude recall draft for ${turnId.substring(0, 12)} not recognised in the composer (length ${draft.text.length})`);
+        }
         if (lastInitConfig.adoptMode && store.checkInput(sessionId, turnId).length
           && Number.isFinite(Number(startedAt)) && Date.now() - Number(startedAt) > 1_000) {
           send({ type: 'claude_recall_rebind', turnId, attemptId: id });
         }
         return false;
       }
+      if (clearingFrom === undefined) {
+        log(`Clearing recalled Claude draft for ${turnId.substring(0, 12)}${
+          claudeRecallDraftFingerprint(draft!.text) === digest ? '' : ' (paste placeholder)'}`);
+        if (typeof claudeRecallDraftsClearing !== 'undefined') claudeRecallDraftsClearing.set(id, draft!.text);
+      }
       const input = adapterInputHandle(target);
       if (input.sendSpecialKeys ? input.sendSpecialKeys('C-u') === false : input.write('\x15') === false) return false;
       if (!isStartupComposerVerifiedReadyForProgramStatusFallback(target)) return false;
     }
+    if (typeof claudeRecallDraftsClearing !== 'undefined') claudeRecallDraftsClearing.delete(id);
     store.resolveAttempt(sessionId, id, phase === 'submitting' ? 'unknown' : 'untouched');
   }
   return true;
@@ -40216,6 +40274,10 @@ async function flushPending(): Promise<void> {
   // prompt-ready edge accepted during settle may have been swallowed by the
   // active flush mutex).
   let promptReadyAtFlushStart = isPromptReady;
+  // A Claude foreground turn this flush found closed. A write cycle marks the
+  // main turn open before its recall check; a veto that wrote nothing must
+  // close it again, as no transcript terminal will.
+  const claudeForegroundClosedAtFlushStart = serialClaude && backgroundTaskTracker.canStartForegroundTurn();
   let itemsWrittenInThisFlush = 0;
   let itemsDroppedInThisFlush = 0;
   let stopFlushBatchForCodexCaller = false;
@@ -40795,6 +40857,13 @@ async function flushPending(): Promise<void> {
         itemsDroppedInThisFlush++;
         continue;
       }
+      if (typeof absorbedFollowUpRecalled === 'function' && absorbedFollowUpRecalled(catalogAdmissionHead)) {
+        pendingMessages.shift();
+        emitTurnTerminal(catalogAdmissionHead!.turnId!, 'cancelled', 'lark_message_recalled', catalogAdmissionHead!.dispatchAttempt);
+        log(`Dropped the follow-up turn of recalled absorbed input ${catalogAdmissionHead!.turnId!.substring(0, 12)}`);
+        itemsDroppedInThisFlush++;
+        continue;
+      }
       if (catalogAdmissionHead?.turnId !== catalogAdmissionTurnId) continue;
       const item = freshnessInputQueue.takeNormal();
       if (!item) break;
@@ -41097,10 +41166,14 @@ async function flushPending(): Promise<void> {
       const omittedRecallSources = [...withdrawn, ...recalledContext];
       let recallAttemptStarted = false;
       let recallSubmitAttempted = false;
+      // A boundary veto runs inside the ledger's submit transaction. Rebinding
+      // the route is a ledger write of its own on another connection, which
+      // would wait out the busy timeout and throw before the veto was
+      // classified, so the catch below classifies it after the rollback.
+      let recallVetoAtBoundary = false;
       const vetoAtRunnerBoundary = (): never => {
         recallVetoed = true;
-        recallRouteChanged = !recallBatch && recallTurnIds.some(id => !recallStore!.bindUnwrittenInputToCurrentRoute(sessionId!, id));
-        recallVetoedOnlyContext = recallBatch || !recallStore?.recalledInput(sessionId!, item.turnId!).length;
+        recallVetoAtBoundary = true;
         throw new SubmissionWriteError('Recall or routing changed before the runner submit key', undefined, false);
       };
       const runnerInputPolicy = discardableRunner ? {
@@ -41150,8 +41223,7 @@ async function flushPending(): Promise<void> {
       const vetoClaudeSubmission = (ownsDraft: boolean): never => {
         recallVetoed = true;
         recallVetoedOwnedDraft = ownsDraft;
-        recallRouteChanged = !recallBatch && recallTurnIds.some(id => !recallStore!.bindUnwrittenInputToCurrentRoute(sessionId!, id));
-        recallVetoedOnlyContext = recallBatch || !recallStore?.recalledInput(sessionId!, item.turnId!).length;
+        recallVetoAtBoundary = true;
         throw new SubmissionWriteError('Recall or routing changed before Claude submission', undefined, false);
       };
       const prepareNormalWrite = (): void => {
@@ -42266,15 +42338,46 @@ async function flushPending(): Promise<void> {
           recallStore!.resolveAttempt(sessionId!, recallAttemptId, 'untouched');
           codexAppRecallWrites.delete(recallAttemptId);
         }
+        if (recallVetoed && recallVetoAtBoundary && recallStore && sessionId) {
+          recallRouteChanged = !recallBatch && recallTurnIds.some(id => !recallStore.bindUnwrittenInputToCurrentRoute(sessionId!, id));
+          recallVetoedOnlyContext = recallBatch || !(item.turnId && recallStore.recalledInput(sessionId, item.turnId).length);
+        }
         if (recallVetoed && writeContinuationIsCurrent()) {
           // The write cycle and its count opened before the recall check, but
           // no byte reached the CLI: the prompt this flush started from is
           // still the CLI's state, and no ready edge will follow.
           const restoreReadinessAfterUnwrittenVeto = (): void => {
-            if (recallVetoedOwnedDraft || !promptReadyAtFlushStart || writesBeforeItem !== 0) return;
+            // Enter was vetoed, so no turn started, with or without a draft in
+            // the composer. The turn opened for this item and the main-turn
+            // mark of its write cycle get no ready edge or transcript terminal
+            // to close them: close them here, or later items wait on them.
+            if (normalWritePrepared && item.turnId && typeof releaseActiveTurnAuthority === 'function') {
+              releaseActiveTurnAuthority('lark_recall_write_vetoed', { turnId: item.turnId, dispatchAttempt: item.dispatchAttempt });
+            }
+            if (writesBeforeItem === 0 && claudeForegroundClosedAtFlushStart) backgroundTaskTracker.noteMainTurn(false);
+            // A parked draft is cleared by recall recovery, which drains the
+            // queue itself once the composer is empty.
+            if (recallVetoedOwnedDraft) return;
+            // The CLI's own ready edge may have come and gone during this
+            // flush; drain the rest of the queue once the flush lets go.
+            let redriveTries = 0;
+            const redrive = (): void => {
+              if (isFlushing && ++redriveTries <= 40) { setTimeout(redrive, 50).unref?.(); return; }
+              void flushPending();
+            };
+            setImmediate(redrive);
+            if (writesBeforeItem !== 0 || !promptReadyAtFlushStart) return;
             itemsWrittenInThisFlush = writesBeforeItem;
             if (typeof restoreSessionRenameReadiness === 'function') restoreSessionRenameReadiness(undefined);
           };
+          log(`Recall veto turn=${item.turnId ?? '-'} ownedDraft=${recallVetoedOwnedDraft} onlyContext=${recallVetoedOnlyContext}`
+            + ` routeChanged=${recallRouteChanged} prepared=${normalWritePrepared}`);
+          // The input may have been recalled after it was rendered, in the
+          // moment before its submit boundary. One that is owed a placeholder
+          // is rendered again below and writes it; any other is settled now.
+          const withdrawnNow = !withdrawn.length && recallStore && sessionId && item.turnId && !recallBatch
+            && !(typeof workerRecallPlaceholders === 'function' && workerRecallPlaceholders(recallStore, item.turnId).length)
+            ? recallStore.recalledInput(sessionId, item.turnId) : withdrawn;
           if (steerReceipt) {
             refreshClaudeSteerReceipt(steerReceipt);
             if (steerReceipt.status !== 'unseen'
@@ -42318,7 +42421,7 @@ async function flushPending(): Promise<void> {
             restoreReadinessAfterUnwrittenVeto();
             continue;
           }
-          if (recallVetoedOwnedDraft || tracksCodexAppLiveness || (withdrawn.length && !withdrawal) || !recallWriteAllowed()) {
+          if (recallVetoedOwnedDraft || tracksCodexAppLiveness || (withdrawnNow.length && !withdrawal) || !recallWriteAllowed()) {
             if (recallStore && sessionId && item.turnId && (recallVetoedOwnedDraft || tracksCodexAppLiveness)) {
               recallStore.deferPlaceholders(sessionId, item.turnId);
             }
@@ -42329,16 +42432,15 @@ async function flushPending(): Promise<void> {
               if (typeof scheduleClaudeRecallRecovery === 'function') scheduleClaudeRecallRecovery(writeBackend);
             }
             if (item.turnId && sessionId) removePromptContextForTurn(sessionId, item.turnId);
-            if (recallVetoedOnlyContext && (!withdrawn.length || recallBatch)) {
+            if (recallVetoedOnlyContext && (!withdrawnNow.length || recallBatch)) {
               if (tracksCodexAppLiveness) requeueUnsubmittedQueuedActivation(item);
               if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
-              if (!recallVetoedOwnedDraft) {
-                restoreReadinessAfterUnwrittenVeto();
-                continue;
-              }
+              restoreReadinessAfterUnwrittenVeto();
+              if (!recallVetoedOwnedDraft) continue;
             } else if (item.turnId) {
               emitTurnTerminal(item.turnId, 'cancelled',
                 recallRouteChanged ? 'lark_recall_route_changed' : 'lark_message_recalled', item.dispatchAttempt);
+              log(`Settled CLI input turn=${item.turnId} recalled before its submit boundary`);
               itemsDroppedInThisFlush++;
               restoreReadinessAfterUnwrittenVeto();
             }
@@ -59173,7 +59275,7 @@ function emitTurnTerminal(
   if (!sessionId || !turnId) return;
   if (workerSessionEventScope && !workerSessionEventScope.ownsExecutionEvent(turnId, dispatchAttempt)) return;
   const absorbedFollowUp = typeof absorbedFollowUpTerminal === 'function'
-    ? absorbedFollowUpTerminal(turnId, dispatchAttempt, status, outputDisposition) : undefined;
+    ? absorbedFollowUpTerminal(turnId, dispatchAttempt, status, outputDisposition, errorCode) : undefined;
   if (absorbedFollowUp) {
     status = absorbedFollowUp.status;
     errorCode = absorbedFollowUp.errorCode;
