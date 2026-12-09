@@ -2327,6 +2327,9 @@ export interface WorkerPoolCallbacks {
    *  receiver starts it exactly once (held input must not wait for an unrelated
    *  inbound message). */
   onInstallChangeReclaimed?: (ds: DaemonSession) => void | Promise<void>;
+  /** Probe and cache the CLI version for a session's actual runtime installation
+   *  (including per-session `/cli` overrides and adopted CLIs), with TTL caching. */
+  refreshCliVersion?: (cfg: { cliId: CliId; cliRuntime?: BotConfig['cliRuntime'] | Session['cliRuntime']; cliPathOverride?: string }) => boolean;
 }
 
 let callbacks: WorkerPoolCallbacks | undefined;
@@ -28723,6 +28726,13 @@ function forkWorkerPrepared(
     : undefined;
   if (initStatuslineLaunchGen) speculateStatuslineLaunchGen(ds, initStatuslineLaunchGen);
   const nativeStatusRelayWitness = ds.session.nativeStatusRelayWitness;
+  const runtimeVersionTarget = {
+    cliId: agentCfg.cliId,
+    cliRuntime: agentCfg.cliRuntime,
+    cliPathOverride: agentCfg.cliPathOverride,
+  };
+  const runtimeVersionKey = runtimeInstallationKey(runtimeVersionTarget);
+  const resolvedCliVersion = resolveCurrentCliVersion(runtimeVersionTarget);
   initMsg = {
     type: 'init',
     sessionTmpRoot: pinSessionTempRoot(ds, opts.reattachLiveBackend === true || isSharedAdoptSession(ds)),
@@ -28752,20 +28762,12 @@ function forkWorkerPrepared(
     cliPathOverride: agentCfg.cliPathOverride,
     cliConfigDir: agentCfg.cliConfigDir,
     // Lets a startup-stall notice say "just upgraded to x.y.z".
-    cliUpgrade: recentCliUpgrade(runtimeInstallationKey({
-      cliId: agentCfg.cliId,
-      cliRuntime: agentCfg.cliRuntime,
-      cliPathOverride: agentCfg.cliPathOverride,
-    })),
+    cliUpgrade: recentCliUpgrade(runtimeVersionKey),
     // 已探测到的 CLI 版本，供 adapter 给「新版本才有的 flag」做门控（例如
     // opencode v1 的 --auto 到 1.17.12 才落地）。没探测过就是 'unknown'，
     // adapter 必须按「不支持」处理 —— 传未知 flag 会让老版本打帮助退出 1，
     // 再被 daemon 的自动重启放大成 crash-loop。
-    cliVersion: getCurrentCliVersion(runtimeInstallationKey({
-      cliId: agentCfg.cliId,
-      cliRuntime: agentCfg.cliRuntime,
-      cliPathOverride: agentCfg.cliPathOverride,
-    })),
+    cliVersion: resolvedCliVersion,
     wrapperCli: agentCfg.wrapperCli,
     cliLaunchMode: agentCfg.cliLaunchMode,
     launchShell: agentCfg.launchShell,
@@ -29120,6 +29122,7 @@ function forkWorkerPrepared(
   const oncallTraceDir = workerOncallTraceDir(ds, botCfg, { cliId: agentCfg.cliId, model: initMsg.model, workingDir: cwd });
   if (oncallTraceDir) initMsg.oncallTraceDir = oncallTraceDir;
   ds.initConfig = initMsg;
+  if (initMsg.cliVersion) ds.cliVersion = initMsg.cliVersion;
   rememberCredentialRevision(ds);
   void preflightRequesterAuth(ds).catch(error => logger.debug(`Requester auth preflight unavailable: ${String(error)}`));
   // New generation ledger. NOT a plain reset: the previous generation's keys are
@@ -29237,11 +29240,7 @@ function forkWorkerPrepared(
   ds.spawnedAt = Date.now();
   // master: per-runtime-key CLI version (the init send already happened above via
   // the tracked-delivery if/else — do NOT re-send initMsg here).
-  ds.cliVersion = getCurrentCliVersion(runtimeInstallationKey({
-    cliId: agentCfg.cliId,
-    cliRuntime: agentCfg.cliRuntime,
-    cliPathOverride: agentCfg.cliPathOverride,
-  }));
+  ds.cliVersion = resolvedCliVersion;
   // #597: init has been dispatched. A later child 'error' event is ambiguous
   // (init may already be executing), so only synchronous failures before this
   // point are safe to compensate; clear the pre-init compensation handle.
@@ -29290,6 +29289,7 @@ function forkWorkerPrepared(
     throw err;
   }
   ds.initConfig = initMsg;
+  if (initMsg.cliVersion) ds.cliVersion = initMsg.cliVersion;
   // New generation ledger. NOT a plain reset: the previous generation's keys are
   // parked until its worker is observed to exit, because the double-fork guard
   // kills asynchronously and spawns the replacement synchronously.
@@ -45277,11 +45277,11 @@ function forkAdoptWorkerUnmetered(
     // adopted CLI id.
     noProgressNotify: isCodexAppCliId(adoptedCliId) ? botCfg.noProgressNotify : undefined,
     // 同主 init：adopt 重新 fork 时带上已探测版本（按 adopt 的 CLI id 取）。
-    cliVersion: getCurrentCliVersion(runtimeInstallationKey({
+    cliVersion: resolveCurrentCliVersion({
       cliId: adoptedCliId,
       cliRuntime: agentCfg.cliRuntime,
       cliPathOverride: agentCfg.cliPathOverride,
-    })),
+    }),
     codexRpcInput: resolveCodexRpcInput(adoptedCliId, botCfg.codexRpcInput, config.codexRpcInputDefault),
     // Adopt is normally observe-only (prompt=''), driven later by 'message'
     // IPCs. But a re-fork triggered by an incoming Lark turn (worker had exited
@@ -45383,6 +45383,7 @@ function forkAdoptWorkerUnmetered(
   // IPC handlers capture the contract at registration time, before the child
   // requests its first runtime reservation (including restored adopt sessions).
   ds.initConfig = initMsg;
+  if (initMsg.cliVersion) ds.cliVersion = initMsg.cliVersion;
   try {
     startNewGenerationEnvLedger(ds, initMsg.env);
   } catch (err) {
@@ -45421,7 +45422,7 @@ function forkAdoptWorkerUnmetered(
     }
   }
   ds.spawnedAt = Date.now();
-  ds.cliVersion = '';
+  ds.cliVersion = initMsg.cliVersion ?? '';
   try {
     sessionStore.updateSessionPid(ds.session.sessionId, worker.pid ?? null, readWorkerProcessStart(worker.pid));
   } catch (err) {
@@ -46264,12 +46265,29 @@ function cleanupHcTerminals(
 let currentCliVersion = 'unknown';
 const currentCliVersions = new Map<string, string>();
 
-export function setCurrentCliVersion(v: string, runtimeKey?: string): void {
-  currentCliVersion = v;
+export function setCurrentCliVersion(v: string, runtimeKey?: string, opts?: { updateDefault?: boolean }): void {
+  if (opts?.updateDefault !== false) currentCliVersion = v;
   if (runtimeKey) currentCliVersions.set(runtimeKey, v);
 }
 
 export function getCurrentCliVersion(runtimeKey?: string): string {
   return runtimeKey ? currentCliVersions.get(runtimeKey) ?? 'unknown' : currentCliVersion;
+}
+
+/** Probe and return the CLI version for a session's actual runtime installation.
+ *  Delegates to the daemon's TTL-cached refresher when wired so per-session
+ *  `/cli` overrides and adopted CLIs never stay pinned to `'unknown'`. */
+export function resolveCurrentCliVersion(
+  target: { cliId: CliId; cliRuntime?: BotConfig['cliRuntime'] | Session['cliRuntime']; cliPathOverride?: string },
+): string {
+  const runtimeKey = runtimeInstallationKey({
+    cliId: target.cliId,
+    cliRuntime: target.cliRuntime,
+    cliPathOverride: target.cliPathOverride,
+  });
+  try {
+    callbacks?.refreshCliVersion?.(target);
+  } catch { /* best-effort version probe */ }
+  return getCurrentCliVersion(runtimeKey);
 }
 import { feedbackMaintenanceActive } from '../services/feedback-maintenance.js';

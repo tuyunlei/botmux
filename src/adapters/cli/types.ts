@@ -1573,6 +1573,19 @@ export interface CliAdapter {
    *  title. Undefined means a bare `/rename` keeps botmux's usage reply. */
   readonly sessionAutoRenameCommand?: string;
 
+  /** Whether the active launch supports mid-turn all-source steer into a
+   *  running foreground turn with host-absorbs-member settlement (for example
+   *  Antigravity launched with `--settings {"queuedMessages":"send-immediately"}`).
+   *  Adapters whose steer depends on CLI version or launch flags compute this
+   *  dynamically from the active spawn outcome. */
+  supportsActiveTurnSteer?(): boolean;
+
+  /** Whether the live viewport shows a clean active-turn composer ready to
+   *  accept a mid-turn steered input (working footer, empty composer, no
+   *  blocking picker, feedback overlay, or parked draft). Absent means the
+   *  worker relies on its ordinary busy and dialog gates. */
+  screenAcceptsActiveTurnSteer?(screen: string): boolean;
+
   /** Structured-transcript bridge capability (see {@link StructuredBridgeSpec}).
    *  Declared by CLIs whose final answer can be harvested from an append-only
    *  transcript file when the model forgets `botmux send`. Absent = no
@@ -1665,6 +1678,11 @@ export interface StructuredBridgeDrainContext {
 export interface StructuredBridgeSpec {
   /** Incrementally read the transcript at `path` from `offset`. */
   drain(path: string, offset: number, ctx: StructuredBridgeDrainContext): StructuredBridgeDrainResult;
+  /** Extract the answer written immediately after an absorbed mid-turn input
+   *  (`absorbedAtUuid`, e.g. `<path>:<offset>`) up to the first tool call or
+   *  next user input after model output. Never reads past a tool call, so a
+   *  silent host's later summary never leaks to an absorbed member. */
+  extractStrictAbsorbedReply?(absorbedAtUuid: string): { text: string; lastUuid: string } | undefined;
   /** Pure view of the driver state: the driver is waiting at a native record
    *  of the NEXT pending input whose prompt record has not been read yet
    *  (Doubao: a request row ahead of its assignment section). The worker keeps

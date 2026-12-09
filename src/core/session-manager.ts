@@ -34,6 +34,7 @@ import { turnInputGranted } from './plugins/turn-input/config.js';
 import * as sessionStore from '../services/session-store.js';
 import type { TakeoverFailureBudget } from './takeover-failure-budget.js';
 import { groupContextEpoch, groupContextForPrompt } from '../services/group-context-prompt.js';
+import { isNonBackgroundCommand } from '../services/group-context.js';
 import { freezeGroupContextForTurn, groupContextConversationForSession, turnGroupBackgroundRequest } from '../services/group-context-runtime.js';
 import {
   bindRuntimeTaskRootMessageId,
@@ -1586,8 +1587,8 @@ function backgroundForInput(sessionId: string, cliId: string | undefined, opts?:
     epoch: groupContextEpoch(sessionId, nativeId, cliId, turnId),
     ...(nativeSession?.workerGeneration !== undefined ? { workerGeneration: nativeSession.workerGeneration } : {}),
     promptInjection: opts.promptInjection,
-    // A raw CLI command is not a model activation and carries no background.
-    freeze: /^\s*[/!]/.test(opts.query ?? '') ? undefined : () => freezeGroupContextForTurn(turnGroupBackgroundRequest({
+    // Skip daemon/raw-passthrough/bang controls; skill slash turns (e.g. `/resume-chat`) keep background.
+    freeze: isNonBackgroundCommand(opts.query ?? '', { cliId }) ? undefined : () => freezeGroupContextForTurn(turnGroupBackgroundRequest({
       appId, chatId, turnId, query: opts.query ?? '', createTime: Date.now(),
       conversation: groupContextConversationForSession(nativeSession ?? {}),
       session: { sessionId, nativeSessionId: nativeId, cliId },

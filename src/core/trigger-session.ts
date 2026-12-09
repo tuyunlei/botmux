@@ -21,6 +21,7 @@ import { messageListenerTaskAnchor } from './message-listener-silence.js';
 import { rememberExternalTriggerTurn, rememberTriggerTurn } from './turn-origin.js';
 import { zeroPromptInjectionForBot, sessionPromptInjection } from './prompt-injection.js';
 import { prepareTurnGroupBackground, groupContextConversationForSession } from '../services/group-context-runtime.js';
+import { isNonBackgroundCommand } from '../services/group-context.js';
 import { assertEntryAgentBackend, plannedOpeningBackendType } from './opening-backend.js';
 import { withLarkTurnIdempotency } from './lark-turn-idempotency.js';
 import * as sessionStore from '../services/session-store.js';
@@ -2089,13 +2090,15 @@ async function dispatchSessionTurn(
     // below still runs after this wait. Input assembly freezes from the
     // journal if this preparation misses.
     if (chatId.startsWith('oc_') && !getBot(larkAppId).config.apiOnly
-      && sessionPromptInjection(target) !== 'none' && !/^\s*[/!]/.test(prompt)) {
+      && sessionPromptInjection(target) !== 'none') {
       const cliId = target.session.cliLaunchSnapshot?.cliId ?? target.session.cliId ?? getBot(larkAppId).config.cliId;
-      await prepareTurnGroupBackground({
-        appId: larkAppId, chatId, turnId: triggerId, query: prompt, createTime: Date.now(),
-        conversation: groupContextConversationForSession(target.session),
-        session: { sessionId: target.session.sessionId, nativeSessionId: target.session.cliSessionId, cliId },
-      });
+      if (!isNonBackgroundCommand(prompt, { cliId })) {
+        await prepareTurnGroupBackground({
+          appId: larkAppId, chatId, turnId: triggerId, query: prompt, createTime: Date.now(),
+          conversation: groupContextConversationForSession(target.session),
+          session: { sessionId: target.session.sessionId, nativeSessionId: target.session.cliSessionId, cliId },
+        });
+      }
     }
     // The opening of this session is still starting (no worker forked yet):
     // this turn joins the opening FIFO behind it, as a native @ does, instead

@@ -28,6 +28,7 @@ import {
   antigravityTranscriptPath,
   resolveAntigravityTranscriptPath,
   hashAntigravitySubmittedText,
+  strictAntigravityAbsorbedReplyText,
   type AntigravityTranscriptState,
 } from '../../services/antigravity-transcript.js';
 import {
@@ -343,10 +344,25 @@ function isEmptyComposerRow(row: string): boolean {
 // bare `>` in tool output, a draft or a permission menu.
 const ERROR_COMPOSER_PATTERN = new RegExp(`(?:^|\\n)[ \\t]*Error ID:[ \\t]*([a-zA-Z0-9][a-zA-Z0-9-]*)[ \\t]*\\r?\\n[─━ \\t\\r\\n]*${EMPTY_COMPOSER_ROW.source}[ \\t]*(?:\\r?\\n[─━ \\t]*)*$`);
 
+/** When a mid-turn steered message is queued/sending in agy, the working footer
+ *  temporarily switches from `esc to cancel` to `Press up to edit queued messages`
+ *  (with optional stacked statusLine rows below it, never `? for shortcuts`).
+ *  Tail-anchored so quoted prose above an idle `? for shortcuts` never matches. */
+function hasAntigravityQueuedSteerFooter(plain: string): boolean {
+  const rows = plain.replace(/\r\n?/g, '\n').split('\n').map(row => row.trim()).filter(row => row.length > 0);
+  const tail = rows.slice(-6);
+  for (let i = tail.length - 1; i >= 0; i--) {
+    if (/^\? for shortcuts(?:\s|$)/i.test(tail[i]!)) return false;
+    if (/^press up to edit queued messages(?:\s|$)/i.test(tail[i]!)) return true;
+  }
+  return false;
+}
+
 /** An agy task footer is positive work evidence; unrelated PTY/syslog output
  * alone is not proof that a native quota refusal recovered. */
 export function isAntigravityWorkingScreen(screen: string): boolean {
-  return /(?:^|\n)[ \t]*esc to cancel(?:\s|$)/i.test(stripAnsiScreenText(screen));
+  const plain = stripAnsiScreenText(screen);
+  return /(?:^|\n)[ \t]*esc to cancel(?:\s|$)/i.test(plain) || hasAntigravityQueuedSteerFooter(plain);
 }
 
 const PROACTIVE_FEEDBACK_HEADER_RE = /^How's the CLI experience so far\?/i;
@@ -608,12 +624,45 @@ export function isAntigravityReadyComposerScreen(screen: string): boolean {
   return !isAntigravityWorkingScreen(plain) && readyComposerRowAbove(plain) !== undefined;
 }
 
+/** Locate an active working footer (`esc to cancel` or `Press up to edit queued
+ *  messages`) near the viewport bottom (allowing up to MAX_FOOTER_TAIL_SCAN_ROWS
+ *  stacked statusLine rows beneath it) and check that an empty composer sits
+ *  directly above it. */
+function activeWorkingComposerRowAbove(plain: string): number | undefined {
+  const rows = plain.split('\n').map(row => row.trim());
+  let end = rows.length;
+  while (end > 0 && rows[end - 1] === '') end--;
+  if (end === 0) return undefined;
+  const scanStart = Math.max(0, end - MAX_FOOTER_TAIL_SCAN_ROWS);
+  for (let i = end - 1; i >= scanStart; i--) {
+    const row = rows[i]!;
+    if (/^\? for shortcuts(?:\s|$)/i.test(row)) return undefined;
+    if (/^(?:esc to cancel|press up to edit queued messages)(?:\s|$)/i.test(row)) {
+      return readyComposerRowAbove(rows.slice(0, i).concat('? for shortcuts').join('\n'));
+    }
+  }
+  return undefined;
+}
+
 /** The normal composer still accepts /btw while agy's main turn is running. */
 export function hasAntigravitySideQuestionComposer(screen: string): boolean {
-  const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n')
-    .replace(/^([ \t]*)esc to cancel(?=\s|$)/gim, '$1? for shortcuts');
-  return readyComposerRowAbove(plain) !== undefined
-    && !/^[ \t]*┃.*Enter\/Esc to cancel/im.test(plain);
+  const plain = stripAnsiScreenText(screen).replace(/\r\n?/g, '\n');
+  if (/^[ \t]*┃.*Enter\/Esc to cancel/im.test(plain)) return false;
+  if (matchAntigravityBlockingPage(plain)) return false;
+  return activeWorkingComposerRowAbove(plain) !== undefined
+    || readyComposerRowAbove(plain.replace(/^([ \t]*)(?:esc to cancel|press up to edit queued messages)(?=\s|$)/gim, '$1? for shortcuts')) !== undefined;
+}
+
+/** Whether the live viewport shows a running Antigravity turn whose normal
+ *  empty composer can safely accept a mid-turn steered input (no blocking
+ *  picker, feedback overlay, side modal, or parked draft). */
+export function isAntigravityActiveSteerComposerScreen(screen: string): boolean {
+  const plain = stripAnsiScreenText(screen).replace(/\r\n?/g, '\n');
+  if (!isAntigravityWorkingScreen(plain)) return false;
+  if (matchAntigravityBlockingPage(plain)) return false;
+  if (isAntigravityProactiveFeedbackScreen(plain)) return false;
+  if (/^[ \t]*┃.*Enter\/Esc to cancel/im.test(plain)) return false;
+  return activeWorkingComposerRowAbove(plain) !== undefined;
 }
 
 /** Cancellation can leave the transcript at a tool result forever. Accept only
@@ -624,7 +673,7 @@ export function isAntigravityInterruptedScreen(screen: string): boolean {
   // tmux captureViewport preserves SGR colors and normalizes rows to CRLF;
   // the PTY renderer already returns plain LF rows. Accept both backends.
   const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
-  if (/esc to cancel/i.test(plain)) return false;
+  if (/esc to cancel/i.test(plain) || hasAntigravityQueuedSteerFooter(plain)) return false;
   const rowAbove = readyComposerRowAbove(plain);
   if (rowAbove === undefined || rowAbove < 0) return false;
   return /^⎿[ \t]+Interrupted · What should Antigravity CLI do instead\?$/.test(plain.split('\n').map(row => row.trim())[rowAbove]);
@@ -640,7 +689,7 @@ export function isAntigravityInterruptedScreen(screen: string): boolean {
  *  that stale tail from a live turn accepting type-ahead. */
 export function isAntigravityIdleComposerScreen(screen: string): boolean {
   const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
-  if (/esc to cancel/i.test(plain)) return false;
+  if (/esc to cancel/i.test(plain) || hasAntigravityQueuedSteerFooter(plain)) return false;
   return readyComposerRowAbove(plain) !== undefined || ERROR_COMPOSER_PATTERN.test(plain);
 }
 
@@ -664,6 +713,65 @@ export function isAntigravityEmptyComposerScreen(screen: string): boolean {
   // hasAntigravitySideQuestionComposer).
   const normalized = plain.replace(/^([ \t]*)esc to cancel(?=\s|$)/gim, '$1? for shortcuts');
   return readyComposerRowAbove(normalized) !== undefined;
+}
+
+/** Whether the live viewport ends in an idle Antigravity composer that holds
+ *  unsubmitted draft text (bounded by horizontal rules above `? for shortcuts`,
+ *  not empty, and not running a turn). Used by submit-failure diagnosis to
+ *  surface `draft_parked` / `draft_parked_held` instead of generic `unknown`. */
+export function antigravityComposerHasDraft(screen: string): boolean {
+  const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
+  if (isAntigravityWorkingScreen(plain)) return false;
+  const rows = plain.split('\n').map(row => row.trim());
+  let end = rows.length;
+  while (end > 0 && rows[end - 1] === '') end--;
+  if (end === 0 || !/^\? for shortcuts(?:\s|$)/.test(rows[--end]!)) return false;
+  const checkBox = (cursor: number): boolean => {
+    let pos = cursor;
+    while (pos > 0 && /^[─━]*$/.test(rows[pos - 1]!)) pos--;
+    const composerEnd = pos;
+    while (pos > 0 && !/^[─━]{3,}$/.test(rows[pos - 1]!)) pos--;
+    if (pos === 0 || pos === composerEnd) return false;
+    const body = rows.slice(pos, composerEnd).join('\n').trim();
+    if (!body || isEmptyComposerRow(body)) return false;
+    return body.startsWith('>') || /\[\s*pasted/i.test(body);
+  };
+  if (checkBox(end)) return true;
+  const aboveStrip = skipAntigravityStatusStripBefore(rows, end);
+  return aboveStrip !== undefined ? checkBox(aboveStrip) : false;
+}
+
+/** Inline typing budget for Antigravity, matching Claude Code's 8 s budget so
+ *  long prompts (such as full group context) spill to host-owned files via the
+ *  shared `long-input` turn-input plugin instead of flooding BubbleTea's TUI
+ *  composer or exceeding agy's ~8 KiB `history.jsonl` display cap. */
+export const ANTIGRAVITY_INLINE_INPUT_BUDGET_MS = 8000;
+const ANTIGRAVITY_KEYED_MS_PER_CHAR = 12.5; // ~80 chars/s measured on BubbleTea raw keystrokes
+const ANTIGRAVITY_KEYED_BATCH_SIZE = 40;
+const ANTIGRAVITY_KEYED_BATCH_DELAY_MS = 10;
+const ANTIGRAVITY_PASTE_MS_PER_BYTE = 1;
+const ANTIGRAVITY_PASTE_MS_PER_NEWLINE = 15;
+const ANTIGRAVITY_SUBMIT_DELAY_MS = 300;
+
+/** Estimate input delivery cost for Antigravity so `long-input` externalizes
+ *  oversized segments cleanly on both bracketed-paste and raw-keyed paths. */
+export function estimateAntigravityInputMs(
+  content: string,
+  opts: { bracketedPaste: boolean; hasSendLines?: boolean },
+): number {
+  const lines = content.split('\n');
+  if (!opts.bracketedPaste) {
+    const lineDelayMs = opts.hasSendLines
+      ? Math.ceil(lines.length / ANTIGRAVITY_KEYED_BATCH_SIZE) * ANTIGRAVITY_KEYED_BATCH_DELAY_MS
+      : lines.length * ANTIGRAVITY_KEYED_BATCH_DELAY_MS;
+    return Math.round(content.length * ANTIGRAVITY_KEYED_MS_PER_CHAR + lineDelayMs + ANTIGRAVITY_SUBMIT_DELAY_MS);
+  }
+  const bytes = Buffer.byteLength(content, 'utf8');
+  return Math.round(
+    bytes * ANTIGRAVITY_PASTE_MS_PER_BYTE
+    + Math.max(0, lines.length - 1) * ANTIGRAVITY_PASTE_MS_PER_NEWLINE
+    + ANTIGRAVITY_SUBMIT_DELAY_MS,
+  );
 }
 
 /** Lifecycle readers need the freshest record, not the richest content. Agy
@@ -933,6 +1041,7 @@ export const antigravityBridgeSpec: StructuredBridgeSpec = {
       ...(ctx.knownScheduledTaskIds?.size ? { knownScheduledTaskIds: ctx.knownScheduledTaskIds } : {}),
     },
   ),
+  extractStrictAbsorbedReply: strictAntigravityAbsorbedReplyText,
   stateCommit: 'ingest',
   locate: {
     bySessionId: (sessionId, _cwd, nativeSessionDir) =>
@@ -1044,6 +1153,8 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   // write's fence. Undefined = no fence.
   let fragmentFenceWriteId: number | undefined;
   let writeInputSeq = 0;
+  let activeTurnSteerSupported = false;
+  let lastDisableCliBypass = false;
   let knownCliSessionId: string | undefined;
   let submitSeq = 0;
   let confirmedSubmitSeq = 0;
@@ -1167,6 +1278,8 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       reattachPasteProofVersion = reattach && !reattachCliVersion ? cliVersion : undefined;
       // A fresh process starts with an empty composer; a reattached one keeps it.
       if (!reattach) fragmentFenceWriteId = undefined;
+      lastDisableCliBypass = disableCliBypass === true;
+      activeTurnSteerSupported = !lastDisableCliBypass && supportsAntigravityStatusline(effectivePasteVersion);
       awaitNativeStreamLog = !reattach && !(resume && resumeSessionId);
       writesSinceLaunch = 0;
       lateLogGrace = undefined;
@@ -1240,6 +1353,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       const effectivePasteVersion = reattach ? reattachCliVersion : cliVersion;
       bracketedPasteSupported = supportsAntigravityBracketedPaste(effectivePasteVersion);
       reattachPasteProofVersion = reattach && !reattachCliVersion ? cliVersion : undefined;
+      activeTurnSteerSupported = !lastDisableCliBypass && supportsAntigravityStatusline(effectivePasteVersion);
     },
 
     resolveActiveSessionId: activeSessionId,
@@ -1612,9 +1726,27 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       return { submitted: false, recheck, proveConsumed, settleConsumed };
     },
 
+    inlineInputBudgetMs: ANTIGRAVITY_INLINE_INPUT_BUDGET_MS,
+    estimateInputMs(content, pty) {
+      return estimateAntigravityInputMs(content, {
+        bracketedPaste: bracketedPasteSupported,
+        hasSendLines: typeof pty.sendLines === 'function',
+      });
+    },
+
+    // An unconfirmed submit (`submitted: false`) has unknown side effects:
+    // quarantine this backend generation (unknown -> inspect) instead of
+    // releasing turn authority or piling later messages onto an unconfirmed
+    // composer. Releases on owned late receipt, structured turn terminal, or
+    // two consecutive empty idle-composer inspections.
+    quarantineUnconfirmedSubmits: true,
+    screenShowsNoPendingInput: isAntigravityIdleComposerScreen,
+    supportsActiveTurnSteer: () => activeTurnSteerSupported,
+    screenAcceptsActiveTurnSteer: isAntigravityActiveSteerComposerScreen,
+
     completionPattern: undefined,
     readyPattern: new RegExp(`\\? for shortcuts|${ERROR_COMPOSER_PATTERN.source}`),
-    busyPattern: /esc to cancel/,
+    busyPattern: /esc to cancel|Press up to edit queued messages/i,
     // agy records Enter in history.jsonl immediately while a turn is running:
     // Queue mode parks the message until turn end (Auto-flush), while
     // Queued Messages = send-immediately forwards it into the active

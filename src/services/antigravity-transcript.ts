@@ -4669,3 +4669,80 @@ export function findCompletedAntigravityTurnIdsPaired(
     ...(skew ? { reason: fullRes.offsetUnmappable || compactRes.offsetUnmappable ? 'offset-unmappable' : 'sibling-skew' } : {}),
   };
 }
+
+/** Extract the answer Antigravity wrote immediately after an absorbed mid-turn
+ *  `USER_INPUT` (`absorbedAtUuid`, encoded as `<path>:<lineStart>`), up to the
+ *  first tool call or next user turn after model output. Never reads past a
+ *  tool call, so a silent host's later summary never leaks to an absorbed
+ *  member. Inputs folded together before any model output share one run. */
+export function strictAntigravityAbsorbedReplyText(
+  absorbedAtUuid: string,
+): { text: string; lastUuid: string } | undefined {
+  const sep = absorbedAtUuid.lastIndexOf(':');
+  if (sep <= 0) return undefined;
+  let readPath = absorbedAtUuid.slice(0, sep).replace(/#antigravity-generation-\d+$/, '');
+  let startOffset = Number(absorbedAtUuid.slice(sep + 1));
+  if (!readPath || !Number.isSafeInteger(startOffset) || startOffset < 0 || !existsSync(readPath)) {
+    return undefined;
+  }
+  const fullSibling = antigravityFullSiblingPath(readPath);
+  if (fullSibling && existsSync(fullSibling)) {
+    const mapped = mapAntigravityCompactOffsetToFull(readPath, startOffset, fullSibling);
+    if (mapped !== undefined) {
+      readPath = fullSibling;
+      startOffset = mapped;
+    }
+  }
+  const parts: Array<{ text: string; uuid: string }> = [];
+  let sawOriginLine = false;
+  let modelOutputSeen = false;
+  let stopped = false;
+  const scanned = scanJsonlFromOffset(readPath, startOffset, {
+    onLine: (line, lineStart) => {
+      if (stopped || !line.trim()) return;
+      if (!sawOriginLine) {
+        sawOriginLine = true;
+        return;
+      }
+      let obj: any;
+      try { obj = JSON.parse(line); } catch { return; }
+      const type = obj?.type;
+      if (type === 'CHECKPOINT' || type === 'TASK_NOTIFICATION') return;
+      if (type === 'USER_INPUT') {
+        if (obj.source !== undefined && obj.source !== 'USER_EXPLICIT') return;
+        if (modelOutputSeen) stopped = true;
+        return;
+      }
+      if (type === 'ERROR' || type === 'ERROR_MESSAGE') {
+        stopped = true;
+        return;
+      }
+      if (type === 'GENERIC' || type === 'SYSTEM_MESSAGE') {
+        if (modelOutputSeen) stopped = true;
+        return;
+      }
+      if (type !== 'PLANNER_RESPONSE') return;
+      if (obj.status === 'ERROR' || obj.status === 'FAILED') {
+        stopped = true;
+        return;
+      }
+      if (obj.status !== undefined && obj.status !== 'DONE') return;
+      modelOutputSeen = true;
+      const rawText = typeof obj.content === 'string' ? obj.content.trim() : '';
+      if (rawText) {
+        const text = hasTruncatedContent(obj)
+          ? `${rawText}\n\n${ANTIGRAVITY_TRUNCATED_REPLY_NOTICE}`
+          : rawText;
+        parts.push({ text, uuid: `${readPath}:${lineStart}` });
+      }
+      if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
+        stopped = true;
+      }
+    },
+  });
+  if (!scanned || parts.length === 0) return undefined;
+  return {
+    text: parts.map(part => part.text).join('\n\n'),
+    lastUuid: parts[parts.length - 1]!.uuid,
+  };
+}

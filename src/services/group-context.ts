@@ -1,18 +1,53 @@
 import { buildGroupContextBlock, type GroupContextRenderMessage } from './group-context-render.js';
 import type { LarkAttachment } from '../types.js';
 import { isTopicHeader, parseTopicHeader } from '../core/topic-header.js';
+import { parseSlashCommandInvocation } from '../core/command-router.js';
+import { DAEMON_COMMANDS, ROUTE_SPECIAL_COMMANDS, isBuiltinSlashCommandName } from '../core/command-schema.js';
+import { PASSTHROUGH_COMMANDS } from '../core/passthrough-commands.js';
 import { selectGroupContextConversation } from './group-context-scope.js';
 
+/** Whether `content` is a daemon control, raw CLI passthrough command, or
+ *  shell bang (`!`) command that does NOT open a normal prompt-wrapped model
+ *  turn. Skill/workflow slash turns such as `/resume-chat` or `/plan` return
+ *  `false` so they receive shared group background like any other turn. */
+export function isNonBackgroundCommand(
+  content: string,
+  options?: { cliId?: string; passthroughCommands?: ReadonlySet<string> },
+): boolean {
+  const trimmed = content.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('!')) return true;
+  if (!trimmed.startsWith('/')) return false;
+  const invocation = parseSlashCommandInvocation(trimmed, options?.cliId);
+  if (!invocation) return false;
+  const { cmd } = invocation;
+  return DAEMON_COMMANDS.has(cmd)
+    || ROUTE_SPECIAL_COMMANDS.has(cmd)
+    || isBuiltinSlashCommandName(cmd)
+    || PASSTHROUGH_COMMANDS.has(cmd)
+    || (options?.passthroughCommands?.has(cmd) ?? false);
+}
+
 /** Reuse the canonical topic parser; this selects background, never routes tasks. */
-export function groupContextQuery(content: string, options?: { configuredTrigger?: boolean; renderedPrompt?: string }): string | undefined {
+export function groupContextQuery(
+  content: string,
+  options?: {
+    configuredTrigger?: boolean;
+    renderedPrompt?: string;
+    cliId?: string;
+    passthroughCommands?: ReadonlySet<string>;
+  },
+): string | undefined {
   if (options?.configuredTrigger) return (options.renderedPrompt ?? content).trim() || undefined;
   const header = parseTopicHeader(content);
   if (header !== null) return isTopicHeader(header) ? header.prompt.trim() || undefined : undefined;
   const query = content.trim();
   // A bare @mention (nothing left after stripping mentions) asks the bot to
   // look at the conversation above: background is the whole point, so prepare
-  // it with an empty query. Only commands skip preparation.
-  return /^[/!]/.test(query) ? undefined : query;
+  // it with an empty query. Only daemon/raw-passthrough/bang controls skip
+  // preparation; skill/workflow slash turns (e.g. `/resume-chat`) open a normal
+  // model turn and receive shared group background like any other turn.
+  return isNonBackgroundCommand(query, options) ? undefined : query;
 }
 
 export interface GroupContextTurnRequest {
