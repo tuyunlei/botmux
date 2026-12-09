@@ -82,6 +82,8 @@ function harness(opts: {
   routes?: Record<string, AbsorbedReplyRoute>;
   /** Turns whose own final the send ledger already holds. */
   ownFinals?: string[];
+  /** Absorbed inputs their senders recalled. */
+  recalled?: string[];
 } = {}) {
   const sent: Array<Record<string, unknown>> = [];
   const followUps: string[] = [];
@@ -168,6 +170,7 @@ function harness(opts: {
     absorbedOwnFinalDelivered: (turn: { turnId: string }) => (opts.ownFinals ?? []).includes(turn.turnId),
     queueAbsorbedReplyFollowUp: (turn: { turnId: string }) => { followUps.push(turn.turnId); },
     dropQueuedTurnRecord: (turnId: string) => { droppedRecords.push(turnId); return false; },
+    absorbedInputRecalled: (turnId: string) => (opts.recalled ?? []).includes(turnId),
   };
   scope.turnReplyRouteKey = loadWorkerFunction('turnReplyRouteKey', scope);
   scope.turnReplyRoute = loadWorkerFunction('turnReplyRoute', scope);
@@ -1186,6 +1189,85 @@ describe('worker: an absorbed input answered on its own', () => {
       expect(settle('om_B', undefined, status, disposition)).toEqual({ status: 'failed', errorCode: 'absorbed_reply_missing' });
     }
     expect(settle('om_other', undefined, 'cancelled')).toBeUndefined();
+  });
+
+  it('gives a recalled input neither the text after its fold nor a follow-up; the host settles it', () => {
+    const h = harness({ ...silentHost, recalled: ['om_B'] });
+    h.live([user('uA', PROMPT_A), tool('t0'), result('r0'), fold('qB', PROMPT_B), text('aB', 'ANSWER_B'),
+      tool('t1'), result('r1'), text('aZ', 'INTERNAL_SUMMARY', 'end_turn'), duration('end')]);
+    h.emit();
+    expect(finalFor(h, 'om_B')).toBeUndefined();
+    expect(h.sent.some(msg => JSON.stringify(msg).includes('ANSWER_B'))).toBe(false);
+    expect(h.followUps).toEqual([]);
+    expect(h.terminals.map(t => t.turnId).sort()).toEqual(['om_B', 'trg_host']);
+  });
+
+  it('queues no follow-up for a recalled input whose fold was followed by a tool call', () => {
+    const h = harness({ ...silentHost, recalled: ['om_B'] });
+    h.live([user('uA', PROMPT_A), tool('t0'), result('r0'), fold('qB', PROMPT_B), tool('t1'), result('r1'),
+      text('aZ', 'INTERNAL_SUMMARY', 'end_turn'), duration('end')]);
+    h.emit();
+    expect(finalFor(h, 'om_B')).toBeUndefined();
+    expect(h.followUps).toEqual([]);
+    expect(h.terminals.map(t => t.turnId).sort()).toEqual(['om_B', 'trg_host']);
+  });
+
+  it('does not separate a recalled input from a loud host whose final leaves its answer out', () => {
+    const h = harness({ adoptMode: false, routes: { om_A: human, om_B: human }, recalled: ['om_B'] });
+    h.live([user('uA', PROMPT_A), tool('t0'), result('r0'), fold('qB', PROMPT_B), text('aB', 'ANSWER_B'),
+      tool('t1'), result('r1'), text('aZ', 'HOST_FINAL', 'end_turn'), duration('end')]);
+    h.emit();
+    expect(finalFor(h, 'om_B')).toBeUndefined();
+    expect(finalFor(h, 'om_A')).toMatchObject({ content: 'HOST_FINAL', absorbedTurnIds: ['om_B'] });
+  });
+
+  it('keeps a recalled follow-up recalled instead of showing it unanswered', () => {
+    const scope: Record<string, unknown> = { absorbedReplyFollowUpPending: new Set<string>(), ABSORBED_REPLY_MISSING_CODE: 'absorbed_reply_missing' };
+    scope.turnReplyRouteKey = loadWorkerFunction('turnReplyRouteKey', scope);
+    const settle = loadWorkerFunction<(turnId: string, attempt: number | undefined, status: string, disposition?: string, errorCode?: string) =>
+      { status: string; errorCode: string } | undefined>('absorbedFollowUpTerminal', scope);
+    const pending = scope.absorbedReplyFollowUpPending as Set<string>;
+    for (const code of ['lark_message_recalled', 'lark_recall_route_changed']) {
+      pending.add('om_B\0');
+      expect(settle('om_B', undefined, 'cancelled', undefined, code)).toBeUndefined();
+      expect(pending.size).toBe(0);
+    }
+  });
+
+  it('settles a recalled input as recalled instead of queuing its follow-up turn', () => {
+    const terminals: unknown[][] = [];
+    const pendingMessages: unknown[] = [];
+    const scope: Record<string, unknown> = {
+      absorbedReplyFollowUpPending: new Set<string>(), queuedTypeAheadTurns: [], pendingMessages,
+      absorbedInputRecalled: (turnId: string) => turnId === 'om_B',
+      emitTurnTerminal: (...args: unknown[]) => { terminals.push(args); },
+      absorbedReplyFollowUpPrompt: (id: string) => `follow-up ${id}`,
+      log: () => {}, flushPending: async () => {},
+    };
+    scope.turnReplyRouteKey = loadWorkerFunction('turnReplyRouteKey', scope);
+    const queue = loadWorkerFunction<(member: { turnId: string; dispatchAttempt?: number }) => void>('queueAbsorbedReplyFollowUp', scope);
+    queue({ turnId: 'om_B', dispatchAttempt: 2 });
+    expect(terminals).toEqual([['om_B', 'cancelled', 'lark_message_recalled', 2]]);
+    expect(pendingMessages).toEqual([]);
+    queue({ turnId: 'om_C' });
+    expect(pendingMessages).toMatchObject([{ turnId: 'om_C', content: 'follow-up om_C', noReplay: true }]);
+  });
+
+  it('drops a queued follow-up only when its input was recalled', () => {
+    const recalled = new Set<string>();
+    const scope: Record<string, unknown> = {
+      absorbedReplyFollowUpPending: new Set<string>(['om_B\0']),
+      absorbedReplyFollowUpPrompt: (id: string) => `follow-up ${id}`,
+      absorbedInputRecalled: (turnId: string) => recalled.has(turnId),
+    };
+    scope.turnReplyRouteKey = loadWorkerFunction('turnReplyRouteKey', scope);
+    const dropped = loadWorkerFunction<(item: { turnId?: string; content: string; dispatchAttempt?: number }) => boolean>('absorbedFollowUpRecalled', scope);
+    const followUp = { turnId: 'om_B', content: 'follow-up om_B' };
+    expect(dropped(followUp)).toBe(false);
+    recalled.add('om_B');
+    expect(dropped(followUp)).toBe(true);
+    expect(dropped({ turnId: 'om_B', content: 'the original message' })).toBe(false);
+    expect(dropped({ turnId: 'om_B', content: 'follow-up om_B', dispatchAttempt: 3 })).toBe(false);
   });
 });
 
