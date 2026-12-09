@@ -35,7 +35,7 @@ function sessionKey(ref: ContractSessionRef): string {
 }
 function eventExecution(event: ContractEvent): ExecutionRef | undefined {
   if (event.type === 'execution_admitted') return event.execution.ref;
-  if (event.type === 'execution_phase' || event.type === 'execution_continued' || event.type === 'execution_reattached' || event.type === 'execution_terminal' || event.type === 'execution_output') return event.execution;
+  if (event.type === 'execution_phase' || event.type === 'execution_unwritten' || event.type === 'execution_continued' || event.type === 'execution_reattached' || event.type === 'execution_terminal' || event.type === 'execution_output') return event.execution;
   if (event.type === 'control_requested') return event.operation.targetExecution;
   return undefined;
 }
