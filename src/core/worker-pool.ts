@@ -329,7 +329,7 @@ import { closeResidualClause } from './close-residual.js';
 import { notifySessionClose } from '../features/preview-card/lifecycle-hook.js';
 import { logger } from '../utils/logger.js';
 import { createCliAdapterSync, type CliAdapterOptions } from '../adapters/cli/registry.js';
-import { antigravityTransport } from '../services/antigravity-transport.js';
+import { antigravityTransport, recordedAntigravityTransport } from '../services/antigravity-transport.js';
 import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js';
 import { cliSupportsConfigDir } from './cli-config-dir.js';
 import { prepareHookEnvelopeForReplay } from './prompt-hook-replay.js';
@@ -27360,6 +27360,7 @@ function forkWorkerPrepared(
 
   const sourceBackend = botCfg.resumeFollowsBotBackend === true && ds.session.suspendedColdResume
     ? persistentBackendTargetForSession(ds) : undefined;
+  const coldResumeCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
   if (sourceBackend?.backendType === 'tmux'
     && acceptsColdResumeBackendChange({
       enabled: botCfg.resumeFollowsBotBackend === true,
@@ -27367,7 +27368,10 @@ function forkWorkerPrepared(
       workerMayBeLive,
       reattach: opts.reattachLiveBackend === true || isSharedAdoptSession(ds),
       botBackend: botCfg.backendType ?? config.daemon.backendType,
-      cliId: ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId,
+      cliId: coldResumeCliId,
+      ...(coldResumeCliId === 'antigravity'
+        ? { antigravityTransport: recordedAntigravityTransport(config.session.dataDir, ds.session.sessionId) }
+        : {}),
       session: ds.session,
     })) {
     const env = { ...sessionEnvWorkerBase(botCfg.envPolicy), SESSION_DATA_DIR: config.session.dataDir };
