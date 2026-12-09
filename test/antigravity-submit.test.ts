@@ -1211,4 +1211,45 @@ describe('unconfirmed-submit grace hardening — attribution, I/O fence, screen 
   });
 });
 
+describe('Antigravity long-input budget and unconfirmed-submit quarantine', () => {
+  it('declares inlineInputBudgetMs and estimates large inputs over budget for both paste and keyed fallback', () => {
+    const pasteAdapter = adapterForVersion('1.5.20');
+    const keyedAdapter = adapterForVersion('unknown');
+    const fake = makePty();
+
+    expect(pasteAdapter.inlineInputBudgetMs).toBeGreaterThan(0);
+    expect(keyedAdapter.inlineInputBudgetMs).toBe(pasteAdapter.inlineInputBudgetMs);
+
+    const shortPrompt = '<user_message>\n你好\n</user_message>';
+    const longGroupContextPrompt = `${'<shared_group_context>\n'}${'这是一段群历史上下文记录\n'.repeat(800)}</shared_group_context>\n<user_message>\n总结一下\n</user_message>`;
+
+    const pasteShortMs = pasteAdapter.estimateInputMs!(shortPrompt, fake.pty)!;
+    const pasteLongMs = pasteAdapter.estimateInputMs!(longGroupContextPrompt, fake.pty)!;
+    const keyedShortMs = keyedAdapter.estimateInputMs!(shortPrompt, fake.pty)!;
+    const keyedLongMs = keyedAdapter.estimateInputMs!(longGroupContextPrompt, fake.pty)!;
+
+    expect(pasteShortMs).toBeLessThan(pasteAdapter.inlineInputBudgetMs!);
+    expect(pasteLongMs).toBeGreaterThan(pasteAdapter.inlineInputBudgetMs!);
+    expect(keyedShortMs).toBeLessThan(keyedAdapter.inlineInputBudgetMs!);
+    expect(keyedLongMs).toBeGreaterThan(pasteLongMs);
+    expect(keyedLongMs).toBeGreaterThan(keyedAdapter.inlineInputBudgetMs!);
+  });
+
+  it('enables quarantineUnconfirmedSubmits and reports empty idle composer via screenShowsNoPendingInput', () => {
+    const adapter = adapterForVersion('1.5.20');
+    expect(adapter.quarantineUnconfirmedSubmits).toBe(true);
+    expect(adapter.screenShowsNoPendingInput).toBeTypeOf('function');
+
+    const emptyScreen = '──────────\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n──────────\n? for shortcuts\n';
+    const parkedDraftScreen = '──────────\n> 这是一条停在输入框里未提交的草稿\n──────────\n? for shortcuts\n';
+    const busyScreen = '──────────\n>\n──────────\nesc to cancel\n';
+    const queuedScreen = '▸ follow-up\n  ⎿  Sending to agent...\n──────────\n>\n──────────\n  Press up to edit queued messages\n';
+
+    expect(adapter.screenShowsNoPendingInput!(emptyScreen)).toBe(true);
+    expect(adapter.screenShowsNoPendingInput!(parkedDraftScreen)).toBe(false);
+    expect(adapter.screenShowsNoPendingInput!(busyScreen)).toBe(false);
+    expect(adapter.screenShowsNoPendingInput!(queuedScreen)).toBe(false);
+  });
+});
+
 });

@@ -9018,6 +9018,91 @@ describe('OpenCode version in worker init', () => {
       setCurrentCliVersion(previousFallback);
     }
   });
+
+  it('refreshes the session-selected CLI version on forkWorker and forkAdoptWorker without clobbering the bot default', () => {
+    const claudeKey = runtimeInstallationKey({ cliId: 'claude-code' });
+    const agyKey = runtimeInstallationKey({ cliId: 'antigravity' });
+    const prevClaude = getCurrentCliVersion(claudeKey);
+    const prevAgy = getCurrentCliVersion(agyKey);
+    const prevFallback = getCurrentCliVersion();
+    const probed: Array<{ cliId: string; cliPathOverride?: string }> = [];
+    const refreshCliVersion = vi.fn((target: { cliId: string; cliRuntime?: unknown; cliPathOverride?: string }) => {
+      probed.push({ cliId: target.cliId, cliPathOverride: target.cliPathOverride });
+      const key = runtimeInstallationKey({
+        cliId: target.cliId as any,
+        cliRuntime: target.cliRuntime as any,
+        cliPathOverride: target.cliPathOverride,
+      });
+      if (target.cliId === 'antigravity') {
+        setCurrentCliVersion('1.5.20', key, { updateDefault: false });
+      }
+      return false;
+    });
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+      refreshCliVersion,
+    });
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'claude-code', wrapperCli: undefined }));
+    try {
+      setCurrentCliVersion('2.1.334', claudeKey, { updateDefault: true });
+      const ds = makeDs({
+        session: {
+          ...makeDs().session,
+          cliLaunchSnapshot: {
+            state: 'pending',
+            cliId: 'antigravity',
+            cliRuntime: null,
+            cliPathOverride: null,
+            cliConfigDir: null,
+            wrapperCli: null,
+            cliLaunchMode: null,
+            reasoningEffort: null,
+            modelBackendVariant: null,
+            launchShell: null,
+            startupCommands: [],
+          },
+        },
+      });
+      expect(forkWorker(ds, 'hello', false)).toBe(true);
+      const child = forkMock.mock.results.at(-1)!.value;
+      child.emit('message', { type: 'ready', port: 3456, token: 'fixture' });
+      expect(probed).toContainEqual({ cliId: 'antigravity', cliPathOverride: undefined });
+      expect(child.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'init',
+        cliId: 'antigravity',
+        cliVersion: '1.5.20',
+      }));
+      expect(ds.cliVersion).toBe('1.5.20');
+      // Default scalar version stays on the bot's default CLI.
+      expect(getCurrentCliVersion()).toBe('2.1.334');
+
+      // Adopted non-default CLI also probes and updates ds.cliVersion.
+      const adoptDs = makeDs();
+      adoptDs.adoptedFrom = {
+        source: 'tmux',
+        tmuxTarget: 'work:0.0',
+        originalCliPid: 4242,
+        sessionId: 'adopted-agy',
+        cliId: 'antigravity',
+        cwd: REPO,
+      };
+      expect(forkAdoptWorker(adoptDs)).toBe('accepted');
+      const adoptChild = forkMock.mock.results.at(-1)!.value;
+      expect(adoptChild.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'init',
+        cliId: 'antigravity',
+        cliVersion: '1.5.20',
+      }));
+      expect(adoptDs.cliVersion).toBe('1.5.20');
+    } finally {
+      setCurrentCliVersion(prevClaude, claudeKey);
+      setCurrentCliVersion(prevAgy, agyKey);
+      setCurrentCliVersion(prevFallback);
+    }
+  });
 });
 
 describe('OpenCode launch notice visible delivery', () => {
