@@ -8,6 +8,7 @@
  * folding verdicts below add reply-destination and ledger evidence on top.
  */
 import type { DaemonSession } from './types.js';
+import { isQuoteMessageId } from './absorbed-reply-route.js';
 import { parseReplyMessageTarget } from './reply-message.js';
 import { replyTargetKey } from './reply-target.js';
 import {
@@ -73,6 +74,9 @@ export interface AbsorbedTurnCoverageInput {
   hostDispatchAttempt?: number;
   /** Whether the host turn is a synthesised local/scheduled turn (`local-*`, `scheduled-*`). */
   hostIsLocal?: boolean;
+  /** Valid Lark message id (`om_...`) that a non-`om_` loud host replies to
+   *  (e.g. a same-route Router proposal `trg_proposal_...` with `replySourceMessageId`). */
+  hostReplySourceMessageId?: string;
   /** This absorbed turn delivered its own explicit final or final_output. */
   hasOwnFinal: boolean;
   /** Durable per-turn ledger proof that the member's own final was delivered.
@@ -112,9 +116,13 @@ export function resolveAbsorbedTurnCoverage(
 ): AbsorbedTurnCoverage | undefined {
   if (!input.hostTurnId || input.hostTurnId === input.turnId) return undefined;
   if (input.hasOwnFinal && input.ownFinalDelivered !== true) return undefined;
-  // Non-Lark / local / scheduled hosts have no unified Lark reply card and may
+  // Non-Lark / local / scheduled hosts have no Lark IM reply destination and may
   // suppress output/failure terminals; never fold a real Lark turn into them.
-  if (input.hostIsLocal === true || !input.hostTurnId.startsWith('om_')) return undefined;
+  // Loud IM-backed turns (native `om_` or delegated Router proposals with a
+  // daemon-verified `om_` `hostReplySourceMessageId`) are treated symmetrically.
+  const hostHasLarkReplyTarget = input.hostTurnId.startsWith('om_')
+    || (typeof input.hostReplySourceMessageId === 'string' && isQuoteMessageId(input.hostReplySourceMessageId));
+  if (input.hostIsLocal === true || !hostHasLarkReplyTarget) return undefined;
   if (input.turnDispatchAttempt !== undefined || input.hostDispatchAttempt !== undefined) return undefined;
   if (input.turnId.startsWith('schedule:') || input.turnId.startsWith('wf:')) return undefined;
   if (input.crossPrincipalMismatch) return undefined;
