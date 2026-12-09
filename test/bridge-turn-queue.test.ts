@@ -145,6 +145,78 @@ it.each([
   expect(q.size()).toBe(0);
 });
 
+it.each([
+  ['tmux', 2], ['tmux', 3], ['inbox', 2], ['inbox', 3],
+] as const)('settles %s batches of %i held inputs drained without an interrupt record by /stop in the first model request', (transport, count) => {
+  // A /stop that lands while the session's first model request is still in
+  // flight writes no interrupt record and no assistant output: Claude only
+  // dequeues every held input and starts one new turn with them. The drain
+  // itself is the batch boundary; without it the first held input was dropped
+  // head-of-line with the opening and never got a terminal.
+  const consumed: Array<[string, string | undefined]> = [];
+  const q = new BridgeTurnQueue(undefined, undefined, (turn, proof) => {
+    if (proof.fullContentMatch) consumed.push([turn.turnId, turn.absorbedIntoTurnId]);
+  });
+  const path = '/claude/native.jsonl';
+  const at = Date.now();
+  const opening = '<user_message>Opening request</user_message>';
+  q.mark('om_opening', makeFingerprint(opening), at, normaliseForFingerprint(opening));
+  q.ingest([user('opening-user', opening)], path);
+  const messages = Array.from({ length: count }, (_, i) => ({
+    turnId: `om_held_${i}`, text: `<user_message>Held message ${i}</user_message>`,
+  }));
+  for (const { turnId, text } of messages) {
+    q.mark(turnId, makeFingerprint(text), at, normaliseForFingerprint(text));
+    if (transport === 'inbox') q.recordInboxWrite(turnId, undefined, fingerprintPromptText(text));
+  }
+  q.ingest(messages.map(({ text }) => ({ type: 'queue-operation', operation: 'enqueue', content: text,
+    timestamp: new Date(at + 1).toISOString() })), path);
+  q.ingest(messages.map(() => ({ type: 'queue-operation', operation: 'dequeue',
+    timestamp: new Date(at + 2).toISOString() })), path);
+  for (const [i, { text }] of messages.entries()) {
+    const event: TranscriptEvent = transport === 'inbox'
+      ? { ...user(`held-${i}`, `Another Claude session sent a message:\n${text}`),
+        origin: { kind: 'peer' }, promptSource: 'system', isMeta: true }
+      : user(`held-${i}`, text);
+    event.parentUuid = i === 0 ? 'opening-user' : `held-${i - 1}`;
+    q.ingest([event], path);
+  }
+  expect(q.takeDroppedNeedingJournalClear().map(turn => turn.turnId)).toEqual(['om_opening']);
+  q.ingest([{ ...assistant('answer', 'One answer'), parentUuid: `held-${count - 1}` },
+    { type: 'system', subtype: 'turn_duration', uuid: 'final-duration' }], path);
+  const settled = q.drainEmittable({ explicitTerminalOnly: true });
+  expect(settled.map(turn => turn.turnId)).toEqual(messages.map(message => message.turnId));
+  expect(settled.every(turn => turn.terminalObserved)).toBe(true);
+  expect(consumed).toEqual([['om_opening', undefined],
+    ...messages.map(({ turnId }, i): [string, string | undefined] => [turnId, i === 0 ? undefined : messages[0]!.turnId])]);
+  expect(q.size()).toBe(0);
+});
+
+it('does not take a mid-turn fold\'s dequeue as the next turn\'s batch boundary', () => {
+  // The first turn folds a queued input (dequeue + queued_command) and never
+  // writes a duration marker. Two later inbox inputs, written with no native
+  // queue drain of their own, stay separate turns.
+  const q = new BridgeTurnQueue();
+  const path = '/claude/native.jsonl';
+  const at = Date.now();
+  const texts = ['<user_message>Opening request</user_message>', '<user_message>Folded input</user_message>',
+    '<user_message>Second turn</user_message>', '<user_message>Third turn</user_message>'];
+  for (const [i, text] of texts.entries()) {
+    q.mark(`om_${i}`, makeFingerprint(text), at, normaliseForFingerprint(text));
+    if (i >= 2) q.recordInboxWrite(`om_${i}`, undefined, fingerprintPromptText(text));
+  }
+  q.ingest([user('u0', texts[0]!), { ...assistantToolUse('t0'), parentUuid: 'u0' },
+    { type: 'queue-operation', operation: 'enqueue', content: texts[1], timestamp: new Date(at + 1).toISOString() },
+    { type: 'queue-operation', operation: 'dequeue', timestamp: new Date(at + 2).toISOString() },
+    { type: 'attachment', uuid: 'fold', parentUuid: 't0', timestamp: new Date(at + 3).toISOString(),
+      attachment: { type: 'queued_command', prompt: texts[1], commandMode: 'prompt' }, renderedRole: 'system',
+      rendered: [{ content: `<system-reminder>\nThe user sent a new message while you were working:\n${texts[1]}\n</system-reminder>` }] } as TranscriptEvent], path);
+  q.ingest([2, 3].map((i, n) => ({ ...user(`u${i}`, `Another Claude session sent a message:\n${texts[i]}`),
+    origin: { kind: 'peer' }, promptSource: 'system', isMeta: true, parentUuid: n === 0 ? 'fold' : 'u2' }) as TranscriptEvent), path);
+  expect(q.peek().find(turn => turn.turnId === 'om_1')?.absorbedIntoTurnId).toBe('om_0');
+  expect(q.peek().find(turn => turn.turnId === 'om_3')?.absorbedIntoTurnId).toBeUndefined();
+});
+
 describe('BridgeTurnQueue peer reports', () => {
   const prompt = 'Inspect the current request';
   const peer = (uuid: string): TranscriptEvent => ({
