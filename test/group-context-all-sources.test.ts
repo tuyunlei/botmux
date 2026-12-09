@@ -17,34 +17,16 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const { sessionRow, botConfig } = vi.hoisted(() => ({
-  sessionRow: { current: undefined as Record<string, unknown> | undefined },
-  botConfig: { current: undefined as Record<string, unknown> | undefined },
-}));
-vi.mock('../src/services/session-store.js', async importOriginal => ({
-  ...(await importOriginal<typeof import('../src/services/session-store.js')>()),
-  getSession: vi.fn((id: string) => (sessionRow.current?.sessionId === id ? sessionRow.current : undefined)),
-}));
-vi.mock('../src/im/lark/client.js', async importOriginal => ({
-  ...(await importOriginal<typeof import('../src/im/lark/client.js')>()),
+vi.mock('../src/im/lark/client.js', () => ({
   listChatMessagesUntil: vi.fn(async () => []),
   listThreadMessagesWithContext: vi.fn(async () => ({ messages: [], verifiedThread: false })),
   listMessagesByThreadId: vi.fn(async () => []),
   downloadMessageResource: vi.fn(async () => {}),
 }));
-vi.mock('../src/bot-registry.js', async importOriginal => {
-  const actual = await importOriginal<typeof import('../src/bot-registry.js')>();
-  return {
-    ...actual,
-    getBot: vi.fn((appId: string) => {
-      if (botConfig.current && botConfig.current.larkAppId === appId) {
-        return { config: botConfig.current } as ReturnType<typeof actual.getBot>;
-      }
-      return actual.getBot(appId);
-    }),
-  };
-});
 
+import { config } from '../src/config.js';
+import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
+import * as sessionStore from '../src/services/session-store.js';
 import { setGroupContextSettings } from '../src/services/group-context-settings-store.js';
 import { upsertGroupContextMessage, _resetGroupContextStoreForTest } from '../src/services/group-context-store.js';
 import {
@@ -65,24 +47,45 @@ import {
 
 const APP = 'cli_a';
 const CHAT = 'oc_room';
-const SESSION = 'sess';
+let SESSION = 'sess';
 const NATIVE = 'native_one';
 const T0 = Date.now() - 600_000;
 const UNAVAILABLE = 'Group history is unavailable';
 let dataDir: string;
+let prevDataDir: string;
+let prevEnvDataDir: string | undefined;
+
+function saveSessionRow(overrides: { scope: 'chat' | 'thread'; rootMessageId: string; larkThreadId?: string }) {
+  const row = sessionStore.createSession(CHAT, overrides.rootMessageId, 'fixture', 'group');
+  row.larkAppId = APP;
+  row.scope = overrides.scope;
+  row.larkThreadId = overrides.larkThreadId;
+  row.cliSessionId = NATIVE;
+  row.workerGeneration = 1;
+  sessionStore.updateSession(row);
+  SESSION = row.sessionId;
+  return row;
+}
 
 beforeEach(async () => {
   dataDir = mkdtempSync(join(tmpdir(), 'group-context-all-sources-'));
-  vi.stubEnv('SESSION_DATA_DIR', dataDir);
+  prevDataDir = config.session.dataDir;
+  prevEnvDataDir = process.env.SESSION_DATA_DIR;
+  config.session.dataDir = dataDir;
+  process.env.SESSION_DATA_DIR = dataDir;
+  __testOnly_resetBotRegistry();
   _resetGroupContextStoreForTest();
+  sessionStore.init(APP);
   await setGroupContextSettings(CHAT, { enabled: true }, dataDir);
-  sessionRow.current = { sessionId: SESSION, chatId: CHAT, larkAppId: APP, scope: 'chat', rootMessageId: 'om_first', cliSessionId: NATIVE, workerGeneration: 1 };
-  botConfig.current = undefined;
+  saveSessionRow({ scope: 'chat', rootMessageId: 'om_first' });
 });
 afterEach(() => {
   releaseEventJournal(APP);
+  __testOnly_resetBotRegistry();
   _resetGroupContextStoreForTest();
-  vi.unstubAllEnvs();
+  config.session.dataDir = prevDataDir;
+  if (prevEnvDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+  else process.env.SESSION_DATA_DIR = prevEnvDataDir;
   rmSync(dataDir, { recursive: true, force: true });
 });
 
@@ -194,7 +197,7 @@ describe('every turn source assembles the same group background', () => {
     say('om_topic', 'TOPIC_STARTER', T0 + 1_000);
     say('om_reply', 'OWN_TOPIC', T0 + 2_000, { conversationScope: 'thread', rootId: 'om_topic', threadId: 'omt_topic' });
     say('om_lobby', 'LOBBY_PRIVATE', T0 + 3_000);
-    sessionRow.current = { sessionId: SESSION, chatId: CHAT, larkAppId: APP, scope: 'thread', rootMessageId: 'om_topic', larkThreadId: 'omt_topic', cliSessionId: NATIVE, workerGeneration: 1 };
+    saveSessionRow({ scope: 'thread', rootMessageId: 'om_topic', larkThreadId: 'omt_topic' });
     const built = followUp('trg_topic', '回执');
     expect(built.content).toContain('OWN_TOPIC');
     expect(built.content).toContain('TOPIC_STARTER');
@@ -241,7 +244,7 @@ describe('delivery receipt sourceMessageId is consistent across turn sources', (
   });
 
   it('host-side acceptHostEventRequest fills missing sourceMessageId on delivery receipts', () => {
-    botConfig.current = { larkAppId: APP, pluginGrants: {} };
+    registerBot({ larkAppId: APP, larkAppSecret: 'secret', pluginGrants: {} });
     claimEventJournal(APP, dataDir);
     const res = acceptHostEventRequest({
       op: 'delivery',
