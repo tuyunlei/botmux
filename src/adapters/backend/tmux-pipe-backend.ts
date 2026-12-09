@@ -59,6 +59,7 @@ import type { ScreenRow } from '../../utils/terminal-cells.js';
 import type { NativeStatusRelayWitness } from '../../types.js';
 import { readLinuxBootIdentity, readProcessStartIdentity } from '../../utils/process-identity.js';
 import { nativeStatusRelayProcessRetired, nativeStatusRelayWitnessServerStillLive, nativeStatusRelayWitnessStillLive } from '../../core/native-status-relay-witness.js';
+import { isNonDrawingControlOnly } from '../../core/terminal-non-drawing.js';
 import { guardedRetiredTmuxPaneKillArgs, guardedTmuxPaneArgs, readGuardedTmuxPaneOutput } from './tmux-exact-pane-guard.js';
 import {
   clampObserveTailLines,
@@ -1476,8 +1477,10 @@ export class TmuxPipeBackend implements SessionBackend {
       const data = typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
       if (data) {
         this.recentOutput = (this.recentOutput + data).slice(-TmuxPipeBackend.RECENT_OUTPUT_MAX);
-        // Output = a turn in progress: keep the lifecycle probe on the fast cadence.
-        this.noteLifecycleActivity('output');
+        // Output = a turn in progress: keep the lifecycle probe on the fast
+        // cadence. Bytes that change no cell (an idle CLI re-sending input
+        // modes or color queries) are not a turn and must not hold it there.
+        if (!isNonDrawingControlOnly(data)) this.noteLifecycleActivity('output');
       }
       for (const cb of this.dataCbs) {
         try { cb(data); } catch { /* listener crash shouldn't kill the stream */ }
