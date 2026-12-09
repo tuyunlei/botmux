@@ -23028,6 +23028,9 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       const candidateStatus = candidate.terminalOutcome?.status;
       const hostAndMemberFailed = (hostStatus === 'failed' || hostStatus === 'ambiguous')
         && (candidateStatus === 'failed' || candidateStatus === 'ambiguous');
+      const hostReplySourceMessageId = typeof turnReplyRoute === 'function'
+        ? turnReplyRoute(candidate.absorbedIntoTurnId, candidate.absorbedIntoDispatchAttempt)?.replySourceMessageId
+        : undefined;
       const coverage = resolveAbsorbedTurnCoverage({
         turnId: candidate.turnId,
         turnDispatchAttempt: candidate.dispatchAttempt,
@@ -23035,6 +23038,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         hostTurnId: candidate.absorbedIntoTurnId,
         hostDispatchAttempt: candidate.absorbedIntoDispatchAttempt,
         hostIsLocal: host?.isLocal === true,
+        ...(hostReplySourceMessageId ? { hostReplySourceMessageId } : {}),
         hasOwnFinal,
         ownFinalDelivered,
         hostHasExplicitFinal,
@@ -28474,6 +28478,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
   const uncarriedAbsorbedReplies = new Map<CodexPendingTurn, { text: string; lastUuid: string }>();
   const ownFinalDeliveredAbsorbedMembers = new Set<CodexPendingTurn>();
   const emittedOwnFinalAbsorbedMembers = new Set<CodexPendingTurn>();
+  const hostExplicitFinalMarkerByTurn = new Map<CodexPendingTurn, BridgeSendMarker>();
   const readStrictAbsorbedReply = (member: CodexPendingTurn): { text: string; lastUuid: string } | undefined => {
     if (!member.absorbedAtUuid) return undefined;
     const extractor = typeof cliAdapter !== 'undefined' ? cliAdapter?.bridgeSpec?.extractStrictAbsorbedReply : undefined;
@@ -28634,6 +28639,8 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     for (const marker of [...supersededFinalMarkers, ...foldedHostFinalMarkers]) {
       if (!observedExplicitMarkers.includes(marker)) observedExplicitMarkers.push(marker);
     }
+    const hostExplicitFinalMarker = observedExplicitMarkers.find(isFinalBridgeSendMarker);
+    if (hostExplicitFinalMarker) hostExplicitFinalMarkerByTurn.set(turn, hostExplicitFinalMarker);
     notifyExplicitRepliesObserved(turn.turnId, observedExplicitMarkers, turn.dispatchAttempt);
     if (!content || foldedHostFinalMarkers.length > 0 || shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
       usageLimitTracker.noteTurnCompleted(turnOutcome);
@@ -28805,6 +28812,142 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
   checkpointCodexAdoptRecovery();
   checkpointStructuredBridgeRecovery();
   let droppedAbsorbedQueuedRecords = false;
+  const readHostLedgerFinalForAbsorption = (
+    hostTurnId: string,
+    hostDispatchAttempt: number | undefined,
+  ):
+    | { kind: 'ledger'; settledTurnIds: ReadonlySet<string>; sentAtMs?: number; deliveryKind?: string; settlementIneligible?: boolean }
+    | { kind: 'legacy' }
+    | { kind: 'unknown' } => {
+    const dataDir = process.env.SESSION_DATA_DIR;
+    const larkAppId = lastInitConfig?.larkAppId;
+    if (!dataDir || !sessionId || !larkAppId || typeof TurnSendLedger !== 'function') return { kind: 'legacy' };
+    try {
+      const record = new TurnSendLedger(dataDir).read({
+        larkAppId,
+        sessionId,
+        turnId: hostTurnId,
+        ...(hostDispatchAttempt !== undefined ? { dispatchAttempt: hostDispatchAttempt } : {}),
+      });
+      if (!record) return { kind: 'legacy' };
+      if (record.dispatchAttempt !== hostDispatchAttempt || !record.final) return { kind: 'unknown' };
+      return {
+        kind: 'ledger',
+        settledTurnIds: new Set(record.final.settledAbsorbedTurnIds ?? []),
+        sentAtMs: record.final.sentAtMs ?? record.final.deliveredAtMs,
+        deliveryKind: record.final.marker?.deliveryKind,
+        settlementIneligible: record.final.absorbedSettlementIneligible === true,
+      };
+    } catch {
+      return { kind: 'unknown' };
+    }
+  };
+  const absorbedCoverageByTurn = new Map<CodexPendingTurn, AbsorbedTurnCoverage>();
+  if (typeof resolveAbsorbedTurnCoverage === 'function') {
+    const activeSnap = typeof activeTurnAuthority !== 'undefined'
+      ? activeTurnAuthority.snapshot()
+      : undefined;
+    const xpiOn = typeof crossPrincipalIsolationOn === 'function' && crossPrincipalIsolationOn();
+    for (const turn of ready) {
+      if (!turn.absorbedTurns?.length) continue;
+      const hostStatus = foldedHostFinalDeliveredTurns.has(turn)
+        ? 'completed'
+        : (turn.terminalStatus ?? 'completed');
+      const hostLedger = readHostLedgerFinalForAbsorption(turn.turnId, turn.dispatchAttempt);
+      const hostMarker = hostExplicitFinalMarkerByTurn.get(turn);
+      const hostHasExplicitFinal = !!hostMarker
+        || hostLedger.kind === 'ledger'
+        || hostLedger.kind === 'unknown';
+      const hostCaller = activeSnap
+        && activeSnap.turnId === turn.turnId
+        && activeSnap.dispatchAttempt === turn.dispatchAttempt
+        ? activeSnap.caller
+        : undefined;
+      const hostReplySourceMessageId = typeof turnReplyRoute === 'function'
+        ? turnReplyRoute(turn.turnId, turn.dispatchAttempt)?.replySourceMessageId
+        : undefined;
+      for (const member of turn.absorbedTurns) {
+        if (member.isLocal
+          || member.absorbedIntoTurnId !== turn.turnId
+          || member.absorbedIntoDispatchAttempt !== turn.dispatchAttempt) continue;
+        if (absorbedReplyFollowUps.includes(member)) continue;
+        const settledKey = typeof settledAbsorbedKey === 'function'
+          ? settledAbsorbedKey(member.turnId, member.dispatchAttempt)
+          : `${member.turnId}\0${member.dispatchAttempt ?? ''}`;
+        const settledEntry = typeof settledAbsorbedTurnsByKey !== 'undefined'
+          ? settledAbsorbedTurnsByKey.get(settledKey)
+          : undefined;
+        const settledByMarker = !!settledEntry
+          && settledEntry.hostTurnId === turn.turnId
+          && settledEntry.hostDispatchAttempt === turn.dispatchAttempt;
+        const settledByHostFinal = hostLedger.kind === 'ledger'
+          ? hostLedger.settledTurnIds.has(member.turnId)
+          : hostLedger.kind === 'legacy' && settledByMarker;
+        const queuedRecord = typeof queuedTypeAheadTurns !== 'undefined'
+          ? queuedTypeAheadTurns.find(q =>
+            q.turnId === member.turnId && q.dispatchAttempt === member.dispatchAttempt)
+          : undefined;
+        const crossPrincipalMismatch = xpiOn && !settledByHostFinal
+          && (!hostCaller
+            || !queuedRecord?.trustedCaller
+            || typeof compatibleAuthorityPrincipal !== 'function'
+            || !compatibleAuthorityPrincipal(hostCaller, queuedRecord.trustedCaller));
+        const memberOwnDelivered = ownFinalDeliveredAbsorbedMembers.has(member);
+        const memberOwnEmitted = emittedOwnFinalAbsorbedMembers.has(member);
+        const hasOwnFinal = memberOwnDelivered || memberOwnEmitted;
+        const memberStatus = (memberOwnDelivered || memberOwnEmitted) ? 'completed' : hostStatus;
+        const hostAndMemberFailed = (hostStatus === 'failed' || hostStatus === 'ambiguous')
+          && (memberStatus === 'failed' || memberStatus === 'ambiguous');
+        const coverage = resolveAbsorbedTurnCoverage({
+          turnId: member.turnId,
+          turnDispatchAttempt: member.dispatchAttempt,
+          turnMarkTimeMs: member.markTimeMs,
+          hostTurnId: turn.turnId,
+          hostDispatchAttempt: turn.dispatchAttempt,
+          hostIsLocal: turn.isLocal === true,
+          ...(hostReplySourceMessageId ? { hostReplySourceMessageId } : {}),
+          hasOwnFinal,
+          ownFinalDelivered: memberOwnDelivered,
+          hostHasExplicitFinal,
+          settledByHostFinal,
+          ledgerKind: hostLedger.kind,
+          hostFinalSentAtMs: (hostLedger.kind === 'ledger' ? hostLedger.sentAtMs : undefined)
+            ?? hostMarker?.sentAtMs,
+          hostFinalDeliveryKind: (hostLedger.kind === 'ledger' ? hostLedger.deliveryKind : undefined)
+            ?? hostMarker?.deliveryKind,
+          hostFinalSettlementIneligible: hostLedger.kind === 'ledger'
+            && hostLedger.settlementIneligible === true,
+          absorbedMarkerWrittenAtMs: typeof absorbedMarkerWrittenAtMsByKey !== 'undefined'
+            ? absorbedMarkerWrittenAtMsByKey.get(settledKey)
+            : undefined,
+          crossPrincipalMismatch,
+          ...(hostAndMemberFailed ? { hostAndMemberFailed: true } : {}),
+        });
+        if (coverage) absorbedCoverageByTurn.set(member, coverage);
+      }
+    }
+  }
+  const workerIsChatScope = !!lastInitConfig?.chatId
+    && lastInitConfig.rootMessageId === lastInitConfig.chatId;
+  const coveredMembersFor = (turn: CodexPendingTurn, hostStatus: string): string[] | undefined => {
+    const hostFailed = hostStatus === 'failed' || hostStatus === 'ambiguous';
+    const ids = turn.absorbedTurns
+      ?.filter(member => {
+        if (member.isLocal
+          || member.absorbedIntoTurnId !== turn.turnId
+          || member.absorbedIntoDispatchAttempt !== turn.dispatchAttempt
+          || absorbedReplyFollowUps.includes(member)
+          || ownFinalDeliveredAbsorbedMembers.has(member)
+          || emittedOwnFinalAbsorbedMembers.has(member)) return false;
+        const cov = absorbedCoverageByTurn.get(member);
+        return cov !== undefined
+          && !(hostFailed && cov === 'settled')
+          && !(cov === 'pre_send_unmarked' && workerIsChatScope);
+      })
+      .map(member => member.turnId)
+      .filter(id => !!id && id !== turn.turnId);
+    return ids?.length ? [...new Set(ids)] : undefined;
+  };
   const settleAbsorbedMemberTerminals = (turn: CodexPendingTurn): void => {
     if (!turn.absorbedTurns?.length) return;
     const hostStatus = foldedHostFinalDeliveredTurns.has(turn)
@@ -28825,9 +28968,11 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       }
       const memberOwnDelivered = ownFinalDeliveredAbsorbedMembers.has(member);
       const memberOwnEmitted = emittedOwnFinalAbsorbedMembers.has(member);
-      const memberStatus = (memberOwnDelivered || memberOwnEmitted) ? 'completed' : hostStatus;
+      const coverage = absorbedCoverageByTurn.get(member);
+      const settledByHostOrOwn = coverage === 'settled' || memberOwnDelivered;
+      const memberStatus = (settledByHostOrOwn || memberOwnEmitted) ? 'completed' : hostStatus;
       const memberErrorCode = memberStatus === 'completed' ? undefined : hostErrorCode;
-      const memberDisposition = memberOwnDelivered
+      const memberDisposition = settledByHostOrOwn
         ? 'explicit_final_delivered'
         : (memberStatus === 'completed' && !memberOwnEmitted && nothingToSendTurns.has(turn)
           ? 'nothing_to_send'
@@ -28847,6 +28992,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         {
           absorbedIntoTurnId: turn.turnId,
           ...(turn.dispatchAttempt !== undefined ? { absorbedIntoDispatchAttempt: turn.dispatchAttempt } : {}),
+          ...(coverage ? { absorbedCoverage: coverage } : {}),
           ...(memberOwnDelivered ? { supersededFinalDelivered: true as const } : {}),
         },
       );
@@ -28866,6 +29012,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         : {}),
     });
     if (foldedHostFinalDeliveredTurns.has(turn)) {
+      const foldedCovered = coveredMembersFor(turn, 'completed');
       log(`Settled superseded Antigravity host turn ${turn.turnId.substring(0, 8)} as completed via exact delivered final receipt`);
       emitTurnTerminal(
         turn.turnId,
@@ -28873,16 +29020,26 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         undefined,
         turn.dispatchAttempt,
         'explicit_final_delivered',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        foldedCovered ? { absorbedTurnIds: foldedCovered } : undefined,
       );
       settleAbsorbedMemberTerminals(turn);
       continue;
     }
     if (turn.terminalStatus && turn.terminalStatus !== 'completed' && turn.terminalErrorSummary) {
+      const failedCovered = coveredMembersFor(turn, turn.terminalStatus);
       // The provider's error summary, for the failure record (masked there).
       emitTurnTerminal(
         turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
         nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
         undefined, undefined, turn.terminalErrorSummary,
+        undefined, undefined, undefined,
+        failedCovered ? { absorbedTurnIds: failedCovered } : undefined,
       );
       settleAbsorbedMemberTerminals(turn);
       continue;
@@ -28894,19 +29051,11 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       && (!turn.terminalStatus || turn.terminalStatus === 'completed')
       ? { supersededFinalDelivered: true as const }
       : undefined;
-    const coveredMembers = turn.absorbedTurns
-      ?.filter(member => !member.isLocal
-        && member.absorbedIntoTurnId === turn.turnId
-        && member.absorbedIntoDispatchAttempt === turn.dispatchAttempt
-        && !absorbedReplyFollowUps.includes(member)
-        && !ownFinalDeliveredAbsorbedMembers.has(member)
-        && !emittedOwnFinalAbsorbedMembers.has(member))
-      .map(member => member.turnId)
-      .filter(id => !!id && id !== turn.turnId);
+    const coveredMembers = coveredMembersFor(turn, turn.terminalStatus ?? 'completed');
     const hostMergedMeta = (supersededFinalMeta || coveredMembers?.length)
       ? {
           ...(supersededFinalMeta ?? {}),
-          ...(coveredMembers?.length ? { absorbedTurnIds: [...new Set(coveredMembers)] } : {}),
+          ...(coveredMembers?.length ? { absorbedTurnIds: coveredMembers } : {}),
         }
       : undefined;
     const terminalErrorCode = erroredSupersededHostTurns.has(turn)
@@ -41431,6 +41580,64 @@ async function flushPending(): Promise<void> {
     log(`Holding ${pendingMessages.length} pending message(s) behind a startup dialog`);
     return;
   }
+  const dropRecalledPendingHead = (allowSingleDrop: boolean): boolean => {
+    const headItem = pendingMessages[0];
+    if (!headItem) return false;
+    const clearSteerReplay = (): void => {
+      const replay = serialClaude && typeof replayingClaudeSteer === 'function'
+        ? replayingClaudeSteer(headItem) : undefined;
+      if (replay && claudeSteerJournal) {
+        finishClaudeSteerAttempt(claudeSteerJournal, replay);
+        claudeSteerReceipts.splice(claudeSteerReceipts.indexOf(replay), 1);
+      }
+    };
+    if (typeof pruneRecalledQueuedBatch === 'function' && !pruneRecalledQueuedBatch(headItem)) {
+      clearSteerReplay();
+      pendingMessages.shift();
+      if (typeof reconcileClaudeQuotaClaim === 'function') reconcileClaudeQuotaClaim();
+      return true;
+    }
+    if (typeof absorbedFollowUpRecalled === 'function' && absorbedFollowUpRecalled(headItem)) {
+      clearSteerReplay();
+      pendingMessages.shift();
+      emitTurnTerminal(headItem.turnId!, 'cancelled', 'lark_message_recalled', headItem.dispatchAttempt);
+      log(`Dropped the follow-up turn of recalled absorbed input ${headItem.turnId!.substring(0, 12)}`);
+      if (typeof reconcileClaudeQuotaClaim === 'function') reconcileClaudeQuotaClaim();
+      return true;
+    }
+    if (allowSingleDrop && !headItem.codexAppDispatchId && headItem.turnId
+      && !headItem.mergedInputs && (headItem.structuredSourceTurnIds?.length ?? 0) < 2
+      && typeof workerLarkRecall === 'function' && typeof sessionId === 'string' && sessionId) {
+      const store = workerLarkRecall(lastInitConfig, headItem.turnId);
+      if (store) {
+        const routeChanged = !store.bindUnwrittenInputToCurrentRoute(sessionId, headItem.turnId);
+        const recalled = !routeChanged && store.recalledInput(sessionId, headItem.turnId).length > 0;
+        const hasPlaceholders = recalled && typeof workerRecallPlaceholders === 'function'
+          && workerRecallPlaceholders(store, headItem.turnId).length > 0;
+        const quotaHeldRecalled = recalled && hasPlaceholders
+          && typeof claudeQuotaCanWrite === 'function' && !claudeQuotaCanWrite(headItem);
+        if (routeChanged || (recalled && (!hasPlaceholders || quotaHeldRecalled))) {
+          if (quotaHeldRecalled) store.deferPlaceholders(sessionId, headItem.turnId);
+          clearSteerReplay();
+          pendingMessages.shift();
+          if (typeof removePromptContextForTurn === 'function') removePromptContextForTurn(sessionId, headItem.turnId);
+          if (headItem.queuedActivationToken && typeof acknowledgeQueuedActivationToken === 'function') {
+            acknowledgeQueuedActivationToken(headItem.queuedActivationToken);
+          }
+          emitTurnTerminal(headItem.turnId, 'cancelled',
+            routeChanged ? 'lark_recall_route_changed' : 'lark_message_recalled', headItem.dispatchAttempt);
+          log(`Settled queued CLI input turn=${headItem.turnId} ${routeChanged ? 'registered for a previous route' : 'recalled before flush'}`);
+          if (typeof reconcileClaudeQuotaClaim === 'function') reconcileClaudeQuotaClaim();
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  while (dropRecalledPendingHead(!isCodexAppCliId(lastInitConfig?.cliId))) {
+    // Dropped recalled/route-changed head before quota menu, readiness, or recovery checks.
+  }
+  if (!hasPendingInputForFlush()) return;
   if (claudeOwnerChooserHoldsInput('Flush')) return;
   const codexDirectWriteNeedsHardGuard = lastInitConfig?.cliId === 'codex'
     && (!backend.captureInputState || lastInitConfig.adoptMode === true
@@ -41503,62 +41710,6 @@ async function flushPending(): Promise<void> {
   }
   const foregroundBoundaryAtEntry = serialClaude ? claudeForegroundBoundary : 0;
   const foregroundReadyEdgesAtEntry = serialClaude ? promptReadyEdges : 0;
-  const dropRecalledPendingHead = (allowSingleDrop: boolean): boolean => {
-    const headItem = pendingMessages[0];
-    if (!headItem) return false;
-    const clearSteerReplay = (): void => {
-      const replay = serialClaude ? replayingClaudeSteer(headItem) : undefined;
-      if (replay && claudeSteerJournal) {
-        finishClaudeSteerAttempt(claudeSteerJournal, replay);
-        claudeSteerReceipts.splice(claudeSteerReceipts.indexOf(replay), 1);
-      }
-    };
-    if (typeof pruneRecalledQueuedBatch === 'function' && !pruneRecalledQueuedBatch(headItem)) {
-      clearSteerReplay();
-      pendingMessages.shift();
-      if (typeof reconcileClaudeQuotaClaim === 'function') reconcileClaudeQuotaClaim();
-      return true;
-    }
-    if (typeof absorbedFollowUpRecalled === 'function' && absorbedFollowUpRecalled(headItem)) {
-      clearSteerReplay();
-      pendingMessages.shift();
-      emitTurnTerminal(headItem.turnId!, 'cancelled', 'lark_message_recalled', headItem.dispatchAttempt);
-      log(`Dropped the follow-up turn of recalled absorbed input ${headItem.turnId!.substring(0, 12)}`);
-      if (typeof reconcileClaudeQuotaClaim === 'function') reconcileClaudeQuotaClaim();
-      return true;
-    }
-    if (allowSingleDrop && !headItem.codexAppDispatchId && headItem.turnId
-      && !headItem.mergedInputs && (headItem.structuredSourceTurnIds?.length ?? 0) < 2
-      && typeof workerLarkRecall === 'function' && typeof sessionId === 'string' && sessionId) {
-      const store = workerLarkRecall(lastInitConfig, headItem.turnId);
-      if (store) {
-        const routeChanged = !store.bindUnwrittenInputToCurrentRoute(sessionId, headItem.turnId);
-        const recalled = !routeChanged && store.recalledInput(sessionId, headItem.turnId).length > 0;
-        const hasPlaceholders = recalled && typeof workerRecallPlaceholders === 'function'
-          && workerRecallPlaceholders(store, headItem.turnId).length > 0;
-        const quotaHeldRecalled = recalled && hasPlaceholders
-          && typeof claudeQuotaCanWrite === 'function' && !claudeQuotaCanWrite(headItem);
-        if (routeChanged || (recalled && (!hasPlaceholders || quotaHeldRecalled))) {
-          if (quotaHeldRecalled) store.deferPlaceholders(sessionId, headItem.turnId);
-          clearSteerReplay();
-          pendingMessages.shift();
-          if (typeof removePromptContextForTurn === 'function') removePromptContextForTurn(sessionId, headItem.turnId);
-          if (headItem.queuedActivationToken && typeof acknowledgeQueuedActivationToken === 'function') {
-            acknowledgeQueuedActivationToken(headItem.queuedActivationToken);
-          }
-          emitTurnTerminal(headItem.turnId, 'cancelled',
-            routeChanged ? 'lark_recall_route_changed' : 'lark_message_recalled', headItem.dispatchAttempt);
-          log(`Settled queued CLI input turn=${headItem.turnId} ${routeChanged ? 'registered for a previous route' : 'recalled before flush'}`);
-          if (typeof reconcileClaudeQuotaClaim === 'function') reconcileClaudeQuotaClaim();
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-  while (dropRecalledPendingHead(!isCodexAppCliId(lastInitConfig?.cliId))) {
-    // Dropped recalled/route-changed head before readiness or quota checks.
-  }
   while (serialClaude && pendingMessages[0]
     && isolatedClaudeSteerAttempts.has(claudeSteerAttemptKey(pendingMessages[0]))) {
     const item = pendingMessages.shift()!;
@@ -42392,9 +42543,16 @@ async function flushPending(): Promise<void> {
       const recoveryGateBackend = backend;
       const recoveryGateIsCurrent = (): boolean => cliSpawnGeneration === recoveryGateGeneration
         && backend === recoveryGateBackend && !cliRestartInProgress && !closeRequested;
+      const isAbsorbedFollowUp = item.absorbedReplyFollowUp === true
+        && !!item.turnId
+        && typeof absorbedReplyFollowUpPending !== 'undefined'
+        && typeof turnReplyRouteKey === 'function'
+        && absorbedReplyFollowUpPending.has(turnReplyRouteKey(item.turnId, item.dispatchAttempt));
       if (workerSessionEventScope && !replayAuthorized && !(continuedExecution && item.turnId
         ? workerSessionEventScope.canSubmitContinuation(item.turnId, continuedExecution)
-        : workerSessionEventScope.canSubmit(item.turnId, item.dispatchAttempt))) {
+        : isAbsorbedFollowUp
+          ? (workerSessionEventScope.canSubmitAbsorbedFollowUp?.(item.turnId, item.dispatchAttempt) ?? false)
+          : workerSessionEventScope.canSubmit(item.turnId, item.dispatchAttempt))) {
         const submissionGate = !continuedExecution
           ? workerSessionEventScope.inspectSubmissionGate?.(item.turnId, item.dispatchAttempt)
           : undefined;
@@ -43108,6 +43266,7 @@ async function flushPending(): Promise<void> {
         // here also keeps queueing time out of the span.
         markTurnExecutionStart(item.turnId, item.dispatchAttempt, {
           evidenceAlreadyStarted: !!preAssignedEvidenceTurnId,
+          ...(typeof isAbsorbedFollowUp === 'boolean' && isAbsorbedFollowUp ? { absorbedFollowUp: true } : {}),
         });
         if (claudeBridgeActive && idleDetector) {
           const start = !isTypeAhead ? currentClaudePtyStartEvidence() : undefined;
@@ -43817,7 +43976,17 @@ async function flushPending(): Promise<void> {
         }
         if (heldByClaudeDialog && result?.submissionDisposition === 'untouched'
           && writeContinuationIsCurrent()) {
-          if (normalWritePrepared) releaseUnwrittenClaudeQuotaPermit();
+          if (normalWritePrepared) {
+            releaseUnwrittenClaudeQuotaPermit();
+            if (!isAbsorbedFollowUp) {
+              workerSessionEventScope?.rollbackUnwrittenSubmission?.(item.turnId, item.dispatchAttempt);
+            }
+            if (item.turnId && typeof releaseActiveTurnAuthority === 'function') {
+              releaseActiveTurnAuthority('claude_dialog_held_unwritten', { turnId: item.turnId, dispatchAttempt: item.dispatchAttempt });
+            }
+            inflightInputs.forget(item);
+            itemsWrittenInThisFlush = writesBeforeItem;
+          }
           if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
           requeueUnsubmittedQueuedActivation(item);
           keepPromptReadyAfterHold();
@@ -44021,6 +44190,10 @@ async function flushPending(): Promise<void> {
             }
             if (item.turnId && sessionId) removePromptContextForTurn(sessionId, item.turnId);
             if (recallVetoedOnlyContext && (!withdrawnNow.length || recallBatch)) {
+              if (normalWritePrepared && !isAbsorbedFollowUp) {
+                workerSessionEventScope?.rollbackUnwrittenSubmission?.(item.turnId, item.dispatchAttempt);
+              }
+              if (normalWritePrepared) inflightInputs.forget(item);
               if (tracksCodexAppLiveness) requeueUnsubmittedQueuedActivation(item);
               if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
               restoreReadinessAfterUnwrittenVeto();
@@ -44048,6 +44221,10 @@ async function flushPending(): Promise<void> {
             restoreReadinessAfterUnwrittenVeto();
             continue;
           }
+          if (normalWritePrepared && !isAbsorbedFollowUp) {
+            workerSessionEventScope?.rollbackUnwrittenSubmission?.(item.turnId, item.dispatchAttempt);
+          }
+          if (normalWritePrepared) inflightInputs.forget(item);
           if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
           restoreReadinessAfterUnwrittenVeto();
           continue;
@@ -46232,12 +46409,16 @@ function handleClaudeStopFailure(
               || !queuedRecord?.trustedCaller
               || typeof compatibleAuthorityPrincipal !== 'function'
               || !compatibleAuthorityPrincipal(hostCaller, queuedRecord.trustedCaller));
+          const hostReplySourceMessageId = typeof turnReplyRoute === 'function'
+            ? turnReplyRoute(turnId, dispatchAttempt)?.replySourceMessageId
+            : undefined;
           const coverage = resolveAbsorbedTurnCoverage({
             turnId: memberTurnId,
             turnDispatchAttempt: memberDispatchAttempt,
             hostTurnId: turnId,
             hostDispatchAttempt: dispatchAttempt,
             hostIsLocal: hostTurn?.isLocal === true,
+            ...(hostReplySourceMessageId ? { hostReplySourceMessageId } : {}),
             hasOwnFinal: false,
             hostHasExplicitFinal: false,
             settledByHostFinal: false,
@@ -60710,17 +60891,25 @@ let pendingTurnExecutionStart: { turnId: string; dispatchAttempt?: number; start
 function markTurnExecutionStart(
   turnId: string | undefined,
   dispatchAttempt?: number,
-  opts?: { evidenceAlreadyStarted?: boolean },
+  opts?: { evidenceAlreadyStarted?: boolean; absorbedFollowUp?: boolean },
 ): void {
-  workerSessionEventScope?.recordSubmission(turnId, dispatchAttempt);
+  if (!opts?.absorbedFollowUp) {
+    workerSessionEventScope?.recordSubmission(turnId, dispatchAttempt);
+  }
   const startedAtMs = Date.now();
-  turnExecutionClock.start(turnId, dispatchAttempt, startedAtMs);
+  if (!opts?.absorbedFollowUp) {
+    turnExecutionClock.start(turnId, dispatchAttempt, startedAtMs);
+  }
   if (!opts?.evidenceAlreadyStarted) {
     inputDeliveryEvidence.start({
       turnId, dispatchAttempt, cliGeneration: cliSpawnGeneration,
     }, startedAtMs, webTerminalInputGeneration, cliInterruptGeneration);
   }
-  if (!turnId) return;
+  // An absorbed-reply follow-up reuses the original execution already started
+  // and possibly already advanced to `accepted`/`running`. Do not overwrite its
+  // submission binding or emit a duplicate `turn_execution_started` that would
+  // regress `execution_phase` back to `submitting`.
+  if (!turnId || opts?.absorbedFollowUp) return;
   const binding = workerSessionEventScope?.contextBinding() ?? workerSessionEventScope?.currentBinding();
   if (workerSessionEventScope && !binding) {
     const argvBaked = pendingTurnExecutionStart?.turnId === turnId

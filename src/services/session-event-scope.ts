@@ -210,6 +210,44 @@ export class WorkerSessionEventScope {
   canSubmit(turnId?: string, dispatchAttempt?: number, admitted?: ExecutionRef): boolean {
     return this.inspectSubmissionGate(turnId, dispatchAttempt, admitted).canSubmit;
   }
+  /** Narrow allowance for an absorbed-reply follow-up turn reusing the exact
+   *  `(turnId, dispatchAttempt)` whose first write was absorbed into a silent
+   *  or different-route host. Permitted only while authorization is not
+   *  pending, the original submission belongs to the current physical CLI
+   *  process, and the execution has not reached a terminal phase. */
+  canSubmitAbsorbedFollowUp(turnId?: string, dispatchAttempt?: number): boolean {
+    const current = this.current;
+    if (!current || current.authorizationPending || !turnId) return false;
+    const execution = this.executionForTurn(turnId, dispatchAttempt);
+    if (!execution && [...this.knownExecutions.values()].some(value => value.turnId === turnId)) {
+      return false;
+    }
+    const submission = this.submissions.get(this.turnKey(turnId, dispatchAttempt));
+    if (!submission || submission.physicalId !== current.physicalId) return false;
+    if (this.isExecutionSettled(turnId, dispatchAttempt)) return false;
+    return true;
+  }
+  /** Roll back a local submission reservation ONLY when the caller has proven
+   *  the write never crossed an irreversible submission boundary (e.g.
+   *  `heldByClaudeDialog` with `submissionDisposition === 'untouched'`, or a
+   *  pre-submit recall veto that requeues the item). Refuses once the
+   *  execution has advanced past `submitting` or across a physical process
+   *  boundary. */
+  rollbackUnwrittenSubmission(turnId?: string, dispatchAttempt?: number): boolean {
+    if (!turnId) return false;
+    const key = this.turnKey(turnId, dispatchAttempt);
+    const submission = this.submissions.get(key);
+    if (!submission) return false;
+    if (this.current && submission.physicalId !== this.current.physicalId) return false;
+    const execution = this.executionForTurn(turnId, dispatchAttempt);
+    const state = execution ? this.admissionStates.get(execution.executionId) : undefined;
+    if (state && state.phase !== 'submitting' && state.phase !== 'queued') return false;
+    this.submissions.delete(key);
+    if (execution && state && state.phase === 'submitting') {
+      this.admissionStates.set(execution.executionId, { ref: execution, phase: 'queued' });
+    }
+    return true;
+  }
   recordSubmission(turnId?: string, dispatchAttempt?: number): void {
     const binding = this.storage.getStore()?.binding ?? this.current;
     if (!binding || !turnId) return;
