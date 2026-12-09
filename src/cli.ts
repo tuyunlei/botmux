@@ -8285,7 +8285,7 @@ const SESSION_SWITCH_BACKEND_USAGE = `用法: botmux session switch-backend <ses
        botmux session switch-backend --chat <oc_xxx> [--bot <appId>] [--off]
 
 给会话打标记：下次冷恢复（挂起后收到消息）时，从 tmux 切到 bot 的 hc 后端，
-沿用原 Claude 对话。只有打了标记的会话会切换，而且 bot 需同时配置
+沿用原对话（Claude Code，或终端模式的 Antigravity）。只有打了标记的会话会切换，而且 bot 需同时配置
 backendType: "hc" 和 resumeFollowsBotBackend: true。
   --chat  标记该群里的全部活跃会话（可用 --bot 只选一个 bot）
   --off   撤销标记（尚未切换的会话保持 tmux；已经切到 hc 的会话不会切回）
@@ -8348,11 +8348,11 @@ async function cmdSessionSwitchBackend(argv: string[]): Promise<void> {
       const body = await res.json().catch(() => ({})) as {
         ok?: boolean; error?: string; marked?: boolean; backendType?: string | null; suspended?: boolean;
         workerLive?: boolean; botBackendType?: string | null; botResumeFollowsBotBackend?: boolean;
-        cliId?: string;
+        cliId?: string; antigravityTransport?: string | null;
       };
       if (!res.ok || body.ok !== true) {
         const detail = body.error === 'not_eligible'
-          ? `不符合条件：cli=${body.cliId ?? '?'}，backend=${body.backendType ?? '?'}；只支持 tmux 上的 Claude Code 会话`
+          ? `不符合条件：cli=${body.cliId ?? '?'}，backend=${body.backendType ?? '?'}${body.antigravityTransport !== undefined ? `，transport=${body.antigravityTransport ?? '?'}` : ''}；只支持 tmux 上的 Claude Code 和终端模式 Antigravity 会话`
           : body.error ?? `HTTP ${res.status}`;
         console.log(`✗ 失败（${detail}）: ${label}`);
         failed++;

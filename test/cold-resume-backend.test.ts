@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
@@ -353,6 +353,25 @@ describe('cold resume backend', () => {
     expect(fork()).toMatchObject({ backendType: 'tmux', cliSessionId: NATIVE_ID });
     expect(disk()).toMatchObject({ backendType: 'tmux', persistentBackendTarget: source });
     expect(disk().coldResumePreviousTmux).toBeUndefined();
+  });
+
+  it.each([
+    ['terminal (no record)', undefined, 'hc'],
+    ['terminal (recorded)', 'terminal', 'hc'],
+    ['ACP', 'acp', 'tmux'],
+    ['an unreadable record', 'bogus', 'tmux'],
+  ] as const)('moves an Antigravity session over %s to %s with its conversation ID', (_name, transport, backendType) => {
+    const { ds, fork, disk } = fixture();
+    ds.session.cliId = 'antigravity';
+    store.updateSession(ds.session);
+    if (transport) {
+      mkdirSync(join(dataDir, 'antigravity-transport'), { recursive: true });
+      writeFileSync(join(dataDir, 'antigravity-transport', `${ds.session.sessionId}.txt`), transport + '\n');
+    }
+    expect(fork()).toMatchObject({ backendType, resume: true, cliId: 'antigravity', cliSessionId: NATIVE_ID });
+    expect(disk().backendType).toBe(backendType);
+    // An ineligible transport never reaches the decision, so its mark stays.
+    expect(disk().coldResumeBackendOptIn).toBe(backendType === 'tmux' ? true : undefined);
   });
 
   it.each(['exists', 'unknown'] as const)('retains the hc launch stamp after death if its pane probe is %s', probe => {
