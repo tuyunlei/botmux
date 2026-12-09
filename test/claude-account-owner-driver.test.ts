@@ -98,7 +98,8 @@ function harness(claude = new FakeClaude()): Harness {
     pressKey: key => claude.press(key),
     pressSubmit: () => { state.submits += 1; state.composerHolds = false; state.inputInTranscript = true; return true; },
     refreshCliSessionId: () => { if (claude.screen === 'copied') state.sessionId = 'new-session'; },
-    currentCliSessionId: () => state.sessionId,
+    currentLogin: () => 'new@example.com',
+    refreshLogin: () => {},
     // Claude's pid-state record: moves with the copy, whether or not anyone follows it.
     peekCliSessionId: () => (claude.screen === 'copied' ? 'new-session' : 'old-session'),
     transcriptHasInput: () => state.inputInTranscript,
@@ -195,12 +196,6 @@ describe('ClaudeOwnerChooserDriver', () => {
     expect(h.state.submits).toBe(0);
   });
 
-  it('fails when no new CLI session id is published after the copy', () => {
-    const h = harness();
-    h.deps.refreshCliSessionId = () => {};
-    expect(h.run(new ClaudeOwnerChooserDriver(h.deps))).toMatchObject({ status: 'failed', copied: true });
-  });
-
   it('stops without a key on a chooser it cannot act on', () => {
     const claude = new FakeClaude();
     const h = harness(claude);
@@ -235,65 +230,22 @@ describe('ClaudeOwnerChooserDriver', () => {
     });
   });
 
-  it('does not take two unrelated rows around a blank row as the copy (review probe)', () => {
+  it('confirms a composer with no copy message on the current login and new PID session', () => {
     const claude = new FakeClaude();
-    claude.copiedScreen = fixture('copied.ansi')
-      .replace(' The original stays with old@example.com.', '\n\nThe original stays with its owner.');
+    claude.copiedScreen = COMPOSER_ONLY;
     const h = harness(claude);
-    h.deps.refreshCliSessionId = () => {}; // the id stays where it was
-    // Not "copied" (which would end in the 15 s session-id wait): the dialog
-    // timeout, as on base.
-    expect(h.run(new ClaudeOwnerChooserDriver(h.deps))).toEqual({
-      status: 'failed', reason: 'the dialog did not finish in time', copied: false,
-    });
+    expect(h.run(new ClaudeOwnerChooserDriver(h.deps))).toMatchObject({ status: 'copied' });
   });
 
-  describe('dialog timeout notice', () => {
-    // The copy happens, but the screen after it is not recognised (12-05).
-    const unrecognisedCopy = () => {
-      const claude = new FakeClaude();
-      claude.copiedScreen = COMPOSER_ONLY;
-      return claude;
-    };
+  it('requires the expected current login', () => {
+    const h = harness();
+    h.deps.currentLogin = () => 'someone-else@example.com';
+    expect(h.run(new ClaudeOwnerChooserDriver(h.deps))).toMatchObject({ status: 'failed', copied: true });
+  });
 
-    it('is skipped when Claude reported a fork during the run and the CLI session id moved', () => {
-      const claude = unrecognisedCopy();
-      const h = harness(claude);
-      // Review probe (round 3): the check must not follow, rebind, ingest or publish.
-      let refreshes = 0;
-      let currentReads = 0;
-      h.deps.refreshCliSessionId = () => { refreshes += 1; };
-      h.deps.currentCliSessionId = () => { currentReads += 1; return 'old-session'; };
-      const driver = new ClaudeOwnerChooserDriver(h.deps);
-      claude.onCopied = () => driver.noteForkSessionStart();
-      expect(h.run(driver)).toEqual({ status: 'failed', reason: 'the dialog did not finish in time', copied: false, quiet: true });
-      expect(claude.keys).toEqual(['down', 'down', 'enter', 'up', 'enter']);
-      expect(refreshes).toBe(0);
-      expect(currentReads).toBe(0);
-    });
-
-    it('is sent without a fork signal, as before', () => {
-      const h = harness(unrecognisedCopy());
-      expect(h.run(new ClaudeOwnerChooserDriver(h.deps))).toEqual({ status: 'failed', reason: 'the dialog did not finish in time', copied: false });
-    });
-
-    it('is sent with a fork signal but an unchanged CLI session id', () => {
-      const claude = unrecognisedCopy();
-      const h = harness(claude);
-      h.deps.peekCliSessionId = () => 'old-session';
-      let refreshes = 0;
-      h.deps.refreshCliSessionId = () => { refreshes += 1; };
-      const driver = new ClaudeOwnerChooserDriver(h.deps);
-      claude.onCopied = () => driver.noteForkSessionStart();
-      expect(h.run(driver)).toEqual({ status: 'failed', reason: 'the dialog did not finish in time', copied: false });
-      expect(refreshes).toBe(0);
-    });
-
-    it('is sent when the fork signal came before the run', () => {
-      const h = harness(unrecognisedCopy());
-      const driver = new ClaudeOwnerChooserDriver(h.deps);
-      driver.noteForkSessionStart();
-      expect(h.run(driver)).toEqual({ status: 'failed', reason: 'the dialog did not finish in time', copied: false });
-    });
+  it('requires a new PID-bound session', () => {
+    const h = harness();
+    h.deps.peekCliSessionId = () => 'old-session';
+    expect(h.run(new ClaudeOwnerChooserDriver(h.deps))).toMatchObject({ status: 'failed', copied: true });
   });
 });

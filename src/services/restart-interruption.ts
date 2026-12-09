@@ -517,6 +517,7 @@ export function prefixRestartNote(item: PendingCliInput, note: string): PendingC
     logicalContent: item.logicalContent ?? original,
     content: `${note}\n\n${original}`,
     restartNoteOriginalContent: original,
+    restartNote: note,
   };
 }
 
@@ -528,6 +529,8 @@ export function restartNoteInput(template: PendingCliInput, note: string): Pendi
   if (!template.turnId || !restartNoteMayPrefix(template)) return undefined;
   return {
     content: note,
+    restartNote: note,
+    restartNoteOnly: true,
     turnId: template.turnId,
     ...(template.replyTurnId ? { replyTurnId: template.replyTurnId } : {}),
     ...(template.turnCallerOpenId ? { turnCallerOpenId: template.turnCallerOpenId } : {}),
