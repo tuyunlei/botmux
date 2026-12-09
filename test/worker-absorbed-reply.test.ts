@@ -85,6 +85,7 @@ function harness(opts: {
 } = {}) {
   const sent: Array<Record<string, unknown>> = [];
   const followUps: string[] = [];
+  const droppedRecords: string[] = [];
   const acknowledgedReplies = new Set<Record<string, unknown>>();
   const offers: Array<{ turnId: string; content: string }> = [];
   let failLinkRefFor: string | undefined;
@@ -166,6 +167,7 @@ function harness(opts: {
     needsSeparateAbsorbedAnswer,
     absorbedOwnFinalDelivered: (turn: { turnId: string }) => (opts.ownFinals ?? []).includes(turn.turnId),
     queueAbsorbedReplyFollowUp: (turn: { turnId: string }) => { followUps.push(turn.turnId); },
+    dropQueuedTurnRecord: (turnId: string) => { droppedRecords.push(turnId); return false; },
   };
   scope.turnReplyRouteKey = loadWorkerFunction('turnReplyRouteKey', scope);
   scope.turnReplyRoute = loadWorkerFunction('turnReplyRoute', scope);
@@ -251,7 +253,7 @@ function harness(opts: {
   const finalKinds = () => sent.filter(msg => msg.type === 'final_output').map(msg => [msg.turnId, msg.kind ?? 'turn'] as const);
   return {
     live, liveOn, unobserved, rewrite, emit, emitAtIdle, stopBridgeWatcher, replies, finals, finalKinds, offers, sent, terminals, reads, path,
-    followUps, setFollowUpReply, markBackgroundWake, acknowledgeReplies, failNextReplySend, failEmitAt,
+    followUps, droppedRecords, setFollowUpReply, markBackgroundWake, acknowledgeReplies, failNextReplySend, failEmitAt,
   };
 }
 
@@ -1121,6 +1123,52 @@ describe('worker: an absorbed input answered on its own', () => {
     expect(finalFor(h, 'om_A')).toMatchObject({ content: 'HOST_FINAL' });
     expect(finalFor(h, 'om_A')?.absorbedTurnIds).toBeUndefined();
     expect(finalFor(h, 'om_B')).toMatchObject({ content: 'ANSWER_B', absorbedHost: { turnId: 'om_A' } });
+  });
+
+  it('gives a follow-up only once: a member whose follow-up ended inside another turn unanswered fails visibly', () => {
+    const terminals: Array<[string, string, string | undefined]> = [];
+    const pendingMessages: Array<Record<string, unknown>> = [];
+    const scope: Record<string, unknown> = {
+      absorbedReplyFollowUpPending: new Set<string>(), ABSORBED_REPLY_MISSING_CODE: 'absorbed_reply_missing',
+      pendingMessages, queuedTypeAheadTurns: [], log: () => {},
+      absorbedReplyFollowUpPrompt: (id: string) => `follow up ${id}`,
+      flushPending: async () => {},
+      emitTurnTerminal: (turnId: string, status: string, code?: string) => { terminals.push([turnId, status, code]); },
+    };
+    scope.turnReplyRouteKey = loadWorkerFunction('turnReplyRouteKey', scope);
+    const queueFollowUp = loadWorkerFunction<(turn: { turnId: string }) => void>('queueAbsorbedReplyFollowUp', scope);
+    queueFollowUp({ turnId: 'om_H2' });
+    expect(pendingMessages).toEqual([expect.objectContaining({ turnId: 'om_H2', absorbedReplyFollowUp: true, noReplay: true })]);
+    expect(terminals).toEqual([]);
+    queueFollowUp({ turnId: 'om_H2' });
+    expect(pendingMessages).toHaveLength(1);
+    expect(terminals).toEqual([['om_H2', 'failed', 'absorbed_reply_missing']]);
+  });
+
+  it('never steers a follow-up turn into the running turn', () => {
+    const scope: Record<string, unknown> = {
+      currentBotmuxTurnId: 'om_H1', lastInitConfig: { cliId: 'claude-code' },
+      isDutyTurn: () => false, privateTurnBlocksSuccessor: () => false,
+      runtimePtyInputPolicy: () => ({ supportsTypeAhead: true }),
+      backgroundTaskTracker: { hasOpenForegroundTurn: () => true },
+      activeTurnAuthority: { snapshot: () => ({ started: true }) },
+      backgroundAuthorityHold: { isIdleWaiting: () => false },
+      directRpcTurnBlocksTypeAhead: () => false, programStatusBlockedHoldsTypeAhead: () => false,
+      currentTurnHasFinalEvidence: () => false,
+    };
+    const maySteer = loadWorkerFunction<(item: Record<string, unknown>) => boolean>('claudePromptMaySteer', scope);
+    expect(maySteer({ turnId: 'om_H2', content: 'question' })).toBe(true);
+    expect(maySteer({ turnId: 'om_H2', content: 'follow up om_H2', absorbedReplyFollowUp: true })).toBe(false);
+  });
+
+  it('takes an abandoned turn\'s consumed input out of the type-ahead queue', () => {
+    // Claude moved past om_B without output (no batch boundary proved): the
+    // queue drops it head-of-line, and its queued record must go too, or
+    // prompt_ready advances the active turn to a turn that never closes.
+    const h = harness({ adoptMode: false, members: [{ id: 'om_C', prompt: PROMPT_C }] });
+    h.live([user('uA', PROMPT_A), user('uB', PROMPT_B), user('uC', PROMPT_C)]);
+    h.emit();
+    expect(h.droppedRecords).toEqual(expect.arrayContaining(['om_B']));
   });
 
   it('shows a follow-up that ended without an answer as unanswered, once', () => {
