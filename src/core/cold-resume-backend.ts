@@ -13,6 +13,15 @@ type HcTarget = Extract<PersistentBackendTarget, { backendType: 'hc' }>;
  * before it gives up the switch (see `forkWorkerPrepared`). */
 export const COLD_RESUME_WORKER_EXIT_TIMEOUT_MS = 120_000;
 
+/** CLIs whose suspended tmux sessions may resume on hc. Claude Code and the
+ * Antigravity terminal TUI resume their native conversation by ID from stores
+ * that do not depend on the backend. Antigravity over ACP is excluded: its
+ * hidden OSC events do not survive hc (backendCliCompatibilityError). */
+export function coldResumeBackendCliEligible(cliId: string | undefined, antigravityTransport?: 'terminal' | 'acp'): boolean {
+  if (cliId === 'claude-code') return true;
+  return cliId === 'antigravity' && antigravityTransport === 'terminal';
+}
+
 /** Both the bot switch and the per-session mark are required. The mark is
  * set by `botmux session switch-backend` and consumed by the next cold resume
  * that reaches the decision, whether it switches or keeps tmux. */
@@ -23,11 +32,13 @@ export function acceptsColdResumeBackendChange(input: {
   reattach: boolean;
   botBackend: string;
   cliId: string;
+  /** The session's recorded Antigravity transport (recordedAntigravityTransport). */
+  antigravityTransport?: 'terminal' | 'acp';
   session: Session;
 }): boolean {
   const { session } = input;
   return input.enabled && input.resume && !input.reattach && !input.workerMayBeLive
-    && input.botBackend === 'hc' && input.cliId === 'claude-code'
+    && input.botBackend === 'hc' && coldResumeBackendCliEligible(input.cliId, input.antigravityTransport)
     && session.status === 'active' && session.backendType === 'tmux'
     && session.suspendedColdResume === true && session.coldResumeBackendOptIn === true
     && !session.adoptedFrom && !session.pendingForkSession;

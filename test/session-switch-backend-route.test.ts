@@ -1,6 +1,10 @@
 // POST /api/sessions/:sessionId/switch-backend: the per-session opt-in for the
 // tmux → hc cold-resume switch (`botmux session switch-backend`).
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { config } from '../src/config.js';
 import * as bots from '../src/bot-registry.js';
 import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
 import {
@@ -14,8 +18,18 @@ import * as sessionStore from '../src/services/session-store.js';
 
 const HOST_SECRET = 'switch-backend-test-secret';
 let handle: IpcServerHandle | null = null;
+let dataDir: string;
+let originalDataDir: string;
+
+beforeEach(() => {
+  originalDataDir = config.session.dataDir;
+  dataDir = mkdtempSync(join(tmpdir(), 'botmux-switch-backend-'));
+  config.session.dataDir = dataDir;
+});
 
 afterEach(async () => {
+  config.session.dataDir = originalDataDir;
+  rmSync(dataDir, { recursive: true, force: true });
   if (handle) await handle.close();
   handle = null;
   setIpcAuthSecret(null);
@@ -64,10 +78,27 @@ describe('POST /api/sessions/:sessionId/switch-backend', () => {
     expect(ds.session.coldResumeBackendOptIn).toBeUndefined();
   });
 
+  it('marks a suspended tmux Antigravity terminal session', async () => {
+    const ds = daemonSession({ cliId: 'antigravity' });
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    vi.spyOn(bots, 'getBot').mockReturnValue({ config: { larkAppId: 'cli_a', backendType: 'hc', resumeFollowsBotBackend: true } } as any);
+    vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
+    const res = await post(true);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, marked: true, backendType: 'tmux', botResumeFollowsBotBackend: true });
+    expect(ds.session.coldResumeBackendOptIn).toBe(true);
+  });
+
   it.each([
-    ['codex', { cliId: 'codex' }],
-    ['hc already', { backendType: 'hc' }],
-  ])('refuses to mark an ineligible session: %s', async (_name, over) => {
+    ['codex', { cliId: 'codex' }, undefined],
+    ['hc already', { backendType: 'hc' }, undefined],
+    ['Antigravity over ACP', { cliId: 'antigravity' }, 'acp'],
+    ['Antigravity with an unreadable transport record', { cliId: 'antigravity' }, 'bogus'],
+  ])('refuses to mark an ineligible session: %s', async (_name, over, transport) => {
+    if (transport) {
+      mkdirSync(join(dataDir, 'antigravity-transport'), { recursive: true });
+      writeFileSync(join(dataDir, 'antigravity-transport', 's-mark.txt'), transport + '\n');
+    }
     const ds = daemonSession(over);
     vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
     vi.spyOn(bots, 'getBot').mockReturnValue({ config: { larkAppId: 'cli_a', backendType: 'hc' } } as any);
