@@ -472,6 +472,29 @@ export class SessionController {
     const active = this.store.read(this.ref)?.activeRuntime;
     return active && !sameRuntime(runtime, active) && this.store.runtimeContinues(this.ref, runtime, active, channel) ? active : runtime;
   }
+  /** After `ingest()` applies `execution_unwritten`, the execution is already
+   *  unbound (`phase: 'queued'`, `runtime: undefined`), so re-running full
+   *  execution-binding gateway checks after `flushPrimary()` would reject its
+   *  own unbind. Verify the worker, lifecycle, producer and active/continued
+   *  runtime still hold before running legacy cleanup. */
+  revalidateTurnExecutionUnwritten(
+    context: SessionEventContext,
+    channel: WorkerRef,
+  ): SessionEventAdmission {
+    const state = this.store.read(this.ref);
+    const runtime = context.scope.runtime;
+    if (!state || !runtime || !sameWorker(state.worker, channel)
+      || state.lifecycle === 'closed' || state.lifecycle === 'closing'
+      || !this.store.authorizedProducer(this.ref, runtime, channel)) {
+      return { kind: 'reject', reason: 'stale_runtime_scope' };
+    }
+    const currentOrContinued = !!state.activeRuntime
+      && (sameRuntime(state.activeRuntime, runtime)
+        || this.store.runtimeContinues(this.ref, runtime, state.activeRuntime, channel));
+    return currentOrContinued
+      ? { kind: 'current', context }
+      : { kind: 'reject', reason: 'stale_runtime_scope' };
+  }
   ingest(message: ControlledWorkerMessage, channel: WorkerRef, recoveredOrigin?: SessionEventContext,
     options?: { suppressOutputProjection?: boolean }): SessionEventAdmission {
     return this.store.atomic(() => this.ingestInside(message, channel, recoveredOrigin, options?.suppressOutputProjection === true));
@@ -577,7 +600,7 @@ export class SessionController {
       if (preliminary.kind === 'reject' || preliminary.kind === 'defer') return preliminary;
       if (continuedInto) context.scope.runtime = continuedInto;
       if (existing.length === 1) context.scope.execution = existing[0].ref;
-      else if (!existing.length && message.type !== 'screen_update' && sameRuntime(current, context.scope.runtime)) context.scope.execution = this.admitInput(lookupTurnId, message.dispatchAttempt);
+      else if (!existing.length && message.type !== 'screen_update' && message.type !== 'turn_execution_unwritten' && sameRuntime(current, context.scope.runtime)) context.scope.execution = this.admitInput(lookupTurnId, message.dispatchAttempt);
     }
     // Physical screen status is a runtime observation, not an execution claim.
     // A turn that was already running when its physical CLI continued into a
@@ -603,7 +626,7 @@ export class SessionController {
       delete context.bindingId;
     }
     const uncertainTerminal = message.type === 'turn_terminal' && contractTerminalStatus(message.status, message.errorCode) === 'reconciling';
-    if (['turn_terminal', 'final_output', 'turn_execution_started', 'native_input_consumed'].includes(message.type) && !context.scope.execution) return { kind: 'reject', reason: 'execution_scope_missing' };
+    if (['turn_terminal', 'final_output', 'turn_execution_started', 'turn_execution_unwritten', 'native_input_consumed'].includes(message.type) && !context.scope.execution) return { kind: 'reject', reason: 'execution_scope_missing' };
     const admission = this.gateway.admit(message.type, context, channel, recoveredOrigin, isStructuredNoticeProtocolMessage(message));
     if (admission.kind === 'reject' || admission.kind === 'defer') return admission;
     const runtime = context.scope.runtime; const execution = context.scope.execution;
@@ -644,6 +667,14 @@ export class SessionController {
       }
     }
     if (message.type === 'turn_execution_started' && runtime && execution) event = { type: 'execution_phase', runtime, execution, phase: 'submitting' };
+    if (message.type === 'turn_execution_unwritten' && runtime && execution) {
+      event = {
+        type: 'execution_unwritten',
+        runtime,
+        execution,
+        ...(typeof message.reason === 'string' ? { reason: message.reason } : {}),
+      };
+    }
     if (message.type === 'native_input_consumed' && runtime && execution) event = { type: 'execution_phase', runtime, execution, phase: 'accepted' };
     if (message.type === 'turn_terminal' && runtime && execution) {
       const code = typeof message.errorCode === 'string' ? message.errorCode : undefined;

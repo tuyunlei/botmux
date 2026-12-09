@@ -133,6 +133,9 @@ export type ContractEvent =
   | { type: 'runtime_lost'; runtime: RuntimeRef; confirmed: boolean; reason?: string }
   | { type: 'execution_admitted'; execution: ExecutionContract }
   | { type: 'execution_phase'; execution: ExecutionRef; runtime: RuntimeRef; phase: Exclude<ExecutionPhase, 'succeeded' | 'failed' | 'cancelled'> }
+  /** Explicit unbind of a `submitting` attempt whose worker positively proved
+   *  the write never crossed an irreversible submission boundary. */
+  | { type: 'execution_unwritten'; execution: ExecutionRef; runtime: RuntimeRef; reason?: string }
   | { type: 'execution_continued'; execution: ExecutionRef; from: RuntimeRef; runtime: RuntimeRef }
   /** A successor worker re-attached the very CLI process `from` ran in, with
    * the same native conversation, and that process now is `runtime`. */
@@ -273,6 +276,18 @@ export function reduceSessionContract(input: ContractTransitionInput, event: Con
       if (!sameExecution(state.execution?.ref, event.execution) || !sameRuntime(state.execution?.runtime, event.runtime)) return finish('stale');
       if (state.execution!.terminal) return finish('duplicate');
       state.execution!.phase = event.phase; state.execution!.revision++; return finish('applied');
+    case 'execution_unwritten':
+      if (!sameExecution(state.execution?.ref, event.execution)
+        || !sameRuntime(state.execution?.runtime, event.runtime)
+        || state.execution!.terminal
+        || state.execution!.output
+        || state.execution!.phase !== 'submitting') {
+        return finish('stale');
+      }
+      delete state.execution!.runtime;
+      state.execution!.phase = 'queued';
+      state.execution!.revision++;
+      return finish('applied');
     case 'execution_terminal': {
       if (!sameExecution(state.execution?.ref, event.execution) || (state.execution?.runtime && !sameRuntime(state.execution.runtime, event.runtime))) return finish('stale');
       const execution = state.execution!;
