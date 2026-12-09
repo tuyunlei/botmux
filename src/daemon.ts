@@ -58,7 +58,6 @@ import { publishTurnLifecycle } from './core/plugins/events/lifecycle.js';
 import { LarkTurnRecall, larkRecallNoticeRequest, offerLarkRecallNotices } from './services/lark-turn-recall.js';
 import { acceptHostEventRequest, claimEventJournal, HOST_EVENT_ROUTE } from './core/plugins/events/publisher.js';
 import { installPluginLarkReads } from './core/plugins/lark/install.js';
-import { withSeenMessages } from './im/lark/transport/hooks.js';
 import { admitDelegatedSlashTurn, queuedOpeningHasTail, sessionDelegatedSlashCommands } from './core/remote-runner-slash.js';
 import { resolveSandboxMode, sandboxWithholdsBotSecret } from './adapters/cli/sandbox-mode.js';
 import { buildInboundMessageLocation, renderCrossChatReplyHint, type InboundMessageLocation } from './core/reply-message.js';
@@ -487,7 +486,7 @@ import { resolvePricingConfig } from './services/model-pricing.js';
 import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, resolveMentions, steerDirectiveMentionNames, stripBotMentions, stripCommandLaneMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
 import { getGroupContextSettings, groupContextReadPolicy, listEnabledGroupContextChatIds } from './services/group-context-settings-store.js';
 import { setGroupContextSettingsResolver } from './services/group-context-ingest.js';
-import { prepareGroupContextForTurn } from './services/group-context-runtime.js';
+import { prepareGroupContextForTurn, prepareTurnGroupBackground } from './services/group-context-runtime.js';
 import { groupContextConversationForTurn } from './services/group-context-location.js';
 import { groupContextQuery } from './services/group-context.js';
 import { groupContextEpoch } from './services/group-context-prompt.js';
@@ -7002,8 +7001,11 @@ async function sessionReply(
   } : undefined;
   // Delivery receipts carry their turn only for bots with plugin grants: the
   // event journal is inert otherwise, and outbound calls keep their old shape.
+  const receiptSourceMessageId = ds && turnId
+    ? (turnId.startsWith('om_') ? turnId : ds.session.turnReplyContexts?.[turnId]?.sourceMessageId)
+    : undefined;
   const receiptCorrelation = ds && turnId && getBot(ds.larkAppId)?.config.pluginGrants ? { sessionId: ds.session.sessionId, turnId,
-    ...(turnId.startsWith('om_') ? { sourceMessageId: turnId } : {}) } : undefined;
+    ...(receiptSourceMessageId?.startsWith('om_') ? { sourceMessageId: receiptSourceMessageId } : {}) } : undefined;
   const outboundOptions = receiptCorrelation || opts?.suppressHook || ds?.session.vcMeetingReceiver || opts?.beforeWrite || opts?.groupContextAuthorOrigin || opts?.maxRateLimitRetries !== undefined
     ? {
         ...(opts?.suppressHook || ds?.session.vcMeetingReceiver ? { suppressHook: true } : {}),
@@ -11777,7 +11779,10 @@ ipcRoute('POST', HOST_EVENT_ROUTE, async (req, res) => {
       ok: false, error: error instanceof JsonBodyTooLargeError ? 'body_too_large' : 'bad_json',
     });
   }
-  const { status, body } = acceptHostEventRequest(raw);
+  const { status, body } = acceptHostEventRequest(raw, (sessionId, turnId) => {
+    const session = findActiveBySessionId(sessionId)?.session ?? sessionStore.getSession(sessionId);
+    return session?.turnReplyContexts?.[turnId]?.sourceMessageId;
+  });
   return jsonRes(res, status, body);
 });
 
@@ -32385,16 +32390,12 @@ async function prepareGroupBackground(data: any, ctx: RoutingContext): Promise<v
     const ds = activeSessions.get(sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.larkAppId));
     if (ds && sessionPromptInjection(ds) === 'none') return;
     const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? getBot(ctx.larkAppId).config.cliId;
-    // Reads for this turn carry its trigger message (a read server answers no older than it).
-    await withSeenMessages([ctx.messageId], () => prepareGroupContextForTurn({
+    await prepareTurnGroupBackground({
       appId: ctx.larkAppId, chatId: ctx.chatId, turnId: ctx.messageId, query,
       createTime: Number(data.message.create_time) || 0,
-      ...groupContextConversationForTurn(data.message, ctx),
-      ...(ds ? {
-        sessionId: ds.session.sessionId,
-        epoch: groupContextEpoch(ds.session.sessionId, ds.session.cliSessionId, cliId, ctx.messageId),
-      } : {}),
-    }));
+      conversation: groupContextConversationForTurn(data.message, ctx),
+      ...(ds ? { session: { sessionId: ds.session.sessionId, nativeSessionId: ds.session.cliSessionId, cliId } } : {}),
+    });
   } catch {
     // A history outage must not swallow an already-authorized user request.
     logger.warn('[group-context] automatic background preparation failed');
