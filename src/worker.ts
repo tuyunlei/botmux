@@ -47080,6 +47080,7 @@ async function flushPending(): Promise<void> {
       const scheduledWriteIsCurrent = () => writeContinuationIsCurrent()
         && cliInterruptGeneration === writeInterruptGeneration && !webTerminalInputWireDirty();
       let normalWritePrepared = false;
+      let markedDurableTurnInFlight = false;
       // Opaque identity allocated by each established type-ahead preparation.
       // It separates physical writes of the same turnId across retries and
       // replacement workers; the special activeTurnSteer direct branch has no
@@ -47210,6 +47211,61 @@ async function flushPending(): Promise<void> {
         ownerChooserPermit = undefined;
         log('Claude quota recovery grant returned (unwritten before submit boundary)');
         sendClaudeQuota({ kind: 'released', episodeId: episode.id, claimId: permit.id, requeued: true });
+      };
+      /** Roll back every side effect opened by `prepareNormalWrite()` when the
+       *  caller has positively proven this exact write never crossed an
+       *  irreversible submission boundary (`heldByClaudeDialog` untouched,
+       *  `recallVetoedOnlyContext`, or pre-submit recall ledger re-render). */
+      const rollbackPreparedUnwrittenWrite = (
+        reason: 'claude_dialog_held_unwritten' | 'lark_recall_write_vetoed',
+      ): void => {
+        if (!normalWritePrepared) return;
+        releaseUnwrittenClaudeQuotaPermit();
+        if (!isAbsorbedFollowUp) {
+          const rollbackOrigin = workerSessionEventScope?.unwrittenSubmissionOrigin?.(
+            item.turnId,
+            item.dispatchAttempt,
+          );
+          const rolledBack = workerSessionEventScope?.rollbackUnwrittenSubmission?.(
+            item.turnId,
+            item.dispatchAttempt,
+          ) ?? false;
+          if (rolledBack && item.turnId) {
+            if (typeof turnExecutionClock !== 'undefined' && typeof turnExecutionClock.forget === 'function') {
+              turnExecutionClock.forget(item.turnId, item.dispatchAttempt);
+            }
+            if (typeof pendingTurnExecutionStart !== 'undefined'
+              && pendingTurnExecutionStart?.turnId === item.turnId
+              && pendingTurnExecutionStart.dispatchAttempt === item.dispatchAttempt) {
+              pendingTurnExecutionStart = undefined;
+            } else {
+              send({
+                type: 'turn_execution_unwritten',
+                turnId: item.turnId,
+                ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}),
+                reason,
+              }, rollbackOrigin);
+            }
+          }
+        }
+        if (markedDurableTurnInFlight) {
+          durableTurnInFlight = false;
+          markedDurableTurnInFlight = false;
+        }
+        if (bridgeTurnId) {
+          if (claudeBridgeActive) {
+            bridgeQueue.dropPendingTurn?.(bridgeTurnId, item.dispatchAttempt);
+          } else if (codexBridgeActive && !writeRpcEngine) {
+            codexBridgeQueue.dropPendingTurn?.(bridgeTurnId, item.dispatchAttempt);
+          }
+          if (cliSubmissionInFlight?.item === item) cliSubmissionInFlight.bridgeTurnId = undefined;
+          bridgeTurnId = undefined;
+        }
+        if (item.turnId && typeof releaseActiveTurnAuthority === 'function') {
+          releaseActiveTurnAuthority(reason, { turnId: item.turnId, dispatchAttempt: item.dispatchAttempt });
+        }
+        inflightInputs.forget(item);
+        itemsWrittenInThisFlush = writesBeforeItem;
       };
       const prepareNormalWrite = (reuseRpcPreparation = false): void => {
         const reuseCodexRpcPreparation = reuseRpcPreparation && !!writeRpcEngine && lastInitConfig?.cliId === 'codex';
@@ -47507,7 +47563,11 @@ async function flushPending(): Promise<void> {
         // whose attribution still points at the previous turn.
         // An unacknowledged OnlyLoops steer still owns durable admission.
         // Keep later input queued even if the host has already sent its IM final.
-        if (durableWrite && (!isTypeAhead || opensForegroundFromSteerDraft || lastInitConfig?.cliId === 'onlyloops')) durableTurnInFlight = true;
+        if (durableWrite && (!isTypeAhead || opensForegroundFromSteerDraft || lastInitConfig?.cliId === 'onlyloops')
+          && !durableTurnInFlight) {
+          durableTurnInFlight = true;
+          markedDurableTurnInFlight = true;
+        }
         // Track only after the backend accepts this logical transaction. If an
         // older ZMX recovery debt rejects capture, this item never became
         // in-flight and must not participate in restart replay. RPC mode is
@@ -48404,17 +48464,7 @@ async function flushPending(): Promise<void> {
         }
         if (heldByClaudeDialog && result?.submissionDisposition === 'untouched'
           && writeContinuationIsCurrent()) {
-          if (normalWritePrepared) {
-            releaseUnwrittenClaudeQuotaPermit();
-            if (!isAbsorbedFollowUp) {
-              workerSessionEventScope?.rollbackUnwrittenSubmission?.(item.turnId, item.dispatchAttempt);
-            }
-            if (item.turnId && typeof releaseActiveTurnAuthority === 'function') {
-              releaseActiveTurnAuthority('claude_dialog_held_unwritten', { turnId: item.turnId, dispatchAttempt: item.dispatchAttempt });
-            }
-            inflightInputs.forget(item);
-            itemsWrittenInThisFlush = writesBeforeItem;
-          }
+          rollbackPreparedUnwrittenWrite('claude_dialog_held_unwritten');
           if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
           requeueUnsubmittedQueuedActivation(item);
           keepPromptReadyAfterHold();
@@ -48627,10 +48677,7 @@ async function flushPending(): Promise<void> {
             }
             if (item.turnId && sessionId) removePromptContextForTurn(sessionId, item.turnId);
             if (recallVetoedOnlyContext && (!withdrawnNow.length || recallBatch)) {
-              if (normalWritePrepared && !isAbsorbedFollowUp) {
-                workerSessionEventScope?.rollbackUnwrittenSubmission?.(item.turnId, item.dispatchAttempt);
-              }
-              if (normalWritePrepared) inflightInputs.forget(item);
+              rollbackPreparedUnwrittenWrite('lark_recall_write_vetoed');
               if (tracksCodexAppLiveness) requeueUnsubmittedQueuedActivation(item);
               if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
               restoreReadinessAfterUnwrittenVeto();
@@ -48658,10 +48705,7 @@ async function flushPending(): Promise<void> {
             restoreReadinessAfterUnwrittenVeto();
             continue;
           }
-          if (normalWritePrepared && !isAbsorbedFollowUp) {
-            workerSessionEventScope?.rollbackUnwrittenSubmission?.(item.turnId, item.dispatchAttempt);
-          }
-          if (normalWritePrepared) inflightInputs.forget(item);
+          rollbackPreparedUnwrittenWrite('lark_recall_write_vetoed');
           if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
           restoreReadinessAfterUnwrittenVeto();
           continue;

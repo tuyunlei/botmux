@@ -3490,6 +3490,10 @@ export type WorkerToDaemonBase =
   /** Native write observation, not an admission or completion receipt.
    * rawWithFollowUp marks the slash write before its bundled prompt, which may share the same id. */
   | { type: 'turn_execution_started'; turnId: string; dispatchAttempt?: number; startedAtMs: number; rawWithFollowUp?: true }
+  /** Worker positively proved a pre-write `turn_execution_started` reservation
+   *  never crossed an irreversible submission boundary (e.g. Claude dialog hold
+   *  untouched or pre-Enter recall veto). Accepted only while `phase === 'submitting'`. */
+  | { type: 'turn_execution_unwritten'; turnId: string; dispatchAttempt?: number; reason?: string }
   /** The native CLI accepted this exact dispatched input into its own
    * conversation: an exact owned history/transcript user record, or an RPC
    * turn acknowledgement. Neither IPC arrival, queue ownership nor a generic
