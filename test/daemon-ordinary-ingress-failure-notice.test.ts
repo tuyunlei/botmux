@@ -448,6 +448,7 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
       larkAppId: APP,
       larkAppSecret: 's',
       cliId: 'claude-code',
+      claudeSteer: false,
       allowedUsers: [OWNER],
     });
     bot.resolvedAllowedUsers = [OWNER];
@@ -2844,6 +2845,7 @@ describe('XPI cross-app human classification identity', () => {
       larkAppId: APP,
       larkAppSecret: 's',
       cliId: 'claude-code',
+      claudeSteer: false,
       allowedUsers: [OWNER],
     });
     bot.resolvedAllowedUsers = [OWNER, 'ou_target_proposer'];
@@ -3188,6 +3190,7 @@ describe('XPI human terminal alert delivery', () => {
       larkAppId: APP,
       larkAppSecret: 's',
       cliId: 'claude-code',
+      claudeSteer: false,
       allowedUsers: [OWNER],
     });
     bot.resolvedAllowedUsers = [OWNER];
@@ -3406,6 +3409,7 @@ describe('durable admission then failing status reply → no resend advice (PR #
       larkAppId: APP,
       larkAppSecret: 's',
       cliId: 'claude-code',
+      claudeSteer: false,
       allowedUsers: [OWNER],
       topicStartConfirm: true,
     });
