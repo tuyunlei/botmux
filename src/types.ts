@@ -3238,6 +3238,10 @@ export type WorkerToDaemonBase =
   | { type: 'cli_input_backlog'; pending: boolean; writingTurnId?: string }
   /** Native write observation for display timing; never an admission or completion receipt. */
   | { type: 'turn_execution_started'; turnId: string; dispatchAttempt?: number; startedAtMs: number }
+  /** Worker positively proved a pre-write `turn_execution_started` reservation
+   *  never crossed an irreversible submission boundary (e.g. Claude dialog hold
+   *  untouched or pre-Enter recall veto). Accepted only while `phase === 'submitting'`. */
+  | { type: 'turn_execution_unwritten'; turnId: string; dispatchAttempt?: number; reason?: string }
   /** The native CLI accepted this exact dispatched input into its own
    * conversation: an exact owned history/transcript user record, or an RPC
    * turn acknowledgement. Neither IPC arrival, queue ownership nor a generic

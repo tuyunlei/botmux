@@ -32664,6 +32664,17 @@ function setupWorkerHandlers(
         if (ds.session.workflowNode) cb.onWorkflowNodeTurnStarted?.(ds, { turnId: msg.turnId, startedAt: msg.startedAtMs });
         break;
       }
+      case 'turn_execution_unwritten': {
+        if (ds.worker !== worker || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration || !msg.turnId) break;
+        const key = JSON.stringify([msg.turnId, msg.dispatchAttempt ?? null]);
+        const previousExecution = ds.replyExecutionStarts?.get(key);
+        if (previousExecution && previousExecution.workerGeneration === workerGeneration && !previousExecution.completed) {
+          ds.replyExecutionStarts?.delete(key);
+          publishExecutionActivityPatch(ds);
+        }
+        break;
+      }
       case 'traex_native_context_receipt': {
         if (ds.worker !== worker || ds.workerGeneration !== workerGeneration
           || ds.session.workerGeneration !== workerGeneration) break;
@@ -41007,7 +41018,9 @@ function setupWorkerHandlers(
       }
     }
     await sessionController.flushPrimary();
-    admission = sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg));
+    admission = msg.type === 'turn_execution_unwritten'
+      ? sessionController.revalidateTurnExecutionUnwritten(admission.context, contractWorker)
+      : sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg));
     if (admission.kind === 'reject') {
       logRejected(admission.reason);
       applyLiveWorkerRevokeBackstop(admission.reason);

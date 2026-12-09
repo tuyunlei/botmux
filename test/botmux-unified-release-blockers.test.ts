@@ -32,13 +32,15 @@ import {
 } from '../src/services/claude-quota-recovery.js';
 import { SessionController } from '../src/core/session-controller.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
-import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
+import { WorkerSessionEventScope, type CapturedSessionOrigin } from '../src/services/session-event-scope.js';
 import { TurnExecutionClock } from '../src/services/turn-execution-clock.js';
+import { BridgeTurnQueue, makeFingerprint } from '../src/services/bridge-turn-queue.js';
+import type { TranscriptEvent } from '../src/services/claude-transcript.js';
 import { LarkTurnRecall, isRecallTurnId, recalledLarkInput } from '../src/services/lark-turn-recall.js';
 import * as sessionStore from '../src/services/session-store.js';
 import type { ScheduledTask, WorkerToDaemon } from '../src/types.js';
 import { hasClaudeOwnerComposer, mayShowClaudeOwnerChooser, parseClaudeOwnerScreen } from '../src/utils/claude-account-owner-chooser.js';
-import { promoteQuotaGrantPastHeldInputs } from '../src/utils/pending-input-queue.js';
+import { pendingInputMayFlush, promoteQuotaGrantPastHeldInputs } from '../src/utils/pending-input-queue.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 
@@ -152,6 +154,7 @@ function createQuotaRecallWorkerHarness(opts: {
   scope.flushPendingInjections = vi.fn(async () => {});
   scope.isStartupComposerVerifiedReadyForProgramStatusFallback = () => composerEmpty;
   scope.scheduleClaudeRecallRecovery = vi.fn();
+  scope.claudeRecallWriteWasRecorded = () => true;
   scope.unattendedComposerScreen = () => ({
     rows: ['────────────────────', composerEmpty ? '❯ ' : `❯ ${lastPasted}`, '────────────────────'],
   });
@@ -895,23 +898,25 @@ describe('F1A/F1B/F3 production scope and rate_limit_menu regression tests', () 
     });
 
     const contractEvents: Array<Record<string, unknown>> = [];
+    const contractAdmissions: Array<{ type: string; admission: ReturnType<SessionController['ingest']> }> = [];
     const origSend = h.scope.send;
     h.scope.workerSessionEventScope = eventScope;
     h.scope.turnExecutionClock = new TurnExecutionClock();
     h.scope.pendingTurnExecutionStart = undefined;
-    h.scope.send = (msg: Record<string, unknown>) => {
+    h.scope.send = (msg: Record<string, unknown>, origin?: CapturedSessionOrigin) => {
       origSend(msg);
-      if (msg.type === 'turn_execution_started' && typeof msg.turnId === 'string') {
-        const origin = eventScope.origin(msg.turnId, msg.dispatchAttempt as number | undefined);
-        const envelope = eventScope.envelope(origin);
+      if ((msg.type === 'turn_execution_started' || msg.type === 'turn_execution_unwritten') && typeof msg.turnId === 'string') {
+        const resolvedOrigin = origin ?? eventScope.origin(msg.turnId, msg.dispatchAttempt as number | undefined);
+        const envelope = eventScope.envelope(resolvedOrigin);
         const scopedMsg = { ...msg, sessionContract: envelope };
         contractEvents.push(scopedMsg);
-        controller.ingest(scopedMsg, workerRef);
+        const admission = controller.ingest(scopedMsg, workerRef);
+        contractAdmissions.push({ type: msg.type, admission });
       }
     };
     h.scope.markTurnExecutionStart = loadWorkerFunction('markTurnExecutionStart', h.scope);
     h.scope.queueAbsorbedReplyFollowUp = loadWorkerFunction('queueAbsorbedReplyFollowUp', h.scope);
-    return { contractStore, controller, eventScope, workerRef, binding, runtime, executions, contractEvents };
+    return { contractStore, controller, eventScope, workerRef, binding, runtime, executions, contractEvents, contractAdmissions };
   }
 
   it('F1A: allows Claude absorbed follow-ups (native om_ and Router trg_) under real WorkerSessionEventScope without regressing execution_phase', async () => {
@@ -1004,6 +1009,9 @@ describe('F1A/F1B/F3 production scope and rate_limit_menu regression tests', () 
       expect(wired.eventScope.canSubmitAbsorbedFollowUp('om_human_f1a')).toBe(false);
       wired.binding.authorizationPending = false;
       expect(wired.eventScope.canSubmitAbsorbedFollowUp('om_human_f1a')).toBe(true);
+      //    - reconciling execution blocks
+      wired.eventScope.noteAdmission({ ref: wired.executions[0]!, runtime: wired.runtime, phase: 'reconciling' });
+      expect(wired.eventScope.canSubmitAbsorbedFollowUp('om_human_f1a')).toBe(false);
       //    - settled execution blocks
       wired.eventScope.noteAdmission({ ref: wired.executions[0]!, runtime: wired.runtime, phase: 'succeeded' });
       expect(wired.eventScope.canSubmitAbsorbedFollowUp('om_human_f1a')).toBe(false);
@@ -1221,5 +1229,471 @@ describe('F1A/F1B/F3 production scope and rate_limit_menu regression tests', () 
     expect(hMixed.pastes).toEqual([]);
     expect(hMixed.keys).toEqual([]);
     expect(hMixed.escActions).toEqual([]);
+  });
+
+  it('R1-跨重启: synchronizes unwritten rollback with SessionController across CLI restart to runtime2 and rejects unbind after accepted', async () => {
+    const now = Date.now();
+    const episode: ClaudeQuotaEpisode = {
+      id: 'ep-r1-restart', nativeId: 'native-1', at: now - 10_000, login: 'acct-a',
+      limit: { limited: true, kind: 'usage', retryAtMs: now + 60_000, retryLabel: 'later', retryReady: false },
+      claim: { id: 'claim-r1-1', at: now - 100, turnId: 'om_r1_restart', runtime: 'worker-test:1', changedLogin: 'acct-b' },
+    };
+    const h = createQuotaRecallWorkerHarness({
+      episode,
+      pendingMessages: [
+        { turnId: 'om_r1_restart', content: 'restart after dialog hold', trustedCaller: { senderType: 'user' } },
+      ],
+    });
+    h.scope.ownerChooserPermit = { id: 'claim-r1-1', turnId: 'om_r1_restart', generation: h.scope.cliSpawnGeneration, used: false };
+    const wired = attachRealSessionScope(h, { executions: [{ turnId: 'om_r1_restart' }] });
+    try {
+      const rateLimitMenu = [
+        'You have hit your limit · resets 5pm',
+        'What do you want to do?',
+        '❯ 1. Stop and wait for limit to reset',
+        '  2. Wait here',
+      ].join('\n');
+      let dialogAppeared = false;
+      const realWriteInput = h.scope.cliAdapter.writeInput.bind(h.scope.cliAdapter);
+      h.scope.cliAdapter = {
+        ...h.scope.cliAdapter,
+        writeInput: async (handle: unknown, text: string, opts: any) => {
+          if (!dialogAppeared) {
+            dialogAppeared = true;
+            opts?.beforeSubmit?.();
+            h.setScreenRaw(rateLimitMenu);
+            expect(opts?.submitGuard?.current()).toBe(false);
+            return { submitted: false, submissionDisposition: 'untouched' };
+          }
+          return realWriteInput(handle, text, opts);
+        },
+      };
+
+      await h.flush();
+
+      // First attempt was unwritten and rolled back both locally and on daemon.
+      expect(h.scope.pendingMessages.map((m: { turnId?: string }) => m.turnId)).toEqual(['om_r1_restart']);
+      const afterRollback = wired.contractStore.execution(wired.controller.ref, wired.executions[0]!.executionId);
+      expect(afterRollback?.phase).toBe('queued');
+      expect(afterRollback?.runtime).toBeUndefined();
+
+      // Simulate CLI exit on runtime1 (account-switch restart) -> fresh physical process runtime2.
+      const exitMsg = {
+        type: 'claude_exit',
+        sessionContract: wired.eventScope.envelope({ bindingId: wired.binding.bindingId, runtime: wired.runtime }),
+      };
+      expect(wired.controller.ingest(exitMsg, wired.workerRef).kind).toBe('current');
+
+      const binding2 = wired.eventScope.beginRuntime(undefined, 'phys-claude-2');
+      const runtime2 = wired.controller.reserveBinding(binding2.bindingId, wired.workerRef);
+      wired.controller.bindRuntime(binding2.bindingId, wired.workerRef, {
+        backend: 'tmux',
+        physicalId: 'phys-claude-2',
+        nativeSessionId: 'native-claude-2',
+        proof: 'process_start',
+      });
+      wired.eventScope.assign(binding2.bindingId, runtime2);
+
+      // Clear dialog and retry flush on runtime2 -> must be accepted end-to-end with 0 execution_scope_unproven.
+      h.scope.cliSpawnGeneration += 1;
+      h.setScreenRaw('────────────────────\n❯ \n────────────────────\n');
+      h.scope.claudeQuotaState = undefined;
+      h.scope.claudeLimitEvidenceAfterMs = undefined;
+      h.scope.ownerChooserPermit = undefined;
+      h.scope.isPromptReady = true;
+
+      await h.flush();
+
+      expect(h.sent.filter(m => m.type === 'turn_input_rejected')).toEqual([]);
+      expect(h.pastes).toEqual(['restart after dialog hold']);
+      expect(h.keys).toContain('Enter');
+      const starts = wired.contractAdmissions.filter(entry => entry.type === 'turn_execution_started');
+      expect(starts).toHaveLength(2);
+      expect(starts[1]!.admission.kind).toBe('current');
+
+      // Advance to accepted on runtime2; unwritten rollback MUST be refused locally and on daemon.
+      const origin2 = wired.eventScope.origin('om_r1_restart');
+      expect(origin2?.runtime).toEqual(runtime2);
+      const consumed2 = {
+        type: 'native_input_consumed',
+        turnId: 'om_r1_restart',
+        sessionContract: wired.eventScope.envelope(origin2),
+      };
+      expect(wired.controller.ingest(consumed2, wired.workerRef).kind).toBe('current');
+      wired.eventScope.noteAdmission({ ref: wired.executions[0]!, runtime: runtime2, phase: 'accepted' });
+
+      expect(wired.eventScope.rollbackUnwrittenSubmission('om_r1_restart')).toBe(false);
+      const forgedUnwritten = {
+        type: 'turn_execution_unwritten',
+        turnId: 'om_r1_restart',
+        reason: 'forged_after_accepted',
+        sessionContract: wired.eventScope.envelope(origin2),
+      };
+      expect(wired.controller.ingest(forgedUnwritten, wired.workerRef).kind).toBe('reject');
+      expect(wired.contractStore.execution(wired.controller.ref, wired.executions[0]!.executionId)?.phase).toBe('accepted');
+      expect(wired.contractStore.execution(wired.controller.ref, wired.executions[0]!.executionId)?.runtime).toEqual(runtime2);
+
+      // final_output and turn_terminal on runtime2 must both be admitted (0 execution_scope_unproven).
+      const final2 = {
+        type: 'final_output',
+        turnId: 'om_r1_restart',
+        content: 'answered on runtime2',
+        sessionContract: wired.eventScope.envelope(origin2),
+      };
+      const terminal2 = {
+        type: 'turn_terminal',
+        turnId: 'om_r1_restart',
+        status: 'completed',
+        sessionContract: wired.eventScope.envelope(origin2),
+      };
+      expect(wired.controller.ingest(final2, wired.workerRef).kind).toBe('current');
+      expect(wired.controller.ingest(terminal2, wired.workerRef).kind).toBe('current');
+      expect(wired.contractStore.execution(wired.controller.ref, wired.executions[0]!.executionId)?.phase).toBe('succeeded');
+    } finally {
+      wired.contractStore.close();
+    }
+  });
+
+  it('R1-同进程 rebind: synchronizes unwritten rollback with SessionController across same-process semantic rebind', async () => {
+    const now = Date.now();
+    const episode: ClaudeQuotaEpisode = {
+      id: 'ep-r1-rebind', nativeId: 'native-1', at: now - 10_000, login: 'acct-a',
+      limit: { limited: true, kind: 'usage', retryAtMs: now - 1_000, retryLabel: 'now', retryReady: true },
+    };
+    const h = createQuotaRecallWorkerHarness({
+      episode,
+      pendingMessages: [
+        { turnId: 'om_r1_rebind', content: 'rebind after unwritten recall veto', trustedCaller: { senderType: 'user' } },
+      ],
+    });
+    h.scope.claudeQuotaState = undefined;
+    h.scope.claudeLimitEvidenceAfterMs = undefined;
+    h.store.stage({ chatId: 'oc_review', messageId: 'om_r1_rebind', sessionId: h.scope.sessionId, turnId: 'om_r1_rebind' });
+    h.store.stage({ chatId: 'oc_review', messageId: 'om_bg_r1_rebind', sessionId: h.scope.sessionId, turnId: 'om_r1_rebind', context: true });
+    const wired = attachRealSessionScope(h, { executions: [{ turnId: 'om_r1_rebind' }] });
+    try {
+      let recalledOnce = false;
+      const origPaste = h.scope.backend.sendBracketedPaste;
+      h.scope.backend.sendBracketedPaste = (text: string) => {
+        const ok = origPaste(text);
+        if (!recalledOnce) {
+          recalledOnce = true;
+          h.store.recall('oc_review', 'om_bg_r1_rebind');
+        }
+        return ok;
+      };
+
+      await h.flush();
+
+      expect(h.keys).toEqual([]);
+      expect(h.scope.pendingMessages.map((m: { turnId?: string }) => m.turnId)).toEqual(['om_r1_rebind']);
+
+      // In-process semantic rebind (same physicalId, new nativeSessionId -> runtime2).
+      const binding2 = wired.eventScope.beginRuntime(undefined, wired.binding.physicalId);
+      const runtime2 = wired.controller.reserveBinding(binding2.bindingId, wired.workerRef);
+      wired.controller.bindRuntime(binding2.bindingId, wired.workerRef, {
+        backend: 'tmux',
+        physicalId: wired.binding.physicalId,
+        nativeSessionId: 'native-claude-rebind',
+        proof: 'process_start',
+      });
+      wired.eventScope.assign(binding2.bindingId, runtime2);
+
+      for (const attempt of h.store.attempts(h.scope.sessionId)) {
+        h.store.resolveAttempt(h.scope.sessionId, attempt.id, 'untouched');
+      }
+      h.scope.claudeForegroundParkedDraft = undefined;
+      h.setComposerEmpty(true);
+      h.scope.isPromptReady = true;
+
+      await h.flush();
+
+      expect(h.sent.filter(m => m.type === 'turn_input_rejected')).toEqual([]);
+      expect(h.keys).toContain('Enter');
+      const starts = wired.contractAdmissions.filter(entry => entry.type === 'turn_execution_started');
+      expect(starts).toHaveLength(2);
+      expect(starts[1]!.admission.kind).toBe('current');
+
+      const origin2 = wired.eventScope.origin('om_r1_rebind');
+      expect(origin2?.runtime).toEqual(runtime2);
+      const final2 = {
+        type: 'final_output',
+        turnId: 'om_r1_rebind',
+        content: 'answered after rebind',
+        sessionContract: wired.eventScope.envelope(origin2),
+      };
+      const terminal2 = {
+        type: 'turn_terminal',
+        turnId: 'om_r1_rebind',
+        status: 'completed',
+        sessionContract: wired.eventScope.envelope(origin2),
+      };
+      expect(wired.controller.ingest(final2, wired.workerRef).kind).toBe('current');
+      expect(wired.controller.ingest(terminal2, wired.workerRef).kind).toBe('current');
+      expect(wired.contractStore.execution(wired.controller.ref, wired.executions[0]!.executionId)?.phase).toBe('succeeded');
+    } finally {
+      wired.contractStore.close();
+    }
+  });
+
+  it('R2-durable recallVetoedOnlyContext: resets durableTurnInFlight under real pendingInputMayFlush so retry and subsequent human turn flush', async () => {
+    const now = Date.now();
+    const episode: ClaudeQuotaEpisode = {
+      id: 'ep-r2-ctx', nativeId: 'native-1', at: now - 10_000, login: 'acct-a',
+      limit: { limited: true, kind: 'usage', retryAtMs: now - 1_000, retryLabel: 'now', retryReady: true },
+    };
+    const h = createQuotaRecallWorkerHarness({
+      episode,
+      pendingMessages: [
+        { turnId: 'om_dur_ctx', dispatchAttempt: 1, content: 'durable ctx msg', trustedCaller: { senderType: 'user' } },
+      ],
+    });
+    h.scope.claudeQuotaState = undefined;
+    h.scope.claudeLimitEvidenceAfterMs = undefined;
+    h.scope.durableTurnInFlight = false;
+    h.scope.pendingInputMayFlush = pendingInputMayFlush;
+    h.scope.bridgeJsonlPath = '/tmp/r2-ctx-claude-bridge.jsonl';
+    h.scope.bridgeBaselineDone = true;
+    h.scope.bridgeQueue = new BridgeTurnQueue();
+    h.scope.bridgeMarkPendingTurn = (messageText: string, preferredTurnId?: string, dispatchAttempt?: number) =>
+      h.scope.bridgeQueue.mark(preferredTurnId ?? 'bridge-r2-ctx', makeFingerprint(messageText), Date.now(), messageText, dispatchAttempt);
+    h.scope.currentClaudePtyStartEvidence = () => undefined;
+    h.store.stage({ chatId: 'oc_review', messageId: 'om_dur_ctx', sessionId: h.scope.sessionId, turnId: 'om_dur_ctx' });
+    h.store.stage({ chatId: 'oc_review', messageId: 'om_bg_dur_ctx', sessionId: h.scope.sessionId, turnId: 'om_dur_ctx', context: true });
+    const wired = attachRealSessionScope(h, { executions: [{ turnId: 'om_dur_ctx', dispatchAttempt: 1 }] });
+    try {
+      let recalledOnce = false;
+      const origPaste = h.scope.backend.sendBracketedPaste;
+      h.scope.backend.sendBracketedPaste = (text: string) => {
+        const ok = origPaste(text);
+        if (!recalledOnce) {
+          recalledOnce = true;
+          h.store.recall('oc_review', 'om_bg_dur_ctx');
+        }
+        return ok;
+      };
+
+      await h.flush();
+
+      // Durable turn was never submitted -> durableTurnInFlight MUST be reset to false!
+      expect(h.pastes).toEqual(['durable ctx msg']);
+      expect(h.keys).toEqual([]);
+      expect(h.scope.durableTurnInFlight).toBe(false);
+      expect(h.scope.pendingMessages.map((m: { turnId?: string }) => m.turnId)).toEqual(['om_dur_ctx']);
+
+      // Clear parked draft, append a subsequent ordinary human turn, and retry flush.
+      for (const attempt of h.store.attempts(h.scope.sessionId)) {
+        h.store.resolveAttempt(h.scope.sessionId, attempt.id, 'untouched');
+      }
+      h.scope.claudeForegroundParkedDraft = undefined;
+      h.setComposerEmpty(true);
+      h.scope.pendingMessages.push({ turnId: 'om_next_human', content: 'next human msg', trustedCaller: { senderType: 'user' } });
+      h.scope.isPromptReady = true;
+
+      await h.flush();
+
+      // Durable turn succeeded on retry; now settle it and verify the subsequent human turn is not blocked.
+      expect(h.keys).toContain('Enter');
+      expect(h.scope.durableTurnInFlight).toBe(true);
+      expect(h.scope.pendingMessages.map((m: { turnId?: string }) => m.turnId)).toEqual(['om_next_human']);
+
+      h.scope.durableTurnInFlight = false;
+      h.scope.isPromptReady = true;
+      await h.flush();
+
+      expect(h.scope.pendingMessages).toEqual([]);
+      expect(h.pastes).toContain('next human msg');
+      expect(h.sent.filter(m => m.type === 'turn_input_rejected')).toEqual([]);
+    } finally {
+      wired.contractStore.close();
+    }
+  });
+
+  it('R2-durable heldByClaudeDialog: resets durableTurnInFlight under real pendingInputMayFlush so retry succeeds after dialog clears', async () => {
+    const now = Date.now();
+    const episode: ClaudeQuotaEpisode = {
+      id: 'ep-r2-dlg', nativeId: 'native-1', at: now - 10_000, login: 'acct-a',
+      limit: { limited: true, kind: 'usage', retryAtMs: now + 60_000, retryLabel: 'later', retryReady: false },
+      claim: { id: 'claim-r2-1', at: now - 100, turnId: 'om_dur_dlg', runtime: 'worker-test:1', changedLogin: 'acct-b' },
+    };
+    const h = createQuotaRecallWorkerHarness({
+      episode,
+      pendingMessages: [
+        { turnId: 'om_dur_dlg', dispatchAttempt: 1, content: 'durable dialog msg', trustedCaller: { senderType: 'user' } },
+      ],
+    });
+    h.scope.durableTurnInFlight = false;
+    h.scope.pendingInputMayFlush = pendingInputMayFlush;
+    h.scope.bridgeJsonlPath = '/tmp/r2-dlg-claude-bridge.jsonl';
+    h.scope.bridgeBaselineDone = true;
+    h.scope.bridgeQueue = new BridgeTurnQueue();
+    h.scope.bridgeMarkPendingTurn = (messageText: string, preferredTurnId?: string, dispatchAttempt?: number) =>
+      h.scope.bridgeQueue.mark(preferredTurnId ?? 'bridge-r2-dlg', makeFingerprint(messageText), Date.now(), messageText, dispatchAttempt);
+    h.scope.currentClaudePtyStartEvidence = () => undefined;
+    h.scope.ownerChooserPermit = { id: 'claim-r2-1', turnId: 'om_dur_dlg', generation: h.scope.cliSpawnGeneration, used: false };
+    const wired = attachRealSessionScope(h, { executions: [{ turnId: 'om_dur_dlg', dispatchAttempt: 1 }] });
+    try {
+      const rateLimitMenu = [
+        'You have hit your limit · resets 5pm',
+        'What do you want to do?',
+        '❯ 1. Stop and wait for limit to reset',
+        '  2. Wait here',
+      ].join('\n');
+      let dialogAppeared = false;
+      const realWriteInput = h.scope.cliAdapter.writeInput.bind(h.scope.cliAdapter);
+      h.scope.cliAdapter = {
+        ...h.scope.cliAdapter,
+        writeInput: async (handle: unknown, text: string, opts: any) => {
+          if (!dialogAppeared) {
+            dialogAppeared = true;
+            opts?.beforeSubmit?.();
+            h.setScreenRaw(rateLimitMenu);
+            expect(opts?.submitGuard?.current()).toBe(false);
+            return { submitted: false, submissionDisposition: 'untouched' };
+          }
+          return realWriteInput(handle, text, opts);
+        },
+      };
+
+      await h.flush();
+
+      expect(h.quotaSignals).toContainEqual(expect.objectContaining({ kind: 'released', requeued: true }));
+      expect(h.scope.durableTurnInFlight).toBe(false);
+      expect(h.pastes).toEqual([]);
+      expect(h.scope.pendingMessages.map((m: { turnId?: string }) => m.turnId)).toEqual(['om_dur_dlg']);
+
+      // Close dialog, grant next permit, and retry flush -> must flush cleanly under real pendingInputMayFlush.
+      h.setScreenRaw('────────────────────\n❯ \n────────────────────\n');
+      h.scope.applyClaudeQuotaState(structuredClone(h.getDaemonState()));
+      const nextClaim = advanceClaudeQuota(h.getDaemonState(), {
+        kind: 'menu', episodeId: 'ep-r2-dlg', requestId: 'claim-r2-2', inputTurnId: 'om_dur_dlg',
+        runtime: 'worker-test:1', login: 'acct-b', canEscape: true,
+      }, Date.now());
+      h.setDaemonState(nextClaim);
+      h.scope.claudeQuotaState = structuredClone(nextClaim);
+      h.scope.ownerChooserPermit = { id: 'claim-r2-2', turnId: 'om_dur_dlg', generation: h.scope.cliSpawnGeneration, used: false };
+      h.scope.isPromptReady = true;
+
+      await h.flush();
+
+      expect(h.sent.filter(m => m.type === 'turn_input_rejected')).toEqual([]);
+      expect(h.pastes).toEqual(['durable dialog msg']);
+      expect(h.keys).toContain('Enter');
+      expect(h.scope.pendingMessages).toEqual([]);
+    } finally {
+      wired.contractStore.close();
+    }
+  });
+
+  it('R3-真实 BridgeTurnQueue: drops unstarted BridgeTurnQueue mark on recallVetoedOnlyContext rollback so om_turn_2 drains cleanly without local-* misattribution', async () => {
+    const now = Date.now();
+    const episode: ClaudeQuotaEpisode = {
+      id: 'ep-r3-bridge', nativeId: 'native-1', at: now - 10_000, login: 'acct-a',
+      limit: { limited: true, kind: 'usage', retryAtMs: now - 1_000, retryLabel: 'now', retryReady: true },
+    };
+    const initialContent = '[群聊上下文 msg=om_bg_r3: 背景消息]\n真实用户问题 om_ctx_r3';
+    const redactedContent = '真实用户问题 om_ctx_r3';
+    const h = createQuotaRecallWorkerHarness({
+      episode,
+      pendingMessages: [
+        { turnId: 'om_ctx_r3', content: initialContent, trustedCaller: { senderType: 'user' } },
+      ],
+    });
+    h.scope.claudeQuotaState = undefined;
+    h.scope.claudeLimitEvidenceAfterMs = undefined;
+    h.scope.durableTurnInFlight = false;
+    h.scope.pendingInputMayFlush = pendingInputMayFlush;
+
+    // Mount real BridgeTurnQueue + real fingerprint marking + context redaction on recall.
+    const realBridgeQueue = new BridgeTurnQueue();
+    h.scope.bridgeJsonlPath = '/tmp/r3-real-bridge.jsonl';
+    h.scope.bridgeBaselineDone = true;
+    h.scope.bridgeQueue = realBridgeQueue;
+    h.scope.currentClaudePtyStartEvidence = () => undefined;
+    h.scope.bridgeMarkPendingTurn = (
+      messageText: string,
+      preferredTurnId?: string,
+      dispatchAttempt?: number,
+    ) => {
+      const id = preferredTurnId ?? 'bridge-r3';
+      return realBridgeQueue.mark(id, makeFingerprint(messageText), Date.now(), messageText, dispatchAttempt);
+    };
+    h.scope.redactWorkerGroupHistory = (text: string, recalled: readonly string[]) => (
+      recalled.includes('om_bg_r3') ? redactedContent : text
+    );
+    h.scope.rekeyPromptContextWithFallback = ({ nextPtyText }: { nextPtyText: string }) => ({ content: nextPtyText });
+    h.scope.markTurnRetired = (turnId?: string) => { if (turnId) h.scope.retiredTurnIds.add(turnId); };
+    h.store.stage({ chatId: 'oc_review', messageId: 'om_ctx_r3', sessionId: h.scope.sessionId, turnId: 'om_ctx_r3' });
+    h.store.stage({ chatId: 'oc_review', messageId: 'om_bg_r3', sessionId: h.scope.sessionId, turnId: 'om_ctx_r3', context: true });
+    const wired = attachRealSessionScope(h, {
+      executions: [{ turnId: 'om_ctx_r3' }, { turnId: 'om_turn_2' }],
+    });
+    try {
+      let recalledOnce = false;
+      const origPaste = h.scope.backend.sendBracketedPaste;
+      h.scope.backend.sendBracketedPaste = (text: string) => {
+        const ok = origPaste(text);
+        if (!recalledOnce) {
+          recalledOnce = true;
+          h.store.recall('oc_review', 'om_bg_r3');
+        }
+        return ok;
+      };
+
+      // 1. First flush vetoes before Enter after prepareNormalWrite marked the unredacted text.
+      await h.flush();
+
+      expect(h.keys).toEqual([]);
+      expect(h.scope.pendingMessages.map((m: { turnId?: string }) => m.turnId)).toEqual(['om_ctx_r3']);
+      // Must NOT leave an orphaned unstarted mark behind in BridgeTurnQueue!
+      expect(realBridgeQueue.peek()).toEqual([]);
+
+      // 2. Clear parked draft and retry flush -> marks & submits redacted text cleanly.
+      for (const attempt of h.store.attempts(h.scope.sessionId)) {
+        h.store.resolveAttempt(h.scope.sessionId, attempt.id, 'untouched');
+      }
+      h.scope.claudeForegroundParkedDraft = undefined;
+      h.setComposerEmpty(true);
+      h.scope.isPromptReady = true;
+
+      await h.flush();
+
+      expect(h.keys).toContain('Enter');
+      expect(realBridgeQueue.peek().map(t => ({ turnId: t.turnId, started: t.started }))).toEqual([
+        { turnId: 'om_ctx_r3', started: false },
+      ]);
+
+      // Ingest turn 1 transcript events and drain -> must cleanly empty queue with om_ctx_r3.
+      realBridgeQueue.ingest([
+        { type: 'user', uuid: 'u_t1', message: { role: 'user', content: redactedContent } } as TranscriptEvent,
+        {
+          type: 'assistant', uuid: 'a_t1', parentUuid: 'u_t1',
+          message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'answer 1' }] },
+        } as TranscriptEvent,
+        { type: 'system', subtype: 'turn_duration', uuid: 'd_t1', parentUuid: 'a_t1', durationMs: 500 } as TranscriptEvent,
+      ]);
+      const drained1 = realBridgeQueue.drainEmittable({ terminalBoundary: true });
+      expect(drained1.map(t => t.turnId)).toEqual(['om_ctx_r3']);
+      expect(realBridgeQueue.peek()).toEqual([]);
+
+      // 3. Submit subsequent normal human turn om_turn_2 -> must attribute & drain as om_turn_2, NOT local-*!
+      h.scope.pendingMessages.push({ turnId: 'om_turn_2', content: 'follow up question two', trustedCaller: { senderType: 'user' } });
+      h.scope.isPromptReady = true;
+      await h.flush();
+
+      realBridgeQueue.ingest([
+        { type: 'user', uuid: 'u_t2', message: { role: 'user', content: 'follow up question two' } } as TranscriptEvent,
+        {
+          type: 'assistant', uuid: 'a_t2', parentUuid: 'u_t2',
+          message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'answer 2' }] },
+        } as TranscriptEvent,
+        { type: 'system', subtype: 'turn_duration', uuid: 'd_t2', parentUuid: 'a_t2', durationMs: 500 } as TranscriptEvent,
+      ]);
+      const drained2 = realBridgeQueue.drainEmittable({ terminalBoundary: true });
+      expect(drained2.map(t => t.turnId)).toEqual(['om_turn_2']);
+      expect(realBridgeQueue.peek()).toEqual([]);
+    } finally {
+      wired.contractStore.close();
+    }
   });
 });
