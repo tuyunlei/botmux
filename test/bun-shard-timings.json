@@ -3902,6 +3902,7 @@
     "test/terminal-effort-writeback.test.ts": 3.081,
     "test/terminal-front-proxy.test.ts": 0.305,
     "test/terminal-missing-dir-wake.test.ts": 1.664,
+    "test/terminal-non-drawing.test.ts": 0.004,
     "test/terminal-proxy-drain.test.ts": 0.181,
     "test/terminal-proxy.test.ts": 0.076,
     "test/terminal-renderer.test.ts": 0.055,
