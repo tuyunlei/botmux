@@ -16,17 +16,23 @@ import {
 import { redactSessionForPublic } from '../src/dashboard/public-redact.js';
 import { hasExplicitReplyForTurn } from '../src/services/bridge-reply-marker.js';
 import { selectReplyMessageId } from '../src/core/reply-message.js';
+import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 const fixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url));
 const repo = fileURLToPath(new URL('..', import.meta.url));
-function setup({ root, consumed = true, chatType = 'p2p' }: { root?: string; consumed?: boolean; chatType?: string } = {}) {
+function setup({ root, consumed = true, chatType = 'p2p', absorbed = false }: {
+  root?: string; consumed?: boolean; chatType?: string;
+  /** om_second folded into the running om_first (Claude steer). */
+  absorbed?: boolean;
+} = {}) {
   const home = mkdtempSync(join(tmpdir(), 'midturn-reply-'));
   const data = join(home, 'data');
   const marker = join(data, '.botmux-cli-pids', String(process.pid));
   mkdirSync(join(data, '.botmux-cli-pids'), { recursive: true });
   writeFileSync(marker, JSON.stringify({ sessionId: 'sid', turnId: 'om_first',
-    queuedTurns: [{ turnId: 'om_second', ...(consumed ? { inputConsumed: true } : {}) }] }));
+    queuedTurns: [{ turnId: 'om_second', ...(consumed ? { inputConsumed: true } : {}),
+      ...(absorbed ? { absorbedIntoTurnId: 'om_first' } : {}) }] }));
   writeFileSync(join(home, 'bots.json'), JSON.stringify([{
     larkAppId: 'cli_test', larkAppSecret: 'test', cliId: 'codex', replyCardMode: 'legacy',
   }]));
@@ -46,17 +52,19 @@ function setup({ root, consumed = true, chatType = 'p2p' }: { root?: string; con
     close: () => rmSync(home, { recursive: true, force: true }),
     marker: () => JSON.parse(readFileSync(marker, 'utf8')),
     hasReply: (turnId: string) => hasExplicitReplyForTurn(data, 'sid', turnId),
+    ledgerFinal: (turnId: string) => new TurnSendLedger(data).readFinalForAttempt({ larkAppId: 'cli_test', sessionId: 'sid', turnId }),
     run: (args: string[] = []) => {
       const result = spawnSyncTsScript(fixture, ['send', '--mention-back', ...args, 'result'], {
         cwd: repo, encoding: 'utf8', timeout: 30000,
         env: { PATH: process.env.PATH, HOME: home, BOTS_CONFIG: join(home, 'bots.json'), SESSION_DATA_DIR: data,
           BOTMUX_SESSION_ID: 'sid', BOTMUX_TURN_ID: 'om_first', BOTMUX_LARK_APP_ID: 'cli_test',
           // Where the messages live: om_first started in topic om_topic,
-          // om_second was sent in the main chat (explicit --quote checks both).
+          // om_second was sent in the main chat, or in that topic when it is
+          // its reply root (explicit --quote checks both).
           BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify({
             om_topic: { chat_id: 'oc_test', thread_id: 'omt_topic' },
             om_first: { chat_id: 'oc_test', thread_id: 'omt_topic' },
-            om_second: { chat_id: 'oc_test' },
+            om_second: root === 'om_topic' ? { chat_id: 'oc_test', thread_id: 'omt_topic' } : { chat_id: 'oc_test' },
           }) },
       });
       return { ...result, writes: String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
@@ -172,6 +180,29 @@ describe('send addresses the consumed message without changing final attribution
       const second = f.run(['--response-kind', 'final']);
       expect(second.status, String(second.stderr)).toBe(0);
       expect(second.writes).toHaveLength(1);
+    } finally { f.close(); }
+  });
+});
+
+describe('send --quote of an input absorbed into the running turn', () => {
+  it('answers that input with its own final and leaves the running turn open', () => {
+    const f = setup({ root: 'om_topic', absorbed: true });
+    try {
+      const result = f.run(['--quote', 'om_second']);
+      expect(result.status, String(result.stderr)).toBe(0);
+      expect(result.writes[0].path).toBe('/open-apis/im/v1/messages/om_second/reply');
+      expect(f.ledgerFinal('om_second')?.messageId).toBeTruthy();
+      expect(f.ledgerFinal('om_first')).toBeUndefined();
+      expect(f.marker().turnId).toBe('om_first');
+    } finally { f.close(); }
+  });
+  it('keeps an ordinary quote of a merely consumed input a progress reply of the running turn', () => {
+    const f = setup({ root: 'om_topic' });
+    try {
+      const result = f.run(['--quote', 'om_second']);
+      expect(result.status, String(result.stderr)).toBe(0);
+      expect(f.ledgerFinal('om_second')).toBeUndefined();
+      expect(f.ledgerFinal('om_first')).toBeUndefined();
     } finally { f.close(); }
   });
 });
