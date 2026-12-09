@@ -507,6 +507,21 @@ export interface AdvanceAncestorSessionTurnResult {
   settledAbsorbedTurnIds?: string[];
 }
 
+/** The input absorbed into the marker's running turn whose own message is
+ *  `messageId`: a send quoting it answers that input, not the host. */
+export function absorbedMemberForReply(
+  marker: AncestorSessionContext | undefined,
+  messageId: string | undefined,
+): QueuedTypeAheadTurn | undefined {
+  if (!marker?.turnId || !messageId) return undefined;
+  return marker.queuedTurns?.find(item => item.turnId === messageId
+    && item.inputConsumed === true
+    && isValidMarkerIdentityTurnId(item.turnId)
+    && item.turnId !== marker.turnId
+    && item.absorbedIntoTurnId === marker.turnId
+    && item.absorbedIntoDispatchAttempt === marker.dispatchAttempt);
+}
+
 /** Determine which leading contiguous absorbed turns bound to `consumedTurnId`
  *  are structurally eligible to settle with this host turn's final. Scans only
  *  within the contiguous block absorbed into `consumedTurnId` (stopping at the

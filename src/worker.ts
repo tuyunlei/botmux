@@ -9,6 +9,7 @@ import { bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { scrubBytedcliBrokerEnv } from './utils/child-env.js';
 import { isCliStartupFailure } from './core/cli-startup-failure.js';
 import { fingerprintPromptText, removePromptContextForTurn, rekeyPromptContextWithFallback } from './services/prompt-context-store.js';
+import { ABSORBED_REPLY_MISSING_CODE, absorbedReplyFollowUpPrompt, absorbedReplyNote, needsSeparateAbsorbedAnswer, type AbsorbedReplyRoute } from './core/absorbed-reply-route.js';
 import { CLAUDE_NATIVE_WAKE_MARKER } from './services/claude-native-wake.js';
 import { readLatestNativeGoal, readNativeGoalForRollout } from './services/native-goal-state.js';
 import { WorkerSessionEventScope, type RuntimeEventBinding, type CapturedSessionOrigin } from './services/session-event-scope.js';
@@ -242,7 +243,7 @@ import { applySessionTempEnv, ensureSessionTempDir } from './core/session-temp.j
 // Central no-transport predicate. Aliased because a local `const larkTransportEnabled`
 // (the role-library gate) already binds that name in one function scope.
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
-import { drainTranscript, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, jsonlContainsFingerprint, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
+import { drainTranscript, joinAssistantText, trailingAssistantText, absorbedInputReplyText, strictAbsorbedReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, jsonlContainsFingerprint, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
 import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
 import { updateClaudeStateFile } from './core/claude-folder-trust.js';
 import { localTurnFailureNotice } from './services/local-turn-failure.js';
@@ -16920,6 +16921,103 @@ function observeThinkingAttribution(ev: TranscriptEvent, turn: BridgePendingTurn
 /** Per folded turn: the live trigger's state (takeAbsorbedReplyCandidates). */
 const absorbedReplyCollectors = new WeakMap<BridgePendingTurn, AbsorbedReplyCollector>();
 
+/** Where each dispatched turn's final goes, as the daemon sent it with the turn
+ *  (absorbed-reply-route.ts). Bounded: only turns that can still host or be
+ *  absorbed matter. */
+const turnReplyRoutes = new Map<string, AbsorbedReplyRoute>();
+const TURN_REPLY_ROUTES_MAX = 512;
+function turnReplyRouteKey(turnId: string, dispatchAttempt?: number): string {
+  return `${turnId}\0${dispatchAttempt ?? ''}`;
+}
+function rememberTurnReplyRoute(msg: { turnId?: string; dispatchAttempt?: number; replyRoute?: string; needsReply?: true }): void {
+  if (!msg.turnId || !msg.replyRoute) return;
+  const key = turnReplyRouteKey(msg.turnId, msg.dispatchAttempt);
+  turnReplyRoutes.delete(key);
+  turnReplyRoutes.set(key, { replyRoute: msg.replyRoute, ...(msg.needsReply ? { needsReply: true } : {}) });
+  while (turnReplyRoutes.size > TURN_REPLY_ROUTES_MAX) {
+    const oldest = turnReplyRoutes.keys().next().value;
+    if (oldest === undefined) break;
+    turnReplyRoutes.delete(oldest);
+  }
+}
+function turnReplyRoute(turnId: string, dispatchAttempt?: number): AbsorbedReplyRoute | undefined {
+  return turnReplyRoutes.get(turnReplyRouteKey(turnId, dispatchAttempt));
+}
+/** An absorbed input whose host's final does not reach its sender. */
+function absorbedInputNeedsOwnAnswer(
+  member: { turnId: string; dispatchAttempt?: number },
+  host: { turnId: string; dispatchAttempt?: number },
+): boolean {
+  return member.turnId !== host.turnId && needsSeparateAbsorbedAnswer(
+    turnReplyRoute(member.turnId, member.dispatchAttempt),
+    turnReplyRoute(host.turnId, host.dispatchAttempt),
+  );
+}
+/** The input already has its own delivered final, e.g. the model answered it
+ *  with `botmux send --quote <its message>` during the host turn. */
+function absorbedOwnFinalDelivered(turn: { turnId: string; dispatchAttempt?: number }): boolean {
+  const dataDir = process.env.SESSION_DATA_DIR;
+  const larkAppId = lastInitConfig?.larkAppId;
+  if (!dataDir || !larkAppId || typeof sessionId !== 'string' || !sessionId) return false;
+  try {
+    return !!new TurnSendLedger(dataDir).readFinalForAttempt({
+      larkAppId, sessionId, turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt,
+    })?.messageId;
+  } catch {
+    return false;
+  }
+}
+/** Absorbed inputs waiting on their follow-up turn. Their next terminal says
+ *  visibly that they got no answer of their own unless that turn answered. */
+const absorbedReplyFollowUpPending = new Set<string>();
+function queueAbsorbedReplyFollowUp(member: BridgePendingTurn): void {
+  const key = turnReplyRouteKey(member.turnId, member.dispatchAttempt);
+  if (absorbedReplyFollowUpPending.has(key)) return;
+  const queued = queuedTypeAheadTurns.find(item => item.turnId === member.turnId && item.dispatchAttempt === member.dispatchAttempt);
+  absorbedReplyFollowUpPending.add(key);
+  pendingMessages.unshift({
+    content: absorbedReplyFollowUpPrompt(member.turnId),
+    turnId: member.turnId,
+    ...(member.dispatchAttempt !== undefined ? { dispatchAttempt: member.dispatchAttempt } : {}),
+    ...(queued?.trustedCaller ? { trustedCaller: queued.trustedCaller } : {}),
+    // The follow-up exists only for this turn: never replayed as a new input.
+    noReplay: true,
+  });
+  log(`Absorbed input ${member.turnId.substring(0, 12)} got no answer of its own; follow-up turn queued`);
+  void flushPending().catch(error => log(`Absorbed follow-up flush failed: ${String(error)}`));
+}
+/** The follow-up turn's terminal: anything but an answered completion leaves
+ *  the input visibly unanswered on its own. */
+function absorbedFollowUpTerminal(
+  turnId: string,
+  dispatchAttempt: number | undefined,
+  status: TurnTerminalStatus,
+  outputDisposition: string | undefined,
+): { status: TurnTerminalStatus; errorCode: string } | undefined {
+  if (!absorbedReplyFollowUpPending.delete(turnReplyRouteKey(turnId, dispatchAttempt))) return undefined;
+  if (status === 'completed' && outputDisposition !== 'nothing_to_send' && outputDisposition !== 'empty_answer'
+    && outputDisposition !== 'boundary_unobserved') return undefined;
+  return { status: 'failed', errorCode: ABSORBED_REPLY_MISSING_CODE };
+}
+/** Steer edge: ask the model to answer this input on its own when the turn it
+ *  is about to join will not answer it. Written once into the item, so every
+ *  replay and the steer journal carry the same text and fingerprint. */
+function appendAbsorbedReplyNote(item: PendingCliInput, host: { turnId?: string; dispatchAttempt?: number } | undefined): void {
+  if (!item.turnId || !host?.turnId || item.content.includes('<botmux_absorbed_reply>')
+    || !absorbedInputNeedsOwnAnswer({ turnId: item.turnId, dispatchAttempt: item.dispatchAttempt }, { turnId: host.turnId, dispatchAttempt: host.dispatchAttempt })) return;
+  const note = absorbedReplyNote(item.turnId);
+  if (!note) return;
+  const previous = item.content;
+  item.content = `${previous}\n\n${note}`;
+  if (item.logicalContent) item.logicalContent = `${item.logicalContent}\n\n${note}`;
+  if (typeof sessionId === 'string' && sessionId) {
+    item.content = rekeyPromptContextWithFallback({
+      sessionId, turnId: item.turnId, previousPtyText: previous, nextPtyText: item.content,
+    }).content;
+  }
+  log(`Absorbed input ${item.turnId.substring(0, 12)} asked to answer on its own (host ${host.turnId.substring(0, 12)})`);
+}
+
 /** Opt-in per bot (followUpReply), as this worker process started with it.
  *  Off, a folded input is handled exactly as before: no reply of its own
  *  (one folded into a private terminal-typed turn is still answered once at
@@ -21709,6 +21807,12 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
   const handoffOfferedTurns = new Set<(typeof ready)[number]>();
   // Latest explicit final bridge-send marker attributed to each turn in loop 1.
   const explicitFinalMarkerByTurn = new Map<(typeof ready)[number], BridgeSendMarker>();
+  // Absorbed inputs whose host final went out without what the model wrote to
+  // them right after their fold: each gets that text as its own final.
+  const uncarriedAbsorbedReplies = new Map<(typeof ready)[number], AbsorbedInputReply>();
+  // Absorbed inputs that need their own answer and got none during the host
+  // turn: their terminal waits for a follow-up turn written after this pass.
+  const absorbedReplyFollowUps: Array<(typeof ready)[number]> = [];
   let emitIndex = 0;
   try {
   for (let i = 0; i < ready.length; i++) {
@@ -21909,6 +22013,35 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       }
       continue;
     }
+    // An absorbed input whose host final does not reach its sender answers on
+    // its own: an explicit `botmux send --quote`, else the text written right
+    // after its fold (never the host's later summary), else a follow-up turn.
+    const absorbedOwnHost = !adoptMode && !turn.isLocal && !requiresHttpResult && lastInitConfig?.cliId === 'claude-code'
+      && turn.absorbedIntoTurnId && turn.absorbedIntoTurnId !== turn.turnId && turn.absorbedAtUuid
+      ? { turnId: turn.absorbedIntoTurnId, ...(turn.absorbedIntoDispatchAttempt !== undefined ? { dispatchAttempt: turn.absorbedIntoDispatchAttempt } : {}) }
+      : undefined;
+    if (absorbedOwnHost && (absorbedInputNeedsOwnAnswer(turn, absorbedOwnHost) || uncarriedAbsorbedReplies.has(turn))) {
+      if (finalMarkerTurns.has(turn) || absorbedOwnFinalDelivered(turn)) {
+        observedOutputTurns.add(turn);
+        continue;
+      }
+      // Inputs dequeued together share the answer written after them.
+      const reply = uncarriedAbsorbedReplies.get(turn) ?? strictAbsorbedReplyText(drained.events, turn.absorbedAtUuid!);
+      if (reply) {
+        observedOutputTurns.add(turn);
+        emittedFinalOutputTurns.add(turn);
+        send({
+          type: 'final_output', content: bridgePostText(reply.text, false), turnId: turn.turnId,
+          lastUuid: `${reply.lastUuid}#absorbed:${turn.turnId}`,
+          ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+          absorbedHost: absorbedOwnHost,
+        });
+        log(`Absorbed input ${turn.turnId.substring(0, 12)} answered with its own text from host ${absorbedOwnHost.turnId.substring(0, 12)}`);
+      } else {
+        absorbedReplyFollowUps.push(turn);
+      }
+      continue;
+    }
     // Not adopted: a Lark message folded into a terminal-typed turn whose output
     // stays out of the chat has no reply at all — everything after the fold is
     // the host's, and the host's final is suppressed as local-typed. Answer it
@@ -22100,29 +22233,22 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         }
       }
     };
+    // Members this final answers. One that needs its own answer, or whose
+    // answer (the text right after its fold) this final leaves out, answers
+    // separately in its own iteration and is not claimed here.
     const absorbedMembers = turn.absorbedTurns?.filter(member => !member.isLocal
       && member.absorbedIntoTurnId === turn.turnId && member.absorbedIntoDispatchAttempt === turn.dispatchAttempt) ?? [];
-    const absorbedTurnIds = [...new Set(absorbedMembers.map(member => member.turnId))];
-    const absorption = absorbedTurnIds.length ? { absorbedTurnIds } : {};
-    const offerAbsorbedTriggerReply = (): void => {
-      if (lastInitConfig?.cliId !== 'claude-code' || adoptMode || requiresHttpResult || turn.isLocal
-        || !turn.turnId.startsWith('trg_') || isDutyTurn(turn.turnId)) return;
-      for (const member of [...absorbedMembers].reverse()) {
-        if (!member.turnId.startsWith('om_') || !member.absorbedAtUuid || member.sourceJsonlPath !== path) continue;
-        const queued = queuedTypeAheadTurns.find(item => item.turnId === member.turnId && item.dispatchAttempt === member.dispatchAttempt);
-        if (queued?.trustedCaller && queued.trustedCaller.senderType !== 'user') continue;
-        const foldIndex = hostEvents.findIndex(event => event.uuid === member.absorbedAtUuid);
-        if (foldIndex < 0) continue;
-        const answer = bridgePostText(trailingAssistantText(hostEvents.slice(foldIndex + 1), turn.assistantUuids, trailingTextOptions), false);
-        if (!answer.trim()) continue;
-        send({ type: 'final_output', content: answer, turnId: member.turnId,
-          lastUuid: `${lastUuid}#absorbed-trigger:${member.turnId}`,
-          ...(member.dispatchAttempt !== undefined ? { dispatchAttempt: member.dispatchAttempt } : {}),
-          absorbedTriggerHost: { turnId: turn.turnId, ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}) },
-        });
-        return;
-      }
+    const answersOnItsOwn = (member: (typeof absorbedMembers)[number]): boolean => {
+      if (adoptMode || requiresHttpResult || lastInitConfig?.cliId !== 'claude-code' || !member.absorbedAtUuid) return false;
+      if (absorbedInputNeedsOwnAnswer(member, turn)) return true;
+      if (!turnReplyRoute(member.turnId, member.dispatchAttempt)?.needsReply || member.sourceJsonlPath !== path) return false;
+      const reply = strictAbsorbedReplyText(hostEvents, member.absorbedAtUuid);
+      if (!reply || deliveredText.includes(reply.text)) return false;
+      uncarriedAbsorbedReplies.set(member, reply);
+      return true;
     };
+    const absorbedTurnIds = [...new Set(absorbedMembers.filter(member => !answersOnItsOwn(member)).map(member => member.turnId))];
+    const absorption = absorbedTurnIds.length ? { absorbedTurnIds } : {};
     usageLimitTracker.noteTurnCompleted('answered');
     const handoffOutput = { sessionId: sessionId!, content: deliveredText, lastUuid: lastUuid!, turnId: turn.turnId, ...absorption };
     if (workerFinalOutputHandoff && handoffTurnIds.has(turn.turnId) && !turn.isLocal && turn.dispatchAttempt === undefined
@@ -22138,7 +22264,6 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       }
       noteFinalCarried(true);
       noteSharedHttpFinal(deliveredText, lastUuid);
-      offerAbsorbedTriggerReply();
       handoffOfferedTurns.add(turn);
       continue;
     }
@@ -22173,7 +22298,6 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     });
     noteFinalCarried(true);
     noteSharedHttpFinal(deliveredText, lastUuid);
-    offerAbsorbedTriggerReply();
   }
   } catch (error) {
     bridgeQueue.restoreDrained(ready.slice(emitIndex));
@@ -22236,6 +22360,8 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     const xpiOn = typeof crossPrincipalIsolationOn === 'function' && crossPrincipalIsolationOn();
     for (const candidate of ready) {
       if (!candidate.absorbedIntoTurnId || candidate.absorbedIntoTurnId === candidate.turnId) continue;
+      // Its follow-up turn settles it; the host neither covers nor fails it.
+      if (absorbedReplyFollowUps.includes(candidate)) continue;
       const host = ready.find(item =>
         item.turnId === candidate.absorbedIntoTurnId
         && item.dispatchAttempt === candidate.absorbedIntoDispatchAttempt);
@@ -22364,6 +22490,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     const turn = ready[i];
     if (unsubmitted.has(turn.turnId) || workerFinalOutputHandoff?.hasTurn(turn.turnId)) continue;
     if (universalOutputHandoff || handoffTurnIds.has(turn.turnId)) journalBridgeTurnClear(turn.turnId, turn.dispatchAttempt);
+    if (absorbedReplyFollowUps.includes(turn)) continue;
     if (turn.rateLimited) {
       if (turn.absorbedIntoTurnId && typeof dropQueuedTurnRecord === 'function'
         && dropQueuedTurnRecord(turn.turnId, turn.dispatchAttempt, { tombstone: turn.dispatchAttempt === undefined })
@@ -22608,6 +22735,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     bridgeQueue.restoreDrained(ready.slice(terminalIndex));
     throw error;
   }
+  for (const member of absorbedReplyFollowUps) queueAbsorbedReplyFollowUp(member);
 }
 
 /** Drain `path` from `fromOffset` and feed the events to the bridge queue
@@ -40343,8 +40471,11 @@ async function flushPending(): Promise<void> {
           ? !!claudeSteerHost && activeTurnAuthority.matches(claudeSteerHost) && claudePromptMaySteer(item)
           : !activeTurnAuthority.snapshot() || canSupersedeIdleHoldFor(item);
         const readyReplayDraft = ownedDraft && replayDraftOffset === bridgeOffset;
+        // Before Enter, the owned paste itself must be in the input box: a
+        // draft longer than one row (wrapped, or a short multi-line paste
+        // Claude draws inline) has no single prompt row between the rules.
         return ownsForegroundRuntime()
-          && !claudeForegroundHold(ownedDraft, steer, ownedDraft && verifyClaudeTakeup,
+          && !claudeForegroundHold(ownedDraft, steer, ownedDraft,
             readyAfterRetiredProcess() || readyReplayDraft)
           && (statSafe(foregroundRuntime!.path)?.size ?? -1) === bridgeOffset && ownership;
       };
@@ -40365,6 +40496,7 @@ async function flushPending(): Promise<void> {
         foregroundRevokedBeforeWrite = true;
         throw new SubmissionWriteError('Claude foreground lease changed before input write', undefined, false);
       };
+      if (claudeSteering) appendAbsorbedReplyNote(item, claudeSteerHost);
       // The turn-input result rewrites the text actually written (and its
       // logical record) the same way, so prompt matching sees what was typed.
       const turnInputText = turnInput ? applyTurnInput(item.content, turnInput) : item.content;
@@ -58307,6 +58439,15 @@ function emitTurnTerminal(
 ): void {
   if (!sessionId || !turnId) return;
   if (workerSessionEventScope && !workerSessionEventScope.ownsExecutionEvent(turnId, dispatchAttempt)) return;
+  const absorbedFollowUp = typeof absorbedFollowUpTerminal === 'function'
+    ? absorbedFollowUpTerminal(turnId, dispatchAttempt, status, outputDisposition) : undefined;
+  if (absorbedFollowUp) {
+    status = absorbedFollowUp.status;
+    errorCode = absorbedFollowUp.errorCode;
+    outputDisposition = undefined;
+    retryable = false;
+    errorDetail = lastInitConfig?.locale === 'en' ? 'This message got no answer of its own.' : '本条消息未单独回复';
+  }
   if (typeof protectedMcpTurnLifetime !== 'undefined') {
     const resume = () => emitTurnTerminal(
       turnId, status, errorCode, dispatchAttempt, outputDisposition, retryable, completedAtMs,
@@ -60114,6 +60255,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           rpc: msg.codexRpcInput, externalAppServer: msg.existingAppServerEndpoint, launchMode: msg.cliLaunchMode });
       }
       const initStartedAtMs = Date.now();
+      if (typeof rememberTurnReplyRoute === 'function') rememberTurnReplyRoute(msg);
       const ordinaryImTurnId = !msg.adoptMode
         && msg.dispatchAttempt === undefined
         && !!msg.prompt
@@ -61168,6 +61310,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'message': {
+      if (typeof rememberTurnReplyRoute === 'function') rememberTurnReplyRoute(msg);
       if (fatalWorkerErrorPending) {
         // Preserve prior admission facts: a retry of an already accepted
         // input must not become a new "never admitted" rejection.

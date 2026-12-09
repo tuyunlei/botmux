@@ -114,10 +114,13 @@ describe('worker final-output topic transport', () => {
     const final = { type: 'final_output', sessionId: ds.session.sessionId, turnId: host,
       content: 'PRIVATE_TRIGGER_SUMMARY', lastUuid: 'host-uuid', absorbedTurnIds: [human] } as const;
     const reply = { ...final, turnId: human, content: 'PUBLIC_FOLLOWUP_ANSWER', lastUuid: 'member-uuid',
-      absorbedTriggerHost: { turnId: host }, absorbedTurnIds: undefined };
+      absorbedHost: { turnId: host }, absorbedTurnIds: undefined };
     worker.emit('message', final);
+    // Only an IM input with its own frozen reply context, absorbed by another
+    // turn of this session, may be answered on its own.
     worker.emit('message', { ...reply, turnId: 'om_unbound', lastUuid: 'unbound' });
-    worker.emit('message', { ...reply, absorbedTriggerHost: { turnId: 'trg_loud' }, lastUuid: 'loud' });
+    worker.emit('message', { ...reply, absorbedHost: { turnId: human }, lastUuid: 'self' });
+    worker.emit('message', { ...reply, sessionId: 'sid_other', lastUuid: 'other-session' });
     worker.emit('message', reply);
     // A repeat comes from a successor's recovery after the first delivery
     // finished. The daemon dedupes on the delivered key, not on in-flight sends.

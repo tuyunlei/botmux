@@ -1,4 +1,3 @@
-import { isDutyTurn } from '../utils/duty-turn.js';
 import type { DaemonSession } from './types.js';
 
 // Turn-exact suppression of the daemon-rendered final_output for loud external
@@ -78,21 +77,6 @@ export function isTriggerOutputSuppressed(ds: DaemonSession, output: {
   if (isTriggerFailureSuppressed(ds, turnId)) return true;
   const armedThrough = ds.suppressedFinalOutputTurns?.get(turnId);
   return output.dispatchAttempt !== undefined && armedThrough !== undefined && output.dispatchAttempt <= armedThrough;
-}
-
-/** A silent internal result is never itself published. Its absorbed IM may
- * publish a separate answer under the IM's own frozen reply context. */
-export function allowsAbsorbedTriggerReply(ds: DaemonSession, output: {
-  sessionId?: string;
-  turnId: string;
-  absorbedTriggerHost?: { turnId: string; dispatchAttempt?: number };
-}): boolean {
-  const host = output.absorbedTriggerHost;
-  if (!host || output.sessionId !== ds.session.sessionId || !output.turnId.startsWith('om_')
-    || !host.turnId.startsWith('trg_') || isDutyTurn(host.turnId) || !isTriggerOutputSuppressed(ds, host)) return false;
-  const context = ds.session.turnReplyContexts?.[output.turnId];
-  return context?.sourceMessageId === output.turnId && !!context.requesterOpenId
-    && context.requesterIsBot === false && !context.crossChatOrigin;
 }
 
 export function disarmTriggerFinalSuppression(ds: DaemonSession, turnId: string): void {
