@@ -512,9 +512,11 @@ export interface AdvanceAncestorSessionTurnResult {
 export function absorbedMemberForReply(
   marker: AncestorSessionContext | undefined,
   messageId: string | undefined,
+  resolveSourceMessageId?: (turnId: string) => string | undefined,
 ): QueuedTypeAheadTurn | undefined {
   if (!marker?.turnId || !messageId) return undefined;
-  return marker.queuedTurns?.find(item => item.turnId === messageId
+  return marker.queuedTurns?.find(item =>
+    (item.turnId === messageId || resolveSourceMessageId?.(item.turnId) === messageId)
     && item.inputConsumed === true
     && isValidMarkerIdentityTurnId(item.turnId)
     && item.turnId !== marker.turnId
