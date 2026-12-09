@@ -2069,7 +2069,7 @@
     "test/team-peer-trust.test.ts": 2.213,
     "test/team-roster.test.ts": 0.183,
     "test/team-store.test.ts": 0.074,
-    "test/terminal-color-query.test.ts": 0.123,
+    "test/terminal-non-drawing.test.ts": 0.123,
     "test/terminal-control-route.test.ts": 0.081,
     "test/terminal-control.test.ts": 0.085,
     "test/terminal-cross-replica-sim.test.ts": 0.143,
