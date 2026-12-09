@@ -261,7 +261,7 @@ const SWITCHED_SESSION_FIELDS = [
   'cliId', 'cliRuntime', 'cliPathOverride', 'cliConfigDir', 'wrapperCli', 'cliLaunchMode', 'agentFrozen',
   'cliLaunchSnapshot', 'model', 'modelBackendVariant', 'reasoningEffort', 'qoderEffortIntent', 'serviceTier', 'quotaFallback', 'cliSessionId', 'deliveredPromptCatalog',
   'pendingForkSession', 'pendingSharedResumeImport', 'pendingSharedResumeImportGeneration', 'pendingSharedResumeImportPrevious', 'codexModelSelection', 'traexAutoModelRuntime', 'traexNativeContextReceipt', 'compactRoleReceipt',
-  'terminalEffortPreferenceEdit', 'topicReasoningEffort', 'modelFallback', 'lastFailedTurn',
+  'terminalEffortPreferenceEdit', 'topicReasoningEffort', 'modelFallback', 'lastFailedTurn', 'claudeQuotaRecovery',
 ] as const satisfies readonly (keyof Session)[];
 
 type ActiveQuotaFallbackSwitch = NonNullable<DaemonSession['quotaFallbackChainSwitch']>;
@@ -401,6 +401,9 @@ async function runSwitch(ds: DaemonSession, trigger: QuotaFallbackChainTrigger, 
     try {
       destroyLivePaneBeforeRestart(ds);
       ds.session.quotaFallback = plan.next;
+      // The model switch is this Claude quota episode's recovery attempt. The
+      // continuation's answer proves it; a refusal opens a new episode.
+      if (!snapshot && ds.session.claudeQuotaRecovery?.active) ds.session.claudeQuotaRecovery = { retiredBefore: Date.now() };
       if (snapshot) applyFreshCliLaunch(ds, snapshot);
       // The interrupted turn reached this CLI, so its native conversation exists.
       else ds.hasHistory = true;
