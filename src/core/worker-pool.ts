@@ -45240,6 +45240,9 @@ function forkAdoptWorkerUnmetered(
     ds.session.terminalCardEpoch = randomUUID();
     sessionStore.updateSession(ds.session);
   }
+  const adoptMatchesAgentCli = adoptedCliId === agentCfg.cliId;
+  const adoptCliRuntime = adoptMatchesAgentCli ? agentCfg.cliRuntime : undefined;
+  const adoptCliPathOverride = adoptMatchesAgentCli ? agentCfg.cliPathOverride : undefined;
   const pluginTurnContext = pluginTurnInputMode(ds, botCfg);
   initMsg = {
     type: 'init',
@@ -45264,8 +45267,8 @@ function forkAdoptWorkerUnmetered(
     } : {}),
     codexProfile: agentCfg.codexProfile,
     codexProfileHome: agentCfg.codexProfileHome,
-    cliRuntime: agentCfg.cliRuntime,
-    cliPathOverride: agentCfg.cliPathOverride,
+    cliRuntime: adoptCliRuntime,
+    cliPathOverride: adoptCliPathOverride,
     cliSessionId: isStructuredBridge ? adopted.sessionId : undefined,
     model: agentCfg.model,
     modelBackendVariant: agentCfg.modelBackendVariant,
@@ -45276,11 +45279,11 @@ function forkAdoptWorkerUnmetered(
     // Same live-read pattern as the primary init: adopt re-forks gate on the
     // adopted CLI id.
     noProgressNotify: isCodexAppCliId(adoptedCliId) ? botCfg.noProgressNotify : undefined,
-    // 同主 init：adopt 重新 fork 时带上已探测版本（按 adopt 的 CLI id 取）。
+    // 同主 init：adopt 重新 fork 时带上已探测版本（仅在 adopt 目标与 agentCfg 一致时复用其 runtime/路径）。
     cliVersion: resolveCurrentCliVersion({
       cliId: adoptedCliId,
-      cliRuntime: agentCfg.cliRuntime,
-      cliPathOverride: agentCfg.cliPathOverride,
+      cliRuntime: adoptCliRuntime,
+      cliPathOverride: adoptCliPathOverride,
     }),
     codexRpcInput: resolveCodexRpcInput(adoptedCliId, botCfg.codexRpcInput, config.codexRpcInputDefault),
     // Adopt is normally observe-only (prompt=''), driven later by 'message'
@@ -45415,6 +45418,14 @@ function forkAdoptWorkerUnmetered(
   const adoptedCliIdTyped = adoptedCliId as CliId;
   if (ds.session.cliId !== adoptedCliIdTyped) {
     ds.session.cliId = adoptedCliIdTyped;
+    // Cross-CLI adopt supersedes any bot-default runtime/path that
+    // sessionAgentConfig froze for the previous CLI; otherwise a subsequent
+    // adopt re-fork or /status would probe the wrong CLI executable.
+    ds.session.cliRuntime = snapshotCliRuntime(resolveCliRuntime({
+      cliId: adoptedCliIdTyped,
+      context: 'adopted session cliRuntime',
+    }));
+    ds.session.cliPathOverride = runtimePathOverride(ds.session.cliRuntime);
     try {
       sessionStore.updateSession(ds.session);
     } catch (err) {

@@ -5776,7 +5776,7 @@ export async function handleCommand(
           const termUrl = ds.workerPort ? buildTerminalUrl(ds) : '-';
           const botCfg = getBot(ds.larkAppId).config;
           const effectiveCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
-          const usesBotDefaultCli = !ds.session.agentFrozen && !ds.session.cliLaunchSnapshot;
+          const usesBotDefaultCli = !ds.session.agentFrozen && !ds.session.cliLaunchSnapshot && effectiveCliId === botCfg.cliId;
           const migratedFrozenRuntime = ds.session.agentFrozen && !ds.session.cliRuntime
             ? resolveCliRuntime({
                 cliId: effectiveCliId,
@@ -5792,7 +5792,7 @@ export async function handleCommand(
             ? ds.session.cliLaunchSnapshot.cliPathOverride ?? undefined
             : ds.session.agentFrozen
               ? ds.session.cliPathOverride
-              : ds.session.cliPathOverride ?? botCfg.cliPathOverride;
+              : ds.session.cliPathOverride ?? (usesBotDefaultCli ? botCfg.cliPathOverride : undefined);
           const runtimeName = configuredRuntimeDisplayName(effectiveRuntime)
             ?? getCliDisplayName(effectiveCliId);
           const statusVersionTarget = {
