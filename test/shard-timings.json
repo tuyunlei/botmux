@@ -2475,7 +2475,7 @@
     "test/team-roster.test.ts": 0.01,
     "test/team-store.test.ts": 0.02,
     "test/terminal-cold-wake.test.ts": 0.31,
-    "test/terminal-color-query.test.ts": 0.01,
+    "test/terminal-non-drawing.test.ts": 0.01,
     "test/terminal-control-route.test.ts": 0.01,
     "test/terminal-control.test.ts": 0.12,
     "test/terminal-cross-replica-sim.test.ts": 0.05,
