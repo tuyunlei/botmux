@@ -9,6 +9,7 @@
  * extra silences, never a conclusion about what happened to the message.
  */
 import { stripAnsiScreenText } from '../utils/idle-detector.js';
+import { antigravityComposerHasDraft } from '../adapters/cli/antigravity.js';
 import { doubaoComposerState } from '../adapters/cli/doubao-screen.js';
 import { extractMessageContentForFingerprint, sanitizeClaudeInput } from '../adapters/cli/claude-code.js';
 import { classifyStuckPage } from '../utils/stuck-detector.js';
@@ -415,6 +416,10 @@ export function diagnoseSubmitFailure(input: SubmitFailureDiagnosisInput): Submi
         rejectionKey: unknownCommand.rejectionKey,
       };
     }
+  }
+  // Antigravity keeps an unsubmitted draft in its `>` composer box above `? for shortcuts`.
+  if (input.cliId === 'antigravity' && antigravityComposerHasDraft(screen)) {
+    return { reason: 'draft_parked', evidence: 'screen', matched: 'draft_parked:antigravity_composer' };
   }
 
   const nowMs = input.nowMs ?? Date.now();

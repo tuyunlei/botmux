@@ -6393,6 +6393,8 @@ function observeAuthoritativeStructuredTurnStart(
     nativeTurnId?: string;
     isLocal?: boolean;
     restoredFromJournal?: boolean;
+    absorbedIntoTurnId?: string;
+    absorbedIntoDispatchAttempt?: number;
   },
   evidence?: { exactUserInputMatch: boolean },
 ): void {
@@ -6444,34 +6446,57 @@ function observeAuthoritativeStructuredTurnStart(
       },
       { source: 'structured-transcript', ...(cliSessionId ? { cliSessionId } : {}) },
     );
-    // The native transcript consumed this exact queued input even when an
-    // earlier turn still owns the terminal capture. Adapter write receipts
-    // alone cannot prove dequeue; this full-content match can.
-    const userUuid = turn.userUuid;
-    if (lastInitConfig?.cliId === 'codex' && lastInitConfig.internalParentWaitEnabled
-      && !lastInitConfig.adoptMode && !codexRpcEngine && !lastInitConfig.existingAppServerEndpoint
-      && cliSessionId && turn.sourceTurnId && codexBridgeRolloutPath
-      // The previous terminal and the next whole input can share one drain.
-      // Capture advances later. Require the exact live queue object instead.
-      && codexBridgeQueue.peek().some(pending => pending === turn && pending.finalText === undefined)
-      && (currentBotmuxTurnId !== turn.turnId || currentBotmuxDispatchAttempt === turn.dispatchAttempt)
-      && !nativeSessionForkPending() && !turnTerminalEmitted(turn.turnId, turn.dispatchAttempt)) {
-      acknowledgeNativeInputConsumed(turn.turnId, 'codex_history_match', cliSessionId, turn.sourceTurnId, turn.dispatchAttempt);
-      nativeConsumedAcknowledged = true;
-    }
-    const belongsToBoundAntigravityTranscript = !!codexBridgeRolloutPath && !!userUuid
-      && (userUuid.startsWith(`${codexBridgeRolloutPath}:`)
-        || (userUuid.startsWith(`${codexBridgeRolloutPath}#antigravity-generation-`)
-          && /:\d+$/.test(userUuid)));
-    if (lastInitConfig?.cliId === 'antigravity' && !lastInitConfig.adoptMode
-      && antigravityBridgeReceiptBindingIsAuthoritative()
-      && belongsToBoundAntigravityTranscript) {
-      const nativeSessionId = cliSessionId ?? inputDeliveryObservedCliSessionId;
-      if (nativeSessionId) {
+    if (turn.absorbedIntoTurnId
+      && turn.absorbedIntoTurnId !== turn.turnId
+      && typeof acknowledgeNativeInputConsumed === 'function'
+      && typeof ownedSubmitConsumptionProofKind === 'function') {
+      const proofKind = ownedSubmitConsumptionProofKind();
+      if (proofKind) {
         acknowledgeNativeInputConsumed(
-          turn.turnId, 'antigravity_transcript_user_input', nativeSessionId, turn.userUuid, turn.dispatchAttempt,
+          turn.turnId,
+          proofKind,
+          cliSessionId ?? inputDeliveryObservedCliSessionId ?? lastSpawnEffectiveCliSessionId ?? lastInitConfig?.cliSessionId,
+          undefined,
+          turn.dispatchAttempt,
+          {
+            hostTurnId: turn.absorbedIntoTurnId,
+            ...(turn.absorbedIntoDispatchAttempt !== undefined
+              ? { hostDispatchAttempt: turn.absorbedIntoDispatchAttempt }
+              : {}),
+          },
         );
         nativeConsumedAcknowledged = true;
+      }
+    } else {
+      // The native transcript consumed this exact queued input even when an
+      // earlier turn still owns the terminal capture. Adapter write receipts
+      // alone cannot prove dequeue; this full-content match can.
+      const userUuid = turn.userUuid;
+      if (lastInitConfig?.cliId === 'codex' && lastInitConfig.internalParentWaitEnabled
+        && !lastInitConfig.adoptMode && !codexRpcEngine && !lastInitConfig.existingAppServerEndpoint
+        && cliSessionId && turn.sourceTurnId && codexBridgeRolloutPath
+        // The previous terminal and the next whole input can share one drain.
+        // Capture advances later. Require the exact live queue object instead.
+        && codexBridgeQueue.peek().some(pending => pending === turn && pending.finalText === undefined)
+        && (currentBotmuxTurnId !== turn.turnId || currentBotmuxDispatchAttempt === turn.dispatchAttempt)
+        && !nativeSessionForkPending() && !turnTerminalEmitted(turn.turnId, turn.dispatchAttempt)) {
+        acknowledgeNativeInputConsumed(turn.turnId, 'codex_history_match', cliSessionId, turn.sourceTurnId, turn.dispatchAttempt);
+        nativeConsumedAcknowledged = true;
+      }
+      const belongsToBoundAntigravityTranscript = !!codexBridgeRolloutPath && !!userUuid
+        && (userUuid.startsWith(`${codexBridgeRolloutPath}:`)
+          || (userUuid.startsWith(`${codexBridgeRolloutPath}#antigravity-generation-`)
+            && /:\d+$/.test(userUuid)));
+      if (lastInitConfig?.cliId === 'antigravity' && !lastInitConfig.adoptMode
+        && antigravityBridgeReceiptBindingIsAuthoritative()
+        && belongsToBoundAntigravityTranscript) {
+        const nativeSessionId = cliSessionId ?? inputDeliveryObservedCliSessionId;
+        if (nativeSessionId) {
+          acknowledgeNativeInputConsumed(
+            turn.turnId, 'antigravity_transcript_user_input', nativeSessionId, turn.userUuid, turn.dispatchAttempt,
+          );
+          nativeConsumedAcknowledged = true;
+        }
       }
     }
   }
@@ -6510,6 +6535,13 @@ function observeAuthoritativeStructuredTurnStart(
         onError: () => log('Failed to record structured native turn anchor'),
       });
     }
+  }
+  if (!turn.isLocal
+    && typeof pendingMessages !== 'undefined' && pendingMessages.length > 0
+    && typeof isFlushing !== 'undefined' && !isFlushing
+    && typeof usesAdapterActiveTurnSteer === 'function' && usesAdapterActiveTurnSteer()
+    && typeof flushPending === 'function') {
+    queueMicrotask(() => { void flushPending(); });
   }
 }
 
@@ -20307,7 +20339,7 @@ function absorbedOwnFinalDelivered(turn: { turnId: string; dispatchAttempt?: num
 /** Absorbed inputs waiting on their follow-up turn. Their next terminal says
  *  visibly that they got no answer of their own unless that turn answered. */
 const absorbedReplyFollowUpPending = new Set<string>();
-function queueAbsorbedReplyFollowUp(member: BridgePendingTurn): void {
+function queueAbsorbedReplyFollowUp(member: Pick<BridgePendingTurn, 'turnId' | 'dispatchAttempt'>): void {
   const key = turnReplyRouteKey(member.turnId, member.dispatchAttempt);
   // A recalled input ends as recalled, whether or not its follow-up ran.
   if (typeof absorbedInputRecalled === 'function' && absorbedInputRecalled(member.turnId)) {
@@ -31647,6 +31679,10 @@ function observeAntigravityWorkingData(data: string): void {
   if (!isAntigravityWorkingScreen(antigravityWorkingScanTail)) return;
   antigravityWorkingScanTail = '';
   noteAntigravityWorkingOwner();
+  if (pendingMessages.length > 0 && !isFlushing
+    && typeof usesAdapterActiveTurnSteer === 'function' && usesAdapterActiveTurnSteer()) {
+    queueMicrotask(() => { void flushPending(); });
+  }
 }
 
 const antigravityBackgroundReplyPreview = new AntigravityBackgroundReplyPreview(
@@ -33692,6 +33728,20 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
   const mergedGatewayTurns = new Map<CodexPendingTurn, {
     members: string[]; explicitFinal: boolean; emitted: boolean;
   }>();
+  const absorbedReplyFollowUps: CodexPendingTurn[] = [];
+  const uncarriedAbsorbedReplies = new Map<CodexPendingTurn, { text: string; lastUuid: string }>();
+  const ownFinalDeliveredAbsorbedMembers = new Set<CodexPendingTurn>();
+  const emittedOwnFinalAbsorbedMembers = new Set<CodexPendingTurn>();
+  const readStrictAbsorbedReply = (member: CodexPendingTurn): { text: string; lastUuid: string } | undefined => {
+    if (!member.absorbedAtUuid) return undefined;
+    const extractor = typeof cliAdapter !== 'undefined' ? cliAdapter?.bridgeSpec?.extractStrictAbsorbedReply : undefined;
+    if (typeof extractor !== 'function') return undefined;
+    const raw = extractor(member.absorbedAtUuid);
+    if (!raw || isBridgeNothingToSendFinal(raw.text)) return undefined;
+    const cleaned = bridgePostText(raw.text, false);
+    if (!cleaned.trim()) return undefined;
+    return { text: cleaned, lastUuid: raw.lastUuid };
+  };
   let emitIndex = 0;
   try {
   for (let i = 0; i < ready.length; i++) {
@@ -34149,6 +34199,24 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       });
       continue;
     }
+    const absorbedMembers = !adoptMode && !turn.isLocal
+      ? (turn.absorbedTurns?.filter(member => !member.isLocal
+          && member.absorbedIntoTurnId === turn.turnId
+          && member.absorbedIntoDispatchAttempt === turn.dispatchAttempt) ?? [])
+      : [];
+    const answersOnItsOwn = (member: CodexPendingTurn): boolean => {
+      if (adoptMode || !member.absorbedAtUuid) return false;
+      if (typeof absorbedInputRecalled === 'function' && absorbedInputRecalled(member.turnId)) return false;
+      if (typeof absorbedInputNeedsOwnAnswer === 'function' && absorbedInputNeedsOwnAnswer(member, turn)) return true;
+      if (typeof turnReplyRoute !== 'function' || !turnReplyRoute(member.turnId, member.dispatchAttempt)?.needsReply) {
+        return false;
+      }
+      const reply = readStrictAbsorbedReply(member);
+      if (!reply || postContent.includes(reply.text)) return false;
+      uncarriedAbsorbedReplies.set(member, reply);
+      return true;
+    };
+    const hostAbsorbedTurnIds = [...new Set(absorbedMembers.filter(member => !answersOnItsOwn(member)).map(member => member.turnId))];
     noteBridgeTurnCompleted(turn, turnOutcome);
     const merged = mergedGatewayTurns.get(turn);
     const structuredNativeTurnId = turn.nativeTurnId ?? turn.sourceTurnId;
@@ -34176,6 +34244,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       ...(turn.isScheduled && turn.replyAnchorTurnId ? { replyTurnId: turn.replyAnchorTurnId } : {}),
       ...(turn.isLocal && !turn.isScheduled && zeroPromptTerminalSync() ? { terminalLocal: true } : {}),
       ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+      ...(hostAbsorbedTurnIds.length ? { absorbedTurnIds: hostAbsorbedTurnIds } : {}),
       // Failure-fallback notice (not a model answer): lets the daemon add a
       // human @mention so e.g. a model-gateway outage doesn't scroll by
       // silently in bot-to-bot sessions.
@@ -34191,12 +34260,101 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     }
     if (merged) merged.emitted = true;
   }
+  // Settle absorbed members whose host final does not reach their sender (or
+  // omitted their own pre-tool answer), independent of whether the host itself
+  // emitted fallback text or was suppressed/silent.
+  if (!terminalAdoptMode) {
+    for (const turn of ready) {
+      if (turn.isLocal || !turn.absorbedTurns?.length) continue;
+      const hostRef = {
+        turnId: turn.turnId,
+        ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+      };
+      const hostCompleted = !turn.terminalStatus || turn.terminalStatus === 'completed';
+      for (const member of turn.absorbedTurns) {
+        if (member.isLocal
+          || member.absorbedIntoTurnId !== turn.turnId
+          || member.absorbedIntoDispatchAttempt !== turn.dispatchAttempt) continue;
+        if (typeof absorbedOwnFinalDelivered === 'function' && absorbedOwnFinalDelivered(member)) {
+          ownFinalDeliveredAbsorbedMembers.add(member);
+          continue;
+        }
+        const needsOwn = (typeof absorbedInputNeedsOwnAnswer === 'function' && absorbedInputNeedsOwnAnswer(member, turn))
+          || uncarriedAbsorbedReplies.has(member);
+        if (!needsOwn) continue;
+        const reply = uncarriedAbsorbedReplies.get(member) ?? readStrictAbsorbedReply(member);
+        if (reply) {
+          emittedOwnFinalAbsorbedMembers.add(member);
+          send({
+            type: 'final_output',
+            content: reply.text,
+            turnId: member.turnId,
+            lastUuid: `${reply.lastUuid}#absorbed:${member.turnId}`,
+            ...(member.dispatchAttempt !== undefined ? { dispatchAttempt: member.dispatchAttempt } : {}),
+            absorbedHost: hostRef,
+          });
+          log(`Absorbed input ${member.turnId.substring(0, 12)} answered with its own text from host ${turn.turnId.substring(0, 12)}`);
+        } else if (hostCompleted) {
+          absorbedReplyFollowUps.push(member);
+        }
+      }
+    }
+  }
   } catch (error) {
     codexBridgeQueue.restoreDrained(ready.slice(emitIndex));
     throw error;
   }
   checkpointCodexAdoptRecovery();
   checkpointStructuredBridgeRecovery();
+  let droppedAbsorbedQueuedRecords = false;
+  const settleAbsorbedMemberTerminals = (turn: CodexPendingTurn): void => {
+    if (!turn.absorbedTurns?.length) return;
+    const hostStatus = foldedHostFinalDeliveredTurns.has(turn)
+      ? 'completed'
+      : (turn.terminalStatus ?? 'completed');
+    const hostErrorCode = erroredSupersededHostTurns.has(turn)
+      ? 'structured_turn_aborted'
+      : turn.terminalErrorCode;
+    for (const member of turn.absorbedTurns) {
+      if (member.isLocal
+        || member.absorbedIntoTurnId !== turn.turnId
+        || member.absorbedIntoDispatchAttempt !== turn.dispatchAttempt) continue;
+      if (absorbedReplyFollowUps.includes(member)) continue;
+      releaseInputDeliveryQuarantineForStructuredTerminal(member.turnId, member.dispatchAttempt);
+      if (typeof dropQueuedTurnRecord === 'function'
+        && dropQueuedTurnRecord(member.turnId, member.dispatchAttempt, { tombstone: member.dispatchAttempt === undefined })) {
+        droppedAbsorbedQueuedRecords = true;
+      }
+      const memberOwnDelivered = ownFinalDeliveredAbsorbedMembers.has(member);
+      const memberOwnEmitted = emittedOwnFinalAbsorbedMembers.has(member);
+      const memberStatus = (memberOwnDelivered || memberOwnEmitted) ? 'completed' : hostStatus;
+      const memberErrorCode = memberStatus === 'completed' ? undefined : hostErrorCode;
+      const memberDisposition = memberOwnDelivered
+        ? 'explicit_final_delivered'
+        : (memberStatus === 'completed' && !memberOwnEmitted && nothingToSendTurns.has(turn)
+          ? 'nothing_to_send'
+          : undefined);
+      emitTurnTerminal(
+        member.turnId,
+        memberStatus,
+        memberErrorCode,
+        member.dispatchAttempt,
+        memberDisposition,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          absorbedIntoTurnId: turn.turnId,
+          ...(turn.dispatchAttempt !== undefined ? { absorbedIntoDispatchAttempt: turn.dispatchAttempt } : {}),
+          ...(memberOwnDelivered ? { supersededFinalDelivered: true as const } : {}),
+        },
+      );
+      modelRemovalReceipts.delete(modelRemovalReceiptKey(member.turnId, member.dispatchAttempt, cliSpawnGeneration));
+    }
+  };
   let terminalIndex = 0;
   try {
   for (let i = 0; i < ready.length; i++) {
@@ -34289,6 +34447,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
           'explicit_final_delivered',
         );
       }
+      settleAbsorbedMemberTerminals(turn);
       continue;
     }
     const terminalErrorCode = erroredSupersededHostTurns.has(turn)
@@ -34352,6 +34511,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
           turn.terminalRetryable, undefined, turn.terminalErrorSummary,
         );
       }
+      settleAbsorbedMemberTerminals(turn);
       continue;
     }
     const outputDisposition = nothingToSendTurns.has(turn) ? 'nothing_to_send'
@@ -34369,6 +34529,21 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     const terminalMergedMeta = supersededFinalMeta || supersededOriginMeta
       ? { ...(supersededFinalMeta ?? {}), ...(supersededOriginMeta ?? {}) }
       : undefined;
+    const coveredMembers = turn.absorbedTurns
+      ?.filter(member => !member.isLocal
+        && member.absorbedIntoTurnId === turn.turnId
+        && member.absorbedIntoDispatchAttempt === turn.dispatchAttempt
+        && !absorbedReplyFollowUps.includes(member)
+        && !ownFinalDeliveredAbsorbedMembers.has(member)
+        && !emittedOwnFinalAbsorbedMembers.has(member))
+      .map(member => member.turnId)
+      .filter(id => !!id && id !== turn.turnId);
+    const hostMergedMeta = (terminalMergedMeta || coveredMembers?.length)
+      ? {
+          ...(terminalMergedMeta ?? {}),
+          ...(coveredMembers?.length ? { absorbedTurnIds: [...new Set(coveredMembers)] } : {}),
+        }
+      : undefined;
     if (structuredNativeTurnId) {
       emitTurnTerminal(
         turn.turnId,
@@ -34382,12 +34557,12 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         undefined,
         undefined,
         undefined,
-        terminalMergedMeta,
+        hostMergedMeta,
         undefined,
         true,
         structuredNativeTurnId,
       );
-    } else if (terminalMergedMeta) {
+    } else if (hostMergedMeta) {
       emitTurnTerminal(
         turn.turnId,
         turn.terminalStatus ?? 'completed',
@@ -34400,7 +34575,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         undefined,
         undefined,
         undefined,
-        terminalMergedMeta,
+        hostMergedMeta,
       );
     } else {
       emitTurnTerminal(
@@ -34430,6 +34605,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         }
       }
     }
+    settleAbsorbedMemberTerminals(turn);
     // The emit-time notice override already consumed this exact attempt's
     // receipt; delete only the identity-matching entry so a delayed terminal
     // for an older attempt cannot remove a newer attempt's receipt.
@@ -34444,8 +34620,18 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     checkpointStructuredBridgeRecovery();
     throw error;
   }
+  for (const member of absorbedReplyFollowUps) {
+    if (typeof queueAbsorbedReplyFollowUp === 'function') queueAbsorbedReplyFollowUp(member);
+    if (typeof dropQueuedTurnRecord === 'function'
+      && dropQueuedTurnRecord(member.turnId, member.dispatchAttempt, { tombstone: member.dispatchAttempt === undefined })) {
+      droppedAbsorbedQueuedRecords = true;
+    }
+  }
+  if (droppedAbsorbedQueuedRecords && typeof writeCliPidMarker === 'function') {
+    writeCliPidMarker();
+  }
   retireStructuredTurnAttribution(
-    ready.filter(turn => !turn.isScheduled).flatMap(turn => [...(turn.supersededTurns ?? []), turn]),
+    ready.filter(turn => !turn.isScheduled).flatMap(turn => [...(turn.supersededTurns ?? []), ...(turn.absorbedTurns ?? []), turn]),
   );
   if (typeof flushRetiredOneShotScheduleOwners === 'function') flushRetiredOneShotScheduleOwners();
 }
@@ -46491,7 +46677,22 @@ function scheduleSubmitFailureNotify(
         // an owned receipt (cliSessionId) or a native structured terminal
         // releases the quarantine via its exact-turn path.
         if (retainQuarantinedReceipt && !cliSessionId) {
-          log(`Deferred recheck saw an unattributed same-text receipt — keeping TRAE draft quarantine. preview="${preview}"`);
+          const checkScreen = backend && cliAdapter?.screenShowsNoPendingInput
+            && backendScreenEvidenceIsAuthoritativeForMutation()
+            ? captureBackendScreen(backend, { preserveFormatting: lastInitConfig?.cliId === 'traex' })
+            : '';
+          if (checkScreen && cliAdapter!.screenShowsNoPendingInput!(checkScreen)) {
+            if (noPendingInputChecks + 1 >= 2) {
+              log(`Deferred recheck saw an unattributed same-text receipt while ${cliName()} composer is empty on two rechecks — falling through to release quarantine. preview="${preview}"`);
+              break;
+            }
+            noPendingInputChecks += 1;
+            log(`Deferred recheck saw an unattributed same-text receipt (empty composer check ${noPendingInputChecks}/2) — keeping ${cliName()} draft quarantine. preview="${preview}"`);
+            armDeferredRecheck();
+            return;
+          }
+          noPendingInputChecks = 0;
+          log(`Deferred recheck saw an unattributed same-text receipt — keeping ${cliName()} draft quarantine. preview="${preview}"`);
           armDeferredRecheck();
           return;
         }
@@ -46577,8 +46778,11 @@ function scheduleSubmitFailureNotify(
         const deferredProofKind = settlement.ownershipProven === true || settlement.proveConsumed
           ? ownedSubmitConsumptionProofKind() : undefined;
         if (deferredProofKind && settlement.ownershipProven === true) {
+          const absorbedHost = typeof resolveStructuredAbsorbedHost === 'function'
+            ? resolveStructuredAbsorbedHost(turnIdentity?.turnId, turnIdentity?.dispatchAttempt)
+            : undefined;
           acknowledgeNativeInputConsumed(turnIdentity?.turnId, deferredProofKind,
-            cliSessionId ?? lastInitConfig?.cliSessionId, undefined, turnIdentity?.dispatchAttempt);
+            cliSessionId ?? lastInitConfig?.cliSessionId, undefined, turnIdentity?.dispatchAttempt, absorbedHost);
         } else if (deferredProofKind && settlement.proveConsumed) {
           watchDeferredConsumptionProof(turnIdentity?.turnId, turnIdentity?.dispatchAttempt, deferredProofKind,
             settlement.proveConsumed, settlement.settleConsumed);
@@ -48285,6 +48489,63 @@ function claudePromptMaySteer(item: PendingCliInput): boolean {
     && !programStatusBlockedHoldsTypeAhead() && !currentTurnHasFinalEvidence();
 }
 
+/** Generic adapter-declared active-turn steer capability (e.g. Antigravity
+ *  launched with `--settings queuedMessages=send-immediately`). Never keys off
+ *  CLI names: adapters declare support dynamically from their active launch. */
+function usesAdapterActiveTurnSteer(): boolean {
+  return !(typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo())
+    && lastInitConfig?.adoptMode !== true
+    && !!backend && !backend.submitTurn
+    && !isRemoteBackendType(effectiveBackendType)
+    && cliAdapter?.runnerFramedInput !== true
+    && typeof cliAdapter?.supportsActiveTurnSteer === 'function'
+    && cliAdapter.supportsActiveTurnSteer();
+}
+
+/** Same all-source steer admission semantics as Claude (`claudePromptMaySteer`),
+ *  backed by the adapter's live composer check and unconfirmed-submit quarantine. */
+function adapterPromptMaySteer(item: PendingCliInput | undefined): boolean {
+  if (!usesAdapterActiveTurnSteer()) return false;
+  if (!item?.turnId || !currentBotmuxTurnId || item.turnId === currentBotmuxTurnId) return false;
+  if (item.absorbedReplyFollowUp) return false;
+  if (isDutyTurn(item.turnId) || isDutyTurn(currentBotmuxTurnId) || privateTurnBlocksSuccessor(item.turnId)) return false;
+  if (item.content.trimStart().startsWith('/')) return false;
+  if (!runtimePtyInputPolicy().supportsTypeAhead) return false;
+  if (activeTurnAuthority.snapshot()?.started !== true) return false;
+  if (typeof backgroundAuthorityHold !== 'undefined'
+    && (backgroundAuthorityHold.isIdleWaiting() || backgroundAuthorityHold.isWakeActive())) return false;
+  if (directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead()) return false;
+  if (currentTurnHasFinalEvidence()) return false;
+  if (typeof currentInputDeliveryQuarantine === 'function' && currentInputDeliveryQuarantine()) return false;
+  if (typeof cliAdapter?.screenAcceptsActiveTurnSteer === 'function'
+    && typeof backend?.captureCurrentScreen === 'function') {
+    try {
+      const screen = backend.captureCurrentScreen();
+      if (screen && !cliAdapter.screenAcceptsActiveTurnSteer(screen)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Resolve transcript-proven host absorption for a structured-bridge input
+ *  before publishing `native_input_consumed`. Drains the bridge synchronously
+ *  when active-turn steer is enabled so a fast `proveConsumed()` sees the exact
+ *  same transcript record that absorbed the input. */
+function resolveStructuredAbsorbedHost(
+  turnId: string | undefined,
+  dispatchAttempt: number | undefined,
+): { hostTurnId: string; hostDispatchAttempt?: number } | undefined {
+  if (!turnId || typeof codexBridgeQueue?.absorbedHostFor !== 'function') return undefined;
+  if (typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive()
+    && typeof usesAdapterActiveTurnSteer === 'function' && usesAdapterActiveTurnSteer()
+    && typeof codexBridgeDrainAndMaybeEmit === 'function') {
+    try { codexBridgeDrainAndMaybeEmit(); } catch { /* best-effort read before receipt */ }
+  }
+  return codexBridgeQueue.absorbedHostFor(turnId, dispatchAttempt);
+}
+
 function pruneRecalledQueuedBatch(item: PendingCliInput | undefined): boolean {
   if (!item || !sessionId || !lastInitConfig?.larkAppId) return true;
   if (!item.mergedInputs && (item.structuredSourceTurnIds?.length ?? 0) < 2) return true;
@@ -48878,8 +49139,12 @@ async function flushPending(): Promise<void> {
   if (shouldDeferUserFlush(pendingInjections)) return;
   if (bareShellLaunchBlocked) return;  // launch is held at a bare shell — don't type prompts into it
   const serialClaude = typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo();
-  // Keep non-Claude durable input ahead of every composer and dialog probe.
-  if (!serialClaude && !pendingInputMayFlush(durableTurnInFlight, pendingMessages[0])) return;
+  const adapterActiveTurnSteer = typeof usesAdapterActiveTurnSteer === 'function' && usesAdapterActiveTurnSteer();
+  if (typeof codexBridgeQueue?.setActiveTurnSteerAbsorption === 'function') {
+    codexBridgeQueue.setActiveTurnSteerAbsorption(adapterActiveTurnSteer);
+  }
+  // Keep non-steer durable input ahead of every composer and dialog probe.
+  if (!serialClaude && !adapterActiveTurnSteer && !pendingInputMayFlush(durableTurnInFlight, pendingMessages[0])) return;
   // A no-native or locally-unregistered RPC delivery is deliberately
   // fail-closed: its exact execution state is unknown. Codex normally permits
   // type-ahead/steer, but admitting a successor here could merge it into the
@@ -49069,9 +49334,17 @@ async function flushPending(): Promise<void> {
   if (replayHead && !foregroundReady && !claudeSteerReady) return;
   const claudeSteerAdmits = (candidate: PendingCliInput | undefined): boolean =>
     claudeSteerReady && candidate === head && !!candidate && claudePromptMaySteer(candidate);
+  const adapterSteerReady = adapterActiveTurnSteer && !!head
+    && typeof adapterPromptMaySteer === 'function' && adapterPromptMaySteer(head);
+  const adapterSteerAdmits = (candidate: PendingCliInput | undefined): boolean =>
+    adapterSteerReady && candidate === head && !!candidate
+    && typeof adapterPromptMaySteer === 'function' && adapterPromptMaySteer(candidate);
+  const activeSteerAdmits = (candidate: PendingCliInput | undefined): boolean =>
+    claudeSteerAdmits(candidate) || adapterSteerAdmits(candidate);
   // Only native foreground evidence admits a Claude successor while its
   // durable host is live. Schedule admission does not change that owner.
   if (serialClaude && !claudeSteerAdmits(head) && !pendingInputMayFlush(durableTurnInFlight, head)) return;
+  if (adapterActiveTurnSteer && !adapterSteerAdmits(head) && !pendingInputMayFlush(durableTurnInFlight, head)) return;
   const { supportsTypeAhead: runtimeSupportsTypeAhead, allowBackToBackWrites } = runtimePtyInputPolicy();
   // Do not fold another message into a turn whose only start signal is a host
   // write. Real start evidence restores the adapter's ordinary type-ahead path.
@@ -49149,7 +49422,7 @@ async function flushPending(): Promise<void> {
   // A queued schedule run that meets an idle background hold (HELD_WAITING_BG)
   // waits for the hold to end (it supersedes no hold before prompt-ready);
   // the hold's release re-drives it at the then closed visible turn.
-  const typeAheadAllowed = claudeSteerReady || !serialClaude && (pendingInputAllowsTypeAhead(
+  const typeAheadAllowed = claudeSteerReady || adapterSteerReady || !serialClaude && (pendingInputAllowsTypeAhead(
     effectiveSupportsTypeAhead,
     durableTurnInFlight,
     pendingMessages[0],
@@ -49213,7 +49486,7 @@ async function flushPending(): Promise<void> {
   // `isPromptReady` MUST be cleared so H's own `turn_idle` edge is not dropped as
   // `already-ready`.
   if (!rawInputReady && !supportedSessionRenameReady && !adoptInputReady
-    && pendingMessages.length > 0 && !claudeSteerAdmits(pendingMessages[0]) && activeTurnBlocks(pendingMessages[0]!)
+    && pendingMessages.length > 0 && !activeSteerAdmits(pendingMessages[0]) && activeTurnBlocks(pendingMessages[0]!)
     && !(serialClaude && (isPromptReady || foregroundReady) && canSupersedeIdleHoldFor(pendingMessages[0]!))
     && !isDeferredIdleHoldScheduledHead(pendingMessages[0], isPromptReady)
     && typeof backgroundAuthorityHold !== 'undefined'
@@ -49655,7 +49928,7 @@ async function flushPending(): Promise<void> {
         // during that await.
         if (pendingMessages.length === 0) break;
       }
-      if (!claudeSteerAdmits(pendingMessages[0]) && activeTurnBlocks(pendingMessages[0]!)
+      if (!activeSteerAdmits(pendingMessages[0]) && activeTurnBlocks(pendingMessages[0]!)
         && !(serialClaude && canSupersedeIdleHoldFor(pendingMessages[0]!))
         && !isDeferredIdleHoldScheduledHead(pendingMessages[0], promptReadyAtFlushStart && itemsWrittenInThisFlush === 0)) {
         if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isIdleWaiting()) {
@@ -49674,7 +49947,7 @@ async function flushPending(): Promise<void> {
       // must never be written while the CLI is busy or as item #2+ of a batch,
       // even when activeTurnAuthority is empty.
       if ((!promptReadyAtFlushStart || itemsWrittenInThisFlush > 0)
-        && !foregroundReady && !claudeSteerAdmits(pendingMessages[0]) && !pendingInputAllowsTypeAhead(
+        && !foregroundReady && !activeSteerAdmits(pendingMessages[0]) && !pendingInputAllowsTypeAhead(
           effectiveSupportsTypeAhead,
           durableTurnInFlight,
           pendingMessages[0],
@@ -49927,7 +50200,7 @@ async function flushPending(): Promise<void> {
         if (!serialClaude && canSupersedeIdleHoldFor(scheduledHead)) {
           supersedeBackgroundAuthorityHold('superseded_by_message');
         }
-        if (!claudeSteerAdmits(scheduledHead) && activeTurnBlocks(scheduledHead)
+        if (!activeSteerAdmits(scheduledHead) && activeTurnBlocks(scheduledHead)
           && !(serialClaude && canSupersedeIdleHoldFor(scheduledHead))) {
           keepPromptReadyAfterHold();
           break;
@@ -49968,7 +50241,7 @@ async function flushPending(): Promise<void> {
           break;
         }
         if (pendingMessages[0] !== catalogAdmissionHead) continue;
-        if ((!claudeSteerAdmits(catalogAdmissionHead) && activeTurnBlocks(catalogAdmissionHead)
+        if ((!activeSteerAdmits(catalogAdmissionHead) && activeTurnBlocks(catalogAdmissionHead)
           && !(serialClaude && canSupersedeIdleHoldFor(catalogAdmissionHead)))
           || hookReviewHoldsQueuedWrite()) break;
       }
@@ -50110,6 +50383,7 @@ async function flushPending(): Promise<void> {
         else workerSessionEventScope?.enterTurn(item.turnId, item.dispatchAttempt);
       };
       const claudeSteering = claudeSteerReady && item === head;
+      const adapterSteering = adapterSteerReady && item === head;
       const replayReceipt = item === head ? replayHead : undefined;
       const verifyClaudeTakeup = claudeSteering || !!replayReceipt;
       if (!foregroundReady && !claudeSteering) enterInputTurn();
@@ -50134,7 +50408,7 @@ async function flushPending(): Promise<void> {
       applyMojoLivePatch(item.mojoLivePatch);
       // Type-ahead can drain several items in one flush. Each logical submit
       // starts its own readiness generation before transcript marking/writing.
-      if (!item.activeTurnSteer && !foregroundReady && !claudeSteering) beginCliWriteCycle();
+      if (!item.activeTurnSteer && !foregroundReady && !claudeSteering && !adapterSteering) beginCliWriteCycle();
       const writeGeneration = cliSpawnGeneration;
       const writeBackend = backend;
       const writeAdapter = cliAdapter;
@@ -50156,6 +50430,7 @@ async function flushPending(): Promise<void> {
       const durableWrite = item.dispatchAttempt !== undefined;
       const foregroundRawGeneration = foregroundReady || claudeSteering ? rawInputWriteGeneration : undefined;
       const claudeSteerHost = claudeSteering ? activeTurnAuthority.snapshot() : undefined;
+      const adapterSteerHost = adapterSteering ? activeTurnAuthority.snapshot() : undefined;
       let steerReceipt: ManagedClaudeSteerReceipt | undefined;
       let opensForegroundFromSteerDraft = false;
       let foregroundRevokedBeforeWrite = false;
@@ -50198,6 +50473,7 @@ async function flushPending(): Promise<void> {
         throw new SubmissionWriteError('Claude foreground lease changed before input write', undefined, false);
       };
       if (claudeSteering) appendAbsorbedReplyNote(item, claudeSteerHost);
+      else if (adapterSteering) appendAbsorbedReplyNote(item, adapterSteerHost);
       // The turn-input result rewrites the text actually written (and its
       // logical record) the same way, so prompt matching sees what was typed.
       const memberTurnIds = item.mergedInputs?.flatMap(member => member.turnId ?? []);
@@ -50526,7 +50802,9 @@ async function flushPending(): Promise<void> {
             && !!currentBotmuxTurnId
             && q.absorbedIntoTurnId === currentBotmuxTurnId
             && q.absorbedIntoDispatchAttempt === currentBotmuxDispatchAttempt));
-        const isTypeAhead = onlyloopsActiveTurnTypeAhead || (claudeSteering && !opensForegroundFromSteerDraft) || !serialClaude && !!currentBotmuxTurnId
+        const isTypeAhead = onlyloopsActiveTurnTypeAhead || (claudeSteering && !opensForegroundFromSteerDraft)
+          || adapterSteering
+          || !serialClaude && !!currentBotmuxTurnId
           && !currentTurnFinalDelivered
           && !!item.turnId
           && item.turnId !== currentBotmuxTurnId
@@ -52447,8 +52725,11 @@ async function flushPending(): Promise<void> {
         && (result.ownershipProven === true || typeof result.proveConsumed === 'function')
         ? ownedSubmitConsumptionProofKind() : undefined;
       if (immediateProofKind && result?.ownershipProven === true) {
+        const absorbedHost = typeof resolveStructuredAbsorbedHost === 'function'
+          ? resolveStructuredAbsorbedHost(item.turnId, item.dispatchAttempt)
+          : undefined;
         acknowledgeNativeInputConsumed(item.turnId, immediateProofKind,
-          result.cliSessionId ?? lastInitConfig?.cliSessionId, undefined, item.dispatchAttempt);
+          result.cliSessionId ?? lastInitConfig?.cliSessionId, undefined, item.dispatchAttempt, absorbedHost);
       } else if (immediateProofKind && typeof result?.proveConsumed === 'function') {
         watchDeferredConsumptionProof(item.turnId, item.dispatchAttempt, immediateProofKind,
           result.proveConsumed, result.settleConsumed);
@@ -52734,12 +53015,16 @@ async function flushPending(): Promise<void> {
                     && typeof ownedSubmitConsumptionProofKind === 'function'
                     ? ownedSubmitConsumptionProofKind() : undefined;
                   if (activationProofKind) {
+                    const absorbedHost = typeof resolveStructuredAbsorbedHost === 'function'
+                      ? resolveStructuredAbsorbedHost(item.turnId, item.dispatchAttempt)
+                      : undefined;
                     acknowledgeNativeInputConsumed?.(
                       item.turnId,
                       activationProofKind,
                       proof.cliSessionId ?? lastInitConfig?.cliSessionId,
                       undefined,
                       item.dispatchAttempt,
+                      absorbedHost,
                     );
                   }
                   releaseInputDeliveryQuarantine(
@@ -52838,6 +53123,16 @@ async function flushPending(): Promise<void> {
       // Keep that optimization only within one authenticated principal: a
       // different sender must wait for this turn's terminal boundary.
       if (activeTurnBlocks(pendingMessages[0] ?? {})) break;
+      // An adapter-declared mid-turn steer writes one input per flush so the
+      // next queued item re-checks live composer, dialog, and quarantine state.
+      if (adapterSteering) {
+        if (result?.submitted !== false && !deliveryQuarantine && pendingMessages.length > 0
+          && typeof adapterPromptMaySteer === 'function' && adapterPromptMaySteer(pendingMessages[0])) {
+          flushRedriveQueued = true;
+          queueMicrotask(() => { void flushPending(); });
+        }
+        break;
+      }
       // An unconfirmed first write (e.g. failureReason without quarantine) must
       // not let a second queued message bypass first-input admission in the same
       // batch; re-enter admission fresh on the next flush.
@@ -53202,7 +53497,10 @@ function sendToPty(
   const argvFirstTurnBooted = typeof argvFirstTurnTypeAheadBooted === 'function'
     && argvFirstTurnTypeAheadBooted(supportsTypeAhead);
   const serialClaude = typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo();
-  const shouldMergeQueued = !serialClaude && !traexAutoModelRuntimeEligible()
+  const adapterActiveTurnSteer = typeof usesAdapterActiveTurnSteer === 'function' && usesAdapterActiveTurnSteer();
+  const adapterMaySteerNext = adapterActiveTurnSteer && typeof adapterPromptMaySteer === 'function'
+    && adapterPromptMaySteer(next);
+  const shouldMergeQueued = !serialClaude && !adapterMaySteerNext && !traexAutoModelRuntimeEligible()
     && opts.dispatchAttempt === undefined && !durableTurnInFlight
     && !isFlushing && !shouldWriteNow({
     isPromptReady,
@@ -53268,7 +53566,7 @@ function sendToPty(
   if (!recoverSessionRenameAfterPersistentReattach(next) && !sessionRenameInFlight() && commandLineWritesPending === 0 && shouldWriteNow({
     isPromptReady,
     isFlushing,
-    supportsTypeAhead: serialClaude || supportsTypeAhead,
+    supportsTypeAhead: serialClaude || adapterMaySteerNext || supportsTypeAhead,
     awaitingFirstPrompt,
     startupComplete: reattachSteerReady || idleDetector?.isStartupComplete() || argvFirstTurnBooted,
     holdForRunnerReload: shouldHoldCodexRunnerInput(codexRunnerFreshness) && !upgradeSteer,
@@ -63350,6 +63648,9 @@ async function spawnCliBody(
     cliVersion: cfg.cliVersion,
     reattachCliVersion: antigravityReattachCliVersion,
   });
+  codexBridgeQueue.setActiveTurnSteerAbsorption(
+    typeof usesAdapterActiveTurnSteer === 'function' && usesAdapterActiveTurnSteer(),
+  );
   cursorHcLaunch = cursorHcCandidate && cursorHcOpeningInput && !actuallyReattachedPersistent && spawnGeneration === cliSpawnGeneration
     ? { phase: 'pending', generation: spawnGeneration, backend, chatId: cursorHcCandidate.chatId,
       workingDir: spawnCwd, openingInput: cursorHcOpeningInput, turnId: cfg.turnId, dispatchAttempt: cfg.dispatchAttempt }
@@ -71544,7 +71845,10 @@ function acknowledgeNativeInputConsumed(
   }
   let agyReceiptKey: string | undefined;
   if (proofKind === 'antigravity_transcript_user_input') {
-    agyReceiptKey = `${cliSpawnGeneration}\0${turnId}\0${dispatchAttempt ?? ''}`;
+    const hostSuffix = absorbedHost?.hostTurnId && absorbedHost.hostTurnId !== turnId
+      ? `\0${absorbedHost.hostTurnId}\0${absorbedHost.hostDispatchAttempt ?? ''}`
+      : '';
+    agyReceiptKey = `${cliSpawnGeneration}\0${turnId}\0${dispatchAttempt ?? ''}${hostSuffix}`;
     if (acknowledgedAntigravityConsumption.has(agyReceiptKey)) return;
   }
   if (process.env.SESSION_DATA_DIR && sessionId && (nativeSessionId || nativeTurnId)) {
@@ -71719,8 +72023,11 @@ function watchDeferredConsumptionProof(
       applyAuthoritativeAntigravitySessionId(proof.cliSessionId,
         preserveLiveTurn ? { preserveLiveTurn: true } : {});
     }
+    const absorbedHost = typeof resolveStructuredAbsorbedHost === 'function'
+      ? resolveStructuredAbsorbedHost(turnId, dispatchAttempt)
+      : undefined;
     acknowledgeNativeInputConsumed(turnId, proofKind,
-      proof.cliSessionId ?? lastInitConfig?.cliSessionId, undefined, dispatchAttempt);
+      proof.cliSessionId ?? lastInitConfig?.cliSessionId, undefined, dispatchAttempt, absorbedHost);
   };
   schedule();
 }
@@ -74330,11 +74637,15 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           supersedeBackgroundAuthorityHold('superseded_by_message');
         }
       }
-      // Managed Claude admits ordinary prompts to the session's FIFO. Only
-      // its eventual write decides between the current host and a new turn.
+      // Managed Claude and adapters declaring active-turn steer admit ordinary
+      // prompts to the session's FIFO. Only the eventual write decides between
+      // steering into the active host and starting a new turn.
       const managedClaudePrompt = typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo()
         && lastInitConfig?.claudeSteer !== false && !msg.nativeQuestionAnswer && !msg.content.trimStart().startsWith('/');
-      const messageActiveTurnBlocked = !managedClaudePrompt && activeTurnBlocks({
+      const managedAdapterSteerPrompt = typeof usesAdapterActiveTurnSteer === 'function' && usesAdapterActiveTurnSteer()
+        && !msg.nativeQuestionAnswer && !msg.content.trimStart().startsWith('/');
+      const managedSteerPrompt = managedClaudePrompt || managedAdapterSteerPrompt;
+      const messageActiveTurnBlocked = !managedSteerPrompt && activeTurnBlocks({
         turnId: msg.turnId,
         dispatchAttempt: msg.dispatchAttempt,
         trustedCaller: msg.trustedCaller,
@@ -74392,7 +74703,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // Adopt handlers are async and serialized below, so their renderer/usage
       // turn begins inside writeAdoptMessage. Non-adopt keeps the immediate
       // baseline while the message waits for normal flush scheduling.
-      if (!lastInitConfig?.adoptMode && !effectiveQueueAfterActiveTurn && !managedClaudePrompt) {
+      if (!lastInitConfig?.adoptMode && !effectiveQueueAfterActiveTurn && !managedSteerPrompt) {
         renderer?.markNewTurn();
         // PTY/tmux CLIs call `usageLimitTracker.beginTurn()` inside `prepareNormalWrite`
         // at the actual CLI write moment (avoiding premature wipe of Turn 1's active
