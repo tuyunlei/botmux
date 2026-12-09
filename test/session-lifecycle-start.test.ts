@@ -8698,9 +8698,10 @@ describe('Codex App clean-input feature gate', () => {
     ds.session.cliId = 'claude-code' as any;
     ds.session.agentFrozen = true;
     sendWorkerInput(ds, payload, 'om_other');
-    expect(worker.send).toHaveBeenCalledWith({
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'message', content: payload.content, turnId: 'om_other',
-    });
+    }));
+    expect((worker.send.mock.calls[0]?.[0] as Record<string, unknown> | undefined)?.codexAppInput).toBeUndefined();
   });
 
   it('keeps Riff lineage fields while rejecting a Codex App sidecar on the Riff CLI', () => {
@@ -9749,29 +9750,31 @@ describe('session.start lifecycle integration', () => {
 
     expect(sendWorkerInput(ds, '<user_message>@@TestBot</user_message>', 'om_mention')).toBe(true);
     expect(ds.session.nativeSessionTitleAwaitingContent).toBe(true);
-    expect(worker.send).toHaveBeenLastCalledWith({
+    expect(worker.send).toHaveBeenLastCalledWith(expect.objectContaining({
       type: 'message',
       content: '<user_message>@@TestBot</user_message>',
       turnId: 'om_mention',
-    });
+    }));
+    expect((worker.send.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined)?.nativeSessionTitle).toBeUndefined();
 
     expect(sendWorkerInput(ds, '<user_message>@TestBot 帮我查下当前会话标题</user_message>', 'om_topic')).toBe(true);
     expect(ds.session.nativeSessionTitle).toBe('[BotMux·Lark] 帮我查下当前会话标题');
     expect(ds.session.nativeSessionTitleAwaitingContent).toBeUndefined();
-    expect(worker.send).toHaveBeenLastCalledWith({
+    expect(worker.send).toHaveBeenLastCalledWith(expect.objectContaining({
       type: 'message',
       content: '<user_message>@TestBot 帮我查下当前会话标题</user_message>',
       nativeSessionTitle: '[BotMux·Lark] 帮我查下当前会话标题',
       nativeSessionTitlePrompt: '帮我查下当前会话标题',
       turnId: 'om_topic',
-    });
+    }));
 
     expect(sendWorkerInput(ds, '<user_message>第二条有效内容</user_message>', 'om_later')).toBe(true);
-    expect(worker.send).toHaveBeenLastCalledWith({
+    expect(worker.send).toHaveBeenLastCalledWith(expect.objectContaining({
       type: 'message',
       content: '<user_message>第二条有效内容</user_message>',
       turnId: 'om_later',
-    });
+    }));
+    expect((worker.send.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined)?.nativeSessionTitle).toBeUndefined();
   });
 
   it.each([

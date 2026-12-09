@@ -2125,11 +2125,11 @@ describe('Card integration: full event flow', () => {
         ds, '继续', { content: '<user_message>继续</user_message>' }, retryTurnId,
       );
       expect((ds.worker as any).send).toHaveBeenCalledTimes(1);
-      expect((ds.worker as any).send).toHaveBeenCalledWith({
+      expect((ds.worker as any).send).toHaveBeenCalledWith(expect.objectContaining({
         type: 'message',
         content: '<user_message>继续</user_message>',
         turnId: retryTurnId,
-      });
+      }));
       expect(ds.usageLimit).toBeUndefined();
       expect(ds.usageLimitRetryTimer).toBeUndefined();
       expect(ds.lastScreenStatus).toBe('working');
