@@ -1,5 +1,5 @@
 import type { DaemonSession } from './types.js';
-import { SILENT_REPLY_ROUTE, type AbsorbedReplyRoute } from './absorbed-reply-route.js';
+import { SILENT_REPLY_ROUTE, isQuoteMessageId, type AbsorbedReplyRoute } from './absorbed-reply-route.js';
 import { frozenReplyContextForTurn, replyTargetKey } from './reply-target.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { isSilentScheduledTurn, resolveDeferredScheduledTurnId } from './silent-schedule-turns.js';
@@ -17,6 +17,13 @@ export function turnFinalIsSilent(
     || isTriggerOutputSuppressed(ds, { turnId, replyTurnId, dispatchAttempt })
     || isSilentScheduledTurn(ds, turnId)
     || resolveDeferredScheduledTurnId(ds, turnId) === turnId;
+}
+
+/** The IM message id a turn replies to, independent of how the turn entered
+ *  (native `@`/reply `om_...`, Router proposal `trg_...`, emoji wake, etc.). */
+function replySourceMessageIdFor(ds: DaemonSession, turnId: string): string | undefined {
+  const sourceMessageId = ds.session.turnReplyContexts?.[turnId]?.sourceMessageId;
+  return isQuoteMessageId(sourceMessageId) ? sourceMessageId : undefined;
 }
 
 /** The reply route of `turnId`'s final: the frozen destination, plus the
@@ -38,17 +45,21 @@ export function workerReplyRouteFor(
   dispatchAttempt?: number,
 ): AbsorbedReplyRoute {
   if (!turnId) return {};
-  let needsReply = false;
   let replyRoute: string;
+  let replySourceMessageId: string | undefined;
   try {
-    needsReply = ds.session.turnReplyContexts?.[turnId]?.sourceMessageId === turnId;
-    replyRoute = turnFinalIsSilent(ds, turnId, replyTurnId, dispatchAttempt)
+    const silent = turnFinalIsSilent(ds, turnId, replyTurnId, dispatchAttempt);
+    replyRoute = silent
       ? SILENT_REPLY_ROUTE
       : turnReplyRouteKey(ds, replyTurnId ?? turnId);
+    if (!silent) replySourceMessageId = replySourceMessageIdFor(ds, turnId);
   } catch {
     return {};
   }
-  return { replyRoute, ...(needsReply ? { needsReply: true as const } : {}) };
+  return {
+    replyRoute,
+    ...(replySourceMessageId ? { needsReply: true as const, replySourceMessageId } : {}),
+  };
 }
 
 /** A worker-emitted answer for an absorbed input is published under that
@@ -62,5 +73,5 @@ export function allowsAbsorbedMemberReply(ds: DaemonSession, output: {
 }): boolean {
   const host = output.absorbedHost;
   if (!host || output.sessionId !== ds.session.sessionId || host.turnId === output.turnId) return false;
-  return ds.session.turnReplyContexts?.[output.turnId]?.sourceMessageId === output.turnId;
+  return !turnFinalIsSilent(ds, output.turnId) && !!replySourceMessageIdFor(ds, output.turnId);
 }

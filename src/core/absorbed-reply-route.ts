@@ -21,6 +21,8 @@ export interface AbsorbedReplyRoute {
   replyRoute?: string;
   /** The turn is an IM input with a frozen reply target of its own. */
   needsReply?: true;
+  /** The IM message id to quote/name when answering this turn on its own. */
+  replySourceMessageId?: string;
 }
 
 /** Whether `member`, absorbed into `host`, needs an answer separate from the
@@ -37,10 +39,15 @@ export function needsSeparateAbsorbedAnswer(
 
 const QUOTE_ID = /^om_[A-Za-z0-9_-]{1,120}$/;
 
+/** Whether `id` is a valid Feishu message id that may be quoted or named. */
+export function isQuoteMessageId(id: string | undefined): id is string {
+  return typeof id === 'string' && QUOTE_ID.test(id);
+}
+
 /** The line appended to an absorbed input that needs its own answer. It names
  *  only `--quote`: one spelling across every prompt the model sees. */
 export function absorbedReplyNote(messageId: string): string | undefined {
-  if (!QUOTE_ID.test(messageId)) return undefined;
+  if (!isQuoteMessageId(messageId)) return undefined;
   return [
     '<botmux_absorbed_reply>',
     `This message arrived while another task was running. The final reply of the running task will not reach its sender. Answer this message on its own with \`botmux send --quote ${messageId} --response-kind final "<answer>"\`.`,
