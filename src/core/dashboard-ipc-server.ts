@@ -144,6 +144,8 @@ import {
   writeManagedOriginAttestationProof,
 } from './managed-origin-attestation.js';
 import * as sessionStore from '../services/session-store.js';
+import { recordedAntigravityTransport } from '../services/antigravity-transport.js';
+import { coldResumeBackendCliEligible } from './cold-resume-backend.js';
 import { sessionTagSnapshot } from '../services/session-tag.js';
 import { applySessionRowCommand } from '../services/session-commands.js';
 import { cliSupportsNativeUsage } from '../services/transcript-resolver.js';
@@ -4985,7 +4987,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/suspend', async (_req, res, params) =
 });
 
 /** Mark or unmark one session for the tmux → hc cold-resume switch
- *  (`botmux session switch-backend`). Only marked sessions switch, and only
+ *  (`botmux session switch-backend`): Claude Code and Antigravity terminal
+ *  sessions (coldResumeBackendCliEligible). Only marked sessions switch, and only
  *  while the bot has `resumeFollowsBotBackend` and `backendType: 'hc'`. The
  *  mark takes effect at the session's next cold resume; it never touches a
  *  live worker. Host-only operator action. */
@@ -5008,10 +5011,13 @@ ipcRoute('POST', '/api/sessions/:sessionId/switch-backend', async (req, res, par
     let botCfg: BotConfig | undefined;
     try { botCfg = getBot(ds.larkAppId).config; } catch { /* reported as unknown below */ }
     const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg?.cliId;
-    if (enabled && (cliId !== 'claude-code' || ds.session.backendType !== 'tmux'
+    const agyTransport = cliId === 'antigravity'
+      ? recordedAntigravityTransport(config.session.dataDir, ds.session.sessionId) : undefined;
+    if (enabled && (!coldResumeBackendCliEligible(cliId, agyTransport) || ds.session.backendType !== 'tmux'
       || ds.adoptedFrom || ds.session.adoptedFrom || ds.session.pendingForkSession)) {
       return jsonRes(res, 409, {
         ok: false, error: 'not_eligible', cliId, backendType: ds.session.backendType ?? null,
+        ...(agyTransport !== 'terminal' && cliId === 'antigravity' ? { antigravityTransport: agyTransport ?? null } : {}),
       });
     }
     if (enabled) ds.session.coldResumeBackendOptIn = true;
