@@ -224,8 +224,25 @@ export class WorkerSessionEventScope {
     }
     const submission = this.submissions.get(this.turnKey(turnId, dispatchAttempt));
     if (!submission || submission.physicalId !== current.physicalId) return false;
+    const state = execution ? this.admissionStates.get(execution.executionId) : undefined;
+    if (state?.phase === 'reconciling') return false;
     if (this.isExecutionSettled(turnId, dispatchAttempt)) return false;
     return true;
+  }
+  /** Capture the exact submission origin for an unwritten `submitting` attempt
+   *  on the active physical process before `rollbackUnwrittenSubmission()`
+   *  clears local state, so the worker can atomically notify the daemon with
+   *  the original binding/runtime that opened the reservation. */
+  unwrittenSubmissionOrigin(turnId?: string, dispatchAttempt?: number): CapturedSessionOrigin | undefined {
+    if (!turnId) return undefined;
+    const key = this.turnKey(turnId, dispatchAttempt);
+    const submission = this.submissions.get(key);
+    if (!submission) return undefined;
+    if (this.current && submission.physicalId !== this.current.physicalId) return undefined;
+    const execution = this.executionForTurn(turnId, dispatchAttempt);
+    const state = execution ? this.admissionStates.get(execution.executionId) : undefined;
+    if (state && state.phase !== 'submitting' && state.phase !== 'queued') return undefined;
+    return this.snapshot(submission, execution);
   }
   /** Roll back a local submission reservation ONLY when the caller has proven
    *  the write never crossed an irreversible submission boundary (e.g.
@@ -243,6 +260,14 @@ export class WorkerSessionEventScope {
     const state = execution ? this.admissionStates.get(execution.executionId) : undefined;
     if (state && state.phase !== 'submitting' && state.phase !== 'queued') return false;
     this.submissions.delete(key);
+    const priorOrigins = this.origins.get(key);
+    if (priorOrigins) {
+      const remaining = priorOrigins.filter(entry =>
+        entry.binding.physicalId !== submission.physicalId
+        || (execution !== undefined && entry.execution.executionId !== execution.executionId));
+      if (remaining.length > 0) this.origins.set(key, remaining);
+      else this.origins.delete(key);
+    }
     if (execution && state && state.phase === 'submitting') {
       this.admissionStates.set(execution.executionId, { ref: execution, phase: 'queued' });
     }
