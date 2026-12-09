@@ -270,6 +270,17 @@ export interface CodexPendingTurn {
    * it into the execution already running, so the model answers it in the
    * middle of that work (see CodexMidTurnReplyCollector). */
   steeredMidTurn?: boolean;
+  /** Managed active-turn steer absorption: this input arrived while `host`
+   *  was still open without a terminal and was folded into `host`'s running
+   *  execution instead of evicting `host`. */
+  absorbedIntoTurnId?: string;
+  absorbedIntoDispatchAttempt?: number;
+  /** Transcript `<path>:<offset>` uuid of the `user` record that absorbed this
+   *  input into its host turn. */
+  absorbedAtUuid?: string;
+  /** Steered inputs absorbed into this running host turn (in absorption order).
+   *  Settled alongside the host when the host reaches its terminal edge. */
+  absorbedTurns?: CodexPendingTurn[];
   /** True when the turn was delivered via Codex RPC (turn/start) and the
    *  app-server has acknowledged it. RPC turns have no local transcript to
    *  ingest, so they can never reach the started state; this flag keeps the
@@ -404,6 +415,11 @@ export class CodexBridgeQueue {
    *  input. Never affects attribution; exceptions are swallowed. */
   private turnStartObserver?: (turn: CodexPendingTurn, evidence?: CodexTurnStartEvidence) => void;
   private localTurnsEnabled = false;
+  /** When enabled (managed active-turn steer adapters), a mid-turn user record
+   *  matching a pending mark while a non-local host turn is still open is
+   *  absorbed into that host (`host.absorbedTurns`) instead of evicting the
+   *  host from the queue. */
+  private activeTurnSteerAbsorption = false;
   /** See wholeInputSuccessor. Off unless the worker enables it for a driver
    *  whose transcript timestamps and submit order it trusts. */
   private wholeInputPassing = false;
@@ -802,6 +818,33 @@ export class CodexBridgeQueue {
     this.localTurnsEnabled = enabled;
     this.localLowerBoundMs = lowerBoundMs;
     if (enabled) this.bufferedUnmatched = [];
+  }
+
+  /** Enable or disable host-absorbs-member settlement for mid-turn steered
+   *  inputs on structured-bridge adapters that support all-source steer. */
+  setActiveTurnSteerAbsorption(enabled: boolean): void {
+    this.activeTurnSteerAbsorption = enabled;
+  }
+
+  /** Return the transcript-proven host turn that absorbed `(turnId, dispatchAttempt)`,
+   *  if that member is currently attached to a queued host turn. */
+  absorbedHostFor(
+    turnId: string | undefined,
+    dispatchAttempt?: number,
+  ): { hostTurnId: string; hostDispatchAttempt?: number } | undefined {
+    if (!turnId) return undefined;
+    for (const host of this.queue) {
+      const members = host.absorbedTurns;
+      if (!members?.length) continue;
+      if (members.some(member => member.turnId === turnId
+        && (dispatchAttempt === undefined ? member.dispatchAttempt === undefined : member.dispatchAttempt === dispatchAttempt))) {
+        return {
+          hostTurnId: host.turnId,
+          ...(host.dispatchAttempt !== undefined ? { hostDispatchAttempt: host.dispatchAttempt } : {}),
+        };
+      }
+    }
+    return undefined;
   }
 
   /** Push a pending Lark turn anchored to the message text. The fingerprint
@@ -1765,6 +1808,54 @@ export class CodexBridgeQueue {
         && ev.sourceTurnId !== this.collecting.sourceTurnId
         && !(this.collecting.replacementNativeTurnId === ev.sourceTurnId
           && this.collecting.sourceSessionId === ev.sourceSessionId);
+      if (this.activeTurnSteerAbsorption
+        && !this.localTurnsEnabled
+        && willStartNext
+        && this.collecting
+        && this.collecting.finalText === undefined
+        && !this.collecting.isLocal
+        && !this.isProvisionalTaskStart(this.collecting)
+        && !isDistinctNativeTurn
+        && ev.preserveCollecting !== true
+        && next!.turnId !== this.collecting.turnId) {
+        const host = this.collecting;
+        const member = next!;
+        const exactUserInputMatch = this.exactlyMatchesUserInput(member, ev);
+        const memberIdx = this.queue.indexOf(member);
+        if (memberIdx >= 0) this.queue.splice(memberIdx, 1);
+        member.started = true;
+        member.exactUserInputMatch = exactUserInputMatch;
+        member.cursorInputUserUuid = ev.cursorInputMarker?.userUuid;
+        member.passedBySuccessor = undefined;
+        member.restoredPassedRevivalUntilMs = undefined;
+        for (const turn of passed) {
+          turn.passedBySuccessor = true;
+          turn.restoredPassedRevivalUntilMs = undefined;
+        }
+        member.submitVerificationStartedAtMs = undefined;
+        member.unconfirmedAttributionStartedAtMs = undefined;
+        member.cliQueuedAtMs = undefined;
+        member.provisionalTaskStartedAtMs = undefined;
+        member.taskStartedRollbackAtMs = undefined;
+        member.sourceSessionId = ev.sourceSessionId;
+        member.sourceTurnId = ev.sourceTurnId;
+        member.sourceMessageId = ev.sourceMessageId;
+        this.rememberNativeUserMessage(ev);
+        member.transcriptStartTimeMs = ev.timestampMs;
+        member.nativeUserProof = !ev.cursorInputMarker || exactUserInputMatch
+          ? { uuid: ev.uuid, hash: createHash('sha256').update(ev.text).digest('hex'), timestampMs: ev.timestampMs }
+          : undefined;
+        member.markTimeMs = member.markTimeMs === undefined
+          ? ev.timestampMs
+          : Math.max(member.markTimeMs, ev.timestampMs);
+        member.steeredMidTurn = true;
+        member.absorbedIntoTurnId = host.turnId;
+        member.absorbedIntoDispatchAttempt = host.dispatchAttempt;
+        member.absorbedAtUuid = ev.uuid;
+        host.absorbedTurns = [...(host.absorbedTurns ?? []), member];
+        try { this.turnStartObserver?.(member, { exactUserInputMatch }); } catch { /* observer only */ }
+        return;
+      }
       if ((willStartNext || willSynthLocal)
         && this.collecting
         && this.collecting.finalText === undefined

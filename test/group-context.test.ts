@@ -243,7 +243,7 @@ describe('automatic group context preparation', () => {
     expect(value?.body).not.toContain('ambiguous later choice');
     expect(value?.incomplete).toBe(true);
   });
-  it('prepares task-bearing topic headers and configured triggers, but not native controls', () => {
+  it('prepares task-bearing topic headers, skill slash turns and configured triggers, but not native controls', () => {
     expect(groupContextQuery('/t 整理刚才的讨论')).toBe('整理刚才的讨论');
     expect(groupContextQuery('/topic 整理刚才的讨论')).toBe('整理刚才的讨论');
     expect(groupContextQuery('/solve 整理刚才的讨论', { configuredTrigger: true, renderedPrompt: '请整理刚才的讨论' })).toBe('请整理刚才的讨论');
@@ -252,5 +252,17 @@ describe('automatic group context preparation', () => {
     expect(groupContextQuery('')).toBe('');
     expect(groupContextQuery('   ')).toBe('');
     expect(groupContextQuery('/context-sharing off')).toBeUndefined();
+    expect(groupContextQuery('/close')).toBeUndefined();
+    expect(groupContextQuery('/cli agy')).toBeUndefined();
+    expect(groupContextQuery('!ls -la')).toBeUndefined();
+    // Skill / workflow slash turns open normal model turns and carry group background.
+    expect(groupContextQuery('/resume-chat')).toBe('/resume-chat');
+    expect(groupContextQuery('/resume-chat 继续推进 #123')).toBe('/resume-chat 继续推进 #123');
+    expect(groupContextQuery('/plan 设计新架构')).toBe('/plan 设计新架构');
+    // Multi-line discussion referencing slash commands is not a control command.
+    expect(groupContextQuery('/status\n/close')).toBe('/status\n/close');
+    // CLI/bot-configured raw passthrough commands skip preparation when passed in.
+    expect(groupContextQuery('/goal 跑通验证', { passthroughCommands: new Set(['/goal']) })).toBeUndefined();
+    expect(groupContextQuery('/goal 跑通验证')).toBe('/goal 跑通验证');
   });
 });

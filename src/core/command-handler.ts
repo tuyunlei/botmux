@@ -977,6 +977,8 @@ export interface CommandHandlerDeps {
    * Missing policy wiring fails closed rather than reviving a revoked fork. */
   canRunQueuedFork?: (source: DaemonSession, message: LarkMessage) => boolean;
   prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined;
+  /** Probe and cache the CLI version for a session's actual runtime installation. */
+  refreshCliVersion?: (cfg: { cliId: CliId; cliRuntime?: BotConfig['cliRuntime'] | import('../types.js').Session['cliRuntime']; cliPathOverride?: string }) => boolean;
   submitQueuedMessage?: (ds: DaemonSession, message: LarkMessage, text: string, replyTarget?: FrozenSessionReplyTarget) => Promise<boolean>;
   /** Task text attached to a successful native effort change uses normal input delivery. */
   submitEffortTask?: (ds: DaemonSession, message: LarkMessage, text: string, replyTarget?: FrozenSessionReplyTarget) => Promise<boolean>;
@@ -3444,6 +3446,14 @@ export async function handleCommand(
           if (selectedCliId === 'claude-code') {
             try { (await import('./worker-pool.js')).ensureCliEnv?.('claude-code'); } catch { /* best-effort */ }
           }
+          const selectedTarget = {
+            cliId: selectedCliId,
+            cliRuntime: ds.session.cliLaunchSnapshot?.cliRuntime ?? undefined,
+            cliPathOverride: ds.session.cliLaunchSnapshot?.cliPathOverride ?? undefined,
+          };
+          try { deps.refreshCliVersion?.(selectedTarget); } catch { /* best-effort */ }
+          const selectedVersion = getCurrentCliVersion(runtimeInstallationKey(selectedTarget));
+          if (selectedVersion !== 'unknown') ds.cliVersion = selectedVersion;
           await sessionReply(rootId, `CLI selected: ${selectedCliId}`);
         } else if (result === 'no_active_session') {
           await replyNoSession(replyHere, loc);
@@ -5720,27 +5730,33 @@ export async function handleCommand(
           const idle = formatUptime(Date.now() - ds.lastMessageAt);
           const termUrl = ds.workerPort ? buildTerminalUrl(ds) : '-';
           const botCfg = getBot(ds.larkAppId).config;
+          const effectiveCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
+          const usesBotDefaultCli = !ds.session.agentFrozen && !ds.session.cliLaunchSnapshot;
           const migratedFrozenRuntime = ds.session.agentFrozen && !ds.session.cliRuntime
             ? resolveCliRuntime({
-                cliId: ds.session.cliId ?? botCfg.cliId,
+                cliId: effectiveCliId,
                 cliPathOverride: ds.session.cliPathOverride,
                 context: 'status session cliRuntime',
               })
             : undefined;
-          const effectiveRuntime = ds.session.cliRuntime
+          const effectiveRuntime = ds.session.cliLaunchSnapshot?.cliRuntime
+            ?? ds.session.cliRuntime
             ?? migratedFrozenRuntime
-            ?? (!ds.session.agentFrozen ? botCfg.cliRuntime : undefined);
-          const effectivePath = ds.session.agentFrozen
-            ? ds.session.cliPathOverride
-            : ds.session.cliPathOverride ?? botCfg.cliPathOverride;
+            ?? (usesBotDefaultCli ? botCfg.cliRuntime : undefined);
+          const effectivePath = ds.session.cliLaunchSnapshot
+            ? ds.session.cliLaunchSnapshot.cliPathOverride ?? undefined
+            : ds.session.agentFrozen
+              ? ds.session.cliPathOverride
+              : ds.session.cliPathOverride ?? botCfg.cliPathOverride;
           const runtimeName = configuredRuntimeDisplayName(effectiveRuntime)
-            ?? getCliDisplayName(ds.session.cliId ?? botCfg.cliId);
-          const latestRuntimeVersion = getCurrentCliVersion(runtimeInstallationKey({
-            cliId: ds.session.cliId ?? botCfg.cliId,
+            ?? getCliDisplayName(effectiveCliId);
+          const statusVersionTarget = {
+            cliId: effectiveCliId,
             cliRuntime: effectiveRuntime,
             cliPathOverride: effectivePath,
-          }));
-          const effectiveCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
+          };
+          try { deps.refreshCliVersion?.(statusVersionTarget); } catch { /* best-effort */ }
+          const latestRuntimeVersion = getCurrentCliVersion(runtimeInstallationKey(statusVersionTarget));
           const agyAccountLine = effectiveCliId === 'antigravity'
             ? formatAntigravityStatusLine({
                 sessionAccountId: ds.antigravityAccountId ?? ds.session.antigravityAccountId,
