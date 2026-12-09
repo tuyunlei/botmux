@@ -28,7 +28,8 @@ import { awaySummaryFocusRefusal } from '../../src/services/away-summary-focus.j
 import { paneReplyDeliveryFromProcessTree } from '../../src/services/pane-reply-delivery.js';
 import { createUsageLimitTracker } from '../../src/utils/usage-limit-tracker.js';
 import { REPLY_DELIVERY_ENV } from '../../src/services/send-completion-hint.js';
-import { automaticScheduledInputTask, coalesceAutomaticScheduledInputs, heldBotInputAllowsTypeAhead, isHeldBotInput, promoteInteractiveInputPastQuotaSchedules, scheduledRecoveryInputTask } from '../../src/utils/pending-input-queue.js';
+import { prefixRestartNote, restartNoteMayPrefix } from '../../src/services/restart-interruption.js';
+import { automaticScheduledInputTask, coalesceAutomaticScheduledInputs, heldBotInputAllowsTypeAhead, isHeldBotInput, promoteInteractiveInputPastQuotaSchedules, promoteQuotaGrantPastHeldInputs, scheduledRecoveryInputTask } from '../../src/utils/pending-input-queue.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { isCriticalInterruptKey } from '../../src/adapters/backend/critical-control-key.js';
 import { removeTakenUnsentInputs } from '../../src/services/unsent-input-journal.js';
@@ -306,6 +307,8 @@ function transpiledWorkerFunction(name: string): string {
  */
 function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | symbol): unknown {
   if (key === 'antigravityQuietFooterTaskHolds') return (scope[key] ??= new WeakMap());
+  // Isolated function and IPC fixtures have no native Claude viewport.
+  if (key === 'claudeOwnerChooserHoldsInput') return () => false;
   // The recovery's own tests inject its real controller. Older isolated
   // function fixtures have no backend lifecycle and must not start one.
   if (key === 'requestMissingBackendRecovery') return (scope.requestMissingBackendRecovery ??= () => {});
@@ -314,6 +317,12 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'automaticScheduledInputTask') return automaticScheduledInputTask;
   if (key === 'scheduledRecoveryInputTask') return scheduledRecoveryInputTask;
   if (key === 'promoteInteractiveInputPastQuotaSchedules') return promoteInteractiveInputPastQuotaSchedules;
+  if (key === 'promoteQuotaGrantPastHeldInputs') return promoteQuotaGrantPastHeldInputs;
+  if (key === 'prefixRestartNote') return prefixRestartNote;
+  if (key === 'restartNoteMayPrefix') return restartNoteMayPrefix;
+  if (['promoteQuotaGrant', 'prefixRestartNoteInPlace', 'stripRestartNoteInPlace', 'rekeyQueuedInputContent'].includes(String(key))) {
+    return loadWorkerFunction(String(key), scope);
+  }
   if (key === 'isHeldBotInput') return isHeldBotInput;
   if (key === 'heldBotInputAllowsTypeAhead') return heldBotInputAllowsTypeAhead;
   if (key === 'coalesceAutomaticScheduledInputs') return coalesceAutomaticScheduledInputs;
@@ -565,10 +574,20 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // Input-focus guard is inert unless a fixture explicitly models a dialog or
     // draft. This keeps unrelated worker-function tests on their original path.
     if (key === 'sessionInputBlocksDeliveryNow') return () => false;
-    // TEMPORARY (fork-only): the Claude account-owner chooser hold is inert
-    // unless a fixture models it; its own suites drive the real worker.
-    if (key === 'claudeOwnerChooserHoldsInput') return () => false;
     if (key === 'noteOwnerChooserInputWrite') return () => {};
+    if (key === 'claudeLimitEvidenceAfterMs') return 0;
+    if (key === 'claudeQuotaBlocksAutomatic') return () => {
+      const tracker = scope.usageLimitTracker as { detectedThisTurn(seq: number): boolean; currentTurn(): number } | undefined;
+      return tracker?.detectedThisTurn(tracker.currentTurn()) ?? false;
+    };
+    if (key === 'claudeQuotaCanWrite') return () => true;
+    // The episode holds come from the real functions, which are inert with no
+    // quota evidence fence (claudeLimitEvidenceAfterMs 0 above).
+    if (key === 'automaticInputHeldByQuota' || key === 'claudeRawInputHeldByQuota') {
+      if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
+      return dependencies.get(key);
+    }
+    if (key === 'claudeQuotaState' || key === 'ownerChooserPermit') return undefined;
     if (key === 'ownerChooserRunActive') return () => false;
     if (key === 'ownerChooserEligible') return () => false;
     if (key === 'recordStructuredInput') return () => {};

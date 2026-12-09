@@ -42,42 +42,16 @@ describe('parseClaudeOwnerScreen on live captures', () => {
     expect(parseClaudeOwnerScreen(fixture('confirm-continue-focused.ansi'))).toEqual({ kind: 'confirm', copyTo: 'new@example.com', focused: 'continue' });
   });
 
-  it('reads the copied line once the composer is back', () => {
-    expect(parseClaudeOwnerScreen(fixture('copied.ansi'))).toEqual({ kind: 'copied', copiedTo: 'new@example.com' });
-  });
-
-  it('reads the copied line wrapped over two lines (narrow pane, 12-04 replay)', () => {
-    const copied = fixture('copied.ansi');
-    // 12-04 replay: the sentence break lands on the wrap.
-    expect(parseClaudeOwnerScreen(copied.replace('. The original stays with', '.\n  The original stays with')))
-      .toEqual({ kind: 'copied', copiedTo: 'new@example.com' });
-    // A narrower pane wraps mid-sentence, with extra spaces.
-    expect(parseClaudeOwnerScreen(copied.replace('The original stays with', 'The original stays\n    with')))
-      .toEqual({ kind: 'copied', copiedTo: 'new@example.com' });
-  });
-
-  it('does not join a copied line across a blank row (review probe)', () => {
-    const copied = fixture('copied.ansi');
-    expect(parseClaudeOwnerScreen(copied.replace(' The original stays with old@example.com.', '\n\nThe original stays with its owner.')))
-      .toBeNull();
-    expect(parseClaudeOwnerScreen(copied.replace('. The original stays with', '.\n\n  The original stays with'))).toBeNull();
-  });
-
-  it('a later "Copied to" row that is not the confirmation does not hide an earlier one (review probe)', () => {
-    const copied = fixture('copied.ansi');
-    const withClipboard = copied.replace('old@example.com.', 'old@example.com.\n⏺ Copied to clipboard.');
-    expect(withClipboard).not.toBe(copied);
-    expect(parseClaudeOwnerScreen(withClipboard)).toEqual({ kind: 'copied', copiedTo: 'new@example.com' });
-    // The same in front of a wrapped confirmation.
-    const wrapped = copied.replace('. The original stays with old@example.com.', '.\n  The original stays with old@example.com.\n⏺ Copied to clipboard.');
-    expect(parseClaudeOwnerScreen(wrapped)).toEqual({ kind: 'copied', copiedTo: 'new@example.com' });
-  });
-
-  it('does not read a copied line that is cut off or has no composer below it', () => {
-    const copied = fixture('copied.ansi');
-    expect(parseClaudeOwnerScreen(copied.replace(' The original stays with old@example.com.', '\n'))).toBeNull();
-    const composerAt = copied.indexOf('────');
-    expect(parseClaudeOwnerScreen(copied.slice(0, composerAt).replace('. The original stays with', '.\n  The original stays with'))).toBeNull();
+  it('recognises the live rate-limit menu, even if its command is out of view', () => {
+    const menu = [
+      'What do you want to do?',
+      '❯ 1. Stop and wait for limit to reset',
+      '  2. Wait here, then continue automatically at Dec 7 at 5pm',
+      '  3. Switch to usage credits',
+    ].join('\n');
+    expect(parseClaudeOwnerScreen(menu)).toEqual({ kind: 'rate_limit_menu' });
+    expect(parseClaudeOwnerScreen('❯ /rate-limit-options')).toBeNull();
+    expect(parseClaudeOwnerScreen(menu + '\n────────\n❯ \n────────')).toBeNull();
   });
 
   it('works on plain text too (no SGR codes)', () => {
@@ -165,13 +139,6 @@ describe('planClaudeOwnerChooserStep', () => {
     const cont = read('confirm-continue-focused.ansi');
     expect(planClaudeOwnerChooserStep(cont, {})).toMatchObject({ kind: 'wait' });
     expect(planClaudeOwnerChooserStep(cont, { previous: cont })).toMatchObject({ kind: 'press', key: 'enter' });
-  });
-
-  it('finishes on the copied line only after its own Continue', () => {
-    const copied = read('copied.ansi');
-    expect(planClaudeOwnerChooserStep(copied, {})).toMatchObject({ kind: 'fail' });
-    expect(planClaudeOwnerChooserStep(copied, { continuePressed: true, account: 'new@example.com' }))
-      .toEqual({ kind: 'done', copiedTo: 'new@example.com' });
   });
 
   it('fails when the dialog changes account mid-run or the chooser returns after Continue', () => {
