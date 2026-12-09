@@ -1687,7 +1687,8 @@ import { admitScheduledInput } from './scheduled-input-admission.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from './scheduled-send.js';
 import { findScheduleRunTrigger } from '../services/schedule-run-log-store.js';
 import { triggerFailureStaysWithCaller, turnFailureAudience, type TurnFailureAudience } from './turn-failure-notice.js';
-import { allowsAbsorbedTriggerReply, inheritActiveTurnFinalSuppression, isTriggerFailureSuppressed, isTriggerFinalSuppressed, isTriggerOutputSuppressed, recordTriggerFailureSuppression } from './trigger-final-suppression.js';
+import { allowsAbsorbedMemberReply, workerReplyRouteFor } from './absorbed-reply-dispatch.js';
+import { inheritActiveTurnFinalSuppression, isTriggerFailureSuppressed, isTriggerFinalSuppressed, isTriggerOutputSuppressed, recordTriggerFailureSuppression } from './trigger-final-suppression.js';
 import { writeDeferredTopicBinding } from './deferred-topic-binding.js';
 import {
   currentDeviceIsolationFreezeLease,
@@ -24734,6 +24735,7 @@ function sendWorkerInputUnmetered(
     ...(nativeSessionTitlePrompt ? { nativeSessionTitlePrompt } : {}),
     ...(effectiveTurnId ? { turnId: effectiveTurnId } : {}),
     ...(replyTurnId ? { replyTurnId } : {}),
+    ...workerReplyRouteFor(ds, effectiveTurnId, replyTurnId, opts.dispatchAttempt),
     ...(opts.dispatchAttempt !== undefined ? { dispatchAttempt: opts.dispatchAttempt } : {}),
     ...(opts.durablePrimaryInbox ? { durablePrimaryInbox: true } : {}),
     ...(codexAppDispatchId ? { codexAppDispatchId } : {}),
@@ -29202,6 +29204,7 @@ function forkWorkerPrepared(
   initializeWorkerIpcBootstrap(worker);
   initMsg.scheduledRun = scheduledRunForWorker(ds, initMsg.turnId);
   initMsg.scheduledRuns = scheduledRunsForWorker(ds);
+  Object.assign(initMsg, workerReplyRouteFor(ds, initMsg.turnId, initMsg.replyTurnId, initMsg.dispatchAttempt));
   rememberScheduledTurnCaller(ds, initAttributionTurnId, initTrustedCaller);
   {
     const initCallerOpenId = turnCallerOpenIdFor(ds, initMsg.turnId);
@@ -40870,7 +40873,7 @@ function setupWorkerHandlers(
     // cannot make an intentionally internal output eligible for a group reply.
     if (msg.type === 'absorbed_reply' && !msg.progress && isTriggerOutputSuppressed(ds, msg)) return;
     if (msg.type === 'final_output' && !msg.codexAppSettlement
-      && (triggerOutputWithheld(ds, msg) || (msg.absorbedTriggerHost && !allowsAbsorbedTriggerReply(ds, msg)))) {
+      && (triggerOutputWithheld(ds, msg) || (msg.absorbedHost && !allowsAbsorbedMemberReply(ds, msg)))) {
       if (ds.worker !== worker || (msg.sessionId !== undefined && msg.sessionId !== ds.session.sessionId)) return;
       if (!msg.handoff) {
         finalOutputPersistAck(worker, msg, ds)(true);
@@ -45180,6 +45183,7 @@ function forkAdoptWorkerUnmetered(
   initMsg.scheduledRuns = scheduledRunsForWorker(ds);
   const oncallTraceDir = workerOncallTraceDir(ds, botCfg, { cliId: adoptedCliId, model: initMsg.model, workingDir: adopted.cwd });
   if (oncallTraceDir) initMsg.oncallTraceDir = oncallTraceDir;
+  Object.assign(initMsg, workerReplyRouteFor(ds, initMsg.turnId, initMsg.replyTurnId, initMsg.dispatchAttempt));
   // IPC handlers capture the contract at registration time, before the child
   // requests its first runtime reservation (including restored adopt sessions).
   ds.initConfig = initMsg;
