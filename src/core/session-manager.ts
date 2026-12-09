@@ -34,6 +34,7 @@ import { turnInputGranted } from './plugins/turn-input/config.js';
 import * as sessionStore from '../services/session-store.js';
 import type { TakeoverFailureBudget } from './takeover-failure-budget.js';
 import { groupContextEpoch, groupContextForPrompt } from '../services/group-context-prompt.js';
+import { freezeGroupContextForTurn, groupContextConversationForSession, turnGroupBackgroundRequest } from '../services/group-context-runtime.js';
 import {
   bindRuntimeTaskRootMessageId,
   completeRuntimeTaskRootSession,
@@ -1563,20 +1564,34 @@ function relatedTopicsForInput(sessionId: string): string | undefined {
   }
 }
 
-/** Only an already-authorized, message-bound group activation may add history. */
+/** Shared group background for one turn of a session bound to a group chat.
+ * Every source takes this path: a Feishu message, an agents-bridge/trigger
+ * turn, a dispatch receipt, a scheduled fire. A bundle prepared at admission is
+ * reused; otherwise the background is frozen here from the journal, starting
+ * after what this native conversation was already given. It stays background:
+ * the renderer marks it untrusted history, never the turn's task. */
 function backgroundForInput(sessionId: string, cliId: string | undefined, opts?: {
   larkAppId?: string; chatId?: string; turnId?: string; promptInjection?: PromptInjection;
+  /** The turn's own text, used only to rank older sources. */
+  query?: string;
 }) {
   if (!opts?.larkAppId || !opts.chatId?.startsWith('oc_') || !opts.turnId
     || sessionIsNoTransport(opts.larkAppId, opts.chatId)
     || zeroPromptInjectionForBot(opts.larkAppId, cliId, opts.promptInjection)) return undefined;
   const nativeSession = sessionStore.getSession(sessionId);
   const nativeId = nativeSession?.cliSessionId;
+  const { larkAppId: appId, chatId, turnId } = opts;
   return groupContextForPrompt({
-    appId: opts.larkAppId, chatId: opts.chatId, turnId: opts.turnId, sessionId,
-    epoch: groupContextEpoch(sessionId, nativeId, cliId, opts.turnId),
+    appId, chatId, turnId, sessionId,
+    epoch: groupContextEpoch(sessionId, nativeId, cliId, turnId),
     ...(nativeSession?.workerGeneration !== undefined ? { workerGeneration: nativeSession.workerGeneration } : {}),
     promptInjection: opts.promptInjection,
+    // A raw CLI command is not a model activation and carries no background.
+    freeze: /^\s*[/!]/.test(opts.query ?? '') ? undefined : () => freezeGroupContextForTurn(turnGroupBackgroundRequest({
+      appId, chatId, turnId, query: opts.query ?? '', createTime: Date.now(),
+      conversation: groupContextConversationForSession(nativeSession ?? {}),
+      session: { sessionId, nativeSessionId: nativeId, cliId },
+    })),
   });
 }
 
@@ -2130,7 +2145,7 @@ export function buildNewTopicCliInput(
     promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, cliId),
     workflowNodeSession: opts?.workflowNodeSession ?? isWorkflowNodeSessionRow(sessionId),
   };
-  const background = backgroundForInput(sessionId, cliId, opts);
+  const background = backgroundForInput(sessionId, cliId, { ...opts, query: userMessage });
   if (background) {
     opts = { ...opts, sharedGroupContext: background.body };
     attachments = mergeBackgroundAttachments(attachments, background.attachments);
@@ -3051,7 +3066,7 @@ function buildFollowUpCliInputUnmarked(
   opts = { ...opts,
     relatedTopics: opts?.relatedTopics ?? relatedTopicsForInput(sessionId),
     promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, opts?.cliId) };
-  const background = backgroundForInput(sessionId, opts.cliId, opts);
+  const background = backgroundForInput(sessionId, opts.cliId, { ...opts, query: content });
   if (background) opts = {
     ...opts, sharedGroupContext: background.body,
     attachments: mergeBackgroundAttachments(opts.attachments, background.attachments),
@@ -3207,7 +3222,7 @@ export function buildGroupContextBridgeInput(content: string, sessionId: string,
   attachments?: LarkAttachment[]; mentions?: LarkMention[]; selfMention?: { name?: string | null; openId?: string | null }; locale?: Locale;
 }): string {
   // Native commands are not model activations and must remain raw commands.
-  const background = /^\s*[/!]/.test(content) ? undefined : backgroundForInput(sessionId, opts.cliId, opts);
+  const background = /^\s*[/!]/.test(content) ? undefined : backgroundForInput(sessionId, opts.cliId, { ...opts, query: content });
   return buildBridgeInputContent(content, {
     ...opts, sharedGroupContext: background?.body,
     attachments: mergeBackgroundAttachments(opts.attachments, background?.attachments),

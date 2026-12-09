@@ -14722,6 +14722,7 @@ async function cmdSend(
       }, resolveDataDir()) : undefined;
   const outboundReceiptOptions = () => receiptOptionsForSend({
     originSessionId, sessionId: sid, originTurnId, originDispatchAttempt,
+    originSourceMessageId: originTurnId ? originSession?.turnReplyContexts?.[originTurnId]?.sourceMessageId : undefined,
     sessionChatId: s.chatId, overrideChatId, sendInto,
   });
   // Outbound hooks are a distinct post-provider effect. Preserve normal hook
