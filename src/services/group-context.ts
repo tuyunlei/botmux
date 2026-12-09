@@ -226,6 +226,52 @@ async function bounded<T>(work: (signal: AbortSignal) => Promise<T>, timeoutMs: 
   }
 }
 
+function frozenBundle(
+  request: GroupContextTurnRequest, rendered: LocalConversationRender, gaps: ReadonlySet<string>,
+  attachments: readonly LarkAttachment[], now?: () => number,
+): PreparedConversationContext {
+  return {
+    appId: request.appId,
+    chatId: request.chatId,
+    turnId: request.turnId,
+    createdAt: (now ?? Date.now)(),
+    body: rendered.body,
+    includedSeqs: rendered.includedSeqs,
+    ...(request.nativeInputSeqs?.length ? { nativeInputSeqs: [...request.nativeInputSeqs] } : {}),
+    throughSeq: rendered.throughSeq,
+    incomplete: gaps.size > 0 || rendered.truncated,
+    ...(request.epoch !== undefined ? { epoch: request.epoch } : {}),
+    ...(attachments.length ? { attachments: [...attachments] } : {}),
+    ...(rendered.sources.length ? { sources: rendered.sources } : {}),
+  };
+}
+
+/** Freeze a turn's background from the local journal at input assembly.
+ * Every turn of a group-bound session reaches this, whatever started it: a
+ * turn whose admission already prepared a bundle (with a Feishu re-check and
+ * historical attachments) reuses it; any other turn is frozen here with the
+ * same renderer, window, budget and delivered-coverage subtraction. It never
+ * reads Feishu; `journalGap` names why the journal may lag the chat (for
+ * example no completed history re-check in this process), and that gap is
+ * rendered as incompleteness instead of being hidden. */
+export function createLocalGroupContextFreezer(deps: Pick<GroupContextPreparationDeps,
+  'settings' | 'readPrepared' | 'writePrepared' | 'readLocal' | 'deliveredSeqs' | 'now'> & {
+  journalGap?: (appId: string, chatId: string) => string | undefined;
+}) {
+  return (request: GroupContextTurnRequest): PreparedConversationContext | undefined => {
+    if (!/^oc_[A-Za-z0-9_-]+$/.test(request.chatId) || !request.appId || !request.turnId) return undefined;
+    const settings = deps.settings(request.appId, request.chatId);
+    if (!settings.enabled) return undefined;
+    const previous = deps.readPrepared(request.appId, request.chatId, request.turnId, request.epoch);
+    if (previous) return previous;
+    const gaps = new Set<string>();
+    const lag = deps.journalGap?.(request.appId, request.chatId);
+    if (lag) gaps.add(lag);
+    const rendered = renderLocalConversation(request, settings, deps, gaps);
+    return deps.writePrepared(frozenBundle(request, rendered, gaps, [], deps.now));
+  };
+}
+
 /** Prepare background data only. This module has no worker/model dispatch path. */
 export function createGroupContextPreparer(deps: GroupContextPreparationDeps) {
   const inFlight = new Map<string, Promise<PreparedConversationContext | undefined>>();
@@ -270,20 +316,7 @@ export function createGroupContextPreparer(deps: GroupContextPreparationDeps) {
       // Attachment resolution may have added a gap after the body was rendered;
       // the stored incompleteness flag must reflect it, so re-render once.
       const rendered = gaps.size === gapsBeforeAttachments ? local : renderLocalConversation(request, settings, deps, gaps);
-      return deps.writePrepared({
-        appId: request.appId,
-        chatId: request.chatId,
-        turnId: request.turnId,
-        createdAt: (deps.now ?? Date.now)(),
-        body: rendered.body,
-        includedSeqs: rendered.includedSeqs,
-        ...(request.nativeInputSeqs?.length ? { nativeInputSeqs: [...request.nativeInputSeqs] } : {}),
-        throughSeq: rendered.throughSeq,
-        incomplete: gaps.size > 0 || rendered.truncated,
-        ...(request.epoch !== undefined ? { epoch: request.epoch } : {}),
-        ...(attachments.length ? { attachments } : {}),
-        ...(rendered.sources.length ? { sources: rendered.sources } : {}),
-      });
+      return deps.writePrepared(frozenBundle(request, rendered, gaps, attachments, deps.now));
     };
     const pending = run();
     inFlight.set(key, pending);
