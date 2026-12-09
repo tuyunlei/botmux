@@ -623,7 +623,7 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       const claudeBridgeActive = false, codexBridgeActive = false;
       const lastInitConfig = { cliId: 'dsh-tui' }, cliAdapter = { reliableTurnTerminal: false };
       // This transport does not acquire a Claude foreground lease.
-      const foregroundReady = false, serialClaude = false, claudeSteering = false;
+      const foregroundReady = false, serialClaude = false, claudeSteering = false, adapterSteering = false;
       const opensForegroundFromSteerDraft = false;
       // Durable output handoff is negotiated per worker init; this queue-only
       // harness runs without one, so the fence write stays inert (the guard
