@@ -1975,6 +1975,68 @@ describe('scheduled admission at the real worker drain', () => {
     expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual([turnId]);
   });
 
+  it('lets only the granted Claude recovery prompt pass the quota-held scheduled head', () => {
+    const h = ready();
+    h.usesClaudeForegroundFifo = () => true;
+    h.claudeQuotaState = { active: { id: 'limit' } };
+    h.claudeQuotaBlocksAutomatic = () => true;
+    const human = { turnId: 'om_human', content: 'recover', trustedCaller: {
+      requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const,
+    } };
+    h.pendingMessages.push(human);
+    const promote = loadWorkerFunction<() => boolean>('promotePendingHumanInterruption', h);
+    expect(promote()).toBe(false);
+    h.ownerChooserPermit = { id: 'grant', used: false };
+    h.claudeQuotaCanWrite = () => false;
+    expect(promote()).toBe(false);
+    h.claudeQuotaCanWrite = (item: typeof human) => item === human;
+    expect(promote()).toBe(true);
+    expect(h.pendingMessages.map(item => item.turnId)).toEqual(['om_human', turnId]);
+  });
+
+  it('moves the granted person past a restart note the quota holds on a scheduled turn', () => {
+    const h = ready();
+    h.usesClaudeForegroundFifo = () => true;
+    h.claudeQuotaState = { active: { id: 'limit' } };
+    h.claudeQuotaBlocksAutomatic = () => true;
+    h.cliSpawnGeneration = 3;
+    // fork.72's restart note carries the scheduled turn id but no scheduled run.
+    h.pendingMessages.splice(0, h.pendingMessages.length,
+      { turnId, content: 'restart note', restartNote: 'restart note', restartNoteOnly: true as const });
+    const human = { turnId: 'om_human', content: 'recover', trustedCaller: {
+      requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const,
+    } };
+    h.pendingMessages.push(human);
+    const promote = loadWorkerFunction<() => boolean>('promotePendingHumanInterruption', h);
+    h.ownerChooserPermit = { id: 'grant', turnId: 'om_human', generation: 2, used: false };
+    expect(promote()).toBe(false);
+    h.ownerChooserPermit = { id: 'grant', turnId: 'om_human', generation: 3, used: false };
+    expect(promote()).toBe(true);
+    // The note rides on the person's input instead of following it, stale.
+    expect(h.pendingMessages.map(item => item.turnId)).toEqual(['om_human']);
+    expect(h.pendingMessages[0]).toMatchObject({ content: 'restart note\n\nrecover', logicalContent: 'recover',
+      restartNote: 'restart note', restartNoteOriginalContent: 'recover' });
+  });
+
+  it('moves a restart note prefixed on a held scheduled input onto the granted person', () => {
+    const h = ready();
+    h.usesClaudeForegroundFifo = () => true;
+    h.claudeQuotaState = { active: { id: 'limit' } };
+    h.claudeQuotaBlocksAutomatic = () => true;
+    h.cliSpawnGeneration = 3;
+    const sched = { ...scheduled(), content: 'NOTE\n\nrun', restartNote: 'NOTE', restartNoteOriginalContent: 'run', logicalContent: 'run' };
+    const other = { ...scheduled(), turnId: 'schedule:bbbbbbbb:12345678-1234-1234-1234-123456789abc', content: 'next' };
+    const human = { turnId: 'om_human', content: 'recover', trustedCaller: {
+      requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const,
+    } };
+    h.pendingMessages.splice(0, h.pendingMessages.length, sched, other, human);
+    h.ownerChooserPermit = { id: 'grant', turnId: 'om_human', generation: 3, used: false };
+    expect(loadWorkerFunction<() => boolean>('promotePendingHumanInterruption', h)()).toBe(true);
+    expect(h.pendingMessages.map(item => item.content)).toEqual(['NOTE\n\nrecover', 'run', 'next']);
+    expect(h.pendingMessages[1]).not.toHaveProperty('restartNote');
+    expect(h.pendingMessages[1]).not.toHaveProperty('restartNoteOriginalContent');
+  });
+
   it('STOP clears the associated automatic backlog while ordinary, manual and other-task inputs stay usable', async () => {
     const h = ready(); h.currentBotmuxTurnId = turnId;
     const manual = { ...scheduled(), turnId: 'schedule:a1b2c3d4:aaaaaaaa-1234-1234-1234-123456789abc',
