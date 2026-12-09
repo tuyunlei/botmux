@@ -12453,20 +12453,26 @@ function advanceQueuedTypeAheadTurn(reason: string): boolean {
     }
     const alreadySettled = typeof settledAbsorbedTurnsByKey !== 'undefined'
       && settledAbsorbedTurnsByKey.has(`${head.turnId}\0${head.dispatchAttempt ?? ''}`);
-    const absorbedIntoCurrentHost = head.inputConsumed === true
-      && !!currentBotmuxTurnId
-      && head.absorbedIntoTurnId === currentBotmuxTurnId
-      && head.absorbedIntoDispatchAttempt === currentBotmuxDispatchAttempt;
-    const absorbedIntoFinishedHost = absorbedIntoCurrentHost
-      && !!currentBotmuxTurnId
-      && turnTerminalEmitted(currentBotmuxTurnId, currentBotmuxDispatchAttempt);
+    // Claude already consumed this input as a member of another turn. Once
+    // that host's terminal is out, the member is settled by the host or by its
+    // own follow-up turn, never by becoming the active turn. The host need not
+    // be the current turn: after a first-turn /stop without an interrupt record
+    // the abandoned opening stays current while a batch host runs
+    // (bridge-turn-queue.ts startedAtBatchBoundary).
+    const memberHostTurnId = head.inputConsumed === true
+      && !!head.absorbedIntoTurnId
+      && head.absorbedIntoTurnId !== head.turnId
+      ? head.absorbedIntoTurnId
+      : undefined;
+    const absorbedIntoFinishedHost = !!memberHostTurnId
+      && turnTerminalEmitted(memberHostTurnId, head.absorbedIntoDispatchAttempt);
     if (alreadySettled || absorbedIntoFinishedHost) {
-      if (absorbedIntoFinishedHost && typeof rememberSettledAbsorbedTurn === 'function' && currentBotmuxTurnId) {
+      if (absorbedIntoFinishedHost && typeof rememberSettledAbsorbedTurn === 'function' && memberHostTurnId) {
         rememberSettledAbsorbedTurn({
           turnId: head.turnId,
           ...(head.dispatchAttempt !== undefined ? { dispatchAttempt: head.dispatchAttempt } : {}),
-          hostTurnId: currentBotmuxTurnId,
-          ...(currentBotmuxDispatchAttempt !== undefined ? { hostDispatchAttempt: currentBotmuxDispatchAttempt } : {}),
+          hostTurnId: memberHostTurnId,
+          ...(head.absorbedIntoDispatchAttempt !== undefined ? { hostDispatchAttempt: head.absorbedIntoDispatchAttempt } : {}),
         });
       }
       const canTombstone = head.dispatchAttempt === undefined;
@@ -40448,9 +40454,47 @@ async function flushPending(): Promise<void> {
   // pending adopt writes re-arm inside writeAdoptMessage. Clearing readiness
   // here would make an adopt rename's in-queue readiness recheck always see a
   // synthetic false. Normal prompt/startup flushes keep the original re-arm.
-  if (!rawInputReady && !supportedSessionRenameReady && !adoptInputReady && !foregroundReady) {
-    beginCliWriteCycle();
-  }
+  const flushLevelWriteCycle = !rawInputReady && !supportedSessionRenameReady && !adoptInputReady && !foregroundReady;
+  const foregroundClosedAtFlushStart = serialClaude && flushLevelWriteCycle
+    && typeof backgroundTaskTracker?.canStartForegroundTurn === 'function'
+    && backgroundTaskTracker.canStartForegroundTurn();
+  if (flushLevelWriteCycle) beginCliWriteCycle();
+  const headAtFlushStart = pendingMessages[0];
+  const backendAtFlushStart = backend;
+  const generationAtFlushStart = cliSpawnGeneration;
+  const webGenerationAtFlushStart = webTerminalInputGeneration;
+  const startupCommandsRanAtFlushStart = hasRunStartupCommands;
+  let writeStartedInThisFlush = false;
+  let flushRedriveQueued = false;
+  // The flush-level write cycle above revoked readiness and reset the idle
+  // detector before anything was written. When the flush then leaves without
+  // touching the CLI, an idle Claude draws no new prompt and reports no new
+  // idle, so nothing would hand that readiness back (2026-12-09 incident:
+  // work/2026-12/09/mem0-group-message-lost). Put it back only on native
+  // evidence that Claude is still idle: no started turn, a closed transcript
+  // turn and no program-status busy record. Anything else ends in a real turn
+  // boundary that re-drives the queue.
+  const restoreReadinessAfterUnwrittenFlush = (reason: string): boolean => {
+    if (!serialClaude || !flushLevelWriteCycle || !promptReadyAtFlushStart || isPromptReady) return false;
+    if (itemsWrittenInThisFlush > 0 || itemsDroppedInThisFlush > 0 || writeStartedInThisFlush) return false;
+    if (closeRequested || cliRestartInProgress || backend !== backendAtFlushStart
+      || cliSpawnGeneration !== generationAtFlushStart) return false;
+    // A web-terminal submit or startup command opens its own turn and edge.
+    if (webTerminalInputGeneration !== webGenerationAtFlushStart
+      || hasRunStartupCommands !== startupCommandsRanAtFlushStart) return false;
+    if (!headAtFlushStart || pendingMessages[0] !== headAtFlushStart) return false;
+    if (activeTurnAuthority.snapshot()?.started) return false;
+    // A host-written input whose turn has not shown up in the transcript yet.
+    if (typeof currentUnstartedDeferredClaudePtyReady === 'function' && currentUnstartedDeferredClaudePtyReady()) return false;
+    if (!bridgeJsonlPath || claudeTranscriptLatestTurnState(bridgeJsonlPath) !== 'closed') return false;
+    // Refuses while program-status holds a working or blocked record.
+    restoreSessionRenameReadiness(undefined);
+    if (!isPromptReady) return false;
+    // beginCliWriteCycle also marked the main turn open; no input reached it.
+    if (foregroundClosedAtFlushStart) backgroundTaskTracker.noteMainTurn(false);
+    log(`Restored prompt readiness after a flush that wrote nothing (reason=${reason} head=${headAtFlushStart.turnId?.slice(0, 16) ?? '-'})`);
+    return true;
+  };
 
   try {
     // Launch-failure guard, run ONCE per spawn on the first flush, BEFORE startup
@@ -40907,7 +40951,12 @@ async function flushPending(): Promise<void> {
           || cliRestartInProgress) break;
         if (readiness !== promptReadinessRevision || webGeneration !== webTerminalInputGeneration) {
           // The new edge could have tried to flush while we held the mutex.
-          if (isPromptReady) queueMicrotask(() => { void flushPending(); });
+          // Without one, this head is the only thing waiting and an idle
+          // Claude raises no further edge: restore readiness and re-drive once.
+          if (isPromptReady || restoreReadinessAfterUnwrittenFlush('turn-input-readiness-changed')) {
+            flushRedriveQueued = true;
+            queueMicrotask(() => { void flushPending(); });
+          }
           break;
         }
         if (pendingMessages[0] !== catalogAdmissionHead) continue;
@@ -41017,6 +41066,7 @@ async function flushPending(): Promise<void> {
       const isScheduledWrite = !!(item.turnId && parseScheduledTurnId(item.turnId));
       cliSubmissionInFlight = { item, generation: cliSpawnGeneration, composerOwned: false,
         ...(isScheduledWrite ? { scheduledWritePending: true } : {}) };
+      writeStartedInThisFlush = true;
       inlineParkedTraexSkillCatalog(item);
       attachDeferredPluginSkillCatalog(item);
       notePluginSkillCatalogWrite(item);
@@ -43131,6 +43181,9 @@ async function flushPending(): Promise<void> {
   } finally {
     if (cliSubmissionInFlight) settleSubmission(cliSubmissionInFlight.item);
     isFlushing = false;
+    // Any other exit before the write edge: later inputs and holds re-check a
+    // readiness that matches the idle CLI instead of a synthetic false.
+    if (pendingMessages.length > 0) restoreReadinessAfterUnwrittenFlush('no-write');
     if ((retriggerTraexNativeViewportRefresh || (traexFirstInputAdmissionPending && hasPendingInputForFlush()))
       && typeof scheduleTraexNativeViewportRefreshIfNeeded === 'function'
       && (typeof traexNativeViewportEvidence === 'undefined' || !activeTraexNativeViewportEvidence())) {
@@ -43142,7 +43195,7 @@ async function flushPending(): Promise<void> {
     // held. Consume that terminal edge after release, once, so the next exact
     // FIFO turn cannot be stranded. A blocked flush writes zero items and never
     // schedules itself again.
-    if (pendingMessages.length > 0 && (((serialRemoteTurns || serialClaude)
+    if (!flushRedriveQueued && pendingMessages.length > 0 && (((serialRemoteTurns || serialClaude)
       && itemsWrittenInThisFlush > 0 && isPromptReady)
       || (serialClaude && (
         claudeForegroundBoundary !== foregroundBoundaryAtEntry
