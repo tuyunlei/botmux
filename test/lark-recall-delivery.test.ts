@@ -87,54 +87,47 @@ it('leaves no prepared structured dispatch after a pre-write recall', async () =
 });
 
 it('a Codex App head recalled before its write drains the queued input behind it once the flush lets go', async () => {
-  vi.useFakeTimers();
-  try {
-    const { scope, flush } = workerSubmitHarness();
-    const head = scope.pendingMessages[0];
-    const next = { turnId: 'trg_next', dispatchAttempt: 1, content: 'next input',
-      codexAppInput: { text: 'next input', clientUserMessageId: 'trg_next' }, codexAppDispatchId: 'dispatch-next' };
-    scope.pendingMessages.push(next);
-    const { store, recall } = staged(scope.sessionId, head.turnId);
-    Object.assign(head, { codexAppInput: { text: 'secret', clientUserMessageId: head.turnId }, codexAppDispatchId: 'dispatch' });
-    let ledger: any[] = [head, next].map(item => ({ dispatchId: item.codexAppDispatchId, turnId: item.turnId,
-      dispatchAttempt: item.dispatchAttempt, state: 'accepted' }));
-    const written: string[] = [];
-    const terminals: unknown[] = [];
-    Object.assign(scope, {
-      codexAppRuntimeTypeAheadReady: () => true,
-      workerLarkRecall: () => store, recalledLarkInput, removePromptContextForTurn: vi.fn(),
-      lastInitConfig: { cliId: 'codex-app' }, isCodexAppCliId: () => true,
-      cliAdapter: { id: 'codex-app', reliableTurnTerminal: true,
-        writeStructuredInput: vi.fn(async (_handle: unknown, text: string) => { written.push(text); return { submitted: true }; }) },
-      codexAppTurnDispatchQueue: { reserve: () => ({ handle: 1 }), cancelExact: () => true },
-      codexAppTurnLiveness: { begin: () => 1, cancelExact: () => ({ cancelled: true }), hasActiveTurn: () => false },
-      codexAppReadyAuthority: { beginWork() {}, armLatePromptRecovery() {} },
-      requestCodexAppDispatchTransition: async (operation: string, [entry]: any[]) => {
-        const transition = operation === 'submit' ? prepareCodexAppDispatch : cancelCodexAppDispatch;
-        const result = transition(ledger, entry);
-        if (result.ok) ledger = result.ledger;
-        if (operation === 'submit' && entry.turnId === head.turnId) recall();
-        return result.ok;
-      },
-      emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
-      codexAppRecoveredDispatches: [],
-      shortCorrelationId: (id: string) => id,
-      rememberBounded: (set: Set<string>, value: string) => { set.add(value); },
-      submittedCodexAppReplyTurnIds: new Set<string>(),
-    });
-    loadRecallHelpers(scope);
-    const result = flush();
-    await vi.runAllTimersAsync();
-    await result;
-    expect(terminals).toContainEqual([head.turnId, 'cancelled', 'lark_message_recalled', head.dispatchAttempt]);
-    expect(written).not.toContain('secret');
-    // Nothing reached the runtime, so no ready edge follows: the veto itself
-    // drains the next input.
+  const { scope, flush } = workerSubmitHarness();
+  const head = scope.pendingMessages[0];
+  const next = { turnId: 'trg_next', dispatchAttempt: 1, content: 'next input',
+    codexAppInput: { text: 'next input', clientUserMessageId: 'trg_next' }, codexAppDispatchId: 'dispatch-next' };
+  scope.pendingMessages.push(next);
+  const { store, recall } = staged(scope.sessionId, head.turnId);
+  Object.assign(head, { codexAppInput: { text: 'secret', clientUserMessageId: head.turnId }, codexAppDispatchId: 'dispatch' });
+  let ledger: any[] = [head, next].map(item => ({ dispatchId: item.codexAppDispatchId, turnId: item.turnId,
+    dispatchAttempt: item.dispatchAttempt, state: 'accepted' }));
+  const written: string[] = [];
+  const terminals: unknown[] = [];
+  Object.assign(scope, {
+    codexAppRuntimeTypeAheadReady: () => true,
+    workerLarkRecall: () => store, recalledLarkInput, removePromptContextForTurn: vi.fn(),
+    lastInitConfig: { cliId: 'codex-app' }, isCodexAppCliId: () => true,
+    cliAdapter: { id: 'codex-app', reliableTurnTerminal: true,
+      writeStructuredInput: vi.fn(async (_handle: unknown, text: string) => { written.push(text); return { submitted: true }; }) },
+    codexAppTurnDispatchQueue: { reserve: () => ({ handle: 1 }), cancelExact: () => true },
+    codexAppTurnLiveness: { begin: () => 1, cancelExact: () => ({ cancelled: true }), hasActiveTurn: () => false },
+    codexAppReadyAuthority: { beginWork() {}, armLatePromptRecovery() {} },
+    requestCodexAppDispatchTransition: async (operation: string, [entry]: any[]) => {
+      const transition = operation === 'submit' ? prepareCodexAppDispatch : cancelCodexAppDispatch;
+      const result = transition(ledger, entry);
+      if (result.ok) ledger = result.ledger;
+      if (operation === 'submit' && entry.turnId === head.turnId) recall();
+      return result.ok;
+    },
+    emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
+    codexAppRecoveredDispatches: [],
+    shortCorrelationId: (id: string) => id,
+    rememberBounded: (set: Set<string>, value: string) => { set.add(value); },
+    submittedCodexAppReplyTurnIds: new Set<string>(),
+  });
+  loadRecallHelpers(scope);
+  await flush();
+  await vi.waitFor(() => {
     expect(scope.pendingMessages).not.toContain(next);
     expect(written).toContain('next input');
-  } finally {
-    vi.useRealTimers();
-  }
+  });
+  expect(terminals).toContainEqual([head.turnId, 'cancelled', 'lark_message_recalled', head.dispatchAttempt]);
+  expect(written).not.toContain('secret');
 });
 
 it.each([['during paste', 1], ['before paste after the write lock wait', 0]])(
@@ -189,241 +182,221 @@ it.each([['during paste', 1], ['before paste after the write lock wait', 0]])(
 });
 
 it('managed Claude vetoes Enter and keeps successors off the owned draft', async () => {
-  vi.useFakeTimers();
-  try {
-    const { scope, flush } = workerSubmitHarness();
-    const head = scope.pendingMessages[0];
-    delete head.dispatchAttempt;
-    const { store, recall, input } = staged(scope.sessionId, head.turnId);
-    const terminals: unknown[] = [];
-    const keys: string[] = [];
-    const pastes: string[] = [];
-    const adapter = createClaudeCodeAdapter();
-    let composerEmpty = true;
-    Object.assign(scope, {
-      workerLarkRecall: (cfg: unknown, id: string) => id === input.turnId ? store : undefined,
-      recalledLarkInput, removePromptContextForTurn: vi.fn(),
-      lastInitConfig: { cliId: 'claude-code' },
-      usesClaudeForegroundFifo: () => true,
-      refreshClaudeSteerReceipts: () => true,
-      isolatedClaudeSteerAttempts: new Set(),
-      claudeSteerAttemptKey: () => 'fixture',
-      replayingClaudeSteer: () => undefined,
-      claudePromptMaySteer: () => false,
-      log: console.log,
-      shortCorrelationId: (id: string) => id,
-      stampMojoTurnMark() {},
-      // The main-turn mark as ClaudeBackgroundTaskTracker keeps it: closed by
-      // the previous turn's terminal record, opened by a write cycle.
-      backgroundTaskTracker: (() => {
-        let open = false;
-        let closed = true;
-        return {
-          hasQueuedTaskWake: () => false,
-          backgroundWait: () => 0,
-          noteMainTurn(next: boolean) { open = next; closed = !next; },
-          canStartForegroundTurn: () => closed && !open,
-        };
-      })(),
-      isStartupComposerVerifiedReadyForProgramStatusFallback: () => composerEmpty,
-      codexBridgeFallbackActive: () => false,
-      emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
-      cliAdapter: { ...adapter, settleInputBox: undefined },
-      backend: {
-        write() {},
-        sendBracketedPaste: (text: string) => { pastes.push(text); composerEmpty = false; recall(); return true; },
-        sendSpecialKeys: (key: string) => { keys.push(key); return true; },
-      },
-    });
-    const result = flush();
-    await vi.runAllTimersAsync();
-    await result;
-    expect(pastes).toEqual([head.content]);
-    expect(keys).toEqual([]);
-    expect(terminals).toContainEqual([head.turnId, 'cancelled', 'lark_message_recalled', head.dispatchAttempt]);
-    scope.pendingMessages.push({ turnId: 'trg_bridge', content: 'bridge input' });
-    scope.isPromptReady = true;
-    await flush();
-    expect(pastes).toEqual([head.content]);
-    expect(keys).toEqual([]);
-  } finally {
-    vi.useRealTimers();
-  }
-});
-
-it('managed Claude recalled after its write was prepared releases the turn, closes its write cycle and drains the next input', async () => {
-  vi.useFakeTimers();
-  try {
-    const { scope, flush } = workerSubmitHarness();
-    const head = scope.pendingMessages[0];
-    delete head.dispatchAttempt;
-    scope.pendingMessages.push({ turnId: 'trg_next', content: 'next input' });
-    const { store, recall, input } = staged(scope.sessionId, head.turnId);
-    const terminals: unknown[] = [];
-    const keys: string[] = [];
-    const pastes: string[] = [];
-    const released: string[] = [];
-    // Main-turn mark transitions and pastes, in order.
-    const events: string[] = [];
-    const adapter = createClaudeCodeAdapter();
-    let composerEmpty = true;
+  const { scope, flush } = workerSubmitHarness();
+  const head = scope.pendingMessages[0];
+  delete head.dispatchAttempt;
+  const { store, recall, input } = staged(scope.sessionId, head.turnId);
+  const terminals: unknown[] = [];
+  const keys: string[] = [];
+  const pastes: string[] = [];
+  const adapter = createClaudeCodeAdapter();
+  let composerEmpty = true;
+  Object.assign(scope, {
+    workerLarkRecall: (cfg: unknown, id: string) => id === input.turnId ? store : undefined,
+    recalledLarkInput, removePromptContextForTurn: vi.fn(),
+    lastInitConfig: { cliId: 'claude-code' },
+    usesClaudeForegroundFifo: () => true,
+    refreshClaudeSteerReceipts: () => true,
+    isolatedClaudeSteerAttempts: new Set(),
+    claudeSteerAttemptKey: () => 'fixture',
+    replayingClaudeSteer: () => undefined,
+    claudePromptMaySteer: () => false,
+    log: console.log,
+    shortCorrelationId: (id: string) => id,
+    stampMojoTurnMark() {},
     // The main-turn mark as ClaudeBackgroundTaskTracker keeps it: closed by
     // the previous turn's terminal record, opened by a write cycle.
-    const tracker = (() => {
+    backgroundTaskTracker: (() => {
       let open = false;
       let closed = true;
       return {
         hasQueuedTaskWake: () => false,
         backgroundWait: () => 0,
-        noteMainTurn(next: boolean) {
-          if (open !== next) events.push(next ? 'main turn open' : 'main turn closed');
-          open = next; closed = !next;
-        },
+        noteMainTurn(next: boolean) { open = next; closed = !next; },
         canStartForegroundTurn: () => closed && !open,
       };
-    })();
-    Object.assign(scope, {
-      workerLarkRecall: (cfg: unknown, id: string) => id === input.turnId ? store : undefined,
-      recalledLarkInput, removePromptContextForTurn: vi.fn(),
-      lastInitConfig: { cliId: 'claude-code' },
-      usesClaudeForegroundFifo: () => true,
-      refreshClaudeSteerReceipts: () => true,
-      isolatedClaudeSteerAttempts: new Set(),
-      claudeSteerAttemptKey: () => 'fixture',
-      replayingClaudeSteer: () => undefined,
-      claudePromptMaySteer: () => false,
-      log: () => {},
-      shortCorrelationId: (id: string) => id,
-      stampMojoTurnMark() {},
-      backgroundTaskTracker: tracker,
-      // As in the worker: a write cycle opens the main turn, the prepared
-      // write takes the turn authority, and its release redrives the queue.
-      beginCliWriteCycle: () => tracker.noteMainTurn(true),
-      markActiveTurnStarted: (item: { turnId?: string; dispatchAttempt?: number }) => {
-        const identity = { turnId: item.turnId, dispatchAttempt: item.dispatchAttempt };
-        if (scope.activeTurnAuthority.reserve(identity)) scope.activeTurnAuthority.markStarted(identity);
+    })(),
+    isStartupComposerVerifiedReadyForProgramStatusFallback: () => composerEmpty,
+    codexBridgeFallbackActive: () => false,
+    emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
+    cliAdapter: { ...adapter, settleInputBox: undefined },
+    backend: {
+      write() {},
+      sendBracketedPaste: (text: string) => { pastes.push(text); composerEmpty = false; recall(); return true; },
+      sendSpecialKeys: (key: string) => { keys.push(key); return true; },
+    },
+  });
+  await flush();
+  expect(pastes).toEqual([head.content]);
+  expect(keys).toEqual([]);
+  expect(terminals).toContainEqual([head.turnId, 'cancelled', 'lark_message_recalled', head.dispatchAttempt]);
+  scope.pendingMessages.push({ turnId: 'trg_bridge', content: 'bridge input' });
+  scope.isPromptReady = true;
+  await flush();
+  expect(pastes).toEqual([head.content]);
+  expect(keys).toEqual([]);
+});
+
+it('managed Claude recalled after its write was prepared releases the turn, closes its write cycle and drains the next input', async () => {
+  const { scope, flush } = workerSubmitHarness();
+  const head = scope.pendingMessages[0];
+  delete head.dispatchAttempt;
+  scope.pendingMessages.push({ turnId: 'trg_next', content: 'next input' });
+  const { store, recall, input } = staged(scope.sessionId, head.turnId);
+  const terminals: unknown[] = [];
+  const keys: string[] = [];
+  const pastes: string[] = [];
+  const released: string[] = [];
+  // Main-turn mark transitions and pastes, in order.
+  const events: string[] = [];
+  const adapter = createClaudeCodeAdapter();
+  let composerEmpty = true;
+  // The main-turn mark as ClaudeBackgroundTaskTracker keeps it: closed by
+  // the previous turn's terminal record, opened by a write cycle.
+  const tracker = (() => {
+    let open = false;
+    let closed = true;
+    return {
+      hasQueuedTaskWake: () => false,
+      backgroundWait: () => 0,
+      noteMainTurn(next: boolean) {
+        if (open !== next) events.push(next ? 'main turn open' : 'main turn closed');
+        open = next; closed = !next;
       },
-      releaseActiveTurnAuthority: (reason: string, exact: { turnId: string; dispatchAttempt?: number }) => {
-        if (!scope.activeTurnAuthority.releaseExact(exact)) return false;
-        released.push(reason);
-        queueMicrotask(() => { void scope.flushPending(); });
-        return true;
-      },
-      isStartupComposerVerifiedReadyForProgramStatusFallback: () => composerEmpty,
-      codexBridgeFallbackActive: () => false,
-      emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
-      cliAdapter: { ...adapter, settleInputBox: undefined },
-      // The sender withdraws the message after the worker prepared the write,
-      // before its paste: nothing reaches the composer.
-      runAmbiguousSubmissionTransaction: async (_backend: unknown, write: () => Promise<unknown>,
-        _accepted: unknown, prepare?: () => void) => {
-        prepare?.();
-        if (!store.recalledInput(input.sessionId, input.turnId).length) recall();
-        return { result: await write() };
-      },
-      backend: {
-        write() {},
-        sendBracketedPaste: (text: string) => { pastes.push(text); events.push(`paste ${text}`); composerEmpty = false; return true; },
-        sendSpecialKeys: (key: string) => { keys.push(key); composerEmpty = true; return true; },
-      },
-    });
-    const result = flush();
-    await vi.runAllTimersAsync();
-    await result;
-    expect(pastes[0]).not.toBe(head.content);
-    expect(terminals).toContainEqual([head.turnId, 'cancelled', 'lark_message_recalled', head.dispatchAttempt]);
-    // No turn started for the withdrawn input: its authority and main-turn
-    // mark are closed without a ready edge or transcript terminal.
-    expect(released).toContain('lark_recall_write_vetoed');
-    expect(scope.activeTurnAuthority.snapshot()?.turnId).not.toBe(head.turnId);
-    expect(events).toEqual(['main turn open', 'main turn closed', 'main turn open', 'paste next input']);
-    // The next input is written without waiting for another ready edge.
+      canStartForegroundTurn: () => closed && !open,
+    };
+  })();
+  Object.assign(scope, {
+    workerLarkRecall: (cfg: unknown, id: string) => id === input.turnId ? store : undefined,
+    recalledLarkInput, removePromptContextForTurn: vi.fn(),
+    lastInitConfig: { cliId: 'claude-code' },
+    usesClaudeForegroundFifo: () => true,
+    refreshClaudeSteerReceipts: () => true,
+    isolatedClaudeSteerAttempts: new Set(),
+    claudeSteerAttemptKey: () => 'fixture',
+    replayingClaudeSteer: () => undefined,
+    claudePromptMaySteer: () => false,
+    log: () => {},
+    shortCorrelationId: (id: string) => id,
+    stampMojoTurnMark() {},
+    backgroundTaskTracker: tracker,
+    // As in the worker: a write cycle opens the main turn, the prepared
+    // write takes the turn authority, and its release redrives the queue.
+    beginCliWriteCycle: () => tracker.noteMainTurn(true),
+    markActiveTurnStarted: (item: { turnId?: string; dispatchAttempt?: number }) => {
+      const identity = { turnId: item.turnId, dispatchAttempt: item.dispatchAttempt };
+      if (scope.activeTurnAuthority.reserve(identity)) scope.activeTurnAuthority.markStarted(identity);
+    },
+    releaseActiveTurnAuthority: (reason: string, exact: { turnId: string; dispatchAttempt?: number }) => {
+      if (!scope.activeTurnAuthority.releaseExact(exact)) return false;
+      released.push(reason);
+      queueMicrotask(() => { void scope.flushPending(); });
+      return true;
+    },
+    isStartupComposerVerifiedReadyForProgramStatusFallback: () => composerEmpty,
+    codexBridgeFallbackActive: () => false,
+    emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
+    cliAdapter: { ...adapter, settleInputBox: undefined },
+    // The sender withdraws the message after the worker prepared the write,
+    // before its paste: nothing reaches the composer.
+    runAmbiguousSubmissionTransaction: async (_backend: unknown, write: () => Promise<unknown>,
+      _accepted: unknown, prepare?: () => void) => {
+      prepare?.();
+      if (!store.recalledInput(input.sessionId, input.turnId).length) recall();
+      return { result: await write() };
+    },
+    backend: {
+      write() {},
+      sendBracketedPaste: (text: string) => { pastes.push(text); events.push(`paste ${text}`); composerEmpty = false; return true; },
+      sendSpecialKeys: (key: string) => { keys.push(key); composerEmpty = true; return true; },
+    },
+  });
+  await flush();
+  await vi.waitFor(() => {
     expect(pastes).toEqual(['next input']);
     expect(keys).toContain('Enter');
-  } finally {
-    vi.useRealTimers();
-  }
+  });
+  expect(pastes[0]).not.toBe(head.content);
+  expect(terminals).toContainEqual([head.turnId, 'cancelled', 'lark_message_recalled', head.dispatchAttempt]);
+  // No turn started for the withdrawn input: its authority and main-turn
+  // mark are closed without a ready edge or transcript terminal.
+  expect(released).toContain('lark_recall_write_vetoed');
+  expect(scope.activeTurnAuthority.snapshot()?.turnId).not.toBe(head.turnId);
+  expect(events).toEqual(['main turn open', 'main turn closed', 'main turn open', 'paste next input']);
 });
 
 it('managed Claude parks a draft whose route revision changed at the submit boundary and keeps the input', async () => {
-  vi.useFakeTimers();
-  try {
-    const { scope, flush } = workerSubmitHarness();
-    const head = scope.pendingMessages[0];
-    delete head.dispatchAttempt;
-    const store = new LarkTurnRecall(scratch(), 'cli_fixture');
-    const input = { chatId: 'oc_review', messageId: 'om_test', sessionId: scope.sessionId, turnId: head.turnId };
-    store.updateRoute(input.sessionId, recallRoute(input.chatId, undefined, undefined, 1));
-    store.stage({ ...input, route: recallRoute(input.chatId, undefined, undefined, 1) });
-    const terminals: unknown[] = [];
-    const keys: string[] = [];
-    const pastes: string[] = [];
-    const adapter = createClaudeCodeAdapter();
-    let composerEmpty = true;
-    Object.assign(scope, {
-      workerLarkRecall: (cfg: unknown, id: string) => id === input.turnId ? store : undefined,
-      recalledLarkInput, removePromptContextForTurn: vi.fn(),
-      lastInitConfig: { cliId: 'claude-code' },
-      usesClaudeForegroundFifo: () => true,
-      refreshClaudeSteerReceipts: () => true,
-      isolatedClaudeSteerAttempts: new Set(),
-      claudeSteerAttemptKey: () => 'fixture',
-      replayingClaudeSteer: () => undefined,
-      claudePromptMaySteer: () => false,
-      log: () => {},
-      shortCorrelationId: (id: string) => id,
-      stampMojoTurnMark() {},
-      backgroundTaskTracker: (() => {
-        let open = false;
-        let closed = true;
-        return {
-          hasQueuedTaskWake: () => false,
-          backgroundWait: () => 0,
-          noteMainTurn(next: boolean) { open = next; closed = !next; },
-          canStartForegroundTurn: () => closed && !open,
-        };
-      })(),
-      isStartupComposerVerifiedReadyForProgramStatusFallback: () => composerEmpty,
-      codexBridgeFallbackActive: () => false,
-      emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
-      cliAdapter: { ...adapter, settleInputBox: undefined },
-      backend: {
-        write() {},
-        getChildPid: () => 42,
-        sendBracketedPaste: (text: string) => { pastes.push(text); composerEmpty = false; return true; },
-        sendSpecialKeys: (key: string) => { keys.push(key); return true; },
-      },
-      // The real Claude recall attempt, so Enter goes through the ledger's
-      // submit-boundary transaction.
-      isRecallTurnId, createHash, randomBytes, normalizeCommandText,
-      readProcessStartIdentity: () => 'owned-process',
-      claudeRecallAttemptReadyEdges: new Map(), promptReadyEdges: 0,
-    });
-    for (const name of ['claudeRecallDraftOwner', 'claudeRecallDraftFingerprint', 'claudeRecallAttempt']) {
-      scope[name] = loadWorkerFunction(name, scope);
-    }
-    // A native /clear lands at the submit boundary itself, after the owned-draft
-    // check: the same chat moves to revision 2 just before Enter.
-    const markAttemptSubmitting = store.markAttemptSubmitting.bind(store);
-    store.markAttemptSubmitting = (id: string) => {
-      store.updateRoute(input.sessionId, recallRoute(input.chatId, undefined, undefined, 2));
-      return markAttemptSubmitting(id);
-    };
-    const started = process.hrtime.bigint();
-    const result = flush();
-    await vi.runAllTimersAsync();
-    await result;
-    // The veto classified the route change outside the boundary transaction:
-    // no nested ledger write waited out the busy timeout.
-    expect(Number(process.hrtime.bigint() - started) / 1e6).toBeLessThan(2_000);
-    expect(pastes).toEqual([head.content]);
-    expect(keys).toEqual([]);
-    expect(terminals.some(args => (args as unknown[])[0] === head.turnId)).toBe(false);
-    expect(scope.pendingMessages[0]).toBe(head);
-    expect(store.routeIsCurrent(input.sessionId, head.turnId)).toBe(true);
-  } finally {
-    vi.useRealTimers();
+  const { scope, flush } = workerSubmitHarness();
+  const head = scope.pendingMessages[0];
+  delete head.dispatchAttempt;
+  const store = new LarkTurnRecall(scratch(), 'cli_fixture');
+  const input = { chatId: 'oc_review', messageId: 'om_test', sessionId: scope.sessionId, turnId: head.turnId };
+  store.updateRoute(input.sessionId, recallRoute(input.chatId, undefined, undefined, 1));
+  store.stage({ ...input, route: recallRoute(input.chatId, undefined, undefined, 1) });
+  const terminals: unknown[] = [];
+  const keys: string[] = [];
+  const pastes: string[] = [];
+  const adapter = createClaudeCodeAdapter();
+  let composerEmpty = true;
+  Object.assign(scope, {
+    workerLarkRecall: (cfg: unknown, id: string) => id === input.turnId ? store : undefined,
+    recalledLarkInput, removePromptContextForTurn: vi.fn(),
+    lastInitConfig: { cliId: 'claude-code' },
+    usesClaudeForegroundFifo: () => true,
+    refreshClaudeSteerReceipts: () => true,
+    isolatedClaudeSteerAttempts: new Set(),
+    claudeSteerAttemptKey: () => 'fixture',
+    replayingClaudeSteer: () => undefined,
+    claudePromptMaySteer: () => false,
+    log: () => {},
+    shortCorrelationId: (id: string) => id,
+    stampMojoTurnMark() {},
+    backgroundTaskTracker: (() => {
+      let open = false;
+      let closed = true;
+      return {
+        hasQueuedTaskWake: () => false,
+        backgroundWait: () => 0,
+        noteMainTurn(next: boolean) { open = next; closed = !next; },
+        canStartForegroundTurn: () => closed && !open,
+      };
+    })(),
+    isStartupComposerVerifiedReadyForProgramStatusFallback: () => composerEmpty,
+    codexBridgeFallbackActive: () => false,
+    emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
+    cliAdapter: { ...adapter, settleInputBox: undefined },
+    backend: {
+      write() {},
+      getChildPid: () => 42,
+      sendBracketedPaste: (text: string) => { pastes.push(text); composerEmpty = false; return true; },
+      sendSpecialKeys: (key: string) => { keys.push(key); return true; },
+    },
+    // The real Claude recall attempt, so Enter goes through the ledger's
+    // submit-boundary transaction.
+    isRecallTurnId, createHash, randomBytes, normalizeCommandText,
+    readProcessStartIdentity: () => 'owned-process',
+    claudeRecallAttemptReadyEdges: new Map(), promptReadyEdges: 0,
+  });
+  for (const name of ['claudeRecallDraftOwner', 'claudeRecallDraftFingerprint', 'claudeRecallAttempt']) {
+    scope[name] = loadWorkerFunction(name, scope);
   }
+  // A native /clear lands at the submit boundary itself, after the owned-draft
+  // check: the same chat moves to revision 2 just before Enter.
+  const markAttemptSubmitting = store.markAttemptSubmitting.bind(store);
+  store.markAttemptSubmitting = (id: string) => {
+    store.updateRoute(input.sessionId, recallRoute(input.chatId, undefined, undefined, 2));
+    return markAttemptSubmitting(id);
+  };
+  const started = process.hrtime.bigint();
+  await flush();
+  // The veto classified the route change outside the boundary transaction:
+  // no nested ledger write waited out the busy timeout.
+  expect(Number(process.hrtime.bigint() - started) / 1e6).toBeLessThan(2_000);
+  expect(pastes).toEqual([head.content]);
+  expect(keys).toEqual([]);
+  expect(terminals.some(args => (args as unknown[])[0] === head.turnId)).toBe(false);
+  expect(scope.pendingMessages[0]).toBe(head);
+  expect(store.routeIsCurrent(input.sessionId, head.turnId)).toBe(true);
 });
 
 it('an exact replay cannot deliver a before-commit placeholder after original delivery', async () => {
