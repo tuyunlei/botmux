@@ -4,6 +4,7 @@ import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { createQueuedActivationReceiptObserver } from '../src/services/queued-activation-receipts.js';
 import { inputDeliveryObservedSessionIdAtSpawn } from '../src/services/input-delivery-evidence.js';
 import type { SubmitRecheckResult } from '../src/adapters/cli/types.js';
+import { isAntigravityIdleComposerScreen } from '../src/adapters/cli/antigravity.js';
 import { doubaoScreenShowsNoPendingInput } from '../src/adapters/cli/doubao-screen.js';
 
 const cleanups: Array<() => void> = [];
@@ -386,4 +387,86 @@ describe('quarantine receipt outlives bounded warning and bridge attribution', (
       expect(h.scope.persistCliSessionId).not.toHaveBeenCalled();
     },
   );
+
+  it('quarantines an unconfirmed Antigravity submit, holds successors without replay, and releases on owned receipt', async () => {
+    const h = harness();
+    const parkedScreen = '──────────\n> 停在输入框的草稿\n──────────\n? for shortcuts\n';
+    Object.assign(h.scope, {
+      lastInitConfig: { cliId: 'antigravity', cliSessionId: 'agy-conv-1' },
+      inputDeliveryObservedCliSessionId: 'agy-conv-1',
+      effectiveBackendType: 'hc',
+      captureBackendScreen: () => parkedScreen,
+      backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+      armAntigravityCotForTurn: vi.fn(),
+      shouldPreserveAntigravitySubmittedTurn: () => false,
+      applyAuthoritativeAntigravitySessionId: vi.fn(),
+    });
+    h.scope.cliAdapter.quarantineUnconfirmedSubmits = true;
+    h.scope.cliAdapter.screenShowsNoPendingInput = isAntigravityIdleComposerScreen;
+    h.scope.cliAdapter.writeInput = vi.fn()
+      .mockResolvedValueOnce({ submitted: false, recheck: h.recheck })
+      .mockResolvedValue({ submitted: true });
+
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+    expect(h.scope.inputDeliveryQuarantine).not.toBeNull();
+
+    // Successor arrives while first submit is still unconfirmed: must NOT pile into PTY or replay first.
+    h.scope.pendingMessages.push({ turnId: 'successor', dispatchAttempt: 2, content: 'second message' });
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+
+    // Warning fires after recheck budget, quarantine still holds because draft is parked on screen.
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(h.scope.inputDeliveryQuarantine).not.toBeNull();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+
+    // Late owned receipt proves the first input was consumed: releases quarantine and delivers successor once.
+    h.recheck.mockResolvedValue({ submitted: true, ownershipProven: true, cliSessionId: 'agy-conv-1' });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.inputDeliveryQuarantine).toBeNull();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(2);
+    expect(h.scope.cliAdapter.writeInput.mock.calls[1][1]).toBe('second message');
+  });
+
+  it('releases quarantine after two empty-composer rechecks even when an unattributed same-text history receipt exists', async () => {
+    const h = harness();
+    const errorEmptyScreen = '⚠ Individual quota reached.\nError ID: err-123\n──────────\n>\n──────────\n';
+    Object.assign(h.scope, {
+      lastInitConfig: { cliId: 'antigravity' },
+      inputDeliveryObservedCliSessionId: undefined,
+      effectiveBackendType: 'hc',
+      captureBackendScreen: () => errorEmptyScreen,
+      backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+      submitUnconfirmedNotice: () => 'unconfirmed',
+      armAntigravityCotForTurn: vi.fn(),
+      shouldPreserveAntigravitySubmittedTurn: () => false,
+      applyAuthoritativeAntigravitySessionId: vi.fn(),
+    });
+    h.scope.pendingMessages.length = 0;
+    h.scope.pendingMessages.push({ turnId: 'om_turn1', content: 'hello' });
+    h.scope.cliAdapter.quarantineUnconfirmedSubmits = true;
+    h.scope.cliAdapter.screenShowsNoPendingInput = isAntigravityIdleComposerScreen;
+    h.recheck.mockResolvedValue({ submitted: true });
+    h.scope.cliAdapter.writeInput = vi.fn()
+      .mockResolvedValueOnce({ submitted: false, recheck: h.recheck })
+      .mockResolvedValue({ submitted: true });
+
+    await h.flush();
+    expect(h.scope.inputDeliveryQuarantine).not.toBeNull();
+    h.scope.pendingMessages.push({ turnId: 'om_turn2', content: 'follow up' });
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+
+    // First 20s recheck sees unattributed history + empty composer (1/2): still holds.
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.inputDeliveryQuarantine).not.toBeNull();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+
+    // Second 20s recheck sees empty composer again (2/2): releases quarantine and delivers follow-up without deadlocking.
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.inputDeliveryQuarantine).toBeNull();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(2);
+    expect(h.scope.cliAdapter.writeInput.mock.calls[1][1]).toBe('follow up');
+  });
 });
