@@ -1578,7 +1578,9 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       const tick = () => delay(TYPING_THROTTLE_MS);
       const keybindings = resolveClaudeChatKeybindings(join(variant.dataDir, 'keybindings.json'));
 
+      const canWrite = () => context?.submitGuard?.current() !== false;
       const sendSubmit = (): boolean => {
+        if (!canWrite()) return false;
         if (pty.sendSpecialKeys && keybindings.submitKeys) {
           return pty.sendSpecialKeys(...keybindings.submitKeys) !== false;
         }
@@ -1687,7 +1689,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         return buildResult(false, keybindings.failureReason ?? UNSUPPORTED_SUBMIT_KEY_FAILURE);
       }
 
-      if (context?.beforeSubmit?.() === false) return { ...buildResult(false), submissionDisposition: 'untouched' };
+      if (!canWrite() || context?.beforeSubmit?.() === false) return { ...buildResult(false), submissionDisposition: 'untouched' };
       if (pty.sendBracketedPaste) {
         if (pty.sendBracketedPaste(sanitizedContent) === false) return unconfirmed();
       } else if ((context?.protectedClaudePaste || context?.claudeWorkerVerifiesSubmit) && sanitizedContent.includes('\n')) {
@@ -1700,7 +1702,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         for (let i = 0; i < lines.length; i++) {
           if (lines[i].length > 0) {
             for (const chunk of chunkTextByUtf8Bytes(lines[i])) {
-              if (pty.sendText(chunk) === false) return unconfirmed();
+              if (!canWrite() || pty.sendText(chunk) === false) return unconfirmed();
               await tick();
             }
           }
@@ -1708,10 +1710,10 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
             if (!keybindings.enterIsNewline) {
               // Soft-newline: backslash + Enter inserts a newline in Claude
               // Code's input box without submitting.
-              if (pty.sendText('\\') === false) return unconfirmed();
+              if (!canWrite() || pty.sendText('\\') === false) return unconfirmed();
               await tick();
             }
-            if (pty.sendSpecialKeys('Enter') === false) return unconfirmed();
+            if (!canWrite() || pty.sendSpecialKeys('Enter') === false) return unconfirmed();
             await tick();
           }
         }
