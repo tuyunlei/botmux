@@ -103,6 +103,7 @@ import {
   resolveSharedServerActiveSessionId,
   selectAbsorbedTurnsToSettle,
   SessionMarkerAuthenticationError,
+  absorbedMemberForReply,
 } from './core/session-marker.js';
 import { isInboundMessageTurnId } from './core/workflow-event-turn.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
@@ -14453,10 +14454,10 @@ async function cmdSend(
   let effectiveResponseKind: TurnSendKind = argValue(rest, '--response-kind') === 'final' ? 'final' : 'progress';
   const scheduledOrigin = authoritativeOriginTurnCtx?.sessionId === originSession?.sessionId
     ? originSession : undefined;
-  const scheduledOriginRun = scheduledSessionRun(scheduledOrigin, authoritativeOriginTurnCtx?.turnId);
-  const scheduledResultTargets = scheduledOrigin
+  let scheduledOriginRun = scheduledSessionRun(scheduledOrigin, authoritativeOriginTurnCtx?.turnId);
+  let scheduledResultTargets = scheduledOrigin
     ? scheduledResultDeliveryForTurn(scheduledOrigin, authoritativeOriginTurnCtx?.turnId) : undefined;
-  const scheduledSendAttempt = authoritativeOriginTurnCtx?.turnId && scheduledOrigin
+  let scheduledSendAttempt = authoritativeOriginTurnCtx?.turnId && scheduledOrigin
     && scheduledOriginRun
     ? new ScheduleSendAttempt(resolveDataDir(), scheduledOrigin, authoritativeOriginTurnCtx.turnId)
     : undefined;
@@ -14465,7 +14466,7 @@ async function cmdSend(
     // preflight refusals. Possible provider effects remain unknown, never retried.
     process.once('exit', code => {
       if (code === 0 || effectiveResponseKind !== 'final') return;
-      try { scheduledSendAttempt.fail(new Error(`botmux send exited ${code} without a final delivery receipt`)); }
+      try { scheduledSendAttempt?.fail(new Error(`botmux send exited ${code} without a final delivery receipt`)); }
       catch { /* observability cannot change a send's outcome */ }
     });
   }
@@ -15187,6 +15188,24 @@ async function cmdSend(
     || preCatchupDispatchAttempt !== originDispatchAttempt;
   if (catchupAdvanced && (secretaryRequest !== undefined || originTurnId?.startsWith('secretary_'))) {
     throw new Error('secretary_origin_changed');
+  }
+  // A send quoting an input absorbed into the running turn answers that input:
+  // its own final, recorded under its own turn. It settles neither the host nor
+  // any other absorbed input, and a silent host's schedule does not own it.
+  const absorbedReplyMember = !dutyTurn && !trustedRelayCtx && originSessionId === sid
+    && !sendTopLevel && !overrideChatId && !sendInto
+    && !!liveMarkerCtx?.turnId && liveMarkerCtx.turnId === (originTurnId ?? currentTurnId)
+    && liveMarkerCtx.dispatchAttempt === originDispatchAttempt
+    ? absorbedMemberForReply(liveMarkerCtx, explicitQuote ?? explicitReplyTo)
+    : undefined;
+  if (absorbedReplyMember) {
+    originTurnId = absorbedReplyMember.turnId;
+    currentTurnId = absorbedReplyMember.turnId;
+    originDispatchAttempt = absorbedReplyMember.dispatchAttempt;
+    scheduledOriginRun = undefined;
+    scheduledResultTargets = undefined;
+    scheduledSendAttempt = undefined;
+    if (responseKind === undefined) effectiveResponseKind = 'final';
   }
   // finalOnly 来源会话显式发送前校验：Router 旧回合/已关闭工单的完成事件不得再把结果发到 Owner 私聊。
   const finalOnlyGuardReason = checkFinalOnlyRouterDelivery({
@@ -16381,7 +16400,8 @@ async function cmdSend(
   // existed; the ledger's legacy replay bridge accepts it for upgrade retries.
   const legacyTurnRequestIdentity = buildLegacyTurnRequestIdentity(turnRequestIdentityInput);
   if (turnSendKey && effectiveResponseKind === 'final'
-    && (sendTopLevel || overrideChatId || sendInto || explicitQuote !== undefined
+    && (sendTopLevel || overrideChatId || sendInto
+      || (explicitQuote !== undefined && explicitQuote !== absorbedReplyMember?.turnId)
       || !frozenTurnReplyTarget || turnSendKey.larkAppId !== appId || turnSendKey.sessionId !== sid)
     && turnSendLedger.requiresOriginalImReply(turnSendKey)) {
     console.error('botmux send: final delivery is bound to the original conversation; use --response-kind auxiliary for a separate destination');

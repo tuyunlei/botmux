@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import ts from 'typescript';
 import { isTriggerFailureSuppressed, isTriggerOutputSuppressed } from '../../src/core/trigger-final-suppression.js';
+import { allowsAbsorbedMemberReply, workerReplyRouteFor } from '../../src/core/absorbed-reply-dispatch.js';
 import { controllerForSession } from '../../src/core/session-controller.js';
 import { activeSessionKey, sessionAnchorId } from '../../src/core/types.js';
 import { larkToolIdentityEnabled } from '../../src/core/lark-tool-binding.js';
@@ -335,6 +336,9 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // than materializing a partial module-local recovery ledger.
   if (key === 'isTriggerOutputSuppressed') return isTriggerOutputSuppressed;
   if (key === 'isTriggerFailureSuppressed') return isTriggerFailureSuppressed;
+  if (key === 'allowsAbsorbedMemberReply') return allowsAbsorbedMemberReply;
+  // Route facts read only session state; a slice without a full session gets none.
+  if (key === 'workerReplyRouteFor') return (...args: Parameters<typeof workerReplyRouteFor>) => (args[0]?.session ? workerReplyRouteFor(...args) : {});
   if (key === 'noteDirectInputSubmission') return () => false;
   if (key === 'noteNextStepDirectSubmit') return noteNextStepDirectSubmit;
   // #4450 auto-title poller / title-patch seams for sliced worker-pool handlers.
