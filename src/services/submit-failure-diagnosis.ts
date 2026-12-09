@@ -9,6 +9,7 @@
  * extra silences, never a conclusion about what happened to the message.
  */
 import { stripAnsiScreenText } from '../utils/idle-detector.js';
+import { antigravityComposerHasDraft } from '../adapters/cli/antigravity.js';
 import { doubaoComposerState } from '../adapters/cli/doubao-screen.js';
 import { classifyStuckPage } from '../utils/stuck-detector.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE } from './claude-transcript.js';
@@ -176,6 +177,10 @@ export function diagnoseSubmitFailure(input: SubmitFailureDiagnosisInput): Submi
   // Doubao keeps a draft whose Enter it refused in its `❯` composer box.
   if (input.cliId === 'doubao' && doubaoComposerState(screen) === 'draft') {
     return { reason: 'draft_parked', evidence: 'screen', matched: 'draft_parked:doubao_composer' };
+  }
+  // Antigravity keeps an unsubmitted draft in its `>` composer box above `? for shortcuts`.
+  if (input.cliId === 'antigravity' && antigravityComposerHasDraft(screen)) {
+    return { reason: 'draft_parked', evidence: 'screen', matched: 'draft_parked:antigravity_composer' };
   }
 
   const nowMs = input.nowMs ?? Date.now();
