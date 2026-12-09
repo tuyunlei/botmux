@@ -33435,6 +33435,11 @@ let ownerChooserMenuRequest: { id: string; episode: string; inputTurnId: string;
 let ownerChooserPermit: { id: string; turnId: string; generation: number; used: boolean; usedAt?: number } | undefined;
 let ownerChooserViewportChecks = 0;
 
+function isClaudeOrdinaryImPrompt(item: PendingCliInput | undefined): boolean {
+  return !!item?.turnId?.startsWith('om_') && item.trustedCaller?.senderType !== 'bot'
+    && !item.foreignBotInput && !item.noReplay && !item.content.trimStart().startsWith('/');
+}
+
 /** The person who wrote last among those waiting. */
 function claudeQuotaNewestHumanTurnId(): string | undefined {
   for (let i = pendingMessages.length - 1; i >= 0; i--) {
