@@ -3048,6 +3048,9 @@ export function jsonlContainsFingerprint(
   opts?: {
     includeQueueOperations?: boolean;
     unwrapTerminalPaste?: boolean;
+    /** Also match a prompt delivered through the input inbox, which Claude
+     *  records as a peer message (extractClaudeInboxPrompt). */
+    unwrapClaudeInbox?: boolean;
     minEventTimestampMs?: number;
     candidateMatcher?: (candidate: string) => boolean;
   },
@@ -3089,7 +3092,10 @@ export function jsonlContainsFingerprint(
     if (minEventTimestampMs !== undefined && !eventAtOrAfter(ev, minEventTimestampMs)) continue;
     const role = ev.message?.role ?? ev.type;
     let lineText = '';
-    if (role === 'user') {
+    const inboxPrompt = opts?.unwrapClaudeInbox ? extractClaudeInboxPrompt(ev) : undefined;
+    if (inboxPrompt !== undefined) {
+      lineText = inboxPrompt;
+    } else if (role === 'user') {
       // Skip pure tool_result events — Claude Code records them as
       // role:user but they're internal turn machinery, not the user's
       // actual prompt. A tool_result that dumps log output containing
