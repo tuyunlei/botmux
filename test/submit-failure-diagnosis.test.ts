@@ -612,4 +612,35 @@ describe('shouldWaitThroughBusyTurn', () => {
     expect(bareDiag.reason).toBe('draft_parked');
     expect(bareDiag.matched).toBe('draft_parked:claude_composer_input');
   });
+
+  it('diagnoses parked draft in Antigravity composer while ignoring empty or busy screens', () => {
+    const rule = '─'.repeat(40);
+    const parkedScreen = [
+      rule,
+      '> 帮我查一下最近的提交记录',
+      rule,
+      '? for shortcuts   auto · Gemini 4 Neon',
+    ].join('\n');
+    expect(diagnoseSubmitFailure({ cliId: 'antigravity', screenText: parkedScreen, nowMs: NOW })).toEqual({
+      reason: 'draft_parked',
+      evidence: 'screen',
+      matched: 'draft_parked:antigravity_composer',
+    });
+
+    const emptyScreen = [
+      rule,
+      '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+      rule,
+      '? for shortcuts   auto · Gemini 4 Neon',
+    ].join('\n');
+    expect(diagnoseSubmitFailure({ cliId: 'antigravity', screenText: emptyScreen, nowMs: NOW }).reason).toBe('unknown');
+
+    const busyScreen = [
+      rule,
+      '> 帮我查一下最近的提交记录',
+      rule,
+      'esc to cancel   auto · Gemini 4 Neon',
+    ].join('\n');
+    expect(diagnoseSubmitFailure({ cliId: 'antigravity', screenText: busyScreen, nowMs: NOW }).reason).toBe('unknown');
+  });
 });
