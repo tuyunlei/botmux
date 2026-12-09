@@ -34,6 +34,20 @@ export function readAntigravityTransportMarker(
   }
 }
 
+/** The transport a surviving session must relaunch with, as verifyAntigravityTransport
+ * enforces it: the recorded value, or terminal when none was recorded. Undefined
+ * when the record cannot be read or holds anything else. */
+export function recordedAntigravityTransport(dataDir: string, sessionId: string): 'terminal' | 'acp' | undefined {
+  const path = antigravityTransportMarkerPath(dataDir, sessionId);
+  try {
+    if (!existsSync(path)) return 'terminal';
+    const stored = readFileSync(path, 'utf8').trim();
+    return stored === 'terminal' || stored === 'acp' ? stored : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** A topic keeps its native transport across cold restarts too: terminal and
  * ACP have different authoritative stores and cannot share a conversation. */
 export function verifyAntigravityTransport(opts: {

@@ -227,7 +227,7 @@ pane 脚本还要做三件事：
 - **老配置**：`backendType: 'pty'` 在 bots.json、历史 session 与 `BACKEND_TYPE` 入口统一映射为 hc；新增/编辑配置与 Dashboard 不再提供 pty。局部 PTY attach（宿主网页终端、tmux/zellij/herdr/hc attach、program-status relay）改用 Bun.Terminal，不再加载任何 `.node` PTY addon。
 - **沙盒边界**：hc 的 pane 通过 botmux 私有 launch file 承载完整 bwrap/unshare 命令，因此文件沙盒及目标 IP 网络策略可支持 hc；tmux 仍受自身命令长度/控制面约束，目标 IP 网络策略只对新建的本地 hc 会话开放。
 
-### 挂起的 Claude Code 会话随 bot 切到 hc
+### 挂起的 Claude Code / Antigravity 会话随 bot 切到 hc
 
 切换按会话逐个打开，需要同时满足三件事：
 
@@ -235,17 +235,19 @@ pane 脚本还要做三件事：
    开关默认关闭；它是总闸，关掉后标记也不起作用。
 2. 会话打了标记：`botmux session switch-backend <session-id>`，或用
    `botmux session switch-backend --chat <oc_xxx> [--bot <appId>]` 标记一个群里的全部活跃会话。
-   只接受 tmux 上的受管 Claude Code 会话。没有标记的会话，无论怎样挂起（手动、空闲回收、
+   只接受 tmux 上的受管 Claude Code 会话和终端模式（未设 `AGY_BOTMUX_TRANSPORT=acp`）的
+   Antigravity 会话；ACP 模式的 Antigravity 依赖 hc 不保证送达的隐藏 OSC，不能切。没有标记的会话，无论怎样挂起（手动、空闲回收、
    内存回收），都按保存的后端恢复，与没有这个功能时相同。
 3. 会话处于挂起状态。正在运行的会话先 `botmux suspend <session-id>`，等 worker 退出。
 
-下一次收到消息时，Botmux 核实旧 tmux pane 和 worker 已经退出，用同一个 Claude 会话 ID 在 hc 恢复。
+下一次收到消息时，Botmux 核实旧 tmux pane 和 worker 已经退出，用同一个原生会话 ID 在 hc 恢复
+（Claude 的会话 ID；Antigravity 的 `--conversation` ID，会话库仍在 `botmux-terminal/<sessionId>`，与后端无关）。
 标记只用一次：切换成功会清掉；因检查不通过而留在 tmux 时也清掉，并在话题里提示一次
 （话题里只写简短原因，hc 路径等细节写 daemon 日志；静默定时轮和仅通知所有者的恢复不发提示）。
 `botmux session switch-backend <session-id> --off` 在切换前撤销标记。已经切到 hc 的会话
 不会因撤销标记或关开关而切回 tmux。已运行或正重挂的会话继续使用已保存的后端。
 
-这个功能目前只处理从 tmux 切到 hc 的已挂起受管 Claude Code 会话，原生 ID 仍由普通恢复逻辑解析。
+这个功能目前只处理从 tmux 切到 hc 的已挂起受管 Claude Code 和终端模式 Antigravity 会话，原生 ID 仍由普通恢复逻辑解析。
 hc 在启动途中失败时，若能确认它没有留下 pane，Botmux 恢复原 tmux 记录，下一轮可继续。
 若 hc pane 仍存活或探测结果不确定，保存的 hc 地址会继续用于重挂，避免两边同时运行同一份原生会话。
 
