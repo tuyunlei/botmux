@@ -8137,7 +8137,13 @@ function scheduleAllowedUsersResolveRetry(larkAppId: string, attempt = 1, hasPer
 
 // ─── Version tracking ────────────────────────────────────────────────────────
 
-function cliRuntimeVersionKey(cfg: Pick<BotConfig, 'cliId' | 'cliRuntime' | 'cliPathOverride'>): string {
+type CliVersionRefreshTarget = {
+  cliId: CliId;
+  cliRuntime?: BotConfig['cliRuntime'] | Session['cliRuntime'];
+  cliPathOverride?: string;
+};
+
+function cliRuntimeVersionKey(cfg: CliVersionRefreshTarget): string {
   return runtimeInstallationKey({
     cliId: cfg.cliId,
     cliRuntime: cfg.cliRuntime,
@@ -8145,14 +8151,14 @@ function cliRuntimeVersionKey(cfg: Pick<BotConfig, 'cliId' | 'cliRuntime' | 'cli
   });
 }
 
-function refreshCliVersion(botCfg: Pick<BotConfig, 'cliId' | 'cliRuntime' | 'cliPathOverride'>): boolean {
+function refreshCliVersion(botCfg: CliVersionRefreshTarget): boolean {
   const now = Date.now();
   const key = cliRuntimeVersionKey(botCfg);
   const cached = cliVersionCache.get(key);
   if (cached && now - cached.lastCheckAt < VERSION_CHECK_INTERVAL) return false;
 
   try {
-    const adapter = createCliAdapterSync(botCfg.cliId, botCfg.cliPathOverride);
+    const adapter = createCliAdapterSync(botCfg.cliId, botCfg.cliRuntime?.executable ?? botCfg.cliPathOverride);
     // Remote backends (riff) have no local binary to version-check — skip.
     if (!adapter.resolvedBin && !adapter.versionCommand) return false;
     const versionCommand = adapter.versionCommand?.() ?? { bin: adapter.resolvedBin, args: ['--version'] };
@@ -8166,7 +8172,9 @@ function refreshCliVersion(botCfg: Pick<BotConfig, 'cliId' | 'cliRuntime' | 'cli
 
     const oldVersion = cached?.version;
     cliVersionCache.set(key, { version: newVersion, lastCheckAt: now });
-    setCurrentCliVersion(newVersion, key);
+    const isBotDefault = getCurrentCliVersion() === 'unknown'
+      || getAllBots().some(bot => cliRuntimeVersionKey(bot.config) === key);
+    setCurrentCliVersion(newVersion, key, { updateDefault: isBotDefault });
     // Persisted so an upgrade that happened while the daemon was down is still
     // known as one (startup-stall notices quote it).
     const record = noteObservedCliVersion(key, newVersion, { nowMs: now });
@@ -9253,6 +9261,7 @@ const commandDeps: CommandHandlerDeps = {
     );
   },
   prepareTurn: (ds, turnId) => prepareTurnCliIdentity(ds, turnId),
+  refreshCliVersion,
   prewarmDocCommentSession,
   submitQueuedMessage,
   // `/g <task>` hands its text to a new CLI session: same talk check,
@@ -32372,14 +32381,18 @@ async function prepareGroupBackground(data: any, ctx: RoutingContext): Promise<v
   preparedGroupContextRequests.add(ctx);
   try {
     const parsed = parseEventMessage(data).parsed;
+    const ds = activeSessions.get(sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.larkAppId));
+    if (ds && sessionPromptInjection(ds) === 'none') return;
+    const botCfg = getBot(ctx.larkAppId).config;
+    const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
+    const passthroughCommands = resolvePassthroughCommands(ctx.larkAppId, cliId, true);
     const query = groupContextQuery(stripLeadingMentions(parsed.content, parsed.mentions), {
       configuredTrigger: !!ctx.commandTrigger,
       renderedPrompt: ctx.commandTrigger ? renderCommandTriggerPrompt(ctx.commandTrigger) : undefined,
+      cliId,
+      passthroughCommands,
     });
     if (query === undefined) return;
-    const ds = activeSessions.get(sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.larkAppId));
-    if (ds && sessionPromptInjection(ds) === 'none') return;
-    const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? getBot(ctx.larkAppId).config.cliId;
     await prepareTurnGroupBackground({
       appId: ctx.larkAppId, chatId: ctx.chatId, turnId: ctx.messageId, query,
       createTime: Number(data.message.create_time) || 0,
@@ -42350,6 +42363,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       });
     },
     getActiveCount,
+    refreshCliVersion,
     prepareRawInputTurn: (ds, turnId) => prepareTurnCliIdentity(ds, turnId),
     startQuotaFallbackChainSwitch,
     onCodexCapacityRetry: handleCodexCapacityRetry,
