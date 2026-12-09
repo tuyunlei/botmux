@@ -1974,6 +1974,22 @@ describe('TmuxPipeBackend lifecycle watcher', () => {
     expect(asyncProbes(world) + syncProbes(world)).toBeLessThanOrEqual(Math.ceil(SPAN / IDLE) + 1);
   });
 
+  it('an idle CLI re-sending input modes every 2s (Antigravity) stays on the idle cadence', async () => {
+    const world = createTmuxWorld();
+    watch(world);
+    const stream: any = vi.mocked(createReadStream).mock.results.at(-1)!.value;
+    await vi.advanceTimersByTimeAsync(TO_IDLE);
+    resetCalls(world);
+    // agy 1.5.20 writes exactly these 15 bytes every ~2.0s while idle; the
+    // visible screen does not change.
+    const SPAN = 5 * LIFECYCLE_IDLE_PROBE_MAX_MS;
+    for (let t = 0; t < SPAN; t += 2_000) {
+      stream.emit('data', Buffer.from('\x1b[?2004h\x1b[>4;2m'));
+      await vi.advanceTimersByTimeAsync(2_000);
+    }
+    expect(asyncProbes(world) + syncProbes(world)).toBeLessThanOrEqual(Math.ceil(SPAN / IDLE) + 1);
+  });
+
   it('a write pulls an idle-scheduled probe forward to the fast cadence', async () => {
     const world = createTmuxWorld();
     const { be } = watch(world);
