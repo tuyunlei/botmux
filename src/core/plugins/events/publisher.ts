@@ -184,8 +184,32 @@ async function forwardHostEvent(request: HostReceipt): Promise<void> {
 
 export type HostEventIpcResult = { status: number; body: Record<string, unknown> };
 
+export type TurnSourceMessageResolver = (sessionId: string, turnId: string) => string | undefined;
+
+function enrichDeliverySourceMessageId(
+  request: HostReceipt,
+  resolveSourceMessageId?: TurnSourceMessageResolver,
+): HostReceipt {
+  if (request.op !== 'delivery' || !resolveSourceMessageId) return request;
+  let correlation = request.correlation;
+  if (correlation?.sessionId && correlation.turnId && !correlation.sourceMessageId) {
+    const resolved = resolveSourceMessageId(correlation.sessionId, correlation.turnId);
+    if (resolved?.startsWith('om_')) correlation = { ...correlation, sourceMessageId: resolved };
+  }
+  let publicationOrigin = request.publicationOrigin;
+  if (publicationOrigin?.sessionId && publicationOrigin.turnId && !publicationOrigin.sourceMessageId) {
+    const resolved = resolveSourceMessageId(publicationOrigin.sessionId, publicationOrigin.turnId);
+    if (resolved?.startsWith('om_')) publicationOrigin = { ...publicationOrigin, sourceMessageId: resolved };
+  }
+  if (correlation === request.correlation && publicationOrigin === request.publicationOrigin) return request;
+  return { ...request, ...(correlation ? { correlation } : {}), ...(publicationOrigin ? { publicationOrigin } : {}) };
+}
+
 /** Daemon side of {@link HOST_EVENT_ROUTE}. Only the owning daemon accepts. */
-export function acceptHostEventRequest(raw: unknown): HostEventIpcResult {
+export function acceptHostEventRequest(
+  raw: unknown,
+  resolveSourceMessageId?: TurnSourceMessageResolver,
+): HostEventIpcResult {
   const request = parseHostEventRequest(raw);
   if (!request) return { status: 400, body: { ok: false, error: 'invalid_host_event' } };
   if (!ownsEventJournal(request.appId)) return { status: 409, body: { ok: false, error: 'event_journal_not_owned' } };
@@ -203,7 +227,7 @@ export function acceptHostEventRequest(raw: unknown): HostEventIpcResult {
     if (request.op === 'webhook') {
       return { status: 200, body: { ok: true, accepted: appendWebhookEventLocally(request.event, request.fingerprint) } };
     }
-    appendHostEvent(request);
+    appendHostEvent(enrichDeliverySourceMessageId(request, resolveSourceMessageId));
     return { status: 200, body: { ok: true } };
   } catch (error) {
     if (error instanceof Error && error.message === 'event_body_too_large') {
