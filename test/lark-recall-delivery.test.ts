@@ -161,7 +161,18 @@ it('managed Claude vetoes Enter and keeps successors off the owned draft', async
       log: console.log,
       shortCorrelationId: (id: string) => id,
       stampMojoTurnMark() {},
-      backgroundTaskTracker: { hasQueuedTaskWake: () => false, backgroundWait: () => 0 },
+      // The main-turn mark as ClaudeBackgroundTaskTracker keeps it: closed by
+      // the previous turn's terminal record, opened by a write cycle.
+      backgroundTaskTracker: (() => {
+        let open = false;
+        let closed = true;
+        return {
+          hasQueuedTaskWake: () => false,
+          backgroundWait: () => 0,
+          noteMainTurn(next: boolean) { open = next; closed = !next; },
+          canStartForegroundTurn: () => closed && !open,
+        };
+      })(),
       isStartupComposerVerifiedReadyForProgramStatusFallback: () => composerEmpty,
       codexBridgeFallbackActive: () => false,
       emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
@@ -183,6 +194,87 @@ it('managed Claude vetoes Enter and keeps successors off the owned draft', async
     await flush();
     expect(pastes).toEqual([head.content]);
     expect(keys).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('managed Claude parks a draft whose route revision changed at the submit boundary and keeps the input', async () => {
+  vi.useFakeTimers();
+  try {
+    const { scope, flush } = workerSubmitHarness();
+    const head = scope.pendingMessages[0];
+    delete head.dispatchAttempt;
+    const store = new LarkTurnRecall(scratch(), 'cli_fixture');
+    const input = { chatId: 'oc_review', messageId: 'om_test', sessionId: scope.sessionId, turnId: head.turnId };
+    store.updateRoute(input.sessionId, recallRoute(input.chatId, undefined, undefined, 1));
+    store.stage({ ...input, route: recallRoute(input.chatId, undefined, undefined, 1) });
+    const terminals: unknown[] = [];
+    const keys: string[] = [];
+    const pastes: string[] = [];
+    const adapter = createClaudeCodeAdapter();
+    let composerEmpty = true;
+    Object.assign(scope, {
+      workerLarkRecall: (cfg: unknown, id: string) => id === input.turnId ? store : undefined,
+      recalledLarkInput, removePromptContextForTurn: vi.fn(),
+      lastInitConfig: { cliId: 'claude-code' },
+      usesClaudeForegroundFifo: () => true,
+      refreshClaudeSteerReceipts: () => true,
+      isolatedClaudeSteerAttempts: new Set(),
+      claudeSteerAttemptKey: () => 'fixture',
+      replayingClaudeSteer: () => undefined,
+      claudePromptMaySteer: () => false,
+      log: () => {},
+      shortCorrelationId: (id: string) => id,
+      stampMojoTurnMark() {},
+      backgroundTaskTracker: (() => {
+        let open = false;
+        let closed = true;
+        return {
+          hasQueuedTaskWake: () => false,
+          backgroundWait: () => 0,
+          noteMainTurn(next: boolean) { open = next; closed = !next; },
+          canStartForegroundTurn: () => closed && !open,
+        };
+      })(),
+      isStartupComposerVerifiedReadyForProgramStatusFallback: () => composerEmpty,
+      codexBridgeFallbackActive: () => false,
+      emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
+      cliAdapter: { ...adapter, settleInputBox: undefined },
+      backend: {
+        write() {},
+        getChildPid: () => 42,
+        sendBracketedPaste: (text: string) => { pastes.push(text); composerEmpty = false; return true; },
+        sendSpecialKeys: (key: string) => { keys.push(key); return true; },
+      },
+      // The real Claude recall attempt, so Enter goes through the ledger's
+      // submit-boundary transaction.
+      isRecallTurnId, createHash, randomBytes, normalizeCommandText,
+      readProcessStartIdentity: () => 'owned-process',
+      claudeRecallAttemptReadyEdges: new Map(), promptReadyEdges: 0,
+    });
+    for (const name of ['claudeRecallDraftOwner', 'claudeRecallDraftFingerprint', 'claudeRecallAttempt']) {
+      scope[name] = loadWorkerFunction(name, scope);
+    }
+    // A native /clear lands at the submit boundary itself, after the owned-draft
+    // check: the same chat moves to revision 2 just before Enter.
+    const markAttemptSubmitting = store.markAttemptSubmitting.bind(store);
+    store.markAttemptSubmitting = (id: string) => {
+      store.updateRoute(input.sessionId, recallRoute(input.chatId, undefined, undefined, 2));
+      return markAttemptSubmitting(id);
+    };
+    const started = process.hrtime.bigint();
+    const result = flush();
+    await vi.runAllTimersAsync();
+    await result;
+    // The veto classified the route change outside the boundary transaction:
+    // no nested ledger write waited out the busy timeout.
+    expect(Number(process.hrtime.bigint() - started) / 1e6).toBeLessThan(2_000);
+    expect(pastes).toEqual([head.content]);
+    expect(keys).toEqual([]);
+    expect(terminals.some(args => (args as unknown[])[0] === head.turnId)).toBe(false);
+    expect(scope.pendingMessages[0]).toBe(head);
+    expect(store.routeIsCurrent(input.sessionId, head.turnId)).toBe(true);
   } finally {
     vi.useRealTimers();
   }
@@ -514,6 +606,7 @@ it('a replacement worker clears only its exact parked draft and settles the atte
     screenRowsText: (body: string) => '────────────────────\n❯ ' + body + '\n────────────────────',
     verifyClaudeStartupComposerClean: () => true,
     adapterInputHandle: (value: unknown) => value,
+    log: () => {},
   };
   for (const name of ['claudeRecallDraftOwner', 'claudeRecallDraftFingerprint', 'claudeRecallAttempt']) {
     scope[name] = loadWorkerFunction(name, scope);
@@ -531,6 +624,95 @@ it('a replacement worker clears only its exact parked draft and settles the atte
   expect(draft).toBe('');
   expect(store.attempts(sid)).toEqual([]);
   expect(store.placeholders(sid, source.turnId)).toHaveLength(1);
+});
+
+it('a parked long paste shown as its placeholder is cleared like the exact draft', () => {
+  const dir = scratch();
+  const store = new LarkTurnRecall(dir, 'cli_fixture');
+  const sid = 'parked-paste';
+  const source = { chatId: 'oc_fixture', messageId: 'om_withdrawn', sessionId: sid, turnId: 'old' };
+  store.stage(source);
+  let draft = '[Pasted text #1 +3 lines]';
+  const keys: string[] = [];
+  const logs: string[] = [];
+  const backend = {
+    getChildPid: () => 42,
+    sendSpecialKeys: (key: string) => { keys.push(key); draft = ''; return true; },
+  };
+  const scope: Record<string, unknown> = {
+    sessionId: sid, lastInitConfig: { larkAppId: 'cli_fixture' },
+    config: { session: { dataDir: dir } }, cliAdapter: { readyPattern: /❯/ },
+    LarkTurnRecall, isRecallTurnId, createHash, randomBytes, normalizeCommandText, readClaudeFramedComposer,
+    readProcessStartIdentity: () => 'owned-process',
+    isStartupComposerVerifiedReadyForProgramStatusFallback: () => draft.length === 0,
+    unattendedComposerScreen: () => ({ rows: draft }),
+    screenRowsText: (body: string) => '────────────────────\n❯ ' + body + '\n────────────────────',
+    verifyClaudeStartupComposerClean: () => true,
+    adapterInputHandle: (value: unknown) => value,
+    log: (line: string) => { logs.push(line); },
+  };
+  for (const name of ['claudeRecallDraftOwner', 'claudeRecallDraftFingerprint', 'claudeRecallAttempt']) {
+    scope[name] = loadWorkerFunction(name, scope);
+  }
+  const makeAttempt = scope.claudeRecallAttempt as (...args: unknown[]) => { start(): void };
+  makeAttempt(store, backend, sid, source.turnId, 'line one\nline two\nline three\nline four', [], []).start();
+  store.recall(source.chatId, source.messageId);
+  const recover = loadWorkerFunction<(target: typeof backend) => boolean>('recoverClaudeRecallDrafts', scope);
+  expect(recover(backend)).toBe(true);
+  expect(keys).toEqual(['C-u']);
+  expect(store.attempts(sid)).toEqual([]);
+  expect(logs.join('\n')).toContain('paste placeholder');
+  expect(logs.join('\n')).not.toContain('line one');
+});
+
+it('a parked draft that wraps over several rows is read through its draft box and cleared row by row', () => {
+  const dir = scratch();
+  const store = new LarkTurnRecall(dir, 'cli_fixture');
+  const sid = 'parked-wrapped';
+  const source = { chatId: 'oc_fixture', messageId: 'om_withdrawn', sessionId: sid, turnId: 'old' };
+  store.stage(source);
+  const content = 'a long single line that Claude wraps over several composer rows';
+  let draft = content;
+  const keys: string[] = [];
+  const checks: Array<Record<string, unknown>> = [];
+  const backend = {
+    getChildPid: () => 42,
+    // Claude's C-u clears one visual row of a wrapped draft.
+    sendSpecialKeys: (key: string) => {
+      keys.push(key);
+      draft = draft.includes(' wraps ') ? draft.slice(0, draft.indexOf(' wraps ') + ' wraps'.length) : '';
+      return true;
+    },
+  };
+  const scope: Record<string, unknown> = {
+    sessionId: sid, lastInitConfig: { larkAppId: 'cli_fixture' },
+    config: { session: { dataDir: dir } }, cliAdapter: { readyPattern: /❯/ },
+    LarkTurnRecall, isRecallTurnId, createHash, randomBytes, normalizeCommandText, readClaudeFramedComposer,
+    readProcessStartIdentity: () => 'owned-process',
+    isStartupComposerVerifiedReadyForProgramStatusFallback: () => draft.length === 0,
+    unattendedComposerScreen: () => ({ rows: draft }),
+    screenRowsText: (body: string) => '────────────────────\n❯ ' + body.replace(/ wraps /, ' wraps\n  ') + '\n────────────────────',
+    // A wrapped draft has no bare prompt row: only the draft-box reading accepts it.
+    verifyClaudeStartupComposerClean: (opts: Record<string, unknown>) => { checks.push(opts); return opts.requireDraft === true; },
+    adapterInputHandle: (value: unknown) => value,
+    log: () => {},
+    claudeRecallDraftsClearing: new Map<string, string>(),
+  };
+  for (const name of ['claudeRecallDraftOwner', 'claudeRecallDraftFingerprint', 'claudeRecallAttempt']) {
+    scope[name] = loadWorkerFunction(name, scope);
+  }
+  const makeAttempt = scope.claudeRecallAttempt as (...args: unknown[]) => { start(): void };
+  makeAttempt(store, backend, sid, source.turnId, content, [], []).start();
+  store.recall(source.chatId, source.messageId);
+  const recover = loadWorkerFunction<(target: typeof backend) => boolean>('recoverClaudeRecallDrafts', scope);
+  expect(recover(backend)).toBe(false);
+  expect(draft).toBe('a long single line that Claude wraps');
+  expect(store.attempts(sid)).toHaveLength(1);
+  // The retry recognises what is left as the start of its own draft.
+  expect(recover(backend)).toBe(true);
+  expect(checks.some(opts => opts.requireDraft === true)).toBe(true);
+  expect(keys).toEqual(['C-u', 'C-u']);
+  expect(store.attempts(sid)).toEqual([]);
 });
 
 it('reconciles the prepared prefix after an authenticated discard and leaves no orphaned dispatch', async () => {

@@ -17,6 +17,7 @@ import { redactSessionForPublic } from '../src/dashboard/public-redact.js';
 import { hasExplicitReplyForTurn } from '../src/services/bridge-reply-marker.js';
 import { selectReplyMessageId } from '../src/core/reply-message.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
+import { LarkTurnRecall } from '../src/services/lark-turn-recall.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 const fixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url));
@@ -52,6 +53,11 @@ function setup({ root, consumed = true, chatType = 'p2p', absorbed = false }: {
     close: () => rmSync(home, { recursive: true, force: true }),
     marker: () => JSON.parse(readFileSync(marker, 'utf8')),
     hasReply: (turnId: string) => hasExplicitReplyForTurn(data, 'sid', turnId),
+    recall: (messageId: string) => {
+      const store = new LarkTurnRecall(data, 'cli_test');
+      store.stage({ chatId: 'oc_test', messageId, sessionId: 'sid', turnId: messageId });
+      store.recall('oc_test', messageId);
+    },
     ledgerFinal: (turnId: string) => new TurnSendLedger(data).readFinalForAttempt({ larkAppId: 'cli_test', sessionId: 'sid', turnId }),
     run: (args: string[] = []) => {
       const result = spawnSyncTsScript(fixture, ['send', '--mention-back', ...args, 'result'], {
@@ -194,6 +200,18 @@ describe('send --quote of an input absorbed into the running turn', () => {
       expect(f.ledgerFinal('om_second')?.messageId).toBeTruthy();
       expect(f.ledgerFinal('om_first')).toBeUndefined();
       expect(f.marker().turnId).toBe('om_first');
+    } finally { f.close(); }
+  });
+  it('refuses to answer an absorbed input its sender recalled', () => {
+    const f = setup({ root: 'om_topic', absorbed: true });
+    try {
+      f.recall('om_second');
+      const result = f.run(['--quote', 'om_second']);
+      expect(result.status).toBe(2);
+      expect(String(result.stderr)).toContain('was recalled by its sender');
+      expect(result.writes).toEqual([]);
+      expect(f.ledgerFinal('om_second')).toBeUndefined();
+      expect(f.ledgerFinal('om_first')).toBeUndefined();
     } finally { f.close(); }
   });
   it('keeps an ordinary quote of a merely consumed input a progress reply of the running turn', () => {
