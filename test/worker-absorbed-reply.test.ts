@@ -1253,6 +1253,35 @@ describe('worker: an absorbed input answered on its own', () => {
     expect(pendingMessages).toMatchObject([{ turnId: 'om_C', content: 'follow-up om_C', noReplay: true }]);
   });
 
+  it('settles a recalled input as recalled even after its one follow-up already ran', () => {
+    const terminals: unknown[][] = [];
+    const pendingMessages: unknown[] = [];
+    const pending = new Set<string>();
+    const scope: Record<string, unknown> = {
+      absorbedReplyFollowUpPending: pending, queuedTypeAheadTurns: [], pendingMessages,
+      ABSORBED_REPLY_MISSING_CODE: 'absorbed_reply_missing',
+      absorbedInputRecalled: (turnId: string) => turnId === 'om_B',
+      emitTurnTerminal: (...args: unknown[]) => { terminals.push(args); },
+      absorbedReplyFollowUpPrompt: (id: string) => `follow-up ${id}`,
+      log: () => {}, flushPending: async () => {},
+    };
+    const key = loadWorkerFunction<(turnId: string, dispatchAttempt?: number) => string>('turnReplyRouteKey', scope);
+    scope.turnReplyRouteKey = key;
+    // Both follow-ups were written and ended inside another turn without an
+    // answer of their own; om_B's sender has since recalled it.
+    pending.add(key('om_B', 2));
+    pending.add(key('om_C'));
+    const queue = loadWorkerFunction<(member: { turnId: string; dispatchAttempt?: number }) => void>('queueAbsorbedReplyFollowUp', scope);
+    queue({ turnId: 'om_B', dispatchAttempt: 2 });
+    queue({ turnId: 'om_C' });
+    // A recalled input never shows as unanswered; the other one does.
+    expect(terminals).toEqual([
+      ['om_B', 'cancelled', 'lark_message_recalled', 2],
+      ['om_C', 'failed', 'absorbed_reply_missing', undefined],
+    ]);
+    expect(pendingMessages).toEqual([]);
+  });
+
   it('drops a queued follow-up only when its input was recalled', () => {
     const recalled = new Set<string>();
     const scope: Record<string, unknown> = {
