@@ -5,14 +5,15 @@
  * the chooser (fork-sync series_todo `drop-temporary-claude-account-owner`).
  *
  * One run = read the screen, press at most one key chosen for that screen,
- * read again (see planClaudeOwnerChooserStep). After Claude prints "Copied
- * to …" the run waits until the worker has followed Claude onto the copy's new
+ * read again (see planClaudeOwnerChooserStep). After Continue the run verifies
+ * the current login and follows Claude onto the copy's new
  * session id, and, when a turn's input was written just before the chooser
  * opened (Claude queues it), until that input shows up in the copied session.
  * The input is never typed a second time: a draft left in the composer gets
  * one submit key; anything else is a failure the worker reports.
  */
 import {
+  hasClaudeOwnerComposer,
   parseClaudeOwnerScreen,
   planClaudeOwnerChooserStep,
   type ClaudeOwnerChooserProgress,
@@ -24,7 +25,7 @@ function screenSignature(screen: ClaudeOwnerScreen | null): string {
   if (!screen) return 'none';
   if (screen.kind === 'chooser') return `chooser:${screen.focused}:${screen.guard}`;
   if (screen.kind === 'confirm') return `confirm:${screen.focused}`;
-  if (screen.kind === 'copied') return 'copied';
+  if (screen.kind === 'rate_limit_menu') return screen.kind;
   return `unrecognised:${screen.reason}`;
 }
 
@@ -43,10 +44,6 @@ export type ClaudeOwnerChooserOutcome =
   }
   | {
     status: 'failed'; reason: string; copied: boolean;
-    /** The dialog timed out, but Claude reported a fork during the run and the
-     *  CLI's session id has moved: very likely copied after all, so the worker
-     *  posts no notice (12-05). Everything else is as for any failure. */
-    quiet?: true;
   }
   | { status: 'aborted'; reason: string };
 
@@ -58,9 +55,10 @@ export interface ClaudeOwnerChooserDriverDeps {
   pressSubmit(): boolean;
   /** Re-read Claude's pid-state record and publish a moved session id. */
   refreshCliSessionId(): void;
-  currentCliSessionId(): string | undefined;
+  currentLogin(): string | undefined;
+  refreshLogin(): void;
   /** Read-only: the session id Claude's pid-state record names now. Follows,
-   *  rebinds, ingests and publishes nothing (the timeout-notice check only). */
+   *  rebinds, ingests and publishes nothing. */
   peekCliSessionId(): string | undefined;
   /** Whether the transcript Claude now writes holds `content` from a record at or after `sinceMs`. */
   transcriptHasInput(content: string, sinceMs: number): boolean;
@@ -121,8 +119,6 @@ export class ClaudeOwnerChooserDriver {
   private unrecognised = 0;
   private progress: ClaudeOwnerChooserProgress = {};
   private copiedTo = '';
-  /** Claude's SessionStart hook reported source=fork during this run. */
-  private forkSeen = false;
   private cliSessionId = '';
   private preCliSessionId: string | undefined;
   private writtenInput: ClaudeOwnerChooserWrittenInput | undefined;
@@ -155,7 +151,6 @@ export class ClaudeOwnerChooserDriver {
     this.unrecognised = 0;
     this.progress = {};
     this.copiedTo = '';
-    this.forkSeen = false;
     this.cliSessionId = '';
     this.preCliSessionId = input.preCliSessionId;
     this.writtenInput = input.writtenInput;
@@ -164,13 +159,6 @@ export class ClaudeOwnerChooserDriver {
     this.deps.log(`Claude account-owner chooser: answering it (Copy → Continue)${
       input.writtenInput ? '; a turn input written just before it is queued in Claude' : ''}`);
     this.tick();
-  }
-
-  /** SessionStart source=fork arrived (the worker forwards it only for a run on the current CLI). */
-  noteForkSessionStart(): void {
-    if (!this.running) return;
-    this.forkSeen = true;
-    this.deps.log('Claude account-owner chooser: Claude reported SessionStart source=fork');
   }
 
   abort(reason: string): void {
@@ -187,9 +175,9 @@ export class ClaudeOwnerChooserDriver {
     done?.(outcome);
   }
 
-  private fail(reason: string, quiet = false): void {
-    this.deps.log(`Claude account-owner chooser: stopped — ${reason}${quiet ? ' (no notice: see above)' : ''}`);
-    this.finish({ status: 'failed', reason, copied: this.phase !== 'dialog', ...(quiet ? { quiet: true as const } : {}) });
+  private fail(reason: string): void {
+    this.deps.log(`Claude account-owner chooser: stopped — ${reason}`);
+    this.finish({ status: 'failed', reason, copied: this.phase !== 'dialog' });
   }
 
   private next(ms = this.opts.stepMs): void {
@@ -222,7 +210,7 @@ export class ClaudeOwnerChooserDriver {
   private dialogTick(): void {
     const now = this.deps.now();
     if (now - this.phaseStartedAtMs > this.opts.dialogTimeoutMs) {
-      this.fail('the dialog did not finish in time', this.copiedPerForkAndSessionId());
+      this.fail('the dialog did not finish in time');
       return;
     }
     let raw = '';
@@ -247,7 +235,12 @@ export class ClaudeOwnerChooserDriver {
     if (screen && (screen.kind === 'chooser' || screen.kind === 'confirm') && !this.progress.account) {
       this.progress.account = screen.copyTo;
     }
-    if (screen?.kind === 'confirm') this.progress.confirmSeen = true;
+    if (!screen && this.progress.continuePressed && this.progress.account && hasClaudeOwnerComposer(raw)) {
+      this.copiedTo = this.progress.account;
+      this.enterPhase('session');
+      this.next(0);
+      return;
+    }
     // Choose the next key only once the last one shows (or had its time): a
     // TUI that repaints late would otherwise take two ↓ and wrap past Copy.
     if (this.beforeKey !== null) {
@@ -259,13 +252,6 @@ export class ClaudeOwnerChooserDriver {
     }
     const action = planClaudeOwnerChooserStep(screen, this.progress);
     if (action.kind === 'fail') { this.fail(action.reason); return; }
-    if (action.kind === 'done') {
-      this.copiedTo = action.copiedTo;
-      this.deps.log(`Claude account-owner chooser: Claude copied the session to the current login`);
-      this.enterPhase('session');
-      this.next(0);
-      return;
-    }
     if (action.kind === 'wait') {
       this.progress.previous = screen;
       this.next();
@@ -288,25 +274,23 @@ export class ClaudeOwnerChooserDriver {
     this.lastKeyAtMs = now;
     this.beforeKey = screenSignature(screen);
     this.deps.log(`Claude account-owner chooser: pressed ${action.key} (${action.reason})`);
-    if (action.key === 'enter' && screen?.kind === 'confirm') this.progress.continuePressed = true;
+    if (action.key === 'enter' && screen?.kind === 'confirm') {
+      this.progress.continuePressed = true;
+      this.deps.refreshLogin();
+    }
     // Every key needs fresh reads before the next Enter.
     this.progress.previous = null;
     this.next();
   }
 
-  /** Fresh check at the dialog timeout: a fork during this run and a moved CLI session id. */
-  private copiedPerForkAndSessionId(): boolean {
-    if (!this.forkSeen) return false;
-    const id = this.deps.peekCliSessionId();
-    if (!id || id === this.preCliSessionId) return false;
-    this.deps.log(`Claude account-owner chooser: the copied screen was not recognised, but Claude reported a fork and the CLI moved to session ${id}`);
-    return true;
-  }
-
   private sessionTick(): void {
-    this.deps.refreshCliSessionId();
-    const id = this.deps.currentCliSessionId();
+    const raw = this.deps.captureScreen();
+    const currentAccount = this.deps.currentLogin();
+    const id = !parseClaudeOwnerScreen(raw) && hasClaudeOwnerComposer(raw)
+      && currentAccount?.toLowerCase() === this.copiedTo.toLowerCase()
+      ? this.deps.peekCliSessionId() : undefined;
     if (id && id !== this.preCliSessionId) {
+      this.deps.refreshCliSessionId();
       this.cliSessionId = id;
       this.deps.log(`Claude account-owner chooser: following the copy as CLI session ${id}`);
       if (!this.writtenInput) {
@@ -318,7 +302,7 @@ export class ClaudeOwnerChooserDriver {
       return;
     }
     if (this.deps.now() - this.phaseStartedAtMs > this.opts.sessionIdTimeoutMs) {
-      this.fail('Claude copied the session, but no new CLI session id was published');
+      this.fail('Claude did not confirm the new session id and current login after Continue');
       return;
     }
     this.next();
