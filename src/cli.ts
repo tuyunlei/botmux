@@ -88,6 +88,7 @@ import {
 } from './core/session-marker.js';
 import { isInboundMessageTurnId } from './core/workflow-event-turn.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
+import { LarkTurnRecall } from './services/lark-turn-recall.js';
 import {
   CurrentTurnProvenanceError,
   resolveCurrentTurnProvenance,
@@ -14303,6 +14304,13 @@ async function cmdSend(
     && liveMarkerCtx.dispatchAttempt === originDispatchAttempt
     ? absorbedMemberForReply(liveMarkerCtx, explicitQuote ?? explicitReplyTo)
     : undefined;
+  if (absorbedReplyMember && s.larkAppId
+    && new LarkTurnRecall(resolveDataDir(), s.larkAppId).recalledInput(sid!, absorbedReplyMember.turnId).length) {
+    // Its sender recalled it: it must not be answered, and the quote would
+    // point at a message that no longer exists.
+    console.error(`botmux send: message ${absorbedReplyMember.turnId} was recalled by its sender; do not answer it`);
+    process.exit(2);
+  }
   if (absorbedReplyMember) {
     originTurnId = absorbedReplyMember.turnId;
     currentTurnId = absorbedReplyMember.turnId;

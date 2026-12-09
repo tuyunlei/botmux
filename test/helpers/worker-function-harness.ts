@@ -199,6 +199,8 @@ const INERT_BACKGROUND_TASK_TRACKER = {
   liveTaskIds: () => [] as string[],
   liveTasksSnapshot: () => [],
   liveSinceMsValue: () => 0,
+  // A fresh tracker has seen no terminal record, so no turn may start on its word.
+  canStartForegroundTurn: () => false,
   noteMainTurn() {},
   observe() {},
   launch() {},
