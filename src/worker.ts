@@ -17035,7 +17035,13 @@ function absorbedOwnFinalDelivered(turn: { turnId: string; dispatchAttempt?: num
 const absorbedReplyFollowUpPending = new Set<string>();
 function queueAbsorbedReplyFollowUp(member: BridgePendingTurn): void {
   const key = turnReplyRouteKey(member.turnId, member.dispatchAttempt);
-  if (absorbedReplyFollowUpPending.has(key)) return;
+  if (absorbedReplyFollowUpPending.has(key)) {
+    // Its follow-up was already written and ended inside another turn without
+    // an answer of its own: one follow-up only, then visibly unanswered.
+    log(`Absorbed input ${member.turnId.substring(0, 12)} got no answer from its follow-up either`);
+    emitTurnTerminal(member.turnId, 'failed', ABSORBED_REPLY_MISSING_CODE, member.dispatchAttempt);
+    return;
+  }
   const queued = queuedTypeAheadTurns.find(item => item.turnId === member.turnId && item.dispatchAttempt === member.dispatchAttempt);
   absorbedReplyFollowUpPending.add(key);
   pendingMessages.unshift({
@@ -17045,6 +17051,7 @@ function queueAbsorbedReplyFollowUp(member: BridgePendingTurn): void {
     ...(queued?.trustedCaller ? { trustedCaller: queued.trustedCaller } : {}),
     // The follow-up exists only for this turn: never replayed as a new input.
     noReplay: true,
+    absorbedReplyFollowUp: true,
   });
   log(`Absorbed input ${member.turnId.substring(0, 12)} got no answer of its own; follow-up turn queued`);
   void flushPending().catch(error => log(`Absorbed follow-up flush failed: ${String(error)}`));
@@ -17066,10 +17073,10 @@ function absorbedFollowUpTerminal(
  *  is about to join will not answer it. Written once into the item, so every
  *  replay and the steer journal carry the same text and fingerprint. */
 function appendAbsorbedReplyNote(item: PendingCliInput, host: { turnId?: string; dispatchAttempt?: number } | undefined): void {
-  if (!item.turnId || !host?.turnId || item.content.includes('<botmux_absorbed_reply>')
+  if (!item.turnId || !host?.turnId || item.absorbedReplyFollowUp
     || !absorbedInputNeedsOwnAnswer({ turnId: item.turnId, dispatchAttempt: item.dispatchAttempt }, { turnId: host.turnId, dispatchAttempt: host.dispatchAttempt })) return;
   const note = absorbedReplyNote(item.turnId);
-  if (!note) return;
+  if (!note || item.content.includes(note)) return;
   const previous = item.content;
   item.content = `${previous}\n\n${note}`;
   if (item.logicalContent) item.logicalContent = `${item.logicalContent}\n\n${note}`;
@@ -21963,7 +21970,12 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     if (dropped.contentFingerprint) bridgeFingerprintScanLastMs.delete(dropped.contentFingerprint);
     bridgeFingerprintLastFullScanMs.delete(dropped.turnId);
     bridgeFingerprintLastAbstain.delete(dropped.turnId);
-    if (dropped.absorbedIntoTurnId && typeof dropQueuedTurnRecord === 'function'
+    // A dropped input that Claude consumed (absorbed, or the start of a turn
+    // it abandoned) must leave the type-ahead queue too: prompt_ready would
+    // otherwise advance the active turn to it, and a turn the transcript
+    // already moved past never closes, holding every later input.
+    if ((dropped.absorbedIntoTurnId || (!dropped.isLocal && dropped.started))
+      && typeof dropQueuedTurnRecord === 'function'
       && dropQueuedTurnRecord(dropped.turnId, dropped.dispatchAttempt, { tombstone: dropped.dispatchAttempt === undefined })) {
       droppedAbsorbedFromQueue = true;
     }
@@ -39766,6 +39778,7 @@ function replayingClaudeSteer(item?: PendingCliInput): ManagedClaudeSteerReceipt
 
 function claudePromptMaySteer(item: PendingCliInput): boolean {
   return !!item.turnId && !!currentBotmuxTurnId && item.turnId !== currentBotmuxTurnId
+    && !item.absorbedReplyFollowUp
     && !isDutyTurn(item.turnId) && !privateTurnBlocksSuccessor(item.turnId)
     && !item.content.trimStart().startsWith('/') && lastInitConfig?.claudeSteer !== false
     && runtimePtyInputPolicy().supportsTypeAhead

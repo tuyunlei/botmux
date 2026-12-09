@@ -278,13 +278,14 @@ export interface BridgePendingTurn {
    *  marker belongs to the old writer and can never arrive on the new file,
    *  so releasing it must not teach the CURRENT generation it is marker-less. */
   carriedAcrossGeneration?: boolean;
-  /** This turn's user record is the first one after a user interrupt record.
-   *  Claude drains every queued input together when a turn is interrupted, so
-   *  the interrupt itself is the turn boundary that lets the following
-   *  contiguous user records join this turn as one batch, even before the
-   *  transcript has shown a duration marker (an interrupted session's first
-   *  turn writes none). */
-  startedAfterUserInterrupt?: boolean;
+  /** This turn's user record is the first one after a user interrupt record,
+   *  or right after Claude drained its input queue (`queue-operation dequeue`).
+   *  Claude dequeues every held input together when it abandons a turn, with
+   *  or without writing an interrupt (a /stop that lands in the first model
+   *  request writes none), so that boundary lets the following contiguous user
+   *  records join this turn as one batch, even before the transcript has shown
+   *  a duration marker (an abandoned session's first turn writes none). */
+  startedAtBatchBoundary?: boolean;
   /** Observed at least one non-error assistant event (including tool calls). */
   hasAssistantActivity?: boolean;
   /** Per-turn monotonic counter bumped whenever a non-sidechain, non-error
@@ -1004,9 +1005,10 @@ export class BridgeTurnQueue {
    *  each waiting out the bound. A marker read afterwards outranks this.
    *  Survives clearPending for the same reason as durationMarkerSeen. */
   private durationMarkerWaitExpired = false;
-  /** A user interrupt record was the last turn boundary read; the next user
-   *  turn start takes it as its batch boundary (startedAfterUserInterrupt). */
-  private userInterruptBoundaryPending = false;
+  /** A user interrupt record or a native queue drain was the last turn
+   *  boundary read; the next user turn start takes it as its batch boundary
+   *  (startedAtBatchBoundary). A mid-turn fold consumes its own dequeue. */
+  private batchBoundaryPending = false;
   /** Transcript time of the newest real model reply read (any main-thread
    *  assistant record that is neither an API error nor a synthetic local record,
    *  real-model tool_use blocks included). Survives clearPending like the markers above:
@@ -1282,7 +1284,7 @@ export class BridgeTurnQueue {
     this.flushManagedHttpAppendWindow();
     this.durationMarkerSeen = false;
     this.durationMarkerWaitExpired = false;
-    this.userInterruptBoundaryPending = false;
+    this.batchBoundaryPending = false;
     this.recentUnobservedTurn = null;
     this.seenApiRequestKeys.clear();
     this.apiRequestObservedInGeneration = false;
@@ -2044,7 +2046,7 @@ export class BridgeTurnQueue {
         if (isClaudeUserInterruptEvent(ev)) {
           this.clearPendingBackgroundWake(pendingWakeObserver);
           this.recentUnobservedTurn = null;
-          this.userInterruptBoundaryPending = true;
+          this.batchBoundaryPending = true;
           if (this.collecting && !this.collecting.closedByDurationMarker) {
             const live = this.recordChainUuid(this.collecting, uuid, ev);
             live.pendingToolUseIds.clear();
@@ -3038,7 +3040,7 @@ export class BridgeTurnQueue {
   private handleScheduledTurnStart(uuid: string, ev: TranscriptEvent, sourceJsonlPath?: string): void {
     this.pendingBackgroundWake = undefined;
     this.recentUnobservedTurn = null;
-    this.userInterruptBoundaryPending = false;
+    this.batchBoundaryPending = false;
     // Same transcript-order closeout as a real turn start.
     if (this.collecting && !this.collecting.terminalObserved) {
       if (this.collecting.dispatchAttempt !== undefined || this.collecting.hasAssistantActivity) {
@@ -3159,6 +3161,7 @@ export class BridgeTurnQueue {
     }
     const [left] = idx >= 0 ? this.cliQueue.splice(idx, 1) : [];
     if (left?.turn) left.turn.cliQueueReleasedAtMs = atMs;
+    if (ev.operation === 'dequeue') this.batchBoundaryPending = true;
   }
 
   /** Claude can drain several queued user inputs before issuing one model
@@ -3167,7 +3170,7 @@ export class BridgeTurnQueue {
   private isBatchUserInput(ev: TranscriptEvent, sourceJsonlPath?: string, matchedInput?: BridgePendingTurn): boolean {
     const host = this.collecting;
     if (!host?.exactContentMatch || host.isLocal || host.terminalObserved || host.closedByDurationMarker || host.hasAssistantActivity
-      || !(this.durationMarkerSeen || host.startedAfterUserInterrupt) || !sourceJsonlPath || host.sourceJsonlPath !== sourceJsonlPath
+      || !(this.durationMarkerSeen || host.startedAtBatchBoundary) || !sourceJsonlPath || host.sourceJsonlPath !== sourceJsonlPath
       || !this.matchesCollectingTurnLineage(ev)) return false;
     const live = this.liveStates.get(host);
     if (!live?.startUuid || live.apiRequestInFlight) return false;
@@ -3191,6 +3194,8 @@ export class BridgeTurnQueue {
     matchedInput?: BridgePendingTurn,
     requireExact = false,
   ): boolean {
+    // The dequeue before a mid-turn fold is not a turn boundary.
+    this.batchBoundaryPending = false;
     const next = matchedInput ?? this.queue.find(t => !t.started && !t.recoveredNativeInputUuid);
     if (!next) return false;
     const atMs = eventTimeMs(ev) ?? Date.now();
@@ -3315,8 +3320,8 @@ export class BridgeTurnQueue {
   ): void {
     this.pendingBackgroundWake = undefined;
     this.recentUnobservedTurn = null;
-    const afterUserInterrupt = this.userInterruptBoundaryPending;
-    this.userInterruptBoundaryPending = false;
+    const atBatchBoundary = this.batchBoundaryPending;
+    this.batchBoundaryPending = false;
     // A following real user/queued-command event is itself a transcript-order
     // proof that the previous durable turn ended. This covers older Claude
     // JSONL variants that omitted the explicit final marker, without trusting
@@ -3417,7 +3422,7 @@ export class BridgeTurnQueue {
     if (consumedNext && next) {
       next.fullContentMatch = fullContentMatch;
       next.exactContentMatch = exactContentMatch;
-      if (afterUserInterrupt) next.startedAfterUserInterrupt = true;
+      if (atBatchBoundary) next.startedAtBatchBoundary = true;
       const live = this.recordChainUuid(next, uuid, ev);
       live.startUuid = uuid;
       this.resolveResidueConflictFor(next);

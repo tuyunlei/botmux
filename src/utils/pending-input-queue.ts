@@ -12,6 +12,10 @@ import { isPersonActorTurnId } from '../core/workflow-event-turn.js';
 import type { LinkRefMode } from '../services/link-ref-types.js';
 
 export interface PendingCliInput {
+  /** The worker's follow-up turn for an absorbed input that got no answer of
+   *  its own (absorbed-reply-route.ts). It runs as its own turn, never steered
+   *  into another one. */
+  absorbedReplyFollowUp?: true;
   activeClaudeSteer?: Omit<import('../core/active-claude-steer.js').ActiveClaudeSteerInput, 'content' | 'reconcileOnly'>;
   scheduledRun?: Session['scheduledRun'];
   chatPrompt?: true;
