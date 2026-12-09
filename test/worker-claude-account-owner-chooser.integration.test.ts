@@ -49,6 +49,10 @@ const FAKE_CLAUDE = `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
 if (process.argv.includes('--version')) { console.log('2.1.334 (Claude Code)'); process.exit(0); }
+if (process.argv.slice(2, 4).join(' ') === 'auth status') {
+  console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', email: 'new@example.com' }));
+  process.exit(0);
+}
 const cfg = JSON.parse(fs.readFileSync(__CONFIG__, 'utf8'));
 const ev = o => fs.appendFileSync(cfg.events, JSON.stringify({ t: Date.now(), ...o }) + '\\n');
 const fixture = name => fs.readFileSync(path.join(cfg.fixtures, name), 'utf8').replace(/\\s+$/, '');
@@ -157,13 +161,10 @@ render();
 setInterval(() => {}, 1000);
 `;
 
-/** `timeout`: no copied line on screen; the run times out, with or without Claude's fork signal. */
-type TimeoutCase = { forkSignal: boolean };
-
 async function runOwnerChooserCase(
   mode: 'startup' | 'running' | 'steering',
   backendType: 'tmux' | 'hc' = 'tmux',
-  timeout?: TimeoutCase,
+  copiedLine = true,
 ): Promise<void> {
   const sessionId = randomUUID();
   const newSession = randomUUID();
@@ -183,7 +184,7 @@ async function runOwnerChooserCase(
   const newTranscript = claudeJsonlPathForSession(newSession, workingDir, claudeDir);
   const configFile = join(root, 'fake-claude.json');
   writeFileSync(configFile, JSON.stringify({
-    events: eventsFile, pidFile, claudeDir, cwd: workingDir, mode, copiedLine: !timeout,
+    events: eventsFile, pidFile, claudeDir, cwd: workingDir, mode, copiedLine,
     oldSession: sessionId, newSession, oldTranscript, newTranscript,
     fixtures: resolve('test/fixtures/claude-account-owner'),
   }));
@@ -250,21 +251,10 @@ async function runOwnerChooserCase(
     }
 
     await waitFor(() => events().some(e => e.kind === 'copied'), 60_000, 'BotMux to copy the session');
-    if (timeout) {
-      if (timeout.forkSignal) child.send({ type: 'session_ready', source: 'fork' } satisfies DaemonToWorker);
-      const expectedHeld = mode === 'startup' ? prompt : queuedMessage;
-      await waitFor(() => logs.join('').includes('the dialog did not finish in time'), 70_000, 'the dialog timeout');
-      await waitFor(() => events().some(e => e.kind === 'submit' && e.text === expectedHeld), 30_000, 'the held input after the timeout');
-      await new Promise(r => setTimeout(r, 3_000));
-      expect(events().filter(e => e.kind === 'dialog-key').map(e => e.text), context()).toEqual(['down', 'down', 'enter', 'up', 'enter']);
-      expect(events().filter(e => e.kind === 'submit').map(e => e.text), context()).toEqual([expectedHeld]);
-      if (timeout.forkSignal) expect(notices(), context()).toEqual([]);
-      else expect(notices().map(n => n.message), context()).toEqual([expect.stringContaining('the dialog did not finish in time')]);
-      return;
-    }
     await waitFor(() => publishedIds().includes(newSession), 20_000, 'the new CLI session id to be published');
     const expected = mode === 'startup' ? prompt : queuedMessage;
     await waitFor(() => events().some(e => e.kind === 'submit' && e.text === expected), 60_000, 'the turn input to run in the copy');
+    await waitFor(() => logs.join('').includes('Claude account-owner chooser: done'), 20_000, 'the copy to be confirmed');
     if (mode !== 'startup') {
       await waitFor(() => logs.join('').includes('input=ran_from_queue'), 30_000, 'the queued input to be confirmed');
     }
@@ -286,7 +276,7 @@ async function runOwnerChooserCase(
     const copyLines = readFileSync(newTranscript, 'utf8').split('\n').filter(l => l.includes(expected));
     expect(copyLines.filter(l => l.includes('"type":"user"')), context()).toHaveLength(1);
     expect(notices(), context()).toEqual([]);
-    expect(logs.join(''), context()).toContain(`following the copy as CLI session ${newSession}`);
+    expect(logs.join(''), context()).toContain(`done; now CLI session ${newSession}`);
   } finally {
     if (child) await killProcessTree(child);
     if (existsSync(pidFile)) {
@@ -304,10 +294,8 @@ it.skipIf(!tmuxAvailable)('answers the chooser a running session opens on submit
   () => runOwnerChooserCase('running'), 180_000);
 it.skipIf(!tmuxAvailable)('settles a steer in the authenticated account copy and drains its successor once',
   () => runOwnerChooserCase('steering'), 180_000);
-it.skipIf(!tmuxAvailable)('copied screen not recognised, fork reported and session moved: no notice, held prompt delivered once',
-  () => runOwnerChooserCase('startup', 'tmux', { forkSignal: true }), 180_000);
-it.skipIf(!tmuxAvailable)('copied screen not recognised and no fork reported: notice as before, held prompt delivered once',
-  () => runOwnerChooserCase('startup', 'tmux', { forkSignal: false }), 180_000);
+it.skipIf(!tmuxAvailable)('confirms the copy and delivers the held prompt once when the copy message is not visible',
+  () => runOwnerChooserCase('startup', 'tmux', false), 180_000);
 // Run:  BOTMUX_HC_TEST_BIN=<herdr-core> npx vitest run --project unit test/worker-claude-account-owner-chooser.integration.test.ts
 it.skipIf(!process.env.BOTMUX_HC_TEST_BIN)('hc: answers the startup chooser and submits the held first prompt once',
   () => runOwnerChooserCase('startup', 'hc'), 180_000);
