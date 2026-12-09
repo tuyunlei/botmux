@@ -325,6 +325,9 @@ export function groupContextForPrompt(input: {
   epoch: string;
   workerGeneration?: number;
   promptInjection?: 'default' | 'none';
+  /** Freeze this turn's background now when its admission prepared none.
+   * Input assembly is the one place every turn passes, whatever started it. */
+  freeze?: () => PreparedGroupContext | undefined;
 }, dataDir?: string): PreparedGroupContext | undefined {
   const { appId, chatId, turnId } = input;
   if (input.promptInjection === 'none' || !appId || !chatId?.startsWith('oc_') || !turnId) return undefined;
