@@ -247,6 +247,9 @@ it('starts providers together and isolates expired, offline and out-of-scope ans
   const providers = ['stuck', 'offline', 'unsafe', 'ok'].map(id => ({ id, sections: true, externalize: false, timeoutMs: budgetMs }));
   const started = Date.now();
   const writing = collectTurnInput(root, turn, providers, request, [], provider);
+  // Together: all four are called while the stuck one still holds its budget.
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(provider).toHaveBeenCalledTimes(4);
   const { context, replacements } = await writing;
   expect(provider).toHaveBeenCalledTimes(4);
   // The stuck provider is cut off at the budget; the others never wait for it.
