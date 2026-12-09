@@ -14,9 +14,13 @@
  * Run: bun x vitest run --project unit test/antigravity-steer.test.ts
  */
 import { afterAll, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {}, WSClient: class {} }));
+
 import {
   antigravityBridgeSpec,
   createAntigravityAdapter,
@@ -24,6 +28,7 @@ import {
   isAntigravityIdleComposerScreen,
   isAntigravityWorkingScreen,
 } from '../src/adapters/cli/antigravity.js';
+import { registerBot } from '../src/bot-registry.js';
 import { strictAntigravityAbsorbedReplyText } from '../src/services/antigravity-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { normaliseForFingerprint } from '../src/services/bridge-turn-queue.js';
@@ -38,8 +43,18 @@ import {
 } from '../src/core/absorbed-reply-route.js';
 import { allowsAbsorbedMemberReply, workerReplyRouteFor } from '../src/core/absorbed-reply-dispatch.js';
 import { absorbedMemberForReply } from '../src/core/session-marker.js';
+import { SessionController } from '../src/core/session-controller.js';
+import { resolveAbsorbedTurnCoverage, shouldFoldAbsorbedTurnReplyCard } from '../src/core/turn-absorption.js';
+import type { DaemonSession } from '../src/core/types.js';
+import { __testOnly_setupWorkerHandlers, initWorkerPool } from '../src/core/worker-pool.js';
+import { SessionContractStore } from '../src/services/session-contract-store.js';
+import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
+import * as sessionStore from '../src/services/session-store.js';
+import { TurnExecutionClock } from '../src/services/turn-execution-clock.js';
+import type { WorkerToDaemon } from '../src/types.js';
 import { isDutyTurn } from '../src/utils/duty-turn.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-steer-'));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -475,7 +490,7 @@ describe('CodexBridgeQueue host-absorbs-member + emitReadyCodexTurns settlement'
     expect(res.followUps).toEqual([]);
     expect(res.terminals).toEqual([
       { turnId: 'om_host', status: 'completed', mergedTurnMeta: { absorbedTurnIds: ['om_member'] } },
-      { turnId: 'om_member', status: 'completed', mergedTurnMeta: { absorbedIntoTurnId: 'om_host' } },
+      { turnId: 'om_member', status: 'completed', mergedTurnMeta: { absorbedIntoTurnId: 'om_host', absorbedCoverage: 'host_execution' } },
     ]);
   });
 
@@ -596,7 +611,6 @@ describe('CodexBridgeQueue host-absorbs-member + emitReadyCodexTurns settlement'
         status: 'completed',
         dispatchAttempt: 1,
         outputDisposition: 'nothing_to_send',
-        mergedTurnMeta: { absorbedTurnIds: ['om_recalled'] },
       },
       {
         turnId: 'om_recalled',
@@ -776,5 +790,324 @@ describe('CodexBridgeQueue host-absorbs-member + emitReadyCodexTurns settlement'
       absorbedReplyFollowUp: true,
     });
     expect(pendingMessages[0].content).toContain('om_human_router_1');
+  });
+
+  it('F1A: Antigravity absorbed follow-ups (native om_ and Router trg_) flush cleanly under real WorkerSessionEventScope without duplicate turn_execution_started', async () => {
+    const { scope, flush } = workerSubmitHarness();
+    const written: string[] = [];
+    const sent: Array<Record<string, unknown>> = [];
+    const contractDir = mkdtempSync(join(dir, 'agy-f1a-contract-'));
+    const contractStore = new SessionContractStore(contractDir, 'cli_agy_f1a');
+    try {
+      const ds = {
+        larkAppId: 'cli_agy_f1a',
+        chatId: 'oc_agy_room',
+        cliReadyGeneration: 0,
+        session: { sessionId: scope.sessionId, status: 'active', cliId: 'antigravity' },
+        initConfig: { cliId: 'antigravity', backendType: 'tmux' },
+      } as unknown as DaemonSession;
+      const controller = new SessionController(ds, contractStore);
+      const bootstrap = controller.bindWorker(1);
+      const workerRef = bootstrap.worker;
+      const eventScope = new WorkerSessionEventScope(bootstrap.session, workerRef);
+      const binding = eventScope.beginRuntime(undefined, 'phys-agy-1');
+      const runtime = controller.reserveBinding(binding.bindingId, workerRef);
+      controller.bindRuntime(binding.bindingId, workerRef, {
+        backend: 'tmux',
+        physicalId: 'phys-agy-1',
+        nativeSessionId: 'native-agy-1',
+        proof: 'process_start',
+      });
+      eventScope.assign(binding.bindingId, runtime);
+
+      const execNative = controller.admitInput('om_agy_f1a');
+      const execRouter = controller.admitInput('trg_agy_f1a', 1);
+      eventScope.noteAdmission({ ref: execNative, phase: 'queued' });
+      eventScope.noteAdmission({ ref: execRouter, phase: 'queued' });
+
+      scope.lastInitConfig = { cliId: 'antigravity', larkAppId: 'cli_agy_f1a', chatId: 'oc_agy_room' };
+      scope.cliAdapter = {
+        id: 'antigravity',
+        reliableTurnTerminal: true,
+        supportsActiveTurnSteer: () => true,
+        writeInput: vi.fn(async (_handle: unknown, text: string) => {
+          written.push(text);
+          return { submitted: true };
+        }),
+      };
+      scope.shouldStopPendingBatch = () => false;
+      scope.armAntigravityCotForTurn = () => {};
+      scope.resolveAntigravityProofTranscriptPath = () => undefined;
+      scope.resolveAntigravityTranscriptPath = () => undefined;
+      scope.turnReplyRoutes = new Map<string, AbsorbedReplyRoute>();
+      scope.TURN_REPLY_ROUTES_MAX = 64;
+      scope.absorbedReplyFollowUpPending = new Set<string>();
+      scope.absorbedReplyFollowUpPrompt = absorbedReplyFollowUpPrompt;
+      scope.absorbedReplyNote = absorbedReplyNote;
+      scope.needsSeparateAbsorbedAnswer = needsSeparateAbsorbedAnswer;
+      scope.workerSessionEventScope = eventScope;
+      scope.turnExecutionClock = new TurnExecutionClock();
+      scope.pendingTurnExecutionStart = undefined;
+      scope.send = (msg: Record<string, unknown>) => {
+        sent.push(msg);
+        if (msg.type === 'turn_execution_started' && typeof msg.turnId === 'string') {
+          const origin = eventScope.origin(msg.turnId, msg.dispatchAttempt as number | undefined);
+          controller.ingest({ ...msg, sessionContract: eventScope.envelope(origin) }, workerRef);
+        }
+      };
+      for (const name of [
+        'turnReplyRouteKey',
+        'turnReplyRoute',
+        'rememberTurnReplyRoute',
+        'markTurnExecutionStart',
+        'queueAbsorbedReplyFollowUp',
+      ]) {
+        scope[name] = loadWorkerFunction(name, scope);
+      }
+
+      scope.rememberTurnReplyRoute({
+        turnId: 'om_agy_f1a', replyRoute: 'thread:om_root', needsReply: true, replySourceMessageId: 'om_agy_f1a',
+      });
+      scope.rememberTurnReplyRoute({
+        turnId: 'trg_agy_f1a', dispatchAttempt: 1, replyRoute: 'thread:om_root', needsReply: true, replySourceMessageId: 'om_agy_router_src',
+      });
+      scope.pendingMessages.splice(0, scope.pendingMessages.length,
+        { turnId: 'om_agy_f1a', content: 'agy native msg' },
+        { turnId: 'trg_agy_f1a', dispatchAttempt: 1, content: 'agy router msg' },
+      );
+
+      // Initial submission records both in WorkerSessionEventScope.
+      await flush();
+      expect(written).toEqual(['agy native msg', 'agy router msg']);
+      expect(sent.filter(m => m.type === 'turn_execution_started')).toHaveLength(2);
+      expect(sent.filter(m => m.type === 'turn_input_rejected')).toEqual([]);
+
+      for (const exec of [execNative, execRouter]) {
+        const origin = eventScope.origin(exec.turnId, exec.dispatchAttempt);
+        expect(controller.ingest({
+          type: 'native_input_consumed',
+          turnId: exec.turnId,
+          ...(exec.dispatchAttempt !== undefined ? { dispatchAttempt: exec.dispatchAttempt } : {}),
+          sessionContract: eventScope.envelope(origin),
+        }, workerRef).kind).toBe('current');
+        eventScope.noteAdmission({ ref: exec, runtime, phase: 'accepted' });
+      }
+
+      // Queue follow-ups and flush under real scope.
+      scope.flushPending = async () => {};
+      scope.queueAbsorbedReplyFollowUp({ turnId: 'om_agy_f1a' });
+      scope.queueAbsorbedReplyFollowUp({ turnId: 'trg_agy_f1a', dispatchAttempt: 1 });
+      scope.flushPending = flush;
+      scope.isPromptReady = true;
+
+      await flush();
+
+      expect(sent.filter(m => m.type === 'turn_input_rejected')).toEqual([]);
+      expect(written).toHaveLength(4);
+      expect(written[2]).toContain('om_agy_router_src');
+      expect(written[3]).toContain('om_agy_f1a');
+      expect(sent.filter(m => m.type === 'turn_execution_started')).toHaveLength(2);
+      expect(contractStore.execution(controller.ref, execNative.executionId)?.phase).toBe('accepted');
+      expect(contractStore.execution(controller.ref, execRouter.executionId)?.phase).toBe('accepted');
+    } finally {
+      contractStore.close();
+    }
+  });
+
+  it('F2: emitReadyCodexTurns populates absorbedCoverage so shouldFoldAbsorbedTurnReplyCard and daemon worker-pool fold the merged member cleanly', async () => {
+    const res = settlementHarness({
+      hostTurnId: 'om_host_fold',
+      memberTurnId: 'om_member_fold',
+      routes: {
+        om_host_fold: { replyRoute: 'thread:om_root', needsReply: true, replySourceMessageId: 'om_host_fold' },
+        om_member_fold: { replyRoute: 'thread:om_root', needsReply: true, replySourceMessageId: 'om_member_fold' },
+      },
+      transcriptLines: [
+        userRow(0, 'run host task'),
+        userRow(1, 'steered follow up'),
+        plannerRow(2, 'Combined answer for host and member.'),
+      ],
+      hostFinalText: 'Combined answer for host and member.',
+    });
+
+    const hostTerminal = res.terminals.find(t => t.turnId === 'om_host_fold') as any;
+    const memberTerminal = res.terminals.find(t => t.turnId === 'om_member_fold') as any;
+    expect(hostTerminal?.mergedTurnMeta).toEqual({ absorbedTurnIds: ['om_member_fold'] });
+    expect(memberTerminal?.mergedTurnMeta).toEqual({
+      absorbedIntoTurnId: 'om_host_fold',
+      absorbedCoverage: 'host_execution',
+    });
+
+    // 1. Direct contract check via shouldFoldAbsorbedTurnReplyCard.
+    expect(shouldFoldAbsorbedTurnReplyCard({
+      turnId: 'om_member_fold',
+      absorbedIntoTurnId: memberTerminal.mergedTurnMeta?.absorbedIntoTurnId,
+      absorbedCoverage: memberTerminal.mergedTurnMeta?.absorbedCoverage,
+      status: memberTerminal.status,
+      scope: 'thread',
+      privateReply: false,
+      memberHasCrossChatOrigin: false,
+      hasOwnFinal: false,
+      requiresReplyUnanswered: false,
+      sameDestination: true,
+    })).toBe(true);
+
+    // 2. End-to-end daemon worker-pool turn_terminal handling in unified reply-card mode:
+    //    host delivers its final carrier, then host + member terminals arrive from emitReadyCodexTurns.
+    const app = 'agy-f2-fold-test';
+    sessionStore.init(app);
+    registerBot({
+      larkAppId: app,
+      larkAppSecret: 'fixture',
+      cliId: 'antigravity',
+      allowedUsers: ['ou_fixture'],
+      replyCardMode: 'unified',
+    });
+    const postedReplies: Array<{ turnId?: string; body: string }> = [];
+    initWorkerPool({
+      sessionReply: vi.fn(async (_rootId: string, body: string, _msgType: string, _appId: string, turnId?: string) => {
+        postedReplies.push({ turnId, body });
+        return `om_posted_${postedReplies.length}`;
+      }),
+      getSessionWorkingDir: () => process.cwd(),
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    });
+    const session = sessionStore.createSession('oc_agy_fold', 'om_root', 'fixture', 'group', 'thread');
+    session.cliId = 'antigravity';
+    session.workerGeneration = 1;
+    session.turnReplyContexts = {
+      om_host_fold: { target: { mode: 'thread', rootMessageId: 'om_root' }, sourceMessageId: 'om_host_fold' },
+      om_member_fold: { target: { mode: 'thread', rootMessageId: 'om_root' }, sourceMessageId: 'om_member_fold' },
+    };
+    const worker = Object.assign(new EventEmitter(), {
+      killed: false, send: vi.fn(), kill: vi.fn(), pid: 0, stdout: new EventEmitter(), stderr: new EventEmitter(),
+    });
+    const ds = {
+      larkAppId: app,
+      chatId: 'oc_agy_fold',
+      scope: 'thread',
+      workerPort: 9999,
+      worker,
+      workerGeneration: 1,
+      session,
+      initConfig: { cliId: 'antigravity' },
+      turnTerminalCarriers: new Map([
+        ['om_host_fold', { messageId: 'om_host_final_card', kind: 'standard_reply_card', responseKind: 'final' }],
+      ]),
+    } as unknown as DaemonSession;
+    __testOnly_setupWorkerHandlers(ds, worker as any, undefined, 1);
+
+    const daemonReceive = async (msg: WorkerToDaemon) => {
+      for (const listener of worker.listeners('message')) await listener(msg);
+    };
+    await daemonReceive({
+      type: 'turn_terminal',
+      sessionId: session.sessionId,
+      turnId: 'om_host_fold',
+      status: 'completed',
+      ...(hostTerminal.mergedTurnMeta ?? {}),
+    } as WorkerToDaemon);
+    await daemonReceive({
+      type: 'turn_terminal',
+      sessionId: session.sessionId,
+      turnId: 'om_member_fold',
+      status: 'completed',
+      ...(memberTerminal.mergedTurnMeta ?? {}),
+    } as WorkerToDaemon);
+
+    // Wait one tick for async reply-card retirement/settlement.
+    await new Promise(resolve => setTimeout(resolve, 20));
+    // Member must NOT be downgraded to failed or post a standalone unanswered/failure card.
+    const memberPosts = postedReplies.filter(p => p.turnId === 'om_member_fold');
+    expect(memberPosts).toEqual([]);
+  });
+
+  it('F2: treats same-route Router proposals (trg_ with replySourceMessageId) and native om_ symmetrically as host or member while keeping durable/silent hosts fail-closed', () => {
+    // 1. Loud Router proposal host (`trg_proposal_host`, dispatchAttempt undefined, valid replySourceMessageId) absorbs native `om_member`.
+    const routerHostRes = settlementHarness({
+      hostTurnId: 'trg_proposal_host',
+      memberTurnId: 'om_native_member',
+      routes: {
+        trg_proposal_host: { replyRoute: 'thread:om_root', needsReply: true, replySourceMessageId: 'om_router_host_src' },
+        om_native_member: { replyRoute: 'thread:om_root', needsReply: true, replySourceMessageId: 'om_native_member' },
+      },
+      transcriptLines: [
+        userRow(0, 'router host question'),
+        userRow(1, 'native follow up'),
+        plannerRow(2, 'Combined answer for router host and native member.'),
+      ],
+      hostFinalText: 'Combined answer for router host and native member.',
+    });
+    expect(routerHostRes.terminals).toEqual([
+      { turnId: 'trg_proposal_host', status: 'completed', mergedTurnMeta: { absorbedTurnIds: ['om_native_member'] } },
+      {
+        turnId: 'om_native_member',
+        status: 'completed',
+        mergedTurnMeta: { absorbedIntoTurnId: 'trg_proposal_host', absorbedCoverage: 'host_execution' },
+      },
+    ]);
+    expect(shouldFoldAbsorbedTurnReplyCard({
+      turnId: 'om_native_member',
+      absorbedIntoTurnId: 'trg_proposal_host',
+      absorbedCoverage: 'host_execution',
+      status: 'completed',
+      scope: 'thread',
+      privateReply: false,
+      memberHasCrossChatOrigin: false,
+      hasOwnFinal: false,
+      requiresReplyUnanswered: false,
+      sameDestination: true,
+    })).toBe(true);
+
+    // 2. Native `om_host` absorbs same-route Router proposal `trg_proposal_member` (dispatchAttempt undefined).
+    const nativeHostRes = settlementHarness({
+      hostTurnId: 'om_native_host',
+      memberTurnId: 'trg_proposal_member',
+      routes: {
+        om_native_host: { replyRoute: 'thread:om_root', needsReply: true, replySourceMessageId: 'om_native_host' },
+        trg_proposal_member: { replyRoute: 'thread:om_root', needsReply: true, replySourceMessageId: 'om_router_member_src' },
+      },
+      transcriptLines: [
+        userRow(0, 'native host question'),
+        userRow(1, 'router follow up'),
+        plannerRow(2, 'Combined answer for native host and router member.'),
+      ],
+      hostFinalText: 'Combined answer for native host and router member.',
+    });
+    expect(nativeHostRes.terminals).toEqual([
+      { turnId: 'om_native_host', status: 'completed', mergedTurnMeta: { absorbedTurnIds: ['trg_proposal_member'] } },
+      {
+        turnId: 'trg_proposal_member',
+        status: 'completed',
+        mergedTurnMeta: { absorbedIntoTurnId: 'om_native_host', absorbedCoverage: 'host_execution' },
+      },
+    ]);
+
+    // 3. Fail-closed checks: durable dispatchAttempt and non-IM trg_ host without replySourceMessageId stay undefined.
+    expect(resolveAbsorbedTurnCoverage({
+      turnId: 'om_native_member',
+      hostTurnId: 'trg_proposal_host',
+      hostReplySourceMessageId: 'om_router_host_src',
+      hasOwnFinal: false,
+      hostHasExplicitFinal: false,
+      settledByHostFinal: false,
+    })).toBe('host_execution');
+    expect(resolveAbsorbedTurnCoverage({
+      turnId: 'om_native_member',
+      hostTurnId: 'trg_internal_no_source',
+      hasOwnFinal: false,
+      hostHasExplicitFinal: false,
+      settledByHostFinal: false,
+    })).toBeUndefined();
+    expect(resolveAbsorbedTurnCoverage({
+      turnId: 'om_native_member',
+      hostTurnId: 'trg_proposal_host',
+      hostDispatchAttempt: 1,
+      hostReplySourceMessageId: 'om_router_host_src',
+      hasOwnFinal: false,
+      hostHasExplicitFinal: false,
+      settledByHostFinal: false,
+    })).toBeUndefined();
   });
 });
