@@ -2126,6 +2126,54 @@ export function absorbedInputReplyText(
   return collector.reply();
 }
 
+/** The answer an absorbed input gets when the host turn's final does not
+ *  reach its sender: only the text the model wrote right after the input, up
+ *  to its first tool call. Unlike {@link absorbedInputReplyText} this never
+ *  falls back to a thinking summary and never reads past a tool call, so a
+ *  summary the model writes for the host after more work is never taken for
+ *  the answer. Inputs dequeued together share one fold run: the records of the
+ *  same batch before any model output do not end it, and they share the
+ *  answer. Undefined when the model wrote no text there. */
+export function strictAbsorbedReplyText(
+  events: readonly TranscriptEvent[],
+  absorbedAtUuid: string,
+): AbsorbedInputReply | undefined {
+  const start = events.findIndex(ev => ev?.uuid === absorbedAtUuid);
+  if (start < 0) return undefined;
+  const parts: Array<{ text: string; uuid: string }> = [];
+  let modelOutputSeen = false;
+  for (let i = start + 1; i < events.length; i++) {
+    const ev = events[i];
+    if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || (ev as any).isSidechain === true || !ev.uuid) continue;
+    if (isClaudeTurnDurationEvent(ev) || isClaudeUserInterruptEvent(ev)) break;
+    if (isMeaningfulUserEvent(ev) || isFoldedQueuedCommandBoundary(ev)) {
+      if (modelOutputSeen) break;
+      continue;
+    }
+    if (!hasTranscriptRole(ev, 'assistant')) continue;
+    if (ev.isApiErrorMessage === true || isSyntheticNoModelReplyEvent(ev)) continue;
+    const content = ev.message?.content;
+    if (!Array.isArray(content)) continue;
+    modelOutputSeen = true;
+    let toolCalled = false;
+    for (const block of content as any[]) {
+      if (!block || typeof block !== 'object') continue;
+      if (block.type === 'tool_use') { toolCalled = true; break; }
+      if (block.type === 'text' && typeof block.text === 'string' && block.text.trim().length > 0) {
+        parts.push({ text: block.text.trim(), uuid: ev.uuid });
+      }
+    }
+    if (toolCalled) break;
+  }
+  if (parts.length === 0) return undefined;
+  return {
+    text: parts.map(part => part.text).join('\n\n'),
+    lastUuid: parts[parts.length - 1].uuid,
+    uuids: [...new Set(parts.map(part => part.uuid))],
+    source: 'text',
+  };
+}
+
 /** Walk back from `end` over this turn's contiguous assistant-text run.
  *  `boundary` is the index of the tool_use / user event that ended the walk
  *  (-1 when it reached the start of the transcript). */
