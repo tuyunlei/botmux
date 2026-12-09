@@ -321,3 +321,18 @@ describe('local freezer', () => {
     expect(fixture().freeze({ ...request, chatId: 'http_async_1' })).toBeUndefined();
   });
 });
+
+describe('slash commands in local group background assembly', () => {
+  it('freezes group background for model-turn slash commands like /resume-chat while skipping control commands', () => {
+    say('om_bg_slash', '架构组确认：主网迁移周五晚上切流', T0 + 1_000);
+    const resumeTurn = followUp('om_resume_1', '/resume-chat 请按最新进展继续');
+    expect(resumeTurn.content).not.toContain(UNAVAILABLE);
+    expect(resumeTurn.content).toContain('架构组确认：主网迁移周五晚上切流');
+
+    const compactTurn = followUp('om_compact_1', '/compact');
+    expect(compactTurn.content).not.toContain('架构组确认：主网迁移周五晚上切流');
+
+    const toggleTurn = followUp('om_toggle_1', '/context-sharing off');
+    expect(toggleTurn.content).not.toContain('架构组确认：主网迁移周五晚上切流');
+  });
+});
