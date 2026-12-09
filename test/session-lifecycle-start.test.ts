@@ -9103,6 +9103,134 @@ describe('OpenCode version in worker init', () => {
       setCurrentCliVersion(prevFallback);
     }
   });
+
+  it('probes cross-CLI adopt with the adopted CLI runtime/path instead of the bot default CLI', () => {
+    const codexKey = runtimeInstallationKey({ cliId: 'codex' });
+    const agyKey = runtimeInstallationKey({ cliId: 'antigravity' });
+    const claudeCustomPath = '/opt/custom/bin/claude';
+    const claudeCustomKey = runtimeInstallationKey({ cliId: 'claude-code', cliPathOverride: claudeCustomPath });
+    const prevCodex = getCurrentCliVersion(codexKey);
+    const prevAgy = getCurrentCliVersion(agyKey);
+    const prevClaudeCustom = getCurrentCliVersion(claudeCustomKey);
+    const prevFallback = getCurrentCliVersion();
+    const probed: Array<{ cliId: string; cliRuntime?: unknown; cliPathOverride?: string; key: string }> = [];
+    const refreshCliVersion = vi.fn((target: { cliId: string; cliRuntime?: unknown; cliPathOverride?: string }) => {
+      const key = runtimeInstallationKey({
+        cliId: target.cliId as any,
+        cliRuntime: target.cliRuntime as any,
+        cliPathOverride: target.cliPathOverride,
+      });
+      probed.push({
+        cliId: target.cliId,
+        cliRuntime: target.cliRuntime,
+        cliPathOverride: target.cliPathOverride,
+        key,
+      });
+      // Only populate when the runtime/path matches the target CLI; a leaked
+      // foreign runtime/path gets a different installation key and returns unknown.
+      if (key === agyKey) setCurrentCliVersion('1.5.20', key, { updateDefault: false });
+      if (key === codexKey) setCurrentCliVersion('0.118.0', key, { updateDefault: false });
+      if (key === claudeCustomKey) setCurrentCliVersion('2.1.334', key, { updateDefault: false });
+      return false;
+    });
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+      refreshCliVersion,
+    });
+    try {
+      // Scenario A: Codex bot (official codex runtime) adopts an Antigravity pane.
+      vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'codex', wrapperCli: undefined }));
+      const codexAdoptAgy = makeDs();
+      codexAdoptAgy.adoptedFrom = {
+        source: 'tmux',
+        tmuxTarget: 'work:1.0',
+        originalCliPid: 4301,
+        sessionId: 'adopted-agy-1',
+        cliId: 'antigravity',
+        cwd: REPO,
+      };
+      expect(forkAdoptWorker(codexAdoptAgy)).toBe('accepted');
+      const agyChild1 = forkMock.mock.results.at(-1)!.value;
+      expect(probed.at(-1)).toEqual({
+        cliId: 'antigravity',
+        cliRuntime: undefined,
+        cliPathOverride: undefined,
+        key: agyKey,
+      });
+      expect(agyChild1.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'init',
+        cliId: 'antigravity',
+        cliRuntime: undefined,
+        cliPathOverride: undefined,
+        cliVersion: '1.5.20',
+      }));
+      expect(codexAdoptAgy.cliVersion).toBe('1.5.20');
+      expect(codexAdoptAgy.session.cliId).toBe('antigravity');
+      expect(codexAdoptAgy.session.cliRuntime).toBeUndefined();
+      expect(codexAdoptAgy.session.cliPathOverride).toBeUndefined();
+
+      // Re-forking the same cross-CLI adopted session must STILL probe Antigravity, not Codex.
+      codexAdoptAgy.worker = null;
+      expect(forkAdoptWorker(codexAdoptAgy, { restoredFromMetadata: true })).toBe('accepted');
+      expect(probed.at(-1)).toEqual({
+        cliId: 'antigravity',
+        cliRuntime: undefined,
+        cliPathOverride: undefined,
+        key: agyKey,
+      });
+      expect(codexAdoptAgy.cliVersion).toBe('1.5.20');
+
+      // Scenario B: Claude bot with cliPathOverride adopts an Antigravity pane,
+      // and adopts a same-CLI Claude pane (control: keeps bot override).
+      vi.mocked(getBot).mockImplementation(() => defaultBot({
+        cliId: 'claude-code',
+        cliPathOverride: claudeCustomPath,
+        wrapperCli: undefined,
+      }));
+      const claudeAdoptAgy = makeDs();
+      claudeAdoptAgy.adoptedFrom = {
+        source: 'tmux',
+        tmuxTarget: 'work:2.0',
+        originalCliPid: 4302,
+        sessionId: 'adopted-agy-2',
+        cliId: 'antigravity',
+        cwd: REPO,
+      };
+      expect(forkAdoptWorker(claudeAdoptAgy)).toBe('accepted');
+      expect(probed.at(-1)).toEqual({
+        cliId: 'antigravity',
+        cliRuntime: undefined,
+        cliPathOverride: undefined,
+        key: agyKey,
+      });
+      expect(claudeAdoptAgy.cliVersion).toBe('1.5.20');
+
+      const claudeAdoptSame = makeDs();
+      claudeAdoptSame.adoptedFrom = {
+        source: 'tmux',
+        tmuxTarget: 'work:3.0',
+        originalCliPid: 4303,
+        sessionId: 'adopted-claude-1',
+        cliId: 'claude-code',
+        cwd: REPO,
+      };
+      expect(forkAdoptWorker(claudeAdoptSame)).toBe('accepted');
+      expect(probed.at(-1)).toMatchObject({
+        cliId: 'claude-code',
+        cliPathOverride: claudeCustomPath,
+        key: claudeCustomKey,
+      });
+      expect(claudeAdoptSame.cliVersion).toBe('2.1.334');
+    } finally {
+      setCurrentCliVersion(prevCodex, codexKey);
+      setCurrentCliVersion(prevAgy, agyKey);
+      setCurrentCliVersion(prevClaudeCustom, claudeCustomKey);
+      setCurrentCliVersion(prevFallback);
+    }
+  });
 });
 
 describe('OpenCode launch notice visible delivery', () => {

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -6,6 +7,13 @@ import { inputDeliveryObservedSessionIdAtSpawn } from '../src/services/input-del
 import type { SubmitRecheckResult } from '../src/adapters/cli/types.js';
 import { isAntigravityIdleComposerScreen } from '../src/adapters/cli/antigravity.js';
 import { doubaoScreenShowsNoPendingInput } from '../src/adapters/cli/doubao-screen.js';
+import {
+  claudeComposerHoldsInput,
+  decideSessionStartGatedSubmitWarning,
+  diagnoseBackendSubmitFailure,
+  shouldWaitThroughBusyTurn,
+} from '../src/services/submit-failure-diagnosis.js';
+import { classifyStuckPage } from '../src/utils/stuck-detector.js';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { cleanups.splice(0).forEach(cleanup => cleanup()); vi.useRealTimers(); });
@@ -468,5 +476,170 @@ describe('quarantine receipt outlives bounded warning and bridge attribution', (
     expect(h.scope.inputDeliveryQuarantine).toBeNull();
     expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(2);
     expect(h.scope.cliAdapter.writeInput.mock.calls[1][1]).toBe('follow up');
+  });
+
+  function ordinaryFirstTurnHarness(initialScreen: string) {
+    const h = harness();
+    let screen = initialScreen;
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, {
+      turnId: 'om_turn1',
+      content: 'first message',
+    });
+    Object.assign(h.scope, {
+      lastInitConfig: { cliId: 'antigravity' },
+      inputDeliveryObservedCliSessionId: undefined,
+      effectiveBackendType: 'hc',
+      captureBackendScreen: () => screen,
+      backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+      diagnoseBackendSubmitFailure,
+      shouldWaitThroughBusyTurn,
+      claudeComposerHoldsInput,
+      decideSessionStartGatedSubmitWarning,
+      busyProbeRegion: (text: string) => text,
+      SUBMIT_DIAG_BUSY_SILENCE_MAX_EXTRA: 12,
+      SUBMIT_DIAG_ACTIVE_SILENCE_MAX_EXTRA: 3,
+      shareableStuckScreenTail: () => '',
+      classifyStuckPage,
+      cliLifetimeNonce: 'lifetime',
+      currentBotmuxTurnId: 'om_turn1',
+      cliName: () => 'Antigravity',
+      armAntigravityCotForTurn: vi.fn(),
+      shouldPreserveAntigravitySubmittedTurn: () => false,
+      applyAuthoritativeAntigravitySessionId: vi.fn(),
+      acknowledgeNativeInputConsumed: vi.fn(),
+      recordStructuredInput: vi.fn(),
+      markTurnRetired: vi.fn(),
+      isRemoteBackendType: () => false,
+      currentBotmuxDispatchAttempt: undefined,
+      settledAbsorbedTurnsByKey: new Set<string>(),
+      settledAbsorbedKey: () => '',
+      randomBytes,
+    });
+    h.scope.submitUnconfirmedNotice = loadWorkerFunction('submitUnconfirmedNotice', h.scope);
+    h.scope.cliAdapter.id = 'antigravity';
+    h.scope.cliAdapter.busyPattern = /esc to cancel/;
+    h.scope.cliAdapter.quarantineUnconfirmedSubmits = true;
+    h.scope.cliAdapter.screenShowsNoPendingInput = isAntigravityIdleComposerScreen;
+    h.scope.cliAdapter.writeInput = vi.fn()
+      .mockResolvedValueOnce({ submitted: false, recheck: h.recheck })
+      .mockResolvedValue({ submitted: true });
+    return {
+      ...h,
+      setScreen: (next: string) => { screen = next; },
+      warnings: () => h.scope.send.mock.calls.filter(([msg]: any[]) => msg?.type === 'user_notify'),
+    };
+  }
+
+  it('warns and releases an unattributed first-turn receipt after two empty error screens so queued turns proceed', async () => {
+    const errorEmptyScreen = 'Individual quota reached\nError ID: err-123\n──────────\n> \n──────────\n? for shortcuts\n';
+    const h = ordinaryFirstTurnHarness(errorEmptyScreen);
+    // history.jsonl matched without a conversation UUID (unattributed receipt).
+    h.recheck.mockResolvedValue({ submitted: true });
+
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+    expect(h.scope.inputDeliveryQuarantine).not.toBeNull();
+    expect(h.queue.hasPendingTurn('om_turn1', undefined)).toBe(true);
+
+    // Follow-up arrives while first turn is quarantined.
+    h.scope.pendingMessages.push({ turnId: 'om_turn2', content: 'second message' });
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+
+    // First empty screen at 20s: warns once, keeps quarantine until a second consecutive empty screen confirms.
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.inputDeliveryQuarantine).not.toBeNull();
+    expect(h.warnings()).toHaveLength(1);
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+
+    // Second consecutive empty screen at 40s: releases quarantine, drops mark, stops chain, delivers successor.
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.inputDeliveryQuarantine).toBeNull();
+    expect(h.queue.hasPendingTurn('om_turn1', undefined)).toBe(false);
+    expect(h.submitFailureChains.size()).toBe(0);
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(2);
+    expect(h.scope.cliAdapter.writeInput.mock.calls[1][1]).toBe('second message');
+    expect(h.warnings()).toHaveLength(1);
+
+    // Must not keep retrying infinitely after release.
+    const rechecksAfterRelease = h.recheck.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(h.recheck).toHaveBeenCalledTimes(rechecksAfterRelease);
+    expect(h.warnings()).toHaveLength(1);
+  });
+
+  it('keeps quarantine on an unattributed receipt while a draft is parked, warns once, and releases after manual clear', async () => {
+    const parkedScreen = '──────────\n> first message\n──────────\n? for shortcuts\n';
+    const emptyScreen = '──────────\n> \n──────────\n? for shortcuts\n';
+    const h = ordinaryFirstTurnHarness(parkedScreen);
+    h.recheck.mockResolvedValue({ submitted: true });
+
+    await h.flush();
+    h.scope.pendingMessages.push({ turnId: 'om_turn2', content: 'second message' });
+    await h.flush();
+
+    // Draft stays parked across multiple polls: warns once, never merges successor into parked draft.
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.scope.inputDeliveryQuarantine).not.toBeNull();
+    expect(h.queue.hasPendingTurn('om_turn1', undefined)).toBe(true);
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+    expect(h.warnings()).toHaveLength(1);
+    expect(h.warnings()[0][0].message).toBe('submitDiag.draft_parked_held');
+
+    // User clears the composer in Web terminal: two consecutive empty screens release quarantine without re-warning.
+    h.setScreen(emptyScreen);
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(h.scope.inputDeliveryQuarantine).toBeNull();
+    expect(h.queue.hasPendingTurn('om_turn1', undefined)).toBe(false);
+    expect(h.submitFailureChains.size()).toBe(0);
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(2);
+    expect(h.scope.cliAdapter.writeInput.mock.calls[1][1]).toBe('second message');
+    expect(h.warnings()).toHaveLength(1);
+  });
+
+  it('holds quarantine silently while busy on an unattributed receipt and confirms when an owned cliSessionId arrives', async () => {
+    const busyScreen = 'Working...\n──────────\n> \n──────────\nesc to cancel\n';
+    const h = ordinaryFirstTurnHarness(busyScreen);
+    h.recheck.mockResolvedValue({ submitted: true });
+
+    await h.flush();
+    h.scope.pendingMessages.push({ turnId: 'om_turn2', content: 'second message' });
+    await h.flush();
+
+    // Busy screen suppresses premature warning and holds quarantine.
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(h.scope.inputDeliveryQuarantine).not.toBeNull();
+    expect(h.warnings()).toHaveLength(0);
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+
+    // Once the CLI establishes its native session id, owned receipt confirms cleanly and delivers successor.
+    h.recheck.mockResolvedValue({ submitted: true, ownershipProven: true, cliSessionId: 'agy-conv-first' });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.inputDeliveryQuarantine).toBeNull();
+    expect(h.warnings()).toHaveLength(0);
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(2);
+    expect(h.scope.cliAdapter.writeInput.mock.calls[1][1]).toBe('second message');
+  });
+
+  it('releases a quarantined first-turn usage-limit error after two empty screens instead of polling forever', async () => {
+    const errorEmptyScreen = 'Individual quota reached\nError ID: err-quota\n──────────\n> \n──────────\n? for shortcuts\n';
+    const h = ordinaryFirstTurnHarness(errorEmptyScreen);
+    h.recheck.mockResolvedValue(false);
+    h.scope.usageLimitTracker = { currentTurn: () => 1, beginTurn: () => 1, detectedThisTurn: () => true };
+
+    await h.flush();
+    h.scope.pendingMessages.push({ turnId: 'om_turn2', content: 'second message' });
+    await h.flush();
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.inputDeliveryQuarantine).not.toBeNull();
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.inputDeliveryQuarantine).toBeNull();
+    expect(h.queue.hasPendingTurn('om_turn1', undefined)).toBe(false);
+    expect(h.submitFailureChains.size()).toBe(0);
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(2);
+    expect(h.scope.cliAdapter.writeInput.mock.calls[1][1]).toBe('second message');
+    expect(h.warnings()).toHaveLength(0);
   });
 });

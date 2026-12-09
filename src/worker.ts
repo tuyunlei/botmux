@@ -38825,6 +38825,34 @@ function scheduleSubmitFailureNotify(
     && !!bridgeTurnId
     && typeof codexBridgeQueue?.isPassedBySuccessor === 'function'
     && codexBridgeQueue.isPassedBySuccessor(bridgeTurnId, turnIdentity?.dispatchAttempt);
+  const captureAuthoritativeDiagnosisScreen = (): string => {
+    if (effectiveBackendType === 'zmx') return '';
+    try {
+      return backend
+        ? captureBackendScreen(backend, { preserveFormatting: lastInitConfig?.cliId === 'traex' })
+        : (lastAnalyzerSnapshot || renderer?.rawSnapshot() || '');
+    } catch { return ''; }
+  };
+  const recordNoPendingInputCheck = (screen: string): boolean => {
+    if (retainQuarantinedReceipt && cliAdapter?.screenShowsNoPendingInput
+      && backendScreenEvidenceIsAuthoritativeForMutation() && screen
+      && cliAdapter.screenShowsNoPendingInput(screen)) {
+      noPendingInputChecks += 1;
+      return noPendingInputChecks >= 2;
+    }
+    noPendingInputChecks = 0;
+    return false;
+  };
+  const releaseQuarantinedGoneInput = (): void => {
+    log(`Deferred recheck: ${cliName()} no longer holds the unconfirmed input (empty idle composer on two rechecks) — releasing its quarantine. preview="${preview}"`);
+    releaseInputDeliveryQuarantine(quarantineAtSchedule, 'unconfirmed input no longer pending in the CLI', { redriveTerminal: true });
+    dropFailedBridgeMark(bridgeTurnId, turnIdentity?.dispatchAttempt);
+    redriveRejectedStructuredReady();
+    if (turnIdentity?.queuedActivationToken) {
+      log(`Settled cleared queued activation ${turnIdentity.queuedActivationToken.substring(0, 8)} after quarantined draft disappeared`);
+      acknowledgeQueuedActivationToken(turnIdentity.queuedActivationToken);
+    }
+  };
   const runDeferredRecheck = async (chainIsCurrent: () => boolean): Promise<void> => {
     const settlement = await settleDeferredSubmitConfirmation(codexBridgeQueue, {
       turnId: bridgeTurnId,
@@ -38867,32 +38895,17 @@ function scheduleSubmitFailureNotify(
 
     switch (action.kind) {
       case 'suppress-confirmed':
-        // history.jsonl is shared by every TRAE pane under one TRAE_HOME, and
-        // the adapter's any-text fallback confirms on a same-text line from a
-        // SIBLING pane without an owned cliSessionId. Releasing the parked-draft
-        // quarantine on that evidence would redrive successors into the still
-        // parked composer as one merged message. Keep read-only polling until
-        // an owned receipt (cliSessionId) or a native structured terminal
-        // releases the quarantine via its exact-turn path.
+        // history.jsonl is shared across panes, and an adapter's any-text
+        // fallback can match without an owned cliSessionId (either a sibling
+        // pane's same-text line, or a first turn that errored before creating
+        // a conversation UUID). Do NOT treat that unattributed receipt as
+        // confirmation — fall through to inspect the authoritative screen so
+        // parked drafts stay quarantined with one user warning, busy turns
+        // wait quietly, and two consecutive empty idle-composer screens
+        // release the quarantine and unblock queued successors.
         if (retainQuarantinedReceipt && !cliSessionId) {
-          const checkScreen = backend && cliAdapter?.screenShowsNoPendingInput
-            && backendScreenEvidenceIsAuthoritativeForMutation()
-            ? captureBackendScreen(backend, { preserveFormatting: lastInitConfig?.cliId === 'traex' })
-            : '';
-          if (checkScreen && cliAdapter!.screenShowsNoPendingInput!(checkScreen)) {
-            if (noPendingInputChecks + 1 >= 2) {
-              log(`Deferred recheck saw an unattributed same-text receipt while ${cliName()} composer is empty on two rechecks — falling through to release quarantine. preview="${preview}"`);
-              break;
-            }
-            noPendingInputChecks += 1;
-            log(`Deferred recheck saw an unattributed same-text receipt (empty composer check ${noPendingInputChecks}/2) — keeping ${cliName()} draft quarantine. preview="${preview}"`);
-            armDeferredRecheck();
-            return;
-          }
-          noPendingInputChecks = 0;
-          log(`Deferred recheck saw an unattributed same-text receipt — keeping ${cliName()} draft quarantine. preview="${preview}"`);
-          armDeferredRecheck();
-          return;
+          log(`Deferred recheck saw an unattributed same-text receipt — keeping ${cliName()} draft quarantine and inspecting screen. preview="${preview}"`);
+          break;
         }
         if (traexRescueReadBackPending) {
           traexRescueReadBackPending = false;
@@ -38973,8 +38986,15 @@ function scheduleSubmitFailureNotify(
         return;
       case 'suppress-usage-limit':
         if (retainQuarantinedReceipt) {
-          // A quota notice is not an exact receipt or cancellation of the
-          // parked draft. Keep its later manual-submit path observable.
+          // A quota notice is not an exact receipt or cancellation of a parked
+          // draft, so keep polling while a draft remains. If two consecutive
+          // authoritative screens show no pending input at all, the CLI already
+          // cleared the composer — release quarantine and drop the mark without
+          // sending a duplicate submit-stuck warning.
+          if (observerProvedInputGone || recordNoPendingInputCheck(captureAuthoritativeDiagnosisScreen())) {
+            releaseQuarantinedGoneInput();
+            return;
+          }
           armDeferredRecheck();
           return;
         }
@@ -39059,14 +39079,7 @@ function scheduleSubmitFailureNotify(
 
     // 发卡前现场分类（submitDiag）：ZMX 屏幕历史非权威，不读屏；其余用当前
     // viewport + PTY 活跃度分类。纯判定见 services/submit-failure-diagnosis.ts。
-    let submitDiagnosisScreen = '';
-    if (effectiveBackendType !== 'zmx') {
-      try {
-        submitDiagnosisScreen = backend
-          ? captureBackendScreen(backend, { preserveFormatting: lastInitConfig?.cliId === 'traex' })
-          : (lastAnalyzerSnapshot || renderer?.rawSnapshot() || '');
-      } catch { submitDiagnosisScreen = ''; }
-    }
+    const submitDiagnosisScreen = captureAuthoritativeDiagnosisScreen();
     const submitDiagnosis = diagnoseBackendSubmitFailure({
       backendType: effectiveBackendType,
       capturedScreenText: submitDiagnosisScreen,
@@ -39080,24 +39093,9 @@ function scheduleSubmitFailureNotify(
     // missing) see an empty composer and nothing held by the CLI, the input is
     // gone. Release its quarantine and attribution so later input is not held
     // until a restart; warn once if that has not happened yet.
-    let pendingInputGone = observerProvedInputGone;
-    if (retainQuarantinedReceipt && cliAdapter?.screenShowsNoPendingInput
-      && backendScreenEvidenceIsAuthoritativeForMutation() && submitDiagnosisScreen
-      && cliAdapter.screenShowsNoPendingInput(submitDiagnosisScreen)) {
-      noPendingInputChecks += 1;
-      pendingInputGone = noPendingInputChecks >= 2;
-    } else {
-      noPendingInputChecks = 0;
-    }
+    const pendingInputGone = observerProvedInputGone || recordNoPendingInputCheck(submitDiagnosisScreen);
     if (pendingInputGone) {
-      log(`Deferred recheck: ${cliName()} no longer holds the unconfirmed input (empty idle composer on two rechecks) — releasing its quarantine. preview="${preview}"`);
-      releaseInputDeliveryQuarantine(quarantineAtSchedule, 'unconfirmed input no longer pending in the CLI', { redriveTerminal: true });
-      dropFailedBridgeMark(bridgeTurnId, turnIdentity?.dispatchAttempt);
-      redriveRejectedStructuredReady();
-      if (turnIdentity?.queuedActivationToken) {
-        log(`Settled cleared queued activation ${turnIdentity.queuedActivationToken.substring(0, 8)} after quarantined draft disappeared`);
-        acknowledgeQueuedActivationToken(turnIdentity.queuedActivationToken);
-      }
+      releaseQuarantinedGoneInput();
       if (quarantineAtSchedule!.submitWarningSent) return;
     }
     // Receipt checks are read-only. A parked TRAE draft gets at most one
@@ -39262,6 +39260,7 @@ function scheduleSubmitFailureNotify(
     const passedBySuccessor = isPassedBySuccessor();
     if (
       !passedBySuccessor
+      && !pendingInputGone
       && shouldWaitThroughBusyTurn({
         busy: busyNow,
         diagnosisReason: submitDiagnosis.reason,
