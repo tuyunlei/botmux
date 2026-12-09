@@ -569,7 +569,7 @@ import {
 } from './services/claude-bridge-blind-turn.js';
 import { terminalInputSubmits, wrapBracketedPaste } from './adapters/cli/tui-input.js';
 import { WebTerminalInputController, WebTerminalInputWireState } from './core/web-terminal-input-controller.js';
-import { isTerminalColorQueryOnly } from './core/terminal-color-query.js';
+import { isNonDrawingControlOnly } from './core/terminal-non-drawing.js';
 import { detectCodexComposerState } from './services/codex-composer-state.js';
 import { codexNativeComposerState, refreshCodexTerminalSession, codexTerminalSessionIsBound } from './services/codex-terminal-session.js';
 import { armPreStartDiagnostic, type PreStartDiagnostic } from './services/pre-start-diagnostic.js';
@@ -34118,13 +34118,18 @@ function onPtyData(data: string, isLiveStream = true): void {
 function handlePtyDataChunk(data: string): void {
   data = splitCodexAppControl(data);
   if (data.length === 0) return;
-  const colorQueryOnly = lastInitConfig?.cliId === 'traex' && isTerminalColorQueryOnly(data);
-  if (!colorQueryOnly) {
+  // Complete control sequences that change no cell (color queries, input
+  // modes, DA/DSR, cursor visibility) are relayed below but are not activity:
+  // idle Antigravity re-sends bracketed-paste mode every 2 s and TRAE polls
+  // OSC 11, which would otherwise re-capture the screen every tick and keep
+  // every activity window open forever. See core/terminal-non-drawing.ts.
+  const nonDrawing = isNonDrawingControlOnly(data);
+  if (!nonDrawing) {
     backendScreenRevision += 1;
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
+    lastPtyActivityAtMs = Date.now();
+    lastPtyProgressAtMs = lastPtyActivityAtMs;
   }
-  lastPtyActivityAtMs = Date.now();
-  if (!colorQueryOnly) lastPtyProgressAtMs = lastPtyActivityAtMs;
   maybeReportDeferredTopicMaterialization(data);
   maybeCaptureKiroSessionId(data);
   maybeReportPiInstallChange(data);
@@ -34187,10 +34192,10 @@ function handlePtyDataChunk(data: string): void {
     }
   }
 
-  // A query is still relayed unchanged (xterm must answer it), and counts as
-  // process activity, but not as a redraw or new idle-detection evidence.
-  // Otherwise the 1s OSC 11 poll starves the 2s first-prompt quiet window.
-  if (colorQueryOnly) return;
+  // Non-drawing bytes are still relayed unchanged (xterm must answer queries),
+  // but are not a redraw or new idle-detection evidence. Otherwise TRAE's 1s
+  // OSC 11 poll starves the 2s first-prompt quiet window.
+  if (nonDrawing) return;
 
   if (handleVisibleStartupInteraction(data)) return;
 

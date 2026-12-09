@@ -53,7 +53,9 @@
 
 ### 可重复的仓库测试
 
-- `terminal-color-query.test.ts`：窄协议语法、合并查询与混合/未知/分片反例。
+- `terminal-non-drawing.test.ts`（原 `terminal-color-query.test.ts`）：窄协议语法、合并查询与混合/未知/分片反例。
+  2026-12-09 起这条判定推广为与 CLI 无关的「不改变单元格的控制序列」（颜色查询、输入模式、
+  DA/DSR、光标显隐、OSC 7501），也不再计入 `lastPtyActivityAtMs`；TRAE 特例并入其中。
 - `worker-traex-color-query.test.ts`：执行真实 worker 输出函数与真实 IdleDetector，
   验证持续查询不饿死静默窗口、字节仍原样转发、无凭空就绪、原生 working/blocked
   不被解除、其它 CLI 不变。
