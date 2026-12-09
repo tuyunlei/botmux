@@ -1016,6 +1016,39 @@ describe('worker <-> PID marker synchronization & lifecycle invariants', () => {
     expect(h.scope.send).toHaveBeenCalledWith({ type: 'type_ahead_turn_dropped', turnId: 'om_B' });
   });
 
+  it('never promotes a batch member whose host finished while an abandoned opening stays current', () => {
+    // A first-turn /stop without an interrupt record leaves the dropped opening
+    // (om_A) current while the batch host om_H1 runs; its member om_H2 waits on
+    // a follow-up turn, so H1's terminal does not drop it from the queue.
+    const dataDir = makeTempDir('worker-authority-absorbed-');
+    const h = createWorkerHarness(dataDir, [
+      { turnId: 'om_H2', inputConsumed: true, absorbedIntoTurnId: 'om_H1' },
+      { turnId: 'om_LATE' },
+    ]);
+    h.scope.writeCliPidMarker();
+    h.scope.emittedTurnTerminals.claim('sid', 'om_H1', undefined, 'completed');
+    expect(h.scope.advanceQueuedTypeAheadTurn('prompt_ready')).toBe(true);
+    expect(h.scope.currentBotmuxTurnId).toBe('om_LATE');
+    expect(h.scope.activeTurnAuthority.snapshot()?.turnId).toBe('om_LATE');
+    expect(h.scope.retiredTurnIds.has('om_H2')).toBe(true);
+    expect(h.scope.queuedTypeAheadTurns).toEqual([]);
+  });
+
+  it('leaves the abandoned opening current when the finished host\'s member was the only queued turn', () => {
+    const dataDir = makeTempDir('worker-authority-absorbed-');
+    const h = createWorkerHarness(dataDir, [
+      { turnId: 'om_H2', inputConsumed: true, absorbedIntoTurnId: 'om_H1' },
+    ]);
+    h.scope.writeCliPidMarker();
+    h.scope.emittedTurnTerminals.claim('sid', 'om_H1', undefined, 'completed');
+
+    expect(h.scope.advanceQueuedTypeAheadTurn('prompt_ready')).toBe(false);
+    expect(h.scope.currentBotmuxTurnId).toBe('om_A');
+    expect(h.scope.activeTurnAuthority.snapshot()?.turnId).not.toBe('om_H2');
+    expect(h.scope.queuedTypeAheadTurns).toEqual([]);
+    expect(h.readMarker().queuedTurns ?? []).toEqual([]);
+  });
+
   it('preserves absorbedIntoTurnId across worker restart (restoreQueuedTurnsFromMarkerDisk) and disk merge', () => {
     const dataDir = makeTempDir('worker-restart-absorbed-');
     const first = createWorkerHarness(dataDir, [{ turnId: 'om_B' }]);

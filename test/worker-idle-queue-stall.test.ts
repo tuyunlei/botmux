@@ -2221,3 +2221,169 @@ it.each(['structured', 'raw'])('leaves %s adopted authority untouched after a la
   expect(scope.currentBotmuxTurnId).toBe(nextTurn);
   expect(scope.usageLimitTracker.currentTurn()).toBe(1);
 });
+
+describe('a flush that writes nothing hands back the readiness it revoked', () => {
+  // 2026-12-09: an idle Claude got an IM while the flush awaited turn-input; a
+  // silent readiness invalidation in that window made the flush leave without
+  // writing, after beginCliWriteCycle had already revoked readiness. Nothing
+  // re-drove the queue until a screen redraw 17 minutes later.
+  type Edge = 'busy' | 'none' | 'idle-edge';
+  function idleClaude(opts: { transcript?: 'open' | 'closed'; programStatusBusy?: boolean } = {}) {
+    const h = harness('claude-code');
+    h.activeTurnAuthority.clear();
+    const human = h.pendingMessages[1];
+    h.pendingMessages = [human];
+    h.isPromptReady = true;
+    h.promptReadinessRevision = 0;
+    h.webTerminalInputGeneration = 0;
+    h.cliSpawnGeneration = 1;
+    h.promptReadyEdges = 0;
+    Object.assign(h.lastInitConfig, { pluginTurnContext: true });
+    let mainTurnOpen = false;
+    const microtasks: Array<() => void> = [];
+    Object.assign(h, {
+      usesClaudeForegroundFifo: () => true,
+      currentTurnHasFinalEvidence: () => false,
+      claudeForegroundBoundary: 0,
+      claudeForegroundParkedDraft: undefined,
+      isolatedClaudeSteerAttempts: new Set(),
+      claudeSteerAttemptKey: () => 'fixture',
+      replayingClaudeSteer: () => undefined,
+      refreshClaudeSteerReceipts: () => true,
+      claudeSteerWaitingForFingerprint: () => false,
+      claudePromptMaySteer: () => false,
+      claudeSteerReceipts: [],
+      claudeForegroundRuntime: () => undefined,
+      claudeForegroundHold: () => 'unverified-native-session',
+      backgroundTaskTracker: {
+        canStartForegroundTurn: () => !mainTurnOpen,
+        hasOpenForegroundTurn: () => mainTurnOpen,
+        hasQueuedTaskWake: () => false,
+        noteMainTurn: vi.fn((open: boolean) => { mainTurnOpen = open; }),
+      },
+      backgroundAuthorityHold: { isIdleWaiting: () => false, isWakeActive: () => false, phase: () => 'NONE' },
+      isDutyTurn: () => false,
+      privateTurnBlocksSuccessor: () => false,
+      parseScheduledTurnId: () => undefined,
+      automaticScheduledInputTask: () => undefined,
+      cancelScheduledAdmissionRetry: () => undefined,
+      reattachOpenTurnGate: false,
+      bridgeJsonlPath: '/fixture/transcript.jsonl',
+      claudeTranscriptLatestTurnState: () => opts.transcript ?? 'closed',
+      idleDetector: {
+        isStartupPending: () => false,
+        programStatusHeldBusy: () => opts.programStatusBusy === true,
+        adoptPromptReady: vi.fn(),
+      },
+      queueMicrotask: vi.fn((fn: () => void) => { microtasks.push(fn); }),
+      beginCliWriteCycle: vi.fn(() => {
+        h.isPromptReady = false;
+        h.promptReadinessRevision++;
+        mainTurnOpen = true;
+      }),
+      freshnessInputQueue: { takeNormal: vi.fn(() => undefined) },
+    });
+    h.restoreSessionRenameReadiness = loadWorkerFunction('restoreSessionRenameReadiness', h);
+    const during = (edge: Edge) => {
+      h.prepareWorkerTurnInput = vi.fn(async () => {
+        if (edge === 'busy') h.promptReadinessRevision++;
+        if (edge === 'idle-edge') {
+          h.promptReadinessRevision++;
+          h.isPromptReady = true;
+          h.promptReadyEdges++;
+        }
+        return undefined;
+      });
+    };
+    return { h, human, microtasks, during };
+  }
+
+  it('restores readiness on native idle evidence and re-drives the head once', async () => {
+    const { h, human, microtasks, during } = idleClaude();
+    during('busy');
+    await h.flushPending();
+    expect(h.prepareWorkerTurnInput).toHaveBeenCalledOnce();
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages).toEqual([human]);
+    expect(h.isPromptReady).toBe(true);
+    expect(h.idleDetector.adoptPromptReady).toHaveBeenCalled();
+    expect(h.backgroundTaskTracker.noteMainTurn).toHaveBeenLastCalledWith(false);
+    expect(microtasks).toHaveLength(1);
+  });
+
+  it.each([
+    ['the transcript shows an open turn', { transcript: 'open' as const }],
+    ['program-status holds the session busy', { programStatusBusy: true }],
+  ])('leaves readiness revoked when %s', async (_label, opts) => {
+    const { h, human, microtasks, during } = idleClaude(opts);
+    during('busy');
+    await h.flushPending();
+    expect(h.pendingMessages).toEqual([human]);
+    expect(h.isPromptReady).toBe(false);
+    expect(microtasks).toHaveLength(0);
+  });
+
+  it('leaves readiness revoked once a turn has started', async () => {
+    const { h, microtasks, during } = idleClaude();
+    during('busy');
+    const inner = h.prepareWorkerTurnInput;
+    h.prepareWorkerTurnInput = vi.fn(async (...args: unknown[]) => {
+      h.activeTurnAuthority.reserve({ turnId: 'other-turn', caller: { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' } });
+      h.activeTurnAuthority.markStarted({ turnId: 'other-turn', caller: { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' } });
+      return inner(...args);
+    });
+    await h.flushPending();
+    expect(h.isPromptReady).toBe(false);
+    expect(microtasks).toHaveLength(0);
+  });
+
+  it('leaves readiness revoked while a host-written input has not started its turn', async () => {
+    const { h, microtasks, during } = idleClaude();
+    during('busy');
+    const inner = h.prepareWorkerTurnInput;
+    let deferred = false;
+    h.currentUnstartedDeferredClaudePtyReady = () => deferred;
+    h.prepareWorkerTurnInput = vi.fn(async (...args: unknown[]) => {
+      deferred = true;
+      return inner(...args);
+    });
+    await h.flushPending();
+    expect(h.isPromptReady).toBe(false);
+    expect(microtasks).toHaveLength(0);
+  });
+
+  it('re-drives exactly once after a real idle edge during the wait', async () => {
+    const { h, microtasks, during } = idleClaude();
+    during('idle-edge');
+    await h.flushPending();
+    expect(h.isPromptReady).toBe(true);
+    expect(microtasks).toHaveLength(1);
+  });
+
+  it('hands readiness back without a re-drive when a later gate holds the head', async () => {
+    // Same function, another exit before the write edge: a hook review page
+    // that came up during turn-input. Its own close re-drives the queue; later
+    // inputs must meanwhile see a ready CLI, not the revoked flag.
+    const { h, human, microtasks, during } = idleClaude();
+    during('none');
+    const inner = h.prepareWorkerTurnInput;
+    let reviewing = false;
+    h.hookReviewHoldsQueuedWrite = () => reviewing;
+    h.prepareWorkerTurnInput = vi.fn(async (...args: unknown[]) => {
+      reviewing = true;
+      return inner(...args);
+    });
+    await h.flushPending();
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages).toEqual([human]);
+    expect(h.isPromptReady).toBe(true);
+    expect(microtasks).toHaveLength(0);
+  });
+
+  it('proceeds to the write when readiness did not change during the wait', async () => {
+    const { h, during } = idleClaude();
+    during('none');
+    await h.flushPending();
+    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
+  });
+});
