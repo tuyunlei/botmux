@@ -31121,9 +31121,11 @@ function setupWorkerHandlers(
       : initial;
     // The automatic attempt is the queue head that ordinary scheduled
     // admission would let through; a non-scheduled automatic head needs none.
-    const claimAllowed = signal.kind !== 'menu' || !signal.automatic || !parseScheduledTurnId(signal.inputTurnId)
-      || admitScheduledInput(ds.session, ds.larkAppId, signal.inputTurnId, callbacks?.loadScheduledTaskForInput,
-        (taskId, runId) => scheduledRunTriggerForWorker(ds, taskId, runId)) === 'allow';
+    const scheduledAdmission = signal.kind === 'menu' && signal.automatic && parseScheduledTurnId(signal.inputTurnId)
+      ? admitScheduledInput(ds.session, ds.larkAppId, signal.inputTurnId, callbacks?.loadScheduledTaskForInput,
+          (taskId, runId) => scheduledRunTriggerForWorker(ds, taskId, runId))
+      : undefined;
+    const claimAllowed = scheduledAdmission === undefined || scheduledAdmission === 'allow';
     let next = claimAllowed ? advanceClaudeQuota(input, signal, now) : input;
     const target = signal.kind === 'menu' ? signal.inputTurnId
       : signal.kind === 'stalled' ? signal.inputTurnId ?? turnId : turnId;
@@ -31141,6 +31143,7 @@ function setupWorkerHandlers(
     const stalled = signal.kind === 'stalled' && stalledVisible && !!next?.active?.stalledNotified
       && !previous?.active?.stalledNotified;
     const notify = visible && next?.active && !next.active.notified && !grant
+      && scheduledAdmission !== 'reject'
       && (signal.kind === 'refused' || signal.kind === 'menu');
     if (notify && next?.active) next = { active: { ...next.active, notified: true } };
     if (next !== previous) {
@@ -31197,6 +31200,8 @@ function setupWorkerHandlers(
     }
     worker.send({ type: 'claude_quota_state', state: next,
       ...(signal.kind === 'menu' ? { requestId: signal.requestId } : {}),
+      ...(signal.kind === 'menu' && scheduledAdmission === 'reject'
+        ? { rejectedScheduledTurnId: signal.inputTurnId } : {}),
     } satisfies DaemonToWorker);
   };
   const traexCatalogContextKey = traexCatalogConfigKey(botCfg);

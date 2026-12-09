@@ -1652,7 +1652,10 @@ function claudeLarkMessageLocation(cliId: CliId | undefined,
   opts: { turnId?: string; messageLocation?: InboundMessageLocation; chatId?: string; preformattedLarkMessages?: boolean } | undefined,
   session?: Session,
 ): InboundMessageLocation | undefined {
-  const messageId = opts?.messageLocation?.messageId ?? opts?.turnId;
+  const messageId = opts?.messageLocation?.messageId
+    ?? (opts?.turnId?.startsWith('om_')
+      ? opts.turnId
+      : (opts?.turnId ? session?.turnReplyContexts?.[opts.turnId]?.sourceMessageId : undefined));
   if (cliId !== 'claude-code' || !messageId?.startsWith('om_') || opts?.preformattedLarkMessages) return;
   return {
     rootMessageId: session?.scope === 'thread' ? session.rootMessageId : undefined,

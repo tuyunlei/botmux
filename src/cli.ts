@@ -14304,7 +14304,11 @@ async function cmdSend(
     && !sendTopLevel && !overrideChatId && !sendInto
     && !!liveMarkerCtx?.turnId && liveMarkerCtx.turnId === (originTurnId ?? currentTurnId)
     && liveMarkerCtx.dispatchAttempt === originDispatchAttempt
-    ? absorbedMemberForReply(liveMarkerCtx, explicitQuote ?? explicitReplyTo)
+    ? absorbedMemberForReply(
+      liveMarkerCtx,
+      explicitQuote ?? explicitReplyTo,
+      turnId => (originSession ?? s)?.turnReplyContexts?.[turnId]?.sourceMessageId,
+    )
     : undefined;
   if (absorbedReplyMember && s.larkAppId
     && new LarkTurnRecall(resolveDataDir(), s.larkAppId).recalledInput(sid!, absorbedReplyMember.turnId).length) {

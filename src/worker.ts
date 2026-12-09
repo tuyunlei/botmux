@@ -17189,11 +17189,21 @@ const TURN_REPLY_ROUTES_MAX = 512;
 function turnReplyRouteKey(turnId: string, dispatchAttempt?: number): string {
   return `${turnId}\0${dispatchAttempt ?? ''}`;
 }
-function rememberTurnReplyRoute(msg: { turnId?: string; dispatchAttempt?: number; replyRoute?: string; needsReply?: true }): void {
+function rememberTurnReplyRoute(msg: {
+  turnId?: string;
+  dispatchAttempt?: number;
+  replyRoute?: string;
+  needsReply?: true;
+  replySourceMessageId?: string;
+}): void {
   if (!msg.turnId || !msg.replyRoute) return;
   const key = turnReplyRouteKey(msg.turnId, msg.dispatchAttempt);
   turnReplyRoutes.delete(key);
-  turnReplyRoutes.set(key, { replyRoute: msg.replyRoute, ...(msg.needsReply ? { needsReply: true } : {}) });
+  turnReplyRoutes.set(key, {
+    replyRoute: msg.replyRoute,
+    ...(msg.needsReply ? { needsReply: true } : {}),
+    ...(msg.replySourceMessageId ? { replySourceMessageId: msg.replySourceMessageId } : {}),
+  });
   while (turnReplyRoutes.size > TURN_REPLY_ROUTES_MAX) {
     const oldest = turnReplyRoutes.keys().next().value;
     if (oldest === undefined) break;
@@ -17226,7 +17236,14 @@ function absorbedInputRecalled(turnId: string): boolean {
 }
 /** A queued follow-up turn whose absorbed input was recalled before it was written. */
 function absorbedFollowUpRecalled(item: PendingCliInput | undefined): boolean {
-  return !!item?.turnId && item.content === absorbedReplyFollowUpPrompt(item.turnId)
+  if (!item?.turnId) return false;
+  const followUpId = (typeof turnReplyRoute === 'function'
+    ? turnReplyRoute(item.turnId, item.dispatchAttempt)?.replySourceMessageId
+    : undefined) ?? item.turnId;
+  const isFollowUp = item.absorbedReplyFollowUp === true
+    || item.content === absorbedReplyFollowUpPrompt(followUpId)
+    || item.content === absorbedReplyFollowUpPrompt(item.turnId);
+  return isFollowUp
     && absorbedReplyFollowUpPending.has(turnReplyRouteKey(item.turnId, item.dispatchAttempt))
     && absorbedInputRecalled(item.turnId);
 }
@@ -17263,9 +17280,12 @@ function queueAbsorbedReplyFollowUp(member: BridgePendingTurn): void {
     return;
   }
   const queued = queuedTypeAheadTurns.find(item => item.turnId === member.turnId && item.dispatchAttempt === member.dispatchAttempt);
+  const followUpId = (typeof turnReplyRoute === 'function'
+    ? turnReplyRoute(member.turnId, member.dispatchAttempt)?.replySourceMessageId
+    : undefined) ?? member.turnId;
   absorbedReplyFollowUpPending.add(key);
   pendingMessages.unshift({
-    content: absorbedReplyFollowUpPrompt(member.turnId),
+    content: absorbedReplyFollowUpPrompt(followUpId),
     turnId: member.turnId,
     ...(member.dispatchAttempt !== undefined ? { dispatchAttempt: member.dispatchAttempt } : {}),
     ...(queued?.trustedCaller ? { trustedCaller: queued.trustedCaller } : {}),
@@ -17298,7 +17318,10 @@ function absorbedFollowUpTerminal(
 function appendAbsorbedReplyNote(item: PendingCliInput, host: { turnId?: string; dispatchAttempt?: number } | undefined): void {
   if (!item.turnId || !host?.turnId || item.absorbedReplyFollowUp
     || !absorbedInputNeedsOwnAnswer({ turnId: item.turnId, dispatchAttempt: item.dispatchAttempt }, { turnId: host.turnId, dispatchAttempt: host.dispatchAttempt })) return;
-  const note = absorbedReplyNote(item.turnId);
+  const quoteId = (typeof turnReplyRoute === 'function'
+    ? turnReplyRoute(item.turnId, item.dispatchAttempt)?.replySourceMessageId
+    : undefined) ?? item.turnId;
+  const note = absorbedReplyNote(quoteId);
   if (!note || item.content.includes(note)) return;
   const previous = item.content;
   item.content = `${previous}\n\n${note}`;
@@ -33436,8 +33459,40 @@ let ownerChooserPermit: { id: string; turnId: string; generation: number; used: 
 let ownerChooserViewportChecks = 0;
 
 function isClaudeOrdinaryImPrompt(item: PendingCliInput | undefined): boolean {
-  return !!item?.turnId?.startsWith('om_') && item.trustedCaller?.senderType !== 'bot'
-    && !item.foreignBotInput && !item.noReplay && !item.content.trimStart().startsWith('/');
+  const hasImSource = !!item?.turnId && (item.turnId.startsWith('om_')
+    || (typeof turnReplyRoute === 'function' && !!turnReplyRoute(item.turnId, item.dispatchAttempt)?.replySourceMessageId));
+  return hasImSource && item!.trustedCaller?.senderType !== 'bot'
+    && !item!.foreignBotInput && !item!.noReplay && !item!.content.trimStart().startsWith('/');
+}
+
+/** Whether a queued input is already recalled (or moved off this route) with no
+ *  withdrawal placeholder owed, so it must never claim quota recovery or press Esc. */
+function claudeQuotaInputRecalled(item: PendingCliInput | undefined): boolean {
+  if (!item?.turnId) return false;
+  if (typeof absorbedFollowUpRecalled === 'function' && absorbedFollowUpRecalled(item)) return true;
+  if (typeof workerLarkRecall !== 'function' || typeof sessionId !== 'string' || !sessionId) return false;
+  try {
+    if (item.mergedInputs) {
+      const store = item.mergedInputs.map(m => m.turnId ? workerLarkRecall(lastInitConfig, m.turnId) : undefined).find(Boolean);
+      if (!store) return false;
+      return item.mergedInputs.every(member => !member.turnId
+        || !store.bindUnwrittenInputToCurrentRoute(sessionId, member.turnId)
+        || store.recalledInput(sessionId, member.turnId).length > 0);
+    }
+    if ((item.structuredSourceTurnIds?.length ?? 0) >= 2) {
+      const store = item.structuredSourceTurnIds!.map(id => workerLarkRecall(lastInitConfig, id)).find(Boolean);
+      if (!store) return false;
+      return item.structuredSourceTurnIds!.some(id =>
+        !store.bindUnwrittenInputToCurrentRoute(sessionId, id)
+        || store.recalledInput(sessionId, id).length > 0);
+    }
+    const store = workerLarkRecall(lastInitConfig, item.turnId);
+    if (!store) return false;
+    if (!store.bindUnwrittenInputToCurrentRoute(sessionId, item.turnId)) return true;
+    return store.recalledInput(sessionId, item.turnId).length > 0;
+  } catch {
+    return false;
+  }
 }
 
 /** The person who wrote last among those waiting. */
@@ -33445,14 +33500,16 @@ function claudeQuotaNewestHumanTurnId(): string | undefined {
   for (let i = pendingMessages.length - 1; i >= 0; i--) {
     const item = pendingMessages[i]!;
     if (isClaudeOrdinaryImPrompt(item) && item.trustedCaller?.senderType === 'user'
-      && item.trustedCaller.source === undefined) return item.turnId;
+      && item.trustedCaller.source === undefined
+      && !(typeof claudeQuotaInputRecalled === 'function' && claudeQuotaInputRecalled(item))) return item.turnId;
   }
   return undefined;
 }
 
 function claudeQuotaHumanInput() {
   return pendingMessages.find(item => isClaudeOrdinaryImPrompt(item)
-    && item.trustedCaller?.senderType === 'user' && item.trustedCaller.source === undefined);
+    && item.trustedCaller?.senderType === 'user' && item.trustedCaller.source === undefined
+    && !(typeof claudeQuotaInputRecalled === 'function' && claudeQuotaInputRecalled(item)));
 }
 
 /** A waiting named person comes first. After the reset, the queue head gets
@@ -33460,7 +33517,7 @@ function claudeQuotaHumanInput() {
 function claudeQuotaRecoveryInput(episode: ClaudeQuotaEpisode, now: number): { input: PendingCliInput; automatic: boolean } | undefined {
   const human = claudeQuotaHumanInput();
   if (human?.turnId) return { input: human, automatic: false };
-  const head = pendingMessages[0];
+  const head = pendingMessages.find(item => !(typeof claudeQuotaInputRecalled === 'function' && claudeQuotaInputRecalled(item)));
   if (!head?.turnId || episode.automaticAttempted || !claudeQuotaRetryReady(episode, now)) return undefined;
   return { input: head, automatic: true };
 }
@@ -33771,7 +33828,11 @@ function authorizeClaudeQuotaGrant(request: NonNullable<typeof ownerChooserMenuR
   return true;
 }
 
-function applyClaudeQuotaState(state: ClaudeQuotaRecovery | undefined, requestId?: string): void {
+function applyClaudeQuotaState(
+  state: ClaudeQuotaRecovery | undefined,
+  requestId?: string,
+  rejectedScheduledTurnId?: string,
+): void {
   const prior = claudeQuotaState;
   claudeQuotaState = state;
   claudeQuotaRefusalPending = false;
@@ -33783,6 +33844,18 @@ function applyClaudeQuotaState(state: ClaudeQuotaRecovery | undefined, requestId
     // A returned grant may be requested again by the same input.
     ownerChooserLastRecoveryRequest = undefined;
     if (ownerChooserPermit?.id === prior.active.claim.id) ownerChooserPermit = undefined;
+  }
+  let droppedRejectedSchedule = false;
+  if (rejectedScheduledTurnId) {
+    for (let i = pendingMessages.length - 1; i >= 0; i--) {
+      const candidate = pendingMessages[i]!;
+      if (candidate.turnId !== rejectedScheduledTurnId) continue;
+      pendingMessages.splice(i, 1);
+      if (typeof cancelScheduledAdmissionRetry === 'function') cancelScheduledAdmissionRetry(candidate);
+      if (typeof discardUnwrittenScheduledInput === 'function') discardUnwrittenScheduledInput(candidate);
+      droppedRejectedSchedule = true;
+    }
+    ownerChooserLastRecoveryRequest = undefined;
   }
   if (requestId && ownerChooserMenuRequest?.id === requestId) {
     const request = ownerChooserMenuRequest;
@@ -33797,7 +33870,7 @@ function applyClaudeQuotaState(state: ClaudeQuotaRecovery | undefined, requestId
   // A pushed state (the daemon's reset timer included) rechecks the viewport
   // even when no prompt-ready edge would start a flush.
   if (state?.active && !state.active.claim) scheduleOwnerChooserCheck();
-  if (prior?.active?.id !== state?.active?.id || ownerChooserPermit || (state?.active && !state.active.claim)) {
+  if (prior?.active?.id !== state?.active?.id || ownerChooserPermit || droppedRejectedSchedule || (state?.active && !state.active.claim)) {
     queueMicrotask(() => { void flushPending(); void flushPendingInjections(); });
   }
 }
@@ -41167,14 +41240,61 @@ async function flushPending(): Promise<void> {
   }
   const foregroundBoundaryAtEntry = serialClaude ? claudeForegroundBoundary : 0;
   const foregroundReadyEdgesAtEntry = serialClaude ? promptReadyEdges : 0;
-  while (pendingMessages.length && typeof pruneRecalledQueuedBatch === 'function'
-    && !pruneRecalledQueuedBatch(pendingMessages[0])) {
-    const replay = serialClaude ? replayingClaudeSteer(pendingMessages[0]) : undefined;
-    if (replay && claudeSteerJournal) {
-      finishClaudeSteerAttempt(claudeSteerJournal, replay);
-      claudeSteerReceipts.splice(claudeSteerReceipts.indexOf(replay), 1);
+  const dropRecalledPendingHead = (allowSingleDrop: boolean): boolean => {
+    const headItem = pendingMessages[0];
+    if (!headItem) return false;
+    const clearSteerReplay = (): void => {
+      const replay = serialClaude ? replayingClaudeSteer(headItem) : undefined;
+      if (replay && claudeSteerJournal) {
+        finishClaudeSteerAttempt(claudeSteerJournal, replay);
+        claudeSteerReceipts.splice(claudeSteerReceipts.indexOf(replay), 1);
+      }
+    };
+    if (typeof pruneRecalledQueuedBatch === 'function' && !pruneRecalledQueuedBatch(headItem)) {
+      clearSteerReplay();
+      pendingMessages.shift();
+      if (typeof reconcileClaudeQuotaClaim === 'function') reconcileClaudeQuotaClaim();
+      return true;
     }
-    pendingMessages.shift();
+    if (typeof absorbedFollowUpRecalled === 'function' && absorbedFollowUpRecalled(headItem)) {
+      clearSteerReplay();
+      pendingMessages.shift();
+      emitTurnTerminal(headItem.turnId!, 'cancelled', 'lark_message_recalled', headItem.dispatchAttempt);
+      log(`Dropped the follow-up turn of recalled absorbed input ${headItem.turnId!.substring(0, 12)}`);
+      if (typeof reconcileClaudeQuotaClaim === 'function') reconcileClaudeQuotaClaim();
+      return true;
+    }
+    if (allowSingleDrop && !headItem.codexAppDispatchId && headItem.turnId
+      && !headItem.mergedInputs && (headItem.structuredSourceTurnIds?.length ?? 0) < 2
+      && typeof workerLarkRecall === 'function' && typeof sessionId === 'string' && sessionId) {
+      const store = workerLarkRecall(lastInitConfig, headItem.turnId);
+      if (store) {
+        const routeChanged = !store.bindUnwrittenInputToCurrentRoute(sessionId, headItem.turnId);
+        const recalled = !routeChanged && store.recalledInput(sessionId, headItem.turnId).length > 0;
+        const hasPlaceholders = recalled && typeof workerRecallPlaceholders === 'function'
+          && workerRecallPlaceholders(store, headItem.turnId).length > 0;
+        const quotaHeldRecalled = recalled && hasPlaceholders
+          && typeof claudeQuotaCanWrite === 'function' && !claudeQuotaCanWrite(headItem);
+        if (routeChanged || (recalled && (!hasPlaceholders || quotaHeldRecalled))) {
+          if (quotaHeldRecalled) store.deferPlaceholders(sessionId, headItem.turnId);
+          clearSteerReplay();
+          pendingMessages.shift();
+          if (typeof removePromptContextForTurn === 'function') removePromptContextForTurn(sessionId, headItem.turnId);
+          if (headItem.queuedActivationToken && typeof acknowledgeQueuedActivationToken === 'function') {
+            acknowledgeQueuedActivationToken(headItem.queuedActivationToken);
+          }
+          emitTurnTerminal(headItem.turnId, 'cancelled',
+            routeChanged ? 'lark_recall_route_changed' : 'lark_message_recalled', headItem.dispatchAttempt);
+          log(`Settled queued CLI input turn=${headItem.turnId} ${routeChanged ? 'registered for a previous route' : 'recalled before flush'}`);
+          if (typeof reconcileClaudeQuotaClaim === 'function') reconcileClaudeQuotaClaim();
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  while (dropRecalledPendingHead(!isCodexAppCliId(lastInitConfig?.cliId))) {
+    // Dropped recalled/route-changed head before readiness or quota checks.
   }
   while (serialClaude && pendingMessages[0]
     && isolatedClaudeSteerAttempts.has(claudeSteerAttemptKey(pendingMessages[0]))) {
@@ -41443,6 +41563,7 @@ async function flushPending(): Promise<void> {
   const startupCommandsRanAtFlushStart = hasRunStartupCommands;
   let writeStartedInThisFlush = false;
   let flushRedriveQueued = false;
+  let redriveAfterUnwrittenVeto = false;
   // The flush-level write cycle above revoked readiness and reset the idle
   // detector before anything was written. When the flush then leaves without
   // touching the CLI, an idle Claude draws no new prompt and reports no new
@@ -41832,8 +41953,7 @@ async function flushPending(): Promise<void> {
       if (reattachSteerFence) {
         if (!pendingMessages[0] || !reattachSteerFenceIsCurrent(pendingMessages[0])) break;
       }
-      if (typeof pruneRecalledQueuedBatch === 'function' && !pruneRecalledQueuedBatch(pendingMessages[0])) {
-        pendingMessages.shift();
+      if (dropRecalledPendingHead(!isCodexAppCliId(lastInitConfig?.cliId))) {
         itemsDroppedInThisFlush++;
         continue;
       }
@@ -41953,15 +42073,7 @@ async function flushPending(): Promise<void> {
           && !(serialClaude && canSupersedeIdleHoldFor(catalogAdmissionHead)))
           || hookReviewHoldsQueuedWrite()) break;
       }
-      if (typeof pruneRecalledQueuedBatch === 'function' && !pruneRecalledQueuedBatch(catalogAdmissionHead)) {
-        pendingMessages.shift();
-        itemsDroppedInThisFlush++;
-        continue;
-      }
-      if (typeof absorbedFollowUpRecalled === 'function' && absorbedFollowUpRecalled(catalogAdmissionHead)) {
-        pendingMessages.shift();
-        emitTurnTerminal(catalogAdmissionHead!.turnId!, 'cancelled', 'lark_message_recalled', catalogAdmissionHead!.dispatchAttempt);
-        log(`Dropped the follow-up turn of recalled absorbed input ${catalogAdmissionHead!.turnId!.substring(0, 12)}`);
+      if (dropRecalledPendingHead(!isCodexAppCliId(lastInitConfig?.cliId))) {
         itemsDroppedInThisFlush++;
         continue;
       }
@@ -42334,6 +42446,16 @@ async function flushPending(): Promise<void> {
         recallVetoAtBoundary = true;
         throw new SubmissionWriteError('Recall or routing changed before Claude submission', undefined, false);
       };
+      const releaseUnwrittenClaudeQuotaPermit = (): void => {
+        const episode = claudeQuotaState?.active;
+        const permit = ownerChooserPermit;
+        if (!episode || !permit || permit.turnId !== item.turnId || permit.generation !== cliSpawnGeneration
+          || episode.claim?.id !== permit.id || ownerChooserReleasedClaim === permit.id) return;
+        ownerChooserReleasedClaim = permit.id;
+        ownerChooserPermit = undefined;
+        log('Claude quota recovery grant returned (unwritten before submit boundary)');
+        sendClaudeQuota({ kind: 'released', episodeId: episode.id, claimId: permit.id, requeued: true });
+      };
       const prepareNormalWrite = (): void => {
         if (claudeOwnerChooserHoldsInput('PTY write')) {
           heldByClaudeDialog = true;
@@ -42356,14 +42478,6 @@ async function flushPending(): Promise<void> {
         }
         if (typeof checkRecallSource === 'function'
             && !writeRpcEngine && (writeAdapter.id !== 'claude-code' || !typedIntoComposer)) checkRecallSource('handoff');
-        const quotaEpisode = claudeLimitEvidenceAfterMs ? claudeQuotaState?.active : undefined;
-        if (quotaEpisode && ownerChooserPermit && ownerChooserPermit.turnId === item.turnId
-          && ownerChooserPermit.generation === cliSpawnGeneration) {
-          ownerChooserPermit.used = true;
-          ownerChooserPermit.usedAt = Date.now();
-          sendClaudeQuota({ kind: 'attempted', episodeId: quotaEpisode.id, claimId: ownerChooserPermit.id,
-            turnId: ownerChooserPermit.turnId, at: ownerChooserPermit.usedAt }, item.turnId);
-        }
         normalWritePrepared = true;
         if (cliSubmissionInFlight?.item === item) cliSubmissionInFlight.scheduledWritePending = undefined;
         if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
@@ -42496,6 +42610,15 @@ async function flushPending(): Promise<void> {
           if (traexAutoModelRuntimeEligible()) {
             publishActiveRuntime({ model: lastInitConfig?.model, reasoningEffort: lastInitConfig?.reasoningEffort });
           }
+        }
+
+        const quotaEpisode = claudeLimitEvidenceAfterMs ? claudeQuotaState?.active : undefined;
+        if (quotaEpisode && ownerChooserPermit && ownerChooserPermit.turnId === item.turnId
+          && ownerChooserPermit.generation === cliSpawnGeneration) {
+          ownerChooserPermit.used = true;
+          ownerChooserPermit.usedAt = Date.now();
+          sendClaudeQuota({ kind: 'attempted', episodeId: quotaEpisode.id, claimId: ownerChooserPermit.id,
+            turnId: ownerChooserPermit.turnId, at: ownerChooserPermit.usedAt }, item.turnId);
         }
 
         const reconcileHint = typeof rememberSubmittedTurnText === 'function'
@@ -43416,8 +43539,9 @@ async function flushPending(): Promise<void> {
           result = transaction.result;
           recoveryFailureReason = transaction.recoveryFailureReason;
         }
-        if (heldByClaudeDialog && !normalWritePrepared && result?.submissionDisposition === 'untouched'
+        if (heldByClaudeDialog && result?.submissionDisposition === 'untouched'
           && writeContinuationIsCurrent()) {
+          if (normalWritePrepared) releaseUnwrittenClaudeQuotaPermit();
           if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
           requeueUnsubmittedQueuedActivation(item);
           keepPromptReadyAfterHold();
@@ -43552,12 +43676,7 @@ async function flushPending(): Promise<void> {
             if (recallVetoedOwnedDraft) return;
             // The CLI's own ready edge may have come and gone during this
             // flush; drain the rest of the queue once the flush lets go.
-            let redriveTries = 0;
-            const redrive = (): void => {
-              if (isFlushing && ++redriveTries <= 40) { setTimeout(redrive, 50).unref?.(); return; }
-              void flushPending();
-            };
-            setImmediate(redrive);
+            redriveAfterUnwrittenVeto = true;
             if (writesBeforeItem !== 0 || !promptReadyAtFlushStart) return;
             itemsWrittenInThisFlush = writesBeforeItem;
             if (typeof restoreSessionRenameReadiness === 'function') restoreSessionRenameReadiness(undefined);
@@ -43578,6 +43697,7 @@ async function flushPending(): Promise<void> {
             claudeSteerReceipts.splice(claudeSteerReceipts.indexOf(steerReceipt), 1);
             item.noReplay = undefined;
           }
+          releaseUnwrittenClaudeQuotaPermit();
           if (rpcTurnIdentity && rpcTurnGeneration) clearAwaitingRpcActivation(rpcTurnIdentity, rpcTurnGeneration);
           // An input registered for an earlier route of this session is
           // quarantined there: settle it with an explicit terminal and move on.
@@ -44519,14 +44639,15 @@ async function flushPending(): Promise<void> {
     // held. Consume that terminal edge after release, once, so the next exact
     // FIFO turn cannot be stranded. A blocked flush writes zero items and never
     // schedules itself again.
-    if (!flushRedriveQueued && pendingMessages.length > 0 && (((serialRemoteTurns || serialClaude)
+    if (!flushRedriveQueued && pendingMessages.length > 0 && (redriveAfterUnwrittenVeto
+      || (((serialRemoteTurns || serialClaude)
       && itemsWrittenInThisFlush > 0 && isPromptReady)
       || (serialClaude && (
         claudeForegroundBoundary !== foregroundBoundaryAtEntry
         || (isPromptReady && foregroundReadyEdgesAtEntry !== promptReadyEdges)
         || (itemsWrittenInThisFlush > 0 && claudeSteerReceipts.every(receipt => receipt.status === 'held') && claudePromptMaySteer(pendingMessages[0]!))
         || (itemsDroppedInThisFlush > 0 && (foregroundReady || isPromptReady))
-      )))) {
+      ))))) {
       queueMicrotask(() => { void flushPending(); });
     }
     // A write that failed or stopped the batch skipped the post-write re-drive.
@@ -63036,7 +63157,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           pendingMessages.unshift(...recoveredAcceptedInputs, ...takePredecessorInputs(), {
             scheduledRun: msg.scheduledRun,
             content: lastSpawnQueuedInitialPrompt ?? effectiveInitialPrompt,
-            ...(msg.turnId?.startsWith('om_') && !msg.prompt.trimStart().startsWith('/') ? { chatPrompt: true as const } : {}),
+            ...((msg.turnId?.startsWith('om_') || !!msg.replySourceMessageId) && !msg.prompt.trimStart().startsWith('/') ? { chatPrompt: true as const } : {}),
             ...(lastSpawnQueuedInitialPromptLogicalContent
               ? { logicalContent: lastSpawnQueuedInitialPromptLogicalContent }
               : {}),
@@ -65121,7 +65242,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'claude_quota_state': {
-      if (lastInitConfig?.cliId === 'claude-code') applyClaudeQuotaState(msg.state, msg.requestId);
+      if (lastInitConfig?.cliId === 'claude-code') applyClaudeQuotaState(msg.state, msg.requestId, msg.rejectedScheduledTurnId);
       break;
     }
 
