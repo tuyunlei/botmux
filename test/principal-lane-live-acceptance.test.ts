@@ -237,6 +237,7 @@ describe('principal lane production live acceptance', () => {
       larkAppId: appId,
       larkAppSecret: 'secret',
       cliId: 'claude-code',
+      claudeSteer: false,
       allowedUsers: ['ou_a', 'ou_b', 'ou_c'],
     });
 
