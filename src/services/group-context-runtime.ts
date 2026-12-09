@@ -1,5 +1,5 @@
 import { agentTimeZone } from './agent-time-zone.js';
-import { withLarkReadDeadline } from '../im/lark/transport/hooks.js';
+import { withLarkReadDeadline, withSeenMessages } from '../im/lark/transport/hooks.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, extname, join } from 'node:path';
 import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
@@ -12,7 +12,8 @@ import { normalizeImageAttachment } from '../core/attachment-image-format.js';
 import { getGroupContextSettings } from './group-context-settings-store.js';
 import { getGroupContextHead, getGroupContextMessage, listGroupContextMessages, upsertGroupContextMessage, pruneGroupContext, type GroupContextMessageRecord } from './group-context-store.js';
 import { readPreparedGroupContext, writePreparedGroupContext, getDeliveredGroupContextSeqs, recordNativeGroupContextDelivery, type GroupContextDeliveryBinding } from './group-context-delivery-store.js';
-import { createGroupContextPreparer, type GroupContextTurnRequest } from './group-context.js';
+import { createGroupContextPreparer, createLocalGroupContextFreezer, type GroupContextTurnRequest, type PreparedConversationContext } from './group-context.js';
+import { groupContextEpoch } from './group-context-prompt.js';
 import type { GroupContextRenderMessage } from './group-context-render.js';
 import type { LarkAttachment } from '../types.js';
 import { logger } from '../utils/logger.js';
@@ -360,6 +361,90 @@ export const prepareGroupContextForTurn = createGroupContextPreparer({
   resolveAttachments,
   timeoutMs: BACKFILL_TIMEOUT_MS,
 });
+
+/** Same journal, renderer, window and budget as `prepareGroupContextForTurn`,
+ * without the Feishu re-check. A chat this process has not yet re-checked may
+ * lag events missed while it was down; say so instead of implying the history
+ * is complete. */
+export const freezeGroupContextForTurn = createLocalGroupContextFreezer({
+  settings: (appId, chatId) => ({ ...getGroupContextSettings(appId, chatId), timeZone: agentTimeZone(appId) }),
+  readPrepared: (appId, chatId, turnId, epoch) => readPreparedGroupContext(appId, chatId, turnId, undefined, epoch),
+  writePrepared: writePreparedGroupContext,
+  readLocal,
+  deliveredSeqs: getDeliveredGroupContextSeqs,
+  // The same recall-subscription health the re-check reports.
+  journalGap: (appId, chatId) => [
+    syncBoundaries.has(scopeKey(appId, chatId)) ? '' : 'history_not_rechecked', groupContextRecallGap(appId),
+  ].filter(Boolean).join(', ') || undefined,
+});
+
+export interface GroupContextConversation {
+  scope: 'main' | 'thread';
+  rootId?: string;
+  threadId?: string;
+}
+
+/** The conversation a session is bound to: a chat-scope session reads the
+ * main chat, a topic session reads its own topic. Used for a turn that carries
+ * no inbound Feishu message of its own to locate it. */
+export function groupContextConversationForSession(session: { scope?: 'thread' | 'chat'; rootMessageId?: string; larkThreadId?: string }): GroupContextConversation {
+  if (session.scope === 'chat') return { scope: 'main' };
+  return {
+    scope: 'thread',
+    ...(session.rootMessageId ? { rootId: session.rootMessageId } : {}),
+    ...(session.larkThreadId ? { threadId: session.larkThreadId } : {}),
+  };
+}
+
+/** One turn's facts for group background, whatever started the turn. */
+export interface TurnGroupBackgroundInput {
+  appId: string;
+  chatId: string;
+  turnId: string;
+  /** The turn's own text: ranks older sources and decides whether historical attachments are worth fetching. */
+  query: string;
+  /** Upper time bound: nothing created or edited after it is included. */
+  createTime: number;
+  conversation: GroupContextConversation;
+  /** The consuming session; absent while a native opening has no session yet. */
+  session?: { sessionId: string; nativeSessionId?: string; cliId?: string };
+  /** Exact journal revisions already carried by the turn's own input (a native message). */
+  nativeInputSeqs?: number[];
+}
+
+export function turnGroupBackgroundRequest(input: TurnGroupBackgroundInput): GroupContextTurnRequest {
+  return {
+    appId: input.appId, chatId: input.chatId, turnId: input.turnId, query: input.query,
+    createTime: input.createTime,
+    scope: input.conversation.scope,
+    ...(input.conversation.rootId ? { rootId: input.conversation.rootId } : {}),
+    ...(input.conversation.threadId ? { threadId: input.conversation.threadId } : {}),
+    ...(input.nativeInputSeqs?.length ? { nativeInputSeqs: [...input.nativeInputSeqs] } : {}),
+    ...(input.session ? {
+      sessionId: input.session.sessionId,
+      epoch: groupContextEpoch(input.session.sessionId, input.session.nativeSessionId, input.session.cliId, input.turnId),
+    } : {}),
+  };
+}
+
+/** Prepare a turn's background before its input is assembled: re-check the
+ * chat on Feishu, then freeze from the journal and resolve historical
+ * attachments. Every admission path that can wait calls this with the same
+ * facts; input assembly freezes from the journal for a turn not prepared here.
+ * Never throws: a miss is rendered as incomplete history at assembly. */
+export async function prepareTurnGroupBackground(input: TurnGroupBackgroundInput): Promise<PreparedConversationContext | undefined> {
+  try {
+    const request = turnGroupBackgroundRequest(input);
+    // Reads for a turn started by a Feishu message carry that message (a read
+    // server answers no older than it). Other turns have no such message.
+    return /^om_/.test(input.turnId)
+      ? await withSeenMessages([input.turnId], () => prepareGroupContextForTurn(request))
+      : await prepareGroupContextForTurn(request);
+  } catch {
+    logger.warn('[group-context] automatic background preparation failed');
+    return undefined;
+  }
+}
 
 /** Capture the version actually present in the admitted input, never a later
  * version fetched after backfill or at completion. A mismatch repeats safely. */

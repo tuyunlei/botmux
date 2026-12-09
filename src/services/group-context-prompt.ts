@@ -212,12 +212,18 @@ export function groupContextForPrompt(input: {
   epoch: string;
   workerGeneration?: number;
   promptInjection?: 'default' | 'none';
+  /** Freeze this turn's background now when its admission prepared none.
+   * Input assembly is the one place every turn passes, whatever started it. */
+  freeze?: () => PreparedGroupContext | undefined;
 }, dataDir?: string): PreparedGroupContext | undefined {
   const { appId, chatId, turnId } = input;
   if (input.promptInjection === 'none' || !appId || !chatId?.startsWith('oc_') || !turnId) return undefined;
   if (!getGroupContextSettings(appId, chatId, dataDir).enabled) return undefined;
   try {
-    const prepared = readPreparedGroupContext(appId, chatId, turnId, dataDir, input.epoch);
+    let prepared = readPreparedGroupContext(appId, chatId, turnId, dataDir, input.epoch);
+    if (!prepared && input.freeze) {
+      try { prepared = input.freeze(); } catch { logger.warn('[group-context] journal background unavailable for this turn'); }
+    }
     if (prepared) {
       try {
         bindGroupContextDelivery({ appId, chatId, turnId, sessionId: input.sessionId, epoch: input.epoch,

@@ -41,15 +41,19 @@ export function receiptOptionsForSend(input: {
   sessionId: string;
   originTurnId?: string;
   originDispatchAttempt?: number;
+  originSourceMessageId?: string;
   sessionChatId: string;
   overrideChatId?: string;
   sendInto?: string;
 }): Pick<OutboundMessageOptions, 'receiptCorrelation' | 'receiptPublicationOrigin'> {
-  const { originSessionId, sessionId, originTurnId, originDispatchAttempt, sessionChatId, overrideChatId, sendInto } = input;
+  const { originSessionId, sessionId, originTurnId, originDispatchAttempt, originSourceMessageId, sessionChatId, overrideChatId, sendInto } = input;
   if (originSessionId !== sessionId || !originTurnId) return {};
+  const sourceMessageId = originTurnId.startsWith('om_')
+    ? originTurnId
+    : (originSourceMessageId?.startsWith('om_') ? originSourceMessageId : undefined);
   const turn = {
     sessionId, turnId: originTurnId, dispatchAttempt: originDispatchAttempt,
-    ...(originTurnId.startsWith('om_') ? { sourceMessageId: originTurnId } : {}),
+    ...(sourceMessageId ? { sourceMessageId } : {}),
   };
   if (sendInto) {
     // The provider chooses the destination of --into. The host checks the actual
