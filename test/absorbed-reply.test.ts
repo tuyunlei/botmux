@@ -124,11 +124,33 @@ describe('workerReplyRouteFor', () => {
   it('tells the worker where each turn’s final goes and which turns wait for an answer', () => {
     const ds = daemonSession();
     const member = workerReplyRouteFor(ds, MEMBER);
-    expect(member).toEqual({ replyRoute: 'thread:om_root', needsReply: true });
+    expect(member).toEqual({ replyRoute: 'thread:om_root', needsReply: true, replySourceMessageId: MEMBER });
     expect(workerReplyRouteFor(ds, 'om_elsewhere').replyRoute).toBe('thread:om_other_root');
     // A schedule or other internal turn is not itself an input someone waits on.
     expect(workerReplyRouteFor(ds, 'trg_loud').needsReply).toBeUndefined();
     expect(workerReplyRouteFor(ds, undefined)).toEqual({});
+  });
+  it('treats Router proposals with sourceMessageId the same as native IM turns, unless silent', () => {
+    const ds = daemonSession();
+    ds.session.turnReplyContexts!['trg_router'] = {
+      target: { mode: 'thread', rootMessageId: 'om_root' },
+      sourceMessageId: 'om_router_src',
+    };
+    ds.session.turnReplyContexts!['trg_router_quiet'] = {
+      target: { mode: 'thread', rootMessageId: 'om_root' },
+      sourceMessageId: 'om_quiet_src',
+    };
+    recordTriggerFailureSuppression(ds, 'trg_router_quiet');
+    expect(workerReplyRouteFor(ds, 'trg_router')).toEqual({
+      replyRoute: 'thread:om_root', needsReply: true, replySourceMessageId: 'om_router_src',
+    });
+    expect(workerReplyRouteFor(ds, 'trg_router_quiet')).toEqual({ replyRoute: SILENT_REPLY_ROUTE });
+    expect(allowsAbsorbedMemberReply(ds, {
+      sessionId: 'sid_1', turnId: 'trg_router', absorbedHost: { turnId: 'trg_internal' },
+    })).toBe(true);
+    expect(allowsAbsorbedMemberReply(ds, {
+      sessionId: 'sid_1', turnId: 'trg_router_quiet', absorbedHost: { turnId: 'trg_internal' },
+    })).toBe(false);
   });
   it('marks silent hosts', () => {
     const ds = daemonSession();
