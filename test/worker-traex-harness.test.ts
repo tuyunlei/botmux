@@ -7,7 +7,7 @@ import { config } from '../src/config.js';
 import * as store from '../src/services/session-store.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { traexCapacityQueuePosition, traexCapacityQueueVisible, traexModelProgressVisible, traexQueuedTypeAheadVisible } from '../src/adapters/cli/traex.js';
-import { isTerminalColorQueryOnly } from '../src/core/terminal-color-query.js';
+import { isNonDrawingControlOnly } from '../src/core/terminal-non-drawing.js';
 import { IdleDetector } from '../src/utils/idle-detector.js';
 import { ProgramStatusFramingStream } from '../src/utils/program-status-parser.js';
 import { classifyStuckPage, StuckDetector } from '../src/utils/stuck-detector.js';
@@ -53,7 +53,7 @@ describe('TRAE output-side color polling', () => {
     detector.onIdle(idle);
     const relay = vi.fn();
     const scope: Record<string, any> = {
-      lastInitConfig: { cliId }, isTerminalColorQueryOnly,
+      lastInitConfig: { cliId }, isNonDrawingControlOnly,
       splitCodexAppControl: (data: string) => data,
       backendScreenRevision: 0, lastPtyActivityAtMs: 0, lastPtyOutputAtMs: 0,
       maybeReportDeferredTopicMaterialization: vi.fn(), maybeCaptureKiroSessionId: vi.fn(),
@@ -80,6 +80,7 @@ describe('TRAE output-side color polling', () => {
     h.feed(COMPOSER);
     const revision = h.scope.backendScreenRevision;
     const lastDraw = h.scope.lastPtyOutputAtMs;
+    const lastActivity = h.scope.lastPtyActivityAtMs;
     for (let i = 0; i < 7; i++) {
       await vi.advanceTimersByTimeAsync(1000);
       h.feed(QUERY);
@@ -88,7 +89,8 @@ describe('TRAE output-side color polling', () => {
     expect(h.detector.isIdleNow()).toBe(true);
     expect(h.scope.backendScreenRevision).toBe(revision);
     expect(h.scope.lastPtyOutputAtMs).toBe(lastDraw);
-    expect(h.scope.lastPtyActivityAtMs).toBe(Date.now());
+    // Not activity either: the screen-capture gate and settle windows key off it.
+    expect(h.scope.lastPtyActivityAtMs).toBe(lastActivity);
     expect(h.scope.ptyOutputGeneration.observe).toHaveBeenCalledTimes(1);
     expect(h.relay.mock.calls.flat()).toEqual([COMPOSER, ...Array(7).fill(QUERY)]);
     expect(h.scope.renderer.write.mock.calls.flat()).toEqual([COMPOSER, ...Array(7).fill(QUERY)]);
@@ -124,13 +126,17 @@ describe('TRAE output-side color polling', () => {
     expect(h.scope.lastPtyOutputAtMs).toBe(Date.now());
   });
 
-  it('leaves other CLI output policy unchanged', async () => {
-    const h = colorHarness('claude-code');
+  it.each([
+    ['claude-code', QUERY],
+    ['antigravity', '\x1b[?2004h\x1b[>4;2m'],
+  ])('applies the same non-drawing policy to %s', async (cliId, chunk) => {
+    const h = colorHarness(cliId);
     h.feed(COMPOSER);
-    for (let i = 0; i < 7; i++) { await vi.advanceTimersByTimeAsync(1000); h.feed(QUERY); }
-    expect(h.idle).not.toHaveBeenCalled();
-    expect(h.scope.backendScreenRevision).toBe(8);
-    expect(h.scope.lastPtyOutputAtMs).toBe(Date.now());
+    const lastActivity = h.scope.lastPtyActivityAtMs;
+    for (let i = 0; i < 7; i++) { await vi.advanceTimersByTimeAsync(1000); h.feed(chunk); }
+    expect(h.idle).toHaveBeenCalledTimes(1);
+    expect(h.scope.backendScreenRevision).toBe(1);
+    expect(h.scope.lastPtyActivityAtMs).toBe(lastActivity);
     expect(h.relay).toHaveBeenCalledTimes(8);
   });
 
@@ -138,14 +144,14 @@ describe('TRAE output-side color polling', () => {
     { cli: 'traex', chunk: '\x1b]11;?\x07', blocked: true },
     { cli: 'traex', chunk: '\x1b]11;?\x07tool is still running', blocked: false },
     { cli: 'traex', chunk: '\x1b]11;?', blocked: false },
-    { cli: 'codex', chunk: '\x1b]11;?\x07', blocked: false },
+    { cli: 'codex', chunk: '\x1b]11;?\x07', blocked: true },
   ])('separates live terminal bytes from progress on $cli (blocked=$blocked)', ({ cli, chunk, blocked }) => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-01-02T10:00:00Z'));
     const send = vi.fn();
     const noop = () => {};
     const scope = {
-      lastInitConfig: { cliId: cli }, isTerminalColorQueryOnly,
+      lastInitConfig: { cliId: cli }, isNonDrawingControlOnly,
       splitCodexAppControl: (value: string) => value,
       lastPtyActivityAtMs: 0, lastPtyProgressAtMs: 0, backendScreenRevision: 0,
       maybeReportDeferredTopicMaterialization: noop, maybeCaptureKiroSessionId: noop, maybeReportPiInstallChange: noop,
@@ -170,7 +176,7 @@ describe('TRAE output-side color polling', () => {
         onChunk(chunk);
         vi.advanceTimersByTime(1000);
       }
-      expect(Date.now() - scope.lastPtyActivityAtMs).toBe(1000);
+      expect(Date.now() - scope.lastPtyActivityAtMs).toBe(blocked ? 16_000 : 1000);
       expect(send.mock.calls).toHaveLength(blocked ? 1 : 0);
       expect(limits.classify("You've hit your usage limit. Try again at 10:36 PM.", 'working').status)
         .toBe(blocked ? 'limited' : 'working');
