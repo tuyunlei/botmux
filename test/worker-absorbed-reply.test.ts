@@ -20,6 +20,7 @@ import * as restoredLabelModule from '../src/services/restored-turn-label.js';
 import type { TranscriptEvent } from '../src/services/claude-transcript.js';
 import { t } from '../src/i18n/index.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { needsSeparateAbsorbedAnswer, type AbsorbedReplyRoute } from '../src/core/absorbed-reply-route.js';
 
 const PROMPT_A = '<user_message>把整套用例跑一遍</user_message>';
 const PROMPT_B = '<user_message>现在用的是什么模型？</user_message>';
@@ -77,8 +78,13 @@ function harness(opts: {
   autoAcknowledge?: boolean;
   /** Extra queued turns (e.g. a second HTTP trigger folded into the host). */
   members?: Array<{ id: string; prompt?: string; attempt?: number }>;
+  /** Reply routes the daemon sent with each turn (absorbed-reply-route.ts). */
+  routes?: Record<string, AbsorbedReplyRoute>;
+  /** Turns whose own final the send ledger already holds. */
+  ownFinals?: string[];
 } = {}) {
   const sent: Array<Record<string, unknown>> = [];
+  const followUps: string[] = [];
   const acknowledgedReplies = new Set<Record<string, unknown>>();
   const offers: Array<{ turnId: string; content: string }> = [];
   let failLinkRefFor: string | undefined;
@@ -155,7 +161,17 @@ function harness(opts: {
     PENDING_ABSORBED_REPLY_DELIVERIES_MAX: 32,
     deferredAbsorbedReplyFinals: new Map(),
     ABSORBED_REPLY_DELIVERY_WAIT_MS: 100,
+    turnReplyRoutes: new Map(),
+    TURN_REPLY_ROUTES_MAX: 512,
+    needsSeparateAbsorbedAnswer,
+    absorbedOwnFinalDelivered: (turn: { turnId: string }) => (opts.ownFinals ?? []).includes(turn.turnId),
+    queueAbsorbedReplyFollowUp: (turn: { turnId: string }) => { followUps.push(turn.turnId); },
   };
+  scope.turnReplyRouteKey = loadWorkerFunction('turnReplyRouteKey', scope);
+  scope.turnReplyRoute = loadWorkerFunction('turnReplyRoute', scope);
+  scope.absorbedInputNeedsOwnAnswer = loadWorkerFunction('absorbedInputNeedsOwnAnswer', scope);
+  const rememberTurnReplyRoute = loadWorkerFunction<(msg: Record<string, unknown>) => void>('rememberTurnReplyRoute', scope);
+  for (const [turnId, route] of Object.entries(opts.routes ?? {})) rememberTurnReplyRoute({ turnId, ...route });
   if (opts.apiOnly) scope.notifyExplicitRepliesObserved = loadWorkerFunction('notifyExplicitRepliesObserved', scope);
   scope.attributableExplicitReplyMarkersForTurnWindow = loadWorkerFunction('attributableExplicitReplyMarkersForTurnWindow', scope);
   scope.followUpReplyEnabled = loadWorkerFunction('followUpReplyEnabled', scope);
@@ -235,7 +251,7 @@ function harness(opts: {
   const finalKinds = () => sent.filter(msg => msg.type === 'final_output').map(msg => [msg.turnId, msg.kind ?? 'turn'] as const);
   return {
     live, liveOn, unobserved, rewrite, emit, emitAtIdle, stopBridgeWatcher, replies, finals, finalKinds, offers, sent, terminals, reads, path,
-    setFollowUpReply, markBackgroundWake, acknowledgeReplies, failNextReplySend, failEmitAt,
+    followUps, setFollowUpReply, markBackgroundWake, acknowledgeReplies, failNextReplySend, failEmitAt,
   };
 }
 
@@ -1046,6 +1062,82 @@ describe('worker: replies to Lark messages folded into a private terminal-typed 
     h.live(localTurn([text('aB', 'THE_ANSWER'), tool('t1'), result('r1'), text('a-final', 'LOCAL_WRAP_UP', 'end_turn')]));
     h.emit();
     expect(h.finals()).toEqual([]);
+  });
+});
+
+describe('worker: an absorbed input answered on its own', () => {
+  const ROUTE = 'thread:om_root';
+  const human = { replyRoute: ROUTE, needsReply: true as const };
+  const silentHost = { adoptMode: false, host: 'trg_host', routes: { trg_host: { replyRoute: 'silent' }, om_B: human } };
+  const finalFor = (h: ReturnType<typeof harness>, turnId: string) =>
+    h.sent.find(msg => msg.type === 'final_output' && msg.turnId === turnId) as Record<string, unknown> | undefined;
+
+  it('answers it with the text written right after its fold, never the silent host’s summary', () => {
+    const h = harness(silentHost);
+    h.live([user('uA', PROMPT_A), tool('t0'), result('r0'), fold('qB', PROMPT_B), text('aB', 'ANSWER_B'),
+      tool('t1'), result('r1'), text('aZ', 'INTERNAL_SUMMARY', 'end_turn'), duration('end')]);
+    h.emit();
+    expect(finalFor(h, 'om_B')).toMatchObject({ content: 'ANSWER_B', lastUuid: 'aB#absorbed:om_B', absorbedHost: { turnId: 'trg_host' } });
+    expect(finalFor(h, 'trg_host')).toMatchObject({ content: 'INTERNAL_SUMMARY' });
+    expect(finalFor(h, 'trg_host')?.absorbedTurnIds).toBeUndefined();
+    expect(h.followUps).toEqual([]);
+    expect(h.terminals.map(t => t.turnId).sort()).toEqual(['om_B', 'trg_host']);
+  });
+
+  it('queues a follow-up turn when the model went straight to a tool after the fold', () => {
+    const h = harness(silentHost);
+    h.live([user('uA', PROMPT_A), tool('t0'), result('r0'), fold('qB', PROMPT_B), tool('t1'), result('r1'),
+      text('aZ', 'INTERNAL_SUMMARY', 'end_turn'), duration('end')]);
+    h.emit();
+    expect(finalFor(h, 'om_B')).toBeUndefined();
+    expect(h.followUps).toEqual(['om_B']);
+    // The follow-up turn settles it, not the host.
+    expect(h.terminals.map(t => t.turnId)).toEqual(['trg_host']);
+  });
+
+  it('leaves an input already answered with botmux send --quote alone', () => {
+    const h = harness({ ...silentHost, ownFinals: ['om_B'] });
+    h.live([user('uA', PROMPT_A), tool('t0'), result('r0'), fold('qB', PROMPT_B), tool('t1'), result('r1'),
+      text('aZ', 'INTERNAL_SUMMARY', 'end_turn'), duration('end')]);
+    h.emit();
+    expect(finalFor(h, 'om_B')).toBeUndefined();
+    expect(h.followUps).toEqual([]);
+  });
+
+  it('keeps one merged answer when a loud host replies to the same place and carries it', () => {
+    const h = harness({ adoptMode: false, routes: { om_A: human, om_B: human } });
+    h.live([user('uA', PROMPT_A), tool('t0'), result('r0'), fold('qB', PROMPT_B),
+      text('aZ', 'MERGED_ANSWER', 'end_turn'), duration('end')]);
+    h.emit();
+    expect(finalFor(h, 'om_A')).toMatchObject({ content: 'MERGED_ANSWER', absorbedTurnIds: ['om_B'] });
+    expect(finalFor(h, 'om_B')).toBeUndefined();
+  });
+
+  it('answers it separately when the loud host’s final is a later summary that leaves its answer out', () => {
+    const h = harness({ adoptMode: false, routes: { om_A: human, om_B: human } });
+    h.live([user('uA', PROMPT_A), tool('t0'), result('r0'), fold('qB', PROMPT_B), text('aB', 'ANSWER_B'),
+      tool('t1'), result('r1'), text('aZ', 'HOST_FINAL', 'end_turn'), duration('end')]);
+    h.emit();
+    expect(finalFor(h, 'om_A')).toMatchObject({ content: 'HOST_FINAL' });
+    expect(finalFor(h, 'om_A')?.absorbedTurnIds).toBeUndefined();
+    expect(finalFor(h, 'om_B')).toMatchObject({ content: 'ANSWER_B', absorbedHost: { turnId: 'om_A' } });
+  });
+
+  it('shows a follow-up that ended without an answer as unanswered, once', () => {
+    const scope: Record<string, unknown> = { absorbedReplyFollowUpPending: new Set<string>(), ABSORBED_REPLY_MISSING_CODE: 'absorbed_reply_missing' };
+    scope.turnReplyRouteKey = loadWorkerFunction('turnReplyRouteKey', scope);
+    const settle = loadWorkerFunction<(turnId: string, attempt: number | undefined, status: string, disposition?: string) =>
+      { status: string; errorCode: string } | undefined>('absorbedFollowUpTerminal', scope);
+    const pending = scope.absorbedReplyFollowUpPending as Set<string>;
+    const queue = (turnId: string) => pending.add(`${turnId}\0`);
+    queue('om_B');
+    expect(settle('om_B', undefined, 'completed')).toBeUndefined();
+    expect(settle('om_B', undefined, 'failed')).toBeUndefined();
+    for (const [status, disposition] of [['completed', 'nothing_to_send'], ['completed', 'empty_answer'], ['cancelled', undefined], ['failed', undefined]] as const) {
+      queue('om_B');
+      expect(settle('om_B', undefined, status, disposition)).toEqual({ status: 'failed', errorCode: 'absorbed_reply_missing' });
+    }
+    expect(settle('om_other', undefined, 'cancelled')).toBeUndefined();
   });
 });
 
