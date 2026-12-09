@@ -31,9 +31,13 @@ import * as gateModule from '../src/services/bridge-fallback-gate.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import {
   SILENT_REPLY_ROUTE,
+  absorbedReplyFollowUpPrompt,
+  absorbedReplyNote,
   needsSeparateAbsorbedAnswer,
   type AbsorbedReplyRoute,
 } from '../src/core/absorbed-reply-route.js';
+import { allowsAbsorbedMemberReply, workerReplyRouteFor } from '../src/core/absorbed-reply-dispatch.js';
+import { absorbedMemberForReply } from '../src/core/session-marker.js';
 import { isDutyTurn } from '../src/utils/duty-turn.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
@@ -654,5 +658,123 @@ describe('CodexBridgeQueue host-absorbs-member + emitReadyCodexTurns settlement'
     expect(res.terminals).toEqual([
       { turnId: 'trg_host', status: 'completed', dispatchAttempt: 1, outputDisposition: 'nothing_to_send' },
     ]);
+  });
+
+  it('unifies B3 non-om_ Router proposal absorbed routing with Antigravity steer note, quote, emission, and follow-up', () => {
+    const ds = {
+      chatId: 'oc_group_1',
+      larkAppId: 'cli_bot',
+      scope: 'thread',
+      chatType: 'group',
+      session: {
+        sessionId: 'sess-agy-b3',
+        larkAppId: 'cli_bot',
+        scope: 'thread',
+        chatId: 'oc_group_1',
+        rootMessageId: 'om_root',
+        turnReplyContexts: {
+          trg_router_prop: {
+            target: { mode: 'thread', rootMessageId: 'om_root' },
+            sourceMessageId: 'om_human_router_1',
+          },
+        },
+      },
+      silentScheduledTurns: new Map([['trg_silent_host', Date.now()]]),
+    } as any;
+
+    const hostRoute = workerReplyRouteFor(ds, 'trg_silent_host', undefined, 1);
+    const routerRoute = workerReplyRouteFor(ds, 'trg_router_prop', undefined, 1);
+    expect(hostRoute).toEqual({ replyRoute: SILENT_REPLY_ROUTE });
+    expect(routerRoute).toMatchObject({
+      needsReply: true,
+      replySourceMessageId: 'om_human_router_1',
+    });
+
+    // 1. Steer write appends `<botmux_absorbed_reply>` quoting the IM `om_` sourceMessageId.
+    const routes = new Map<string, AbsorbedReplyRoute>([
+      [`${'trg_silent_host'}\0${1}`, hostRoute],
+      [`${'trg_router_prop'}\0${1}`, routerRoute],
+    ]);
+    const pendingMessages: any[] = [];
+    const scope: Record<string, any> = {
+      turnReplyRouteKey: (turnId: string, attempt?: number) => `${turnId}\0${attempt ?? ''}`,
+      turnReplyRoute: (turnId: string, attempt?: number) => routes.get(`${turnId}\0${attempt ?? ''}`),
+      needsSeparateAbsorbedAnswer,
+      absorbedReplyNote,
+      absorbedReplyFollowUpPrompt,
+      absorbedReplyFollowUpPending: new Set<string>(),
+      queuedTypeAheadTurns: [],
+      pendingMessages,
+      log: vi.fn(),
+      flushPending: vi.fn(async () => {}),
+    };
+    scope.absorbedInputNeedsOwnAnswer = loadWorkerFunction('absorbedInputNeedsOwnAnswer', scope);
+    const appendAbsorbedReplyNote = loadWorkerFunction('appendAbsorbedReplyNote', scope);
+    const queueAbsorbedReplyFollowUp = loadWorkerFunction('queueAbsorbedReplyFollowUp', scope);
+
+    const steeredItem = { turnId: 'trg_router_prop', dispatchAttempt: 1, content: 'router proposal question' };
+    appendAbsorbedReplyNote(steeredItem, { turnId: 'trg_silent_host', dispatchAttempt: 1 });
+    expect(steeredItem.content).toContain('<botmux_absorbed_reply>');
+    expect(steeredItem.content).toContain('botmux send --quote om_human_router_1 --response-kind final');
+
+    // 2. CLI `--quote om_human_router_1` resolves back to the absorbed Router proposal member.
+    const matchedMember = absorbedMemberForReply(
+      {
+        sessionId: 'sess-agy-b3',
+        turnId: 'trg_silent_host',
+        dispatchAttempt: 1,
+        queuedTurns: [{
+          turnId: 'trg_router_prop',
+          dispatchAttempt: 1,
+          inputConsumed: true,
+          absorbedIntoTurnId: 'trg_silent_host',
+          absorbedIntoDispatchAttempt: 1,
+        }],
+      } as any,
+      'om_human_router_1',
+      turnId => ds.session.turnReplyContexts?.[turnId]?.sourceMessageId,
+    );
+    expect(matchedMember?.turnId).toBe('trg_router_prop');
+
+    // 3. Pre-tool absorbed reply emitted by `emitReadyCodexTurns` is admitted by `allowsAbsorbedMemberReply`.
+    const res = settlementHarness({
+      hostTurnId: 'trg_silent_host',
+      hostAttempt: 1,
+      memberTurnId: 'trg_router_prop',
+      memberAttempt: 1,
+      routes: {
+        trg_silent_host: hostRoute,
+        trg_router_prop: routerRoute,
+      },
+      transcriptLines: [
+        userRow(0, 'silent host task'),
+        userRow(1, 'router proposal question'),
+        plannerRow(2, 'Direct answer to Router proposal.', [{ name: 'run_command', args: { CommandLine: 'echo done' } }]),
+        plannerRow(3, 'Silent host internal wrap-up'),
+      ],
+      hostFinalText: 'Silent host internal wrap-up',
+    });
+    const memberFinal = res.sent.find(m => m.type === 'final_output' && m.turnId === 'trg_router_prop');
+    expect(memberFinal).toMatchObject({
+      turnId: 'trg_router_prop',
+      dispatchAttempt: 1,
+      content: 'Direct answer to Router proposal.',
+      absorbedHost: { turnId: 'trg_silent_host', dispatchAttempt: 1 },
+    });
+    expect(allowsAbsorbedMemberReply(ds, {
+      sessionId: 'sess-agy-b3',
+      turnId: 'trg_router_prop',
+      absorbedHost: { turnId: 'trg_silent_host', dispatchAttempt: 1 },
+    })).toBe(true);
+
+    // 4. Unanswered Router proposal queues a follow-up prompt naming `om_human_router_1`.
+    queueAbsorbedReplyFollowUp({ turnId: 'trg_router_prop', dispatchAttempt: 1 });
+    expect(pendingMessages).toHaveLength(1);
+    expect(pendingMessages[0]).toMatchObject({
+      turnId: 'trg_router_prop',
+      dispatchAttempt: 1,
+      absorbedReplyFollowUp: true,
+    });
+    expect(pendingMessages[0].content).toContain('om_human_router_1');
   });
 });
