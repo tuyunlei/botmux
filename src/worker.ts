@@ -15742,6 +15742,61 @@ function retireStartedCarryForConfirmedPrompt(confirmed: boolean): void {
   if (resumedStarted > 0) log(`Resumed conversation already holds ${resumedStarted} started input(s); not re-delivering them`);
 }
 
+/** Keep a queued input's prompt context keyed to what the CLI will receive. */
+function rekeyQueuedInputContent(item: PendingCliInput, previousContent: string): void {
+  if (item.content !== previousContent && typeof sessionId === 'string' && sessionId && item.turnId) {
+    item.content = rekeyPromptContextWithFallback({
+      sessionId,
+      turnId: item.turnId,
+      previousPtyText: previousContent,
+      nextPtyText: item.content,
+    }).content;
+  }
+}
+
+/** In place: the queue item's identity is what replay / hold tracking follows. */
+function prefixRestartNoteInPlace(item: PendingCliInput, note: string): void {
+  const previousContent = item.content;
+  Object.assign(item, prefixRestartNote(item, note));
+  rekeyQueuedInputContent(item, previousContent);
+}
+
+function stripRestartNoteInPlace(item: PendingCliInput): void {
+  const original = item.restartNoteOriginalContent;
+  if (original === undefined) return;
+  const previousContent = item.content;
+  item.content = original;
+  delete item.restartNoteOriginalContent;
+  delete item.restartNote;
+  rekeyQueuedInputContent(item, previousContent);
+}
+
+/** The granted person moves to the head past the inputs this quota holds. A
+ *  restart note waiting among them rides on the person's input instead:
+ *  written after it, the note would describe a turn the person has already
+ *  moved past. */
+function promoteQuotaGrant(queue: PendingCliInput[], turnId: string): boolean {
+  const index = queue.findIndex(input => input.turnId === turnId);
+  if (index <= 0) return false;
+  const passed = queue.slice(0, index);
+  if (!promoteQuotaGrantPastHeldInputs(queue, input => input.turnId === turnId,
+    input => !activeTurnAuthority.blocks(turnAuthorityIdentity(input)))) return false;
+  const granted = queue[0]!;
+  const note = [...passed].reverse().find(item => item.restartNote !== undefined)?.restartNote;
+  if (note !== undefined && restartNoteMayPrefix(granted)) {
+    for (const item of passed) {
+      if (item.restartNote === undefined) continue;
+      if (item.restartNoteOnly) {
+        const at = queue.indexOf(item);
+        if (at >= 0) queue.splice(at, 1);
+      } else stripRestartNoteInPlace(item);
+    }
+    prefixRestartNoteInPlace(granted, note);
+    log('Restart note moved onto the granted Claude quota input');
+  }
+  return true;
+}
+
 /** First prompt of a resumed CLI: hand it the note and post the one notice.
  *  The note rides in front of the input about to be written (an in-flight
  *  carry-over or a new message). With nothing queued, only a confirmed prompt
@@ -15763,18 +15818,7 @@ function deliverRestartInterruptionNote(promptConfirmed = true): void {
   if (head) {
     noticeTurnId = head.turnId;
     if (restartNoteMayPrefix(head)) {
-      // In place: the queue item's identity is what replay / hold tracking
-      // follows.
-      const previousContent = head.content;
-      Object.assign(head, prefixRestartNote(head, note));
-      if (head.content !== previousContent && typeof sessionId === 'string' && sessionId && head.turnId) {
-        head.content = rekeyPromptContextWithFallback({
-          sessionId,
-          turnId: head.turnId,
-          previousPtyText: previousContent,
-          nextPtyText: head.content,
-        }).content;
-      }
+      prefixRestartNoteInPlace(head, note);
       delivered = true;
     }
   } else if (!spawnArgvNeedsWorkingSeed && !spawnArgvInitialPromptBusy && lastWrittenCliInput) {
@@ -31397,6 +31441,9 @@ let ownerChooserLoginProbePending = false;
 /** The running `claude auth status`: it settles when it exits, and a new CLI
  * generation stops it rather than letting it answer for the wrong process. */
 let ownerChooserProbeChild: ReturnType<typeof execFile> | undefined;
+/** The newest waiting person when the running probe started (none for the
+ * refusal sample or a chooser run). */
+let ownerChooserProbeIntent: string | undefined;
 /** Login probes during an episode follow a new human intent or a changed
  * viewport, at most one per episode per minute. Triggers inside that window
  * merge into one deferred check; a quiet wait runs no probe at all. */
@@ -31411,6 +31458,16 @@ let ownerChooserMenuRequest: { id: string; episode: string; inputTurnId: string;
   backend: SessionBackend; webInput: number; interrupt: number } | undefined;
 let ownerChooserPermit: { id: string; turnId: string; generation: number; used: boolean; usedAt?: number } | undefined;
 let ownerChooserViewportChecks = 0;
+
+/** The person who wrote last among those waiting. */
+function claudeQuotaNewestHumanTurnId(): string | undefined {
+  for (let i = pendingMessages.length - 1; i >= 0; i--) {
+    const item = pendingMessages[i]!;
+    if (isClaudeOrdinaryImPrompt(item) && item.trustedCaller?.senderType === 'user'
+      && item.trustedCaller.source === undefined) return item.turnId;
+  }
+  return undefined;
+}
 
 function claudeQuotaHumanInput() {
   return pendingMessages.find(item => isClaudeOrdinaryImPrompt(item)
@@ -31539,10 +31596,11 @@ function configureOwnerChooserLogin(bin: string, cwd: string, env: NodeJS.Proces
   });
 }
 
-function refreshOwnerChooserLogin(onLogin?: (login: ClaudeChooserLogin | undefined) => void): void {
+function refreshOwnerChooserLogin(onLogin?: (login: ClaudeChooserLogin | undefined) => void, intent?: string): void {
   if (!ownerChooserLoginProbe || ownerChooserLoginProbePending) return;
   const generation = cliSpawnGeneration;
   ownerChooserLoginProbePending = true;
+  ownerChooserProbeIntent = intent;
   ownerChooserCurrentLogin = undefined;
   void ownerChooserLoginProbe().then(login => {
     if (generation !== cliSpawnGeneration) return;
@@ -31579,13 +31637,14 @@ function requestClaudeQuotaRecovery(screen: ReturnType<typeof parseClaudeOwnerSc
   const choice = claudeQuotaRecoveryInput(episode, now);
   if (!choice) {
     // The automatic attempt is spent without a result and nobody is waiting:
-    // the owner is told once that a message continues the queue.
-    const turnId = pendingMessages[0]?.turnId;
-    if (!turnId || !ready || !episode.automaticAttempted || episode.stalledNotified) return;
+    // the owner is told once, now, that a message continues the queue, even
+    // when nothing is queued yet (later scheduled runs will wait too).
+    if (!ready || !episode.automaticAttempted || episode.stalledNotified) return;
     if (ownerChooserNotices?.episode !== episode.id) ownerChooserNotices = { episode: episode.id, sent: new Set() };
     if (ownerChooserNotices.sent.has('stalled')) return;
     ownerChooserNotices.sent.add('stalled');
-    sendClaudeQuota({ kind: 'stalled', episodeId: episode.id, inputTurnId: turnId }, turnId);
+    const turnId = pendingMessages[0]?.turnId ?? lastWrittenCliInput?.turnId ?? currentBotmuxTurnId;
+    sendClaudeQuota({ kind: 'stalled', episodeId: episode.id, ...(turnId ? { inputTurnId: turnId } : {}) }, turnId);
     return;
   }
   const canEscape = screen?.kind !== 'rate_limit_menu' || screen.canEscape !== false;
@@ -31615,7 +31674,14 @@ function requestClaudeQuotaRecovery(screen: ReturnType<typeof parseClaudeOwnerSc
   if (!ownerChooserLoginProbe) { unverified(); return; }
   const key = `${choice.input.turnId}|${screen?.kind ?? (hasClaudeOwnerComposer(raw) ? 'composer' : 'other')}`;
   const probed = ownerChooserProbe?.episode === episode.id ? ownerChooserProbe : undefined;
-  if (probed?.key === key || ownerChooserLoginProbePending) return;
+  if (ownerChooserLoginProbePending) {
+    // A person wrote while `claude auth status` is still running for an
+    // earlier reason: it may never answer, so they are told now rather than
+    // after it. An answer that does arrive still lets the switch through.
+    if (ownerChooserProbeChild?.exitCode === null && claudeQuotaNewestHumanTurnId() !== ownerChooserProbeIntent) unverified();
+    return;
+  }
+  if (probed?.key === key) return;
   const wait = probed ? probed.at + OWNER_CHOOSER_PROBE_INTERVAL_MS - now : 0;
   if (wait > 0) {
     if (!ownerChooserProbeTimer) {
@@ -31628,7 +31694,7 @@ function requestClaudeQuotaRecovery(screen: ReturnType<typeof parseClaudeOwnerSc
     return;
   }
   ownerChooserProbe = { episode: episode.id, at: now, key };
-  refreshOwnerChooserLogin(login => { if (login) ask(login); else unverified(); });
+  refreshOwnerChooserLogin(login => { if (login) ask(login); else unverified(); }, claudeQuotaNewestHumanTurnId());
 }
 
 /** Ordinary writes use the local renderer hint; a blocked session and all
@@ -31713,10 +31779,7 @@ function authorizeClaudeQuotaGrant(request: NonNullable<typeof ownerChooserMenuR
   if (menu && sendTermActionOnce(target, 'esc') === false) return false;
   ownerChooserPermit = { id: claim.id, turnId: claim.turnId, generation: cliSpawnGeneration, used: false };
   // The granted person goes first: inputs in front of it are held by this quota.
-  if (pendingMessages[0]?.turnId !== claim.turnId) {
-    promoteQuotaGrantPastHeldInputs(pendingMessages, input => input.turnId === claim.turnId,
-      input => !activeTurnAuthority.blocks(turnAuthorityIdentity(input)));
-  }
+  if (pendingMessages[0]?.turnId !== claim.turnId) promoteQuotaGrant(pendingMessages, claim.turnId);
   log(`Claude quota recovery authorized (viewportChecks=${ownerChooserViewportChecks}, menu=${menu}, automatic=${!!claim.automatic})`);
   ownerChooserViewportChecks = 0;
   if (claim.changedLogin && ownerChooserCurrentLogin?.key === claim.changedLogin) ownerChooserLastLogin = ownerChooserCurrentLogin;
@@ -37730,9 +37793,7 @@ function promotePendingHumanInterruption(): boolean {
   const head = queue[0] ?? {};
   const permit = ownerChooserPermit;
   if (serialClaude && isPromptReady && permit && !permit.used && permit.generation === cliSpawnGeneration
-    && permit.turnId && head.turnId !== permit.turnId
-    && promoteQuotaGrantPastHeldInputs(queue, input => input.turnId === permit.turnId,
-      input => !activeTurnAuthority.blocks(turnAuthorityIdentity(input)))) return true;
+    && permit.turnId && head.turnId !== permit.turnId && promoteQuotaGrant(queue, permit.turnId)) return true;
   const quotaBlockedAutomaticHead = isPromptReady && automaticScheduledInputTask(head) !== undefined
     && claudeQuotaBlocksAutomatic();
   if (quotaBlockedAutomaticHead) {

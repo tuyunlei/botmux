@@ -53,7 +53,7 @@ export type ClaudeQuotaSignal =
   | { kind: 'answered'; nativeId?: string; turnId?: string; at: number }
   /** Past the reset, the automatic attempt is spent without a result (it
    * failed, was stopped or a restart cut it off) and only automatic inputs wait. */
-  | { kind: 'stalled'; episodeId: string; inputTurnId: string };
+  | { kind: 'stalled'; episodeId: string; inputTurnId?: string };
 
 /** Only a refusal with quota meaning opens an episode: a quota phrase or a
  * stated reset. Claude's own "not your usage limit" 429s and bare 429s stay on

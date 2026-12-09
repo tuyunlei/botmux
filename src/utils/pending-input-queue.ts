@@ -99,6 +99,11 @@ export interface PendingCliInput {
    *  services/restart-interruption.ts). Lets a replay of this input after a
    *  second restart carry only the newest note. */
   restartNoteOriginalContent?: string;
+  /** The restart note this input carries in front of its content, or, with
+   *  `restartNoteOnly`, is. A Claude quota grant moves it onto the granted
+   *  input when that input overtakes this one. */
+  restartNote?: string;
+  restartNoteOnly?: true;
 }
 
 /**

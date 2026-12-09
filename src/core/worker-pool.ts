@@ -30167,7 +30167,8 @@ function setupWorkerHandlers(
       || admitScheduledInput(ds.session, ds.larkAppId, signal.inputTurnId, callbacks?.loadScheduledTaskForInput,
         (taskId, runId) => scheduledRunTriggerForWorker(ds, taskId, runId)) === 'allow';
     let next = claimAllowed ? advanceClaudeQuota(input, signal, now) : input;
-    const target = signal.kind === 'menu' || signal.kind === 'stalled' ? signal.inputTurnId : turnId;
+    const target = signal.kind === 'menu' ? signal.inputTurnId
+      : signal.kind === 'stalled' ? signal.inputTurnId ?? turnId : turnId;
     const grant = signal.kind === 'menu' && next?.active?.claim?.id === signal.requestId;
     // A silent scheduled run stays silent except for these blocking notices: it
     // has nobody else to tell that the run is waiting on Claude's limit.
@@ -30175,7 +30176,11 @@ function setupWorkerHandlers(
       && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })
       && (!managedAuxUiSuppressed(target, undefined)
         || (isSilentScheduledTurn(ds, target) && !isDutyTurn(target) && !isDutyOwnerTurn(target)));
-    const stalled = signal.kind === 'stalled' && visible && !!next?.active?.stalledNotified
+    // With nothing queued and no turn to answer, the stall notice goes to the
+    // session's own thread.
+    const stalledVisible = visible || (!target && !isSilentMessageListenerSession(ds.session)
+      && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }));
+    const stalled = signal.kind === 'stalled' && stalledVisible && !!next?.active?.stalledNotified
       && !previous?.active?.stalledNotified;
     const notify = visible && next?.active && !next.active.notified && !grant
       && (signal.kind === 'refused' || signal.kind === 'menu');

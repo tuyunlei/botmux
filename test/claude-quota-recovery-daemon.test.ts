@@ -171,6 +171,54 @@ it('lets the scheduled head make one attempt after the reset and tells a silent 
   }
 });
 
+it('tells the owner at once when the spent attempt left nothing queued and no turn to answer', async () => {
+  vi.useFakeTimers();
+  try {
+    const app = 'claude-quota-daemon-empty-stall';
+    const taskId = 'c1b2c3d4';
+    const turnId = `schedule:${taskId}:cccccccc-1234-1234-1234-123456789abc`;
+    const task = { id: taskId, larkAppId: app, enabled: true, lastRunId: 'run-1' } as ScheduledTask;
+    sessionStore.init(app);
+    registerBot({ larkAppId: app, larkAppSecret: 'fixture', cliId: 'claude-code', allowedUsers: ['ou_fixture'], disableStreamingCard: true });
+    const reply = vi.fn(async (..._args: unknown[]) => 'om_fixture_reply');
+    initWorkerPool({
+      sessionReply: reply, loadScheduledTaskForInput: () => task,
+      getSessionWorkingDir: () => process.cwd(), getActiveCount: () => 1, closeSession: vi.fn(),
+    });
+    const session = sessionStore.createSession('oc_fixture', 'om_fixture', 'fixture', 'group', 'chat');
+    session.scheduledRuns = { [turnId]: { taskId, runId: 'run-1', turnId, trigger: 'scheduler' } };
+    session.workerGeneration = 1;
+    const worker = Object.assign(new EventEmitter(), {
+      killed: false, send: vi.fn(), kill: vi.fn(), pid: 0, stdout: new EventEmitter(), stderr: new EventEmitter(),
+    });
+    const ds = { larkAppId: app, chatId: 'oc_fixture', scope: 'chat', workerPort: 9999,
+      worker, workerGeneration: 1, session } as unknown as DaemonSession;
+    __testOnly_setupWorkerHandlers(ds, worker as any, undefined, 1);
+    const receive = async (msg: WorkerToDaemon) => { for (const listener of worker.listeners('message')) await listener(msg); };
+    const at = Date.now();
+    await receive({ type: 'claude_quota', signal: { kind: 'refused', refusal: {
+      id: 'empty-refusal', nativeId: 'native', at,
+      limit: { limited: true, kind: 'rate', retryAtMs: at + 5_000, retryLabel: '5pm', retryReady: false },
+    } }, turnId });
+    expect(reply).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(5_100);
+    await receive({ type: 'claude_quota', signal: { kind: 'menu', episodeId: 'empty-refusal', requestId: 'auto',
+      inputTurnId: turnId, automatic: true, canEscape: true, runtime: 'w:1' } });
+    await receive({ type: 'claude_quota', signal: { kind: 'attempted', episodeId: 'empty-refusal', claimId: 'auto', turnId, at: Date.now() } });
+    await receive({ type: 'claude_quota', signal: { kind: 'observe', runtime: 'w:2' } });
+    // The interrupted run was dropped: the new worker has neither a queue head
+    // nor a turn to name, and the notice still goes out, to the session thread.
+    await receive({ type: 'claude_quota', signal: { kind: 'stalled', episodeId: 'empty-refusal' } });
+    await receive({ type: 'claude_quota', signal: { kind: 'stalled', episodeId: 'empty-refusal' } });
+    expect(reply).toHaveBeenCalledTimes(2);
+    expect(String(reply.mock.calls[1]![1])).toContain('定时任务先暂停');
+    expect(session.claudeQuotaRecovery?.active?.stalledNotified).toBe(true);
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+});
+
 it('keeps an ordinary limited frame from becoming a Claude quota episode', async () => {
   const app = 'claude-quota-daemon-ordinary';
   sessionStore.init(app);

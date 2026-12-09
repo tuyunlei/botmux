@@ -539,6 +539,7 @@ describe('carrying the note to the resumed CLI', () => {
     const again = prefixRestartNote(prefixed, 'NOTE 2');
     expect(again.content).toBe(`NOTE 2\n\n${item.content}`);
     expect(again.logicalContent).toBe(item.content);
+    expect(again.restartNote).toBe('NOTE 2');
   });
 
   it('never mixes the note into durable, meeting, Codex App or continuation inputs', () => {
@@ -559,7 +560,8 @@ describe('carrying the note to the resumed CLI', () => {
       noReplay: true,
     };
     expect(restartNoteInput(template, 'NOTE')).toEqual({
-      content: 'NOTE', turnId: 'om_1', turnCallerOpenId: 'ou_a', trustedCaller: { requestUserOpenId: 'ou_a' },
+      content: 'NOTE', restartNote: 'NOTE', restartNoteOnly: true,
+      turnId: 'om_1', turnCallerOpenId: 'ou_a', trustedCaller: { requestUserOpenId: 'ou_a' },
     });
     expect(restartNoteInput({ content: 'x' }, 'NOTE')).toBeUndefined();
     expect(restartNoteInput({ content: 'x', turnId: 'om_1', dispatchAttempt: 2 }, 'NOTE')).toBeUndefined();
