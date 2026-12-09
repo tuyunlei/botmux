@@ -1,3 +1,6 @@
+import { withSeenMessages } from '../core/plugins/lark/read-router.js';
+import { groupContextEpoch } from './group-context-prompt.js';
+import type { PreparedGroupContext } from './group-context-delivery-store.js';
 import { getMessageThreadId, listChatMessagesUntil } from '../im/lark/client.js';
 import { getBotOpenId } from '../bot-registry.js';
 import { readGroupProgress, saveGroupCount, type ProgressCursor } from './group-context-progress.js';
@@ -289,4 +292,60 @@ export function observePublishedGroupMessage(appId: string, message: any, author
       }
     }
   } catch { logger.warn('[group-context] published message could not be recorded; next activation will backfill'); }
+}
+
+export function freezeGroupContextForTurn(_request: GroupContextTurnRequest): undefined {
+  return undefined;
+}
+
+export interface GroupContextConversation {
+  scope: 'main' | 'thread';
+  rootId?: string;
+  threadId?: string;
+}
+
+export function groupContextConversationForSession(session: { scope?: 'thread' | 'chat'; rootMessageId?: string; larkThreadId?: string }): GroupContextConversation {
+  if (session.scope === 'chat') return { scope: 'main' };
+  return {
+    scope: 'thread',
+    ...(session.rootMessageId ? { rootId: session.rootMessageId } : {}),
+    ...(session.larkThreadId ? { threadId: session.larkThreadId } : {}),
+  };
+}
+
+export interface TurnGroupBackgroundInput {
+  appId: string;
+  chatId: string;
+  turnId: string;
+  query: string;
+  createTime: number;
+  conversation: GroupContextConversation;
+  session?: { sessionId: string; nativeSessionId?: string; cliId?: string };
+  nativeInputSeqs?: number[];
+}
+
+export function turnGroupBackgroundRequest(input: TurnGroupBackgroundInput): GroupContextTurnRequest {
+  return {
+    appId: input.appId, chatId: input.chatId, turnId: input.turnId, query: input.query,
+    createTime: input.createTime,
+    scope: input.conversation.scope,
+    ...(input.conversation.rootId ? { rootId: input.conversation.rootId } : {}),
+    ...(input.conversation.threadId ? { threadId: input.conversation.threadId } : {}),
+    ...(input.session ? {
+      sessionId: input.session.sessionId,
+      epoch: groupContextEpoch(input.session.sessionId, input.session.nativeSessionId, input.session.cliId, input.turnId),
+    } : {}),
+  };
+}
+
+export async function prepareTurnGroupBackground(input: TurnGroupBackgroundInput): Promise<PreparedGroupContext | undefined> {
+  try {
+    const request = turnGroupBackgroundRequest(input);
+    return /^om_/.test(input.turnId)
+      ? await withSeenMessages([input.turnId], () => prepareGroupContextForTurn(request))
+      : await prepareGroupContextForTurn(request);
+  } catch {
+    logger.warn('[group-context] automatic background preparation failed');
+    return undefined;
+  }
 }
