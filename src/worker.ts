@@ -31444,6 +31444,10 @@ let ownerChooserProbeChild: ReturnType<typeof execFile> | undefined;
 /** The newest waiting person when the running probe started (none for the
  * refusal sample or a chooser run). */
 let ownerChooserProbeIntent: string | undefined;
+/** This worker re-attached a Claude CLI that outlived the previous worker: a
+ * turn its transcript still holds open may yet answer. A CLI this worker
+ * spawned starts without one. */
+let claudeQuotaSurvivingCli = false;
 /** Login probes during an episode follow a new human intent or a changed
  * viewport, at most one per episode per minute. Triggers inside that window
  * merge into one deferred check; a quiet wait runs no probe at all. */
@@ -31640,6 +31644,9 @@ function requestClaudeQuotaRecovery(screen: ReturnType<typeof parseClaudeOwnerSc
     // the owner is told once, now, that a message continues the queue, even
     // when nothing is queued yet (later scheduled runs will wait too).
     if (!ready || !episode.automaticAttempted || episode.stalledNotified) return;
+    // The attempt is still running in a CLI that survived the daemon restart:
+    // its answer retires the episode, an error or interrupt brings it back here.
+    if (claudeQuotaSurvivingCli && bridgeJsonlPath && claudeTranscriptLatestTurnState(bridgeJsonlPath) === 'open') return;
     if (ownerChooserNotices?.episode !== episode.id) ownerChooserNotices = { episode: episode.id, sent: new Set() };
     if (ownerChooserNotices.sent.has('stalled')) return;
     ownerChooserNotices.sent.add('stalled');
@@ -49666,6 +49673,7 @@ async function spawnCliBody(
     ownerChooserLoginProbePending = false;
     ownerChooserProbeChild?.kill();
     ownerChooserProbeChild = undefined;
+    claudeQuotaSurvivingCli = false;
     ownerChooserLastLogin = ownerChooserCurrentLogin = undefined;
     ownerChooserProbeDomain = undefined;
     if (cfg.cliId === 'claude-code' && !cfg.adoptMode && !cfg.wrapperCli
@@ -52220,6 +52228,7 @@ async function spawnCliBody(
     // independent and Zellij receives its screen through normal PTY output.
     seedBackendScreen(`${effectiveBackendType} reattach`, backend);
     reattachOpenTurnGate = true;
+    claudeQuotaSurvivingCli = cfg.cliId === 'claude-code';
     reattachOpenTurnLogged = false;
     scheduleReattachIdleProbe(`${effectiveBackendType} reattach`, backend);
   } else if (isPipeMode && backend && cfg.cliId === 'antigravity' && cliAdapter.runnerFramedInput) {
@@ -52762,6 +52771,7 @@ function killCli(opts: {
   // would dangle a watcher pinned to a stale jsonl path.
   stopBridgeWatcher();
   reattachOpenTurnGate = false;
+  claudeQuotaSurvivingCli = false;
   stopCodexBridge();
   // Clean up CLI PID marker
   if (cliPidMarker) {
