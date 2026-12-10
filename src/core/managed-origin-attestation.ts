@@ -97,6 +97,9 @@ export interface ManagedOriginAttestation {
    * Missing on old proofs; marker-less direct credential registration requires
    * an explicit true, never an absent/truthy compatibility fallback. */
   larkTransportEnabled?: boolean;
+  /** Resolved host policy for `botmux send` @-decision hard gate (bot config -> global config -> true).
+   *  Missing on old proofs falls back to default true in `cmdSend`. */
+  requireMentionDecision?: boolean;
   requiresCodexAppLedger: boolean;
   /** Missing on old daemons; see ManagedOriginSessionLocation. */
   session?: ManagedOriginSessionLocation;
@@ -260,6 +263,7 @@ function validateProof(input: {
       && proof.linkRefMode !== 'enabled')
     || (proof.allowArbitraryMention !== undefined && typeof proof.allowArbitraryMention !== 'boolean')
     || (proof.larkTransportEnabled !== undefined && typeof proof.larkTransportEnabled !== 'boolean')
+    || (proof.requireMentionDecision !== undefined && typeof proof.requireMentionDecision !== 'boolean')
     || (proof.session !== undefined && !isManagedOriginSessionLocation(proof.session))
     || typeof proof.issuedAtMs !== 'number' || !Number.isFinite(proof.issuedAtMs)
     || proof.issuedAtMs > input.nowMs + 1_000
@@ -292,6 +296,9 @@ function validateProof(input: {
       : {}),
     ...(typeof proof.larkTransportEnabled === 'boolean'
       ? { larkTransportEnabled: proof.larkTransportEnabled }
+      : {}),
+    ...(typeof proof.requireMentionDecision === 'boolean'
+      ? { requireMentionDecision: proof.requireMentionDecision }
       : {}),
     requiresCodexAppLedger: proof.requiresCodexAppLedger,
     ...(isManagedOriginSessionLocation(proof.session) ? { session: proof.session } : {}),
