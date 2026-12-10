@@ -137,6 +137,25 @@ export class AntigravityBackgroundReplyPreview {
     this.seen.add(uuid);
   }
 
+  /** Mark a preview uuid as intentionally suppressed by the daemon (e.g.
+   *  `explicitSendOnly` or `suppressFinalOutput`) so subsequent quiet ticks do
+   *  not keep re-sending IPC every 5s, without recording the text as delivered
+   *  to IM (`acknowledgedTextAt` stays untouched). */
+  suppress(turnId: string, dispatchAttempt: number | undefined, uuid: string): void {
+    if (`${turnId}:${dispatchAttempt ?? 0}` !== this.ownerKey) return;
+    const entry = this.pending.get(uuid);
+    this.pending.delete(uuid);
+    this.seen.add(uuid);
+    if (entry) {
+      for (const [otherUuid, other] of this.pending) {
+        if (other.text === entry.text) {
+          this.pending.delete(otherUuid);
+          this.seen.add(otherUuid);
+        }
+      }
+    }
+  }
+
   /** A quiet-final must not race an unacknowledged preview of the same body.
    * Hold only within the original preview budget. Afterward the authoritative
    * output pipeline resumes the same carriers via recoveryUuid, without

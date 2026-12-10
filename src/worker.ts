@@ -65782,6 +65782,11 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'absorbed_reply_suppressed': {
+      antigravityBackgroundReplyPreview.suppress(msg.turnId, msg.dispatchAttempt, msg.replyUuid);
+      break;
+    }
+
     case 'claude_quota_state': {
       if (lastInitConfig?.cliId === 'claude-code') applyClaudeQuotaState(msg.state, msg.requestId, msg.rejectedScheduledTurnId);
       break;

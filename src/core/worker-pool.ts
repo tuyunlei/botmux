@@ -40866,6 +40866,21 @@ function setupWorkerHandlers(
         // Replied under that message, which the reply quotes, so the card
         // omits the question. Presentation only: the turn's lifecycle is
         // unchanged.
+        if (typeof explicitSendOnly === 'function' && explicitSendOnly(ds)) {
+          logger.info(`[${t}] Absorbed reply suppressed: explicitSendOnly is enabled`);
+          if (!worker?.killed && typeof worker?.send === 'function' && msg.progress) {
+            try {
+              worker.send({
+                type: 'absorbed_reply_suppressed', turnId: msg.turnId,
+                ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+                replyUuid: msg.replyUuid,
+              });
+            } catch (error) {
+              logger.debug(`[${t}] Absorbed reply suppression receipt not sent: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+          break;
+        }
         const backgroundProgress = isAntigravityBackgroundReply(effectiveCliId, msg);
         const antigravityProgress = isAntigravityOrdinaryProgress(effectiveCliId, msg);
         // A queued skip after session deletion must not recreate its journal.
@@ -40938,6 +40953,9 @@ function setupWorkerHandlers(
               locale: loc,
               workingDir: ds.workingDir,
               localHomeLinkMode: daemonCardLocalHomeLinkMode(ds),
+              ...(typeof getDaemonReplyCardRenderSnapshot === 'function'
+                ? { presentation: getDaemonReplyCardRenderSnapshot(ds, {}, effectiveCliId) }
+                : {}),
             });
         // Where the turn's own final goes: the inbound message captured for
         // this turn, not the session's current reply target, which a later
@@ -40957,6 +40975,7 @@ function setupWorkerHandlers(
           const stillWanted = () => {
             if (!progressDeliveryIsCurrent(ds, progressDelivery)) return false;
             if (!ownsLifecycleMutation() || managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) return false;
+            if (typeof explicitSendOnly === 'function' && explicitSendOnly(ds)) return false;
             try { return getBot(ds.larkAppId).config.followUpReply === true; } catch { return false; }
           };
           const result = await deliverWithRetry(
@@ -41072,9 +41091,24 @@ function setupWorkerHandlers(
     }
   };
   const handleWorkerMessage = async (msg: WorkerToDaemon): Promise<void> => {
-    // Suppression is set by the host at input admission. A replaced execution
-    // cannot make an intentionally internal output eligible for a group reply.
-    if (msg.type === 'absorbed_reply' && !msg.progress && isTriggerOutputSuppressed(ds, msg)) return;
+    // Suppression is set by the host at input admission (suppressFinalOutput)
+    // or by bot/chat explicitSendOnly policy. Intercept every absorbed_reply
+    // (including progress / backgroundProgress) before execution admission and
+    // send a suppression receipt for progress previews so the worker stops its
+    // 5s retry loop without marking text delivered to IM.
+    if (msg.type === 'absorbed_reply'
+      && (isTriggerOutputSuppressed(ds, msg) || (typeof explicitSendOnly === 'function' && explicitSendOnly(ds)))) {
+      if (!worker?.killed && typeof worker?.send === 'function' && msg.progress) {
+        try {
+          worker.send({
+            type: 'absorbed_reply_suppressed', turnId: msg.turnId,
+            ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+            replyUuid: msg.replyUuid,
+          });
+        } catch { /* best-effort suppression receipt */ }
+      }
+      return;
+    }
     if (msg.type === 'final_output' && !msg.codexAppSettlement
       && (triggerOutputWithheld(ds, msg) || (msg.absorbedHost && !allowsAbsorbedMemberReply(ds, msg)))) {
       if (ds.worker !== worker || (msg.sessionId !== undefined && msg.sessionId !== ds.session.sessionId)) return;
