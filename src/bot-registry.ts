@@ -2998,6 +2998,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   allowArbitraryMention?: boolean;
   /**
+   * 强制 `botmux send` 显式做出 @ 决策（--mention / --mention-back / --no-mention）。
+   * 未设置时继承 `~/.botmux/config.json` 的 `send.requireMentionDecision`（缺省 true）；
+   * 显式设 true / false 均保留，允许单 bot 覆盖全局配置。
+   */
+  requireMentionDecision?: boolean;
+  /**
    * Regular-group substitute trigger. When enabled, an @mention of one of the
    * configured people is treated as an address to this bot when the sender can
    * talk to the bot. Matching currently uses mention open_id / user_id / union_id;
@@ -5886,6 +5892,11 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // 默认 OFF：只有显式 true 有意义/落盘。开启后 `botmux send --mention`
       // 才能用完整邮箱/手机号等标识 @ 群内任意成员（见 BotConfig 上的说明）。
       allowArbitraryMention: entry.allowArbitraryMention === true || undefined,
+      // 三态：未设置时继承全局 config.json 的 send.requireMentionDecision（默认 true），
+      // 显式 true / false 均保留以支持单 bot 覆盖全局配置。
+      requireMentionDecision: typeof entry.requireMentionDecision === 'boolean'
+        ? entry.requireMentionDecision
+        : undefined,
       globalMessageListener,
       groupMessageListenerOverrides: Object.keys(mergedGroupMessageListenerOverrides).length > 0
         ? mergedGroupMessageListenerOverrides

@@ -314,6 +314,38 @@ export function outsidersForMembership(
   return resolved.filter(r => !memberIds.has(r.openId));
 }
 
+export interface ResolveRequireMentionDecisionInput {
+  env?: NodeJS.ProcessEnv;
+  botRequireMentionDecision?: boolean;
+  globalRequireMentionDecision?: boolean;
+}
+
+/**
+ * Resolve whether `botmux send` requires an explicit @ decision
+ * (--mention / --mention-back / --no-mention).
+ *
+ * Precedence:
+ *   1. Non-empty `BOTMUX_REQUIRE_MENTION_DECISION` env ('false' | 'true', case-insensitive)
+ *   2. Per-bot `requireMentionDecision` (from `bots.json` or host-attested `isolatedManagedOriginCtx`)
+ *   3. Global `config.json` `send.requireMentionDecision`
+ *   4. Default `true` (upstream compatible)
+ */
+export function resolveRequireMentionDecision(input: ResolveRequireMentionDecisionInput = {}): boolean {
+  const rawEnv = input.env?.BOTMUX_REQUIRE_MENTION_DECISION?.trim();
+  if (rawEnv) {
+    const normalized = rawEnv.toLowerCase();
+    if (normalized === 'false') return false;
+    if (normalized === 'true') return true;
+  }
+  if (typeof input.botRequireMentionDecision === 'boolean') {
+    return input.botRequireMentionDecision;
+  }
+  if (typeof input.globalRequireMentionDecision === 'boolean') {
+    return input.globalRequireMentionDecision;
+  }
+  return true;
+}
+
 export interface MentionDecisionArgs {
   /** config.send.requireMentionDecision */
   enabled: boolean;

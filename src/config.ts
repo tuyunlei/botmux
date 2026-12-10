@@ -4,6 +4,7 @@ import type { BackendType } from './adapters/backend/types.js';
 import { normalizeHerdrBackendConfig } from './adapters/backend/types.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
 import { resolveWorkerHttpHost } from './utils/worker-http.js';
+import { resolveRequireMentionDecision } from './services/send-policy.js';
 import {
   globalVcMeetingAgentListenerBotAppId,
   isCrossPrincipalInterruptionEnabled,
@@ -298,10 +299,15 @@ export const config = {
   },
   send: {
     /** @ hard-gate: every model-initiated `botmux send` reply must explicitly
-     *  choose --mention / --mention-back / --no-mention. Set
-     *  BOTMUX_REQUIRE_MENTION_DECISION=false to disable (kill-switch if the
-     *  gate misfires in production). */
-    requireMentionDecision: (process.env.BOTMUX_REQUIRE_MENTION_DECISION ?? 'true').toLowerCase() !== 'false',
+     *  choose --mention / --mention-back / --no-mention. Precedence:
+     *  BOTMUX_REQUIRE_MENTION_DECISION env -> per-bot config -> config.json
+     *  send.requireMentionDecision -> true. */
+    get requireMentionDecision(): boolean {
+      return resolveRequireMentionDecision({
+        env: process.env,
+        globalRequireMentionDecision: readGlobalConfig().send?.requireMentionDecision,
+      });
+    },
   },
   daemon: {
     cliId: (process.env.CLI_ID ?? 'claude-code') as import('./adapters/cli/types.js').CliId,
