@@ -2889,6 +2889,11 @@ type DaemonToWorkerBase =
   /** A non-progress folded-turn reply was actually delivered by the daemon.
    *  Only this receipt lets the worker leave its text out of the host final. */
   | { type: 'absorbed_reply_delivered'; turnId: string; dispatchAttempt?: number; replyUuid: string }
+  /** A progress/background absorbed_reply was intentionally suppressed by the
+   *  daemon (`explicitSendOnly` or `suppressFinalOutput`). Stops the worker's
+   *  5s retry loop without marking the text delivered to IM or triggering
+   *  Claude adopt's `noteAbsorbedReplyDelivered`. */
+  | { type: 'absorbed_reply_suppressed'; turnId: string; dispatchAttempt?: number; replyUuid: string }
   | { type: 'term_action'; key: TermActionKey }
   /** Exact turn-level interruption. The worker verifies `turnId` against its
    * own active turn before injecting Ctrl+C and acknowledges the result. */
