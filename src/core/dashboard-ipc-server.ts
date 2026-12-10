@@ -471,6 +471,7 @@ import { normalizeQuotaFallbackChainConfig, QUOTA_FALLBACK_NOTICES } from '../se
 import { setDefaultLocale, localeForBot, t } from '../i18n/index.js';
 import { isLocale, type Locale } from '../i18n/types.js';
 import { globalConfigPath, readGlobalConfig, isDispatchTaskTreeCardEnabled, isWorkflowFeatureEnabled, workflowNodeExecutorMode, repoPickerScanOptions } from '../global-config.js';
+import { resolveRequireMentionDecision } from '../services/send-policy.js';
 import { archiveCodexForCleanup, codexCleanupArchiveEnabled } from '../services/codex-cleanup-archive.js';
 import {
   clearChatReplyMode,
@@ -2328,6 +2329,10 @@ async function handleManagedOriginAttestation(
         larkTransportEnabled: scheduleBot
           ? larkTransportEnabled({ chatId: live.chatId, apiOnly: scheduleBot.config.apiOnly })
           : false,
+        requireMentionDecision: resolveRequireMentionDecision({
+          botRequireMentionDecision: scheduleBot?.config.requireMentionDecision,
+          globalRequireMentionDecision: readGlobalConfig().send?.requireMentionDecision,
+        }),
         ...(origin.dispatchAttempt !== undefined
           ? { dispatchAttempt: origin.dispatchAttempt }
           : {}),
@@ -18058,6 +18063,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     trustSameOwnerBots: grantPrefs.trustSameOwnerBots,
     grantDelegateBots: grantPrefs.grantDelegateBots,
     allowArbitraryMention: grantPrefs.allowArbitraryMention,
+    requireMentionDecision: grantPrefs.requireMentionDecision,
     scheduleCreateByTalkers: grantPrefs.scheduleCreateByTalkers,
     workflowAutoApproveHumanGates: grantPrefs.workflowAutoApproveHumanGates,
     autoApprovePermissionRequests: grantPrefs.autoApprovePermissionRequests,
@@ -18659,6 +18665,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
     trustSameOwnerBots?: unknown;
     grantDelegateBots?: unknown;
     allowArbitraryMention?: unknown;
+    requireMentionDecision?: unknown;
     scheduleCreateByTalkers?: unknown;
     workflowAutoApproveHumanGates?: unknown;
     autoApprovePermissionRequests?: unknown;
@@ -18675,6 +18682,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
     trustSameOwnerBots?: boolean;
     grantDelegateBots?: string[];
     allowArbitraryMention?: boolean;
+    requireMentionDecision?: boolean | null;
     scheduleCreateByTalkers?: boolean;
     workflowAutoApproveHumanGates?: boolean;
     autoApprovePermissionRequests?: boolean;
@@ -18686,6 +18694,9 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
   if (body.p2pDeniedReply === null || typeof body.p2pDeniedReply === 'string') patch.p2pDeniedReply = body.p2pDeniedReply;
   if (typeof body.trustSameOwnerBots === 'boolean') patch.trustSameOwnerBots = body.trustSameOwnerBots;
   if (typeof body.allowArbitraryMention === 'boolean') patch.allowArbitraryMention = body.allowArbitraryMention;
+  if (typeof body.requireMentionDecision === 'boolean' || body.requireMentionDecision === null) {
+    patch.requireMentionDecision = body.requireMentionDecision;
+  }
   if (typeof body.scheduleCreateByTalkers === 'boolean') patch.scheduleCreateByTalkers = body.scheduleCreateByTalkers;
   if (typeof body.workflowAutoApproveHumanGates === 'boolean') patch.workflowAutoApproveHumanGates = body.workflowAutoApproveHumanGates;
   if (typeof body.autoApprovePermissionRequests === 'boolean') patch.autoApprovePermissionRequests = body.autoApprovePermissionRequests;
