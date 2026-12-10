@@ -485,6 +485,27 @@ describe('parseBotConfigsFromText — brand', () => {
     }
   });
 
+  it('preserves tri-state requireMentionDecision booleans and drops non-boolean values', () => {
+    const [off] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'a', larkAppSecret: 's', requireMentionDecision: false },
+    ]));
+    const [on] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'a', larkAppSecret: 's', requireMentionDecision: true },
+    ]));
+    const [unset] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'a', larkAppSecret: 's' },
+    ]));
+    expect(off.requireMentionDecision).toBe(false);
+    expect(on.requireMentionDecision).toBe(true);
+    expect(unset.requireMentionDecision).toBeUndefined();
+    for (const val of ['false', 'true', 0, 1, null, {}] as const) {
+      const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+        { larkAppId: 'a', larkAppSecret: 's', requireMentionDecision: val },
+      ]));
+      expect(cfg.requireMentionDecision).toBeUndefined();
+    }
+  });
+
   it('keeps only a valid sessionOwnerReminder configuration', () => {
     const reminder = {
       enabled: true,

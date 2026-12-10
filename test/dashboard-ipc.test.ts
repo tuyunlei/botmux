@@ -1785,6 +1785,17 @@ describe('POST /api/session-origin/attest', () => {
         expect(proof.allowArbitraryMention).toBe(allowed === true);
         expect(proof.larkAppId).toBe('app-managed-origin');
       }
+      for (const setting of [false, true, undefined] as const) {
+        bot.config.requireMentionDecision = setting;
+        const nonce = randomBytes(32).toString('hex');
+        const response = await postAttestation(handle.port, {
+          sessionId: fixture.sessionId, channelId: CHANNEL, originCapability: CAPABILITY, nonce,
+          requireMentionDecision: false, larkAppId: 'cli_other',
+        });
+        expect(response.status).toBe(200);
+        const proof = JSON.parse(readFileSync(fixture.proofPath(nonce), 'utf8'));
+        expect(proof.requireMentionDecision).toBe(setting ?? true);
+      }
     } finally { fixture.cleanup(); }
   });
 
