@@ -90,6 +90,13 @@ export interface WhiteboardConfig {
   enabled?: boolean;
 }
 
+export interface SendGlobalConfig {
+  /** @ hard-gate for `botmux send`: require explicit --mention / --mention-back /
+   *  --no-mention. Missing defaults to true (upstream compatible). Overridable
+   *  per bot in `bots.json` and by `BOTMUX_REQUIRE_MENTION_DECISION` env. */
+  requireMentionDecision?: boolean;
+}
+
 export interface CodexNotifierGlobalConfig {
   /** 实验性机器级开关。缺省关闭；关闭后保留已信任 Hook，但 Hook 会快速跳过。 */
   enabled?: boolean;
@@ -372,6 +379,8 @@ export interface GlobalConfig {
   groupContextDefaultEnabled?: boolean;
   /** Default width of standalone images sent by any bot via `botmux send`. */
   sendImageMode?: SendImageMode;
+  /** Machine-wide `botmux send` policy defaults (overridable per bot and by env). */
+  send?: SendGlobalConfig;
   /** Machine-wide repo picker display mode. Missing / 'all' preserves legacy
    *  behavior (repos + linked worktrees). 'repos' lists only main worktrees in
    *  selection cards; explicit /repo /abs/path/to/worktree still works. */
@@ -1352,6 +1361,12 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   if (groupNamePrefix) out.groupNamePrefix = groupNamePrefix;
   if (typeof raw.groupOwnerNotice === 'boolean') out.groupOwnerNotice = raw.groupOwnerNotice;
   if (isSendImageMode(raw.sendImageMode)) out.sendImageMode = raw.sendImageMode;
+  if (raw.send && typeof raw.send === 'object' && !Array.isArray(raw.send)) {
+    const rawSend = raw.send as Record<string, unknown>;
+    if (typeof rawSend.requireMentionDecision === 'boolean') {
+      out.send = { requireMentionDecision: rawSend.requireMentionDecision };
+    }
+  }
   if (typeof raw.groupContextDefaultEnabled === 'boolean') out.groupContextDefaultEnabled = raw.groupContextDefaultEnabled;
   const repoPickerMode = readRepoPickerMode(raw.repoPickerMode);
   if (repoPickerMode) out.repoPickerMode = repoPickerMode;

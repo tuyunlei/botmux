@@ -215,6 +215,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'explicitSendOnly', configKey: 'explicitSendOnly', kind: 'boolean', effect: 'immediate', clearable: false, hint: '飞书回复仅通过 botmux send 发送，关闭最终答复自动转发 on|off（默认 off）；按群覆盖用 bots.json 的 chatExplicitSendOnly' },
   { key: 'sendFormat', configKey: 'sendFormat', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['card', 'auto'], enumDefault: 'card', hint: 'botmux send 的消息类型 card|auto（默认 card）：auto 时纯文字发普通消息，粗体/列表/代码/引用发富文本，表格/标题等才发卡片；按群覆盖用 bots.json 的 chatSendFormat；unset 恢复默认' },
   { key: 'writtenMentions', configKey: 'writtenMentions', kind: 'boolean', effect: 'immediate', clearable: true, defaultOn: true, hint: 'botmux send 正文里写的 @名字 自动变成真正的 @（按群成员和机器人的名字、别名匹配，不管 --mention/--no-mention）on|off（默认 on）；重名或找不到的保持纯文字，并在发送结果 unresolvedMentions 里列出；unset 恢复默认' },
+  { key: 'requireMentionDecision', configKey: 'requireMentionDecision', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'botmux send 强制显式 @ 决策（--mention / --mention-back / --no-mention）on|off；unset 跟随全局 config.json 的 send.requireMentionDecision（默认 on），立即生效' },
   { key: 'sendFailureRecovery', configKey: 'sendFailureRecovery', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['retry', 'notify', 'off'], enumDefault: 'retry', hint: 'botmux send 失败（未送达或结果未知）时 retry|notify|off（默认 retry）：retry 在本轮结束时用同一请求 ID 重试一次，仍未送达就通知会话；notify 不重试只通知；off 不记录；unset 恢复默认' },
   { key: 'silentTurnReceipt', configKey: 'silentTurnReceipt', kind: 'boolean', effect: 'immediate', clearable: true, defaultOn: true, hint: '@ 后未回复时的自动文字回执 on|off（默认 on，立即生效）；unset 恢复默认' },
   { key: 'turnFailureNotice', configKey: 'turnFailureNotice', kind: 'enum', effect: 'immediate', clearable: true, enumValues: TURN_FAILURE_NOTICE_MODES, enumDefault: 'group', hint: '执行失败与自动恢复停止卡片 group|owner|off；默认 group 发到原会话，owner 私聊机器人 owner，off 关闭；unset 恢复默认' },
@@ -327,7 +328,7 @@ export function configBooleanOn(spec: Pick<ConfigFieldSpec, 'defaultOn'>, value:
 
 /** 展示某字段当前值的人类可读文本。`cfg` 供 enumDefault 为函数的字段求缺省值。 */
 function formatFieldValue(spec: ConfigFieldSpec, value: unknown, cfg: BotConfig): string {
-  if ((spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput') && typeof value !== 'boolean') return 'inherit';
+  if ((spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput' || spec.configKey === 'requireMentionDecision') && typeof value !== 'boolean') return 'inherit';
   if (spec.kind === 'boolean') return configBooleanOn(spec, value) ? 'on' : 'off';
   if (spec.kind === 'allowedUsers' || spec.kind === 'stringList') {
     const arr = Array.isArray(value) ? value : [];
@@ -972,7 +973,7 @@ async function applyConfigFieldInternal(
       if (spec.configKey === 'cotEnabled') delete entry.thinkingCard; // [legacy-thinkingCard] 懒迁移，同上
       // 只持久化「非默认」的一侧，bots.json 保持干净：默认 OFF 的字段 true 才写、
       // false 删 key；默认 ON（defaultOn）的字段 false 才写、true 删 key。
-      if (spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput') {
+      if (spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput' || spec.configKey === 'requireMentionDecision') {
         entry[spec.configKey] = effective === true;
       } else if (spec.defaultOn) {
         if (effective === false) entry[spec.configKey] = false;
@@ -1053,7 +1054,7 @@ async function applyConfigFieldInternal(
   } else if (effective === null) {
     (bot.config as any)[spec.configKey] = undefined;
   } else if (spec.kind === 'boolean') {
-    (bot.config as any)[spec.configKey] = spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput'
+    (bot.config as any)[spec.configKey] = spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput' || spec.configKey === 'requireMentionDecision'
       ? effective === true : spec.defaultOn
       ? (effective === false ? false : undefined)
       : (effective || undefined);

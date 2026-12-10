@@ -84,6 +84,9 @@ export interface ManagedOriginAttestation {
   linkRefMode?: 'observe' | 'enabled';
   /** Owning bot's live host policy. Missing on old proofs means disabled. */
   allowArbitraryMention?: boolean;
+  /** Resolved host policy for `botmux send` @-decision hard gate (bot config -> global config -> true).
+   *  Missing on old proofs falls back to default true in `cmdSend`. */
+  requireMentionDecision?: boolean;
   requiresCodexAppLedger: boolean;
   /** Missing on old daemons; see ManagedOriginSessionLocation. */
   session?: ManagedOriginSessionLocation;
@@ -218,6 +221,7 @@ function validateProof(input: {
       && proof.linkRefMode !== 'observe'
       && proof.linkRefMode !== 'enabled')
     || (proof.allowArbitraryMention !== undefined && typeof proof.allowArbitraryMention !== 'boolean')
+    || (proof.requireMentionDecision !== undefined && typeof proof.requireMentionDecision !== 'boolean')
     || (proof.session !== undefined && !isManagedOriginSessionLocation(proof.session))
     || typeof proof.issuedAtMs !== 'number' || !Number.isFinite(proof.issuedAtMs)
     || proof.issuedAtMs > input.nowMs + 1_000
@@ -246,6 +250,9 @@ function validateProof(input: {
       : {}),
     ...(typeof proof.allowArbitraryMention === 'boolean'
       ? { allowArbitraryMention: proof.allowArbitraryMention }
+      : {}),
+    ...(typeof proof.requireMentionDecision === 'boolean'
+      ? { requireMentionDecision: proof.requireMentionDecision }
       : {}),
     requiresCodexAppLedger: proof.requiresCodexAppLedger,
     ...(isManagedOriginSessionLocation(proof.session) ? { session: proof.session } : {}),
