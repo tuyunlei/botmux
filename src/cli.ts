@@ -12780,6 +12780,7 @@ import {
   resolveQuoteTarget,
   shouldSuppressImplicitReplyTarget,
   shouldDropAfterTheFactTopicQuote,
+  resolveRequireMentionDecision,
   validateMentionDecision,
   classifyMentionIdentifiers,
   outsidersForMembership,
@@ -17165,8 +17166,31 @@ async function cmdSend(
     && (customCardRequested || !shouldSendAsPureVideo(primaryShape));
   const defaultGroupFinalMention = defaultGroupFinalRoute && groupFinalRequester?.isBot === false
     && !defaultGroupFinalHasOtherRecipient;
+  // @ hard-gate (default on): force the model to make an explicit @ decision
+  // before sending. Precedence: BOTMUX_REQUIRE_MENTION_DECISION env -> per-bot
+  // config (or host-attested isolatedManagedOriginCtx in read-only sandbox) ->
+  // config.json send.requireMentionDecision -> true. --top-level publish is
+  // exempt. The error text adapts to who is being replied to (人 / bot).
+  const requireMentionDecision = (() => {
+    const botOrAttested = isolatedManagedOriginCtx
+      ? (isolatedManagedOriginCtx.larkAppId === s.larkAppId
+          ? isolatedManagedOriginCtx.requireMentionDecision
+          : undefined)
+      : (() => {
+          try { return getBot(s.larkAppId).config.requireMentionDecision; }
+          catch { return undefined; }
+        })();
+    const globalDefault = isolatedManagedOriginCtx
+      ? undefined
+      : readGlobalConfig().send?.requireMentionDecision;
+    return resolveRequireMentionDecision({
+      env: process.env,
+      botRequireMentionDecision: botOrAttested,
+      globalRequireMentionDecision: globalDefault,
+    });
+  })();
   const mentionGate = validateMentionDecision({
-    enabled: config.send.requireMentionDecision && !defaultFollowedThreadMention && !defaultGroupFinalMention,
+    enabled: requireMentionDecision && !defaultFollowedThreadMention && !defaultGroupFinalMention,
     sendTopLevel,
     hasMentionArgs: mentionArgs.length > 0,
     mentionBack,

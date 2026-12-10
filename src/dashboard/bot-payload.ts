@@ -447,6 +447,8 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     autoGrantRequestCards: j?.autoGrantRequestCards !== false,
     p2pOpen: j?.p2pOpen === true,
     allowArbitraryMention: j?.allowArbitraryMention === true,
+    requireMentionDecision: typeof j?.requireMentionDecision === 'boolean' ? j.requireMentionDecision : null,
+    requireMentionDecisionDefault: readGlobalConfig().send?.requireMentionDecision !== false,
     scheduleCreateByTalkers: j?.scheduleCreateByTalkers === true,
     workflowAutoApproveHumanGates: j?.workflowAutoApproveHumanGates === true,
     autoApprovePermissionRequests: j?.autoApprovePermissionRequests === true,
@@ -538,6 +540,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): ReplyFooterPrefe
   larkUserOwnerFallback: boolean | undefined;
   autoAvoidApproval: boolean | undefined;
   allowArbitraryMention: boolean;
+  requireMentionDecision: boolean | undefined;
   autoApprovePermissionRequests: boolean | undefined;
   disableStreamingCard: boolean;
   costDisplay: CostDisplayMode | undefined;
@@ -581,6 +584,9 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): ReplyFooterPrefe
     larkUserOwnerFallback: typeof rawEntry?.larkUserOwnerFallback === 'boolean' ? rawEntry.larkUserOwnerFallback : undefined,
     autoAvoidApproval: typeof rawEntry?.autoAvoidApproval === 'boolean' ? rawEntry.autoAvoidApproval : undefined,
     allowArbitraryMention: rawEntry?.allowArbitraryMention === true,
+    requireMentionDecision: typeof rawEntry?.requireMentionDecision === 'boolean'
+      ? rawEntry.requireMentionDecision
+      : undefined,
     autoApprovePermissionRequests: typeof rawEntry?.autoApprovePermissionRequests === 'boolean'
       ? rawEntry.autoApprovePermissionRequests : undefined,
     // The privacy controls depend on this master switch, including offline

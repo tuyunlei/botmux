@@ -380,6 +380,22 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     }
     expect((await put(route, '{"allowArbitraryMention":"true"}')).status).toBe(400);
     expect(live.allowArbitraryMention).toBeUndefined();
+
+    // requireMentionDecision tri-state round-trip (false / true / null inherit)
+    expect(live.requireMentionDecision).toBeUndefined();
+    for (const val of [false, true] as const) {
+      const response = await put(route, JSON.stringify({ requireMentionDecision: val }));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, requireMentionDecision: val });
+      expect(live.requireMentionDecision).toBe(val);
+      expect(persistedBot().requireMentionDecision).toBe(val);
+    }
+    const reset = await put(route, JSON.stringify({ requireMentionDecision: null }));
+    expect(reset.status).toBe(200);
+    expect(await reset.json()).toMatchObject({ ok: true, requireMentionDecision: null });
+    expect(live.requireMentionDecision).toBeUndefined();
+    expect(persistedBot()).not.toHaveProperty('requireMentionDecision');
+    expect((await put(route, '{"requireMentionDecision":"false"}')).status).toBe(400);
   });
 
   it('saves and echoes automatic worktree notices, preserves missing fields, and rejects invalid values without writes', async () => {
