@@ -85,6 +85,7 @@ describe('internal output at the worker delivery boundary', () => {
     const handle = loadWorkerPoolClosure<(event: WorkerToDaemon) => Promise<void>>('handleWorkerMessage', {
       ds, worker, contractWorker: {}, sessionController: { ingest },
       reportUndeliveredFinal, finalOutputPersistAck: () => persist, outputSnapshot,
+      t: 'sid_rec', logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     });
     return { ds, worker, handle, ingest, reportUndeliveredFinal, persist };
   }
@@ -129,6 +130,40 @@ describe('internal output at the worker delivery boundary', () => {
 
     expect(isTriggerOutputSuppressed(h.ds, { turnId: 'late-recovery-uuid', replyTurnId: 'trg_internal' })).toBe(true);
     expect(isTriggerOutputSuppressed(h.ds, { turnId: 'om_visible_member' })).toBe(false);
+  });
+
+  it('suppresses progress and backgroundProgress absorbed_reply for suppressFinalOutput triggers and stops 5s retries', async () => {
+    const h = restoredWorker();
+    await h.handle({
+      type: 'absorbed_reply',
+      turnId: 'trg_internal',
+      dispatchAttempt: 3,
+      answer: 'Continuing silent wait for scheduled wakeup.',
+      replyUuid: 'transcript.jsonl:999',
+      source: 'text',
+      progress: true,
+      backgroundProgress: true,
+    });
+    expect(h.ingest).not.toHaveBeenCalled();
+    expect(h.reportUndeliveredFinal).not.toHaveBeenCalled();
+    expect(h.worker.send).toHaveBeenCalledExactlyOnceWith({
+      type: 'absorbed_reply_suppressed',
+      turnId: 'trg_internal',
+      dispatchAttempt: 3,
+      replyUuid: 'transcript.jsonl:999',
+    });
+
+    // Non-suppressed public turns with backgroundProgress still pass through to admission.
+    await h.handle({
+      type: 'absorbed_reply',
+      turnId: 'om_public',
+      answer: 'Public background status',
+      replyUuid: 'transcript.jsonl:1000',
+      source: 'text',
+      progress: true,
+      backgroundProgress: true,
+    });
+    expect(h.ingest).toHaveBeenCalledOnce();
   });
 });
 
