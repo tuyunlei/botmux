@@ -3586,6 +3586,11 @@ type DaemonToWorkerBase =
   /** `stopTurnId`：点的是哪一轮的停止；CLI 还没画出输入框时只撤这一条。
    *  `laterTurnIds`：没指明轮次的停止点完之后才来的消息，不撤也不打断。 */
   | { type: 'term_action'; key: TermActionKey; stopTurnId?: string; laterTurnIds?: string[] }
+  /** A progress/background absorbed_reply was intentionally suppressed by the
+   *  daemon (`explicitSendOnly` or `suppressFinalOutput`). Stops the worker's
+   *  5s retry loop without marking the text delivered to IM or triggering
+   *  Claude adopt's `noteAbsorbedReplyDelivered`. */
+  | { type: 'absorbed_reply_suppressed'; turnId: string; dispatchAttempt?: number; replyUuid: string }
   /** Exact turn-level interruption. The worker verifies `turnId` against its
    * own active turn before injecting Ctrl+C and acknowledges the result. */
   | { type: 'interrupt_turn'; requestId: string; turnId: string; modelRemoval?: {
