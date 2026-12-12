@@ -35,6 +35,7 @@ import { InternalTaskConsumer } from './services/internal-task-consumer.js';
 import { InternalTaskRuntimeStore } from './core/internal-task-runtime-store.js';
 import { admitInternalTaskMessage, resolveInternalTaskSource, validInternalTaskIngressConfig } from './services/internal-task-protocol.js';
 import { InternalTaskInboxStore } from './core/internal-task-inbox-store.js';
+import { plainTextPlacement } from './utils/prewrite-batch.js';
 import { agentTimeZone } from './services/agent-time-zone.js';
 import { installCredentialRecovery } from './core/credential-recovery.js';
 import { codexAppAdmissionPolicy, codexAppSteerFields, computeCodexAppSteerable } from './utils/codex-app-steerable.js';
@@ -39641,6 +39642,19 @@ async function handleThreadReplyAdmittedInner(
         }
       }
       let activationAckDeferred = false;
+      // Reuse the interactive admission decision, then narrow to an
+      // unmodified human text event. Commands may already be wrapped here.
+      const placement = codexAppSteerable && !isBridge && !workflowHandoff && !ctx.forwardSeedData
+        && !explicit && !ctx.commandTrigger && !ctx.effortTaskReentry && !ctx.cascadeBodyReentry
+        && !replay && (!ctxChatId || ctxChatId === ds.chatId)
+        && !cmdContent.trimStart().startsWith('/') && threadTrustedCaller?.senderType === 'user'
+        && threadTrustedCaller.requestUserOpenId === inboundSenderOpenId
+        ? plainTextPlacement({
+          sessionId: ds.session.sessionId, chatId: ds.chatId, threadId: parsed.threadId,
+          rootMessageId: parsed.rootId || ctx.recoveredThreadRootId || replyRootId || undefined,
+          senderOpenId: inboundSenderOpenId, msgType: parsed.msgType, text: parsed.content,
+          attachments: attachments.length, resources: resources.length,
+        }) : undefined;
       accepted = sendWorkerInput(ds, cliInput, parsed.messageId,
         {
           onDeferred: (deferReason) => {
@@ -39657,6 +39671,7 @@ async function handleThreadReplyAdmittedInner(
           ...(ds.chatType === 'p2p' && parsed.senderType === 'user' && parsed.msgType === 'text'
             && !substituteTrigger && !ctx.messageListener && !ctx.crossChatThreadFollowUp
             ? { deliveryPreview: parsed.content.slice(0, 80) } : {}),
+          ...(placement ? { plainTextPlacement: placement } : {}),
           ...(!promptContent.trimStart().startsWith('/') ? { chatPrompt: true as const } : {}),
           ...(ctx.durablePrimaryDispatch
             ? {

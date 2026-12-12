@@ -20,6 +20,7 @@ export interface PendingCliInput {
   absorbedReplyFollowUp?: true;
   scheduledRun?: Session['scheduledRun'];
   chatPrompt?: true;
+  plainTextPlacement?: string;
   queueAfterActiveTurn?: true;
   /** Bot queue provenance. Followed replies still carry their own serial
    * constraint and remain excluded from isHeldBotInput. */
