@@ -18,6 +18,7 @@ export interface PendingCliInput {
   absorbedReplyFollowUp?: true;
   scheduledRun?: Session['scheduledRun'];
   chatPrompt?: true;
+  plainTextPlacement?: string;
   queueAfterActiveTurn?: true;
   /** Set by the daemon only when the bot→bot Queue rule alone made this input
    *  `queueAfterActiveTurn` (a foreign bot's message without `@steer`; never a
