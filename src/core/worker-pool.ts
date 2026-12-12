@@ -27419,6 +27419,7 @@ function sendWorkerInputUnmetered(
     dispatchAttempt?: number;
     durablePrimaryInbox?: true;
     chatPrompt?: true;
+    plainTextPlacement?: string;
     /** A command handler may own its single rejection reply. */
     notifyRejection?: false;
     /** Private card text only. Never include this in the worker payload. */
@@ -27724,6 +27725,8 @@ function sendWorkerInputUnmetered(
     content: normalized.content,
     ...(normalized.displayText ? { displayText: normalized.displayText } : {}),
     ...(opts.chatPrompt ? { chatPrompt: true as const } : {}),
+    ...(opts.plainTextPlacement && !normalized.hookEnvelope && !normalized.attachments?.length
+      ? { plainTextPlacement: opts.plainTextPlacement } : {}),
     ...(failedTurnRewind ? { failedTurnRewind } : {}),
     // A parked (crash-loop stopped) worker respawns the CLI from INSIDE the
     // worker when this message arrives, and that path has no restart IPC to
