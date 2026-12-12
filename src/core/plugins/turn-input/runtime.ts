@@ -267,8 +267,11 @@ export async function collectTurnInput(
     const answers = await Promise.all(plugins.map(async (entry, index) => {
       const scoped: TurnInputRequestV1 = entry.externalize ? request : { ...request, segments: undefined };
       const controller = new AbortController();
-      const deadline = entry.timeoutMs ?? TURN_INPUT_DEFAULT_TIMEOUT_MS;
-      const expired = entry.waitForResponse ? undefined : new Promise<'timeout'>(resolve => {
+      // Progress proves liveness but optional workspace recall has a total budget.
+      const recall = entry.id === 'workspace-recall';
+      const deadline = recall ? Math.min(entry.timeoutMs ?? 5_000, 5_000)
+        : entry.timeoutMs ?? TURN_INPUT_DEFAULT_TIMEOUT_MS;
+      const expired = entry.waitForResponse && !recall ? undefined : new Promise<'timeout'>(resolve => {
         timers.push(setTimeout(() => { controller.abort(); resolve('timeout'); }, deadline));
       });
       const signals = [controller.signal];
