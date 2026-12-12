@@ -407,3 +407,23 @@ it('estimates Claude Code keyed typing the way writeInput paces it', async () =>
   expect(estimateClaudeKeyedInputMs('one\ntwo')).toBe(4 * 45 + 500);
   expect(estimateClaudeKeyedInputMs('one\ntwo', true)).toBe(3 * 45 + 500);
 });
+
+it('ends streaming workspace recall at five seconds without discarding other sections', async () => {
+  const root = temp();
+  vi.useFakeTimers();
+  let recall!: AbortSignal;
+  const writing = collectTurnInput(root, turn, [
+    { id: 'workspace-recall', sections: true, externalize: false, waitForResponse: true },
+    { id: 'other', sections: true, externalize: false, waitForResponse: true },
+  ], request, [], async (id, _request, signal) => {
+    if (id === 'other') return { schemaVersion: 1, sections: [{ label: 'kept', text: 'still here' }] };
+    recall = signal;
+    return new Promise(() => {});
+  });
+  await Promise.resolve();
+  await vi.advanceTimersByTimeAsync(4999);
+  expect(recall.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(recall.aborted).toBe(true);
+  expect((await writing).context).toContain('still here');
+});

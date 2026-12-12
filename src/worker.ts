@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { PrewriteBatches } from './utils/prewrite-batch.js';
 import { AntigravityBackgroundReplyPreview } from './services/antigravity-background-reply.js';
 import { antigravityBackgroundDeliveryPath } from './services/antigravity-background-delivery.js';
 import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
@@ -41019,6 +41020,8 @@ function resolveStructuredAbsorbedHost(
   return codexBridgeQueue.absorbedHostFor(turnId, dispatchAttempt);
 }
 
+const prewriteBatches = new PrewriteBatches();
+
 function pruneRecalledQueuedBatch(item: PendingCliInput | undefined): boolean {
   if (!item || !sessionId || !lastInitConfig?.larkAppId) return true;
   if (!item.mergedInputs && (item.structuredSourceTurnIds?.length ?? 0) < 2) return true;
@@ -41036,14 +41039,18 @@ function pruneRecalledQueuedBatch(item: PendingCliInput | undefined): boolean {
     for (const id of ids) drop(id);
     return false;
   }
+  const removed: string[] = [];
   const surviving = item.mergedInputs.filter(member => {
     if (!member.turnId || (store.bindUnwrittenInputToCurrentRoute(sid, member.turnId) && !store.recalledInput(sid, member.turnId).length)) return true;
-    drop(member.turnId);
+    removed.push(member.turnId);
     return false;
   });
-  if (!surviving.length) return false;
-  if (surviving.length !== item.mergedInputs.length) replaceQueuedCliInputMembers(item, surviving);
-  return true;
+  if (removed.length) {
+    if (item.plainTextPlacement) prewriteBatches.bind(item, surviving);
+    else if (surviving.length) replaceQueuedCliInputMembers(item, surviving);
+    removed.forEach(drop);
+  }
+  return surviving.length > 0;
 }
 /** An owned paste whose Enter was vetoed may still occupy this composer. */
 let claudeRecallRecovery: ReturnType<typeof setTimeout> | undefined;
@@ -42592,6 +42599,23 @@ async function flushPending(): Promise<void> {
         itemsDroppedInThisFlush++;
         continue;
       }
+      if (item.plainTextPlacement && item === catalogAdmissionHead && pendingMessages.length
+        && !serialClaude && !backend.submitTurn
+        && !codexRpcEngine && !traexAutoModelRuntimeEligible() && !lastInitConfig?.adoptMode
+        && lastInitConfig?.promptInjection !== 'none' && !turnInput?.replacements.length) {
+        prewriteBatches.coalesce(item, pendingMessages, id => turnReplyRoute(id)?.replyRoute, id => {
+          if (turnTerminalEmitted(id) || inflightInputs.hasLiveTurn(id) || cancelledQueuedTurnIds.has(id)
+            || (workerSessionEventScope && !workerSessionEventScope.canSubmit(id))) return false;
+          try {
+            const store = workerLarkRecall(lastInitConfig, id);
+            return !store || (!!sessionId && !store.hasAttempt(sessionId, id)
+              && !store.hasConfirmedSubmission(sessionId, id) && !store.recalledInput(sessionId, id).length);
+          } catch {
+            // The ordinary write still has its own mandatory recall gate.
+            return false;
+          }
+        });
+      }
       const enterInputTurn = (): void => {
         if (continuedExecution && item.turnId) workerSessionEventScope?.enterContinuation(item.turnId, continuedExecution);
         else workerSessionEventScope?.enterTurn(item.turnId, item.dispatchAttempt);
@@ -43323,6 +43347,9 @@ async function flushPending(): Promise<void> {
         // never executed must not report a (near-zero) duration — it still gets a
         // real completedAtMs (the failure instant), just no durationMs. Arming
         // here also keeps queueing time out of the span.
+        if (item.plainTextPlacement && item.turnId) {
+          for (const id of prewriteBatches.members(item.turnId)) markTurnExecutionStart(id);
+        }
         markTurnExecutionStart(item.turnId, item.dispatchAttempt, {
           evidenceAlreadyStarted: !!preAssignedEvidenceTurnId,
           ...(typeof isAbsorbedFollowUp === 'boolean' && isAbsorbedFollowUp ? { absorbedFollowUp: true } : {}),
@@ -44697,6 +44724,9 @@ async function flushPending(): Promise<void> {
           item.durablePrimaryInbox,
           item.activeTurnSteer,
         );
+        if (item.plainTextPlacement && item.turnId) {
+          for (const id of prewriteBatches.members(item.turnId)) acknowledgeTurnInputCommitted(id);
+        }
       }
       if (item.activeTurnSteer && result?.submitted === true) {
         // Provider acknowledgement is the complete host lifecycle for this
@@ -45301,6 +45331,7 @@ function sendToPty(
     foreignBotInput?: true;
     steeredBotInput?: true;
     chatPrompt?: true;
+    plainTextPlacement?: string;
     codexAppInput?: CodexAppTurnInput;
     dispatchAttempt?: number;
     durablePrimaryInbox?: true;
@@ -45356,6 +45387,7 @@ function sendToPty(
     content,
     turnId,
     chatPrompt: opts.chatPrompt,
+    ...(opts.plainTextPlacement ? { plainTextPlacement: opts.plainTextPlacement } : {}),
     // Tag only while the live pane is actually held by capacity. The
     // "structured terminal arrived but the composer has not" window is held
     // instead by resetTraexAutoModelBeforePendingTurn's flush gate, so an
@@ -45445,7 +45477,10 @@ function sendToPty(
   const adapterActiveTurnSteer = typeof usesAdapterActiveTurnSteer === 'function' && usesAdapterActiveTurnSteer();
   const adapterMaySteerNext = adapterActiveTurnSteer && typeof adapterPromptMaySteer === 'function'
     && adapterPromptMaySteer(next);
-  const shouldMergeQueued = !serialClaude && !adapterMaySteerNext && !traexAutoModelRuntimeEligible()
+  // An attested IM prefix is frozen only at write time, never by the
+  // adapter's legacy tail merge (which cannot check the incoming placement).
+  const shouldMergeQueued = !next.plainTextPlacement && !pendingMessages.at(-1)?.plainTextPlacement
+    && !serialClaude && !adapterMaySteerNext && !traexAutoModelRuntimeEligible()
     && opts.dispatchAttempt === undefined && !durableTurnInFlight
     && !isFlushing && !shouldWriteNow({
     isPromptReady,
@@ -61300,6 +61335,11 @@ function emitTurnTerminal(
   if (status !== 'completed') lastTurnFailureSurfacedAtMs = Date.now();
   traexAutoModelController?.endTurn(turnId);
   const timing = turnExecutionClock.settle(turnId, dispatchAttempt, completedAtMs);
+  const batchMembers = dispatchAttempt === undefined && typeof prewriteBatches !== 'undefined'
+    ? (dedupStatus === 'ambiguous' ? prewriteBatches.members(turnId) : prewriteBatches.settle(turnId))
+    : [];
+  if (batchMembers.length) mergedTurnMeta = { ...mergedTurnMeta,
+    absorbedTurnIds: [...new Set([...(mergedTurnMeta?.absorbedTurnIds ?? []), ...batchMembers])] };
   const hasOtherQueuedTypeAhead = typeof queuedTypeAheadTurns !== 'undefined'
     && Array.isArray(queuedTypeAheadTurns) && queuedTypeAheadTurns.some(q =>
     q.turnId !== turnId
@@ -61401,6 +61441,11 @@ function emitTurnTerminal(
       return true;
     });
   } else send(terminal);
+  for (const id of batchMembers) {
+    emitTurnTerminal(id, status, errorCode, undefined, outputDisposition, retryable, completedAtMs,
+      errorDetail, continuationFailure, providerTiming, composerRefusal,
+      { absorbedIntoTurnId: turnId, absorbedCoverage: 'host_execution' });
+  }
   // Publish authority retirement only after terminal acceptance. A stale
   // terminal from a superseded same-principal steer still cannot clear the
   // newer turn's authority, while an IPC failure leaves the exact turn held.
@@ -61868,6 +61913,11 @@ function acknowledgeNativeInputConsumed(
         : {}),
     } : {}),
   });
+  if (dispatchAttempt === undefined && typeof prewriteBatches !== 'undefined') {
+    for (const memberId of prewriteBatches.members(turnId)) {
+      acknowledgeNativeInputConsumed(memberId, proofKind, nativeSessionId, nativeTurnId, undefined, { hostTurnId: turnId });
+    }
+  }
   if (agyReceiptKey) {
     acknowledgedAntigravityConsumption.add(agyReceiptKey);
     if (acknowledgedAntigravityConsumption.size > 1_024) {
@@ -64496,6 +64546,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           const inputCommitted = sendToPty(content, msg.turnId, {
             scheduledRun: msg.scheduledRun,
             chatPrompt: msg.chatPrompt,
+            ...(msg.plainTextPlacement && !msg.failedTurnRewind && !msg.purgeToolImages && !msg.purgeUndersizedImages
+              ? { plainTextPlacement: msg.plainTextPlacement } : {}),
             ...(effectiveQueueAfterActiveTurn ? { queueAfterActiveTurn: true } : {}),
             ...(msg.foreignBotInput ? { foreignBotInput: true } : {}),
             ...(msg.steeredBotInput ? { steeredBotInput: true } : {}),
