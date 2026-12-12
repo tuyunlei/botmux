@@ -20,6 +20,7 @@ export interface PendingCliInput {
   absorbedReplyFollowUp?: true;
   scheduledRun?: Session['scheduledRun'];
   chatPrompt?: true;
+  plainTextPlacement?: string;
   queueAfterActiveTurn?: true;
   /** Conditional group mode provenance. Unlike queueAfterActiveTurn, this is
    * re-evaluated against the active principal at the actual write edge and is
