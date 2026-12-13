@@ -16,6 +16,7 @@ import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { config } from '../../config.js';
 import { emitHookEvent, type ManagedHookOrigin } from '../../services/hook-runner.js';
 import { logger } from '../../utils/logger.js';
+import type { TurnSendKind } from '../../services/turn-send-ledger.js';
 import type { publishDeliveryConfirmed as PublishDeliveryConfirmed } from '../../core/plugins/events/lifecycle.js';
 import type { PublicationOrigin } from '../../core/plugins/events/host-events.js';
 import type { EventV1 } from '../../core/plugins/events/contract.js';
@@ -381,6 +382,7 @@ export interface OutboundMessageOptions {
   receiptPublicationOrigin?: PublicationOrigin;
   /** Participant whose attention the author requests for this new message. */
   needsAttentionFrom?: string;
+  responseKind?: TurnSendKind;
   /** Revalidate the frozen source immediately before every provider attempt. */
   beforeWrite?: (topicMessageLookup?: TopicMessageLookup) => void | Promise<void>;
   /** Invoked when a wire message POST/PATCH succeeds or fails with a commit-unknown outcome (never on deterministic 4xx/429/230050/230011 rejections). */
@@ -821,7 +823,7 @@ function observeOutboundHistoryMessage(
   } catch { /* cache observation is strictly non-fatal */ }
 }
 
-type DirectMessageOptions = Pick<OutboundMessageOptions, 'needsAttentionFrom' | 'beforeWrite' | 'onPossibleCommit' | 'signal'> & {
+type DirectMessageOptions = Pick<OutboundMessageOptions, 'responseKind' | 'needsAttentionFrom' | 'beforeWrite' | 'onPossibleCommit' | 'signal'> & {
   /** Goes to the Bot's owner, who has to see exactly what they decide on. */
   toOwner?: true;
 };
@@ -948,6 +950,7 @@ export async function sendMessage(
       messageType: msgType, correlation: deliveryChatId === chatId ? options?.receiptCorrelation : undefined,
       ...await deliveryContent(body, msgType, res.data?.update_time ?? res.data?.create_time),
       ...(options?.receiptPublicationOrigin ? { publicationOrigin: options.receiptPublicationOrigin } : {}),
+      ...(options?.responseKind === undefined ? {} : { responseKind: options.responseKind }),
       ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
@@ -1223,6 +1226,7 @@ export async function replyMessage(
       ...await deliveryContent(body, msgType, res.data?.update_time ?? res.data?.create_time),
       correlation: options?.receiptCorrelation,
       ...(options?.receiptPublicationOrigin ? { publicationOrigin: options.receiptPublicationOrigin } : {}),
+      ...(options?.responseKind === undefined ? {} : { responseKind: options.responseKind }),
       ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
     logger.info(`Replied ${replyId} to message ${effectiveTargetId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: effectiveTargetId }, body, msgType,
@@ -1812,6 +1816,7 @@ export async function sendUserMessageReceipt(
       await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId,
         chatId: res.data?.chat_id, messageType: msgType,
         ...await deliveryContent(body, msgType, res.data?.update_time ?? res.data?.create_time),
+        ...(options?.responseKind === undefined ? {} : { responseKind: options.responseKind }),
         ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
       logger.info(`Sent DM ${messageId} to user ${openId}`);
       return { messageId, chatId: res.data?.chat_id };
@@ -2896,7 +2901,7 @@ export async function deleteEphemeralCard(larkAppId: string, messageId: string, 
 }
 
 export interface MessageUpdateAcknowledgement { update_time?: string | number }
-export type UpdateMessageOptions = Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries' | 'signal' | 'onPossibleCommit' | 'receiptCorrelation'> & { retry?: false };
+export type UpdateMessageOptions = Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries' | 'signal' | 'onPossibleCommit' | 'receiptCorrelation' | 'responseKind'> & { retry?: false };
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string): Promise<void>;
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: UpdateMessageOptions): Promise<void>;
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string, returnAcknowledgement: true): Promise<MessageUpdateAcknowledgement | undefined>;
@@ -2962,6 +2967,7 @@ export async function updateMessage(
     await publishDeliveryConfirmed({ appId: larkAppId, operation: 'update', messageId,
       operationId: operationId ??= randomUUID(), messageType: 'interactive',
       ...await deliveryContent(stampedContent, 'interactive', res.data?.update_time),
+      responseKind: typeof optionsOrAck === 'object' ? optionsOrAck.responseKind : undefined,
       correlation: typeof optionsOrAck === 'object' ? optionsOrAck.receiptCorrelation : undefined });
     if (returnAcknowledgement) return res.data;
   }, {
@@ -3071,7 +3077,7 @@ export async function updateCardJson(larkAppId: string, cardId: string, messageI
     await publishDeliveryConfirmed({ appId: larkAppId, operation: 'update', messageId,
       operationId: uuid, messageType: 'interactive',
       ...await deliveryContent(content, 'interactive', sequence),
-      correlation: options?.receiptCorrelation });
+      responseKind: options?.responseKind, correlation: options?.receiptCorrelation });
   });
 }
 

@@ -1,3 +1,4 @@
+import type { TurnSendKind } from './turn-send-ledger.js';
 import { updateMessage } from '../im/lark/client.js';
 import type { TopicMessageLookup } from '../cli/topic-send-guard.js';
 import { logger } from '../utils/logger.js';
@@ -51,6 +52,7 @@ export async function patchPublishedGroupCard(
     signal?: AbortSignal; onPossibleCommit?: () => void;
     maxRateLimitRetries?: number;
     receiptCorrelation?: import('../core/plugins/events/contract.js').EventV1['correlation'];
+    responseKind?: TurnSendKind;
   },
 ): Promise<void> {
   // Carry the caller's ownership fence through the composite option so it runs
@@ -62,6 +64,7 @@ export async function patchPublishedGroupCard(
     ...(options?.maxRateLimitRetries !== undefined ? { maxRateLimitRetries: options.maxRateLimitRetries } : {}),
     ...(options?.signal ? { signal: options.signal } : {}),
     ...(options?.onPossibleCommit ? { onPossibleCommit: options.onPossibleCommit } : {}),
+    ...(options?.responseKind === undefined ? {} : { responseKind: options.responseKind }),
     ...(options?.receiptCorrelation ? { receiptCorrelation: options.receiptCorrelation } : {}),
   });
   const sharing = getGroupContextSettings(appId, chatId);

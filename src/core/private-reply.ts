@@ -27,12 +27,12 @@ export function privateReplyEnabled(s: Pick<ReplySession, 'larkAppId' | 'chatId'
 export async function sendPrivateReply(
   s: ReplySession, turnId: string | undefined, content: string, msgType = 'text', uuid?: string,
   options?: { senderOpenId?: string; senderIsBot?: boolean; failClosed?: boolean;
-    beforeWrite?: () => void | Promise<void>; onPossibleCommit?: () => void; responseKind?: TurnSendKind; needsAttentionFrom?: string },
+    beforeWrite?: () => void | Promise<void>; onPossibleCommit?: () => void; scheduledResponseKind?: TurnSendKind; responseKind?: TurnSendKind; needsAttentionFrom?: string },
 ): Promise<string | undefined> {
   // 出口兜底：这里只往定时结果目标或提问人私聊发，卡片页脚的会话名换回短 ID。
   content = msgType === 'interactive' ? stripReplyFooterSessionName(content, replyFooterShortSessionId(s.sessionId)) : content;
   const scheduled = await sendScheduledResult(s, turnId, content, msgType, uuid,
-    options?.beforeWrite, options?.responseKind ?? 'final');
+    options?.beforeWrite, options?.scheduledResponseKind ?? options?.responseKind ?? 'final');
   if (scheduled !== undefined) return scheduled;
   if (!privateReplyEnabled(s) || !turnId) return undefined;
   const sender = options?.senderOpenId ?? pickTurnReplyTarget(s, turnId)?.senderOpenId;
@@ -42,9 +42,10 @@ export async function sendPrivateReply(
   let messageId: string;
   try {
     const args = [s.larkAppId!, sender, content, msgType, uuid] as const;
-    const dmOptions = options?.beforeWrite || options?.onPossibleCommit || options?.needsAttentionFrom
+    const dmOptions = options?.beforeWrite || options?.onPossibleCommit || options?.needsAttentionFrom || options?.responseKind
       ? {
           ...(options.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}),
+          ...(options.responseKind ? { responseKind: options.responseKind } : {}),
           ...(options.beforeWrite ? { beforeWrite: options.beforeWrite } : {}),
           ...(options.onPossibleCommit ? { onPossibleCommit: options.onPossibleCommit } : {}),
         }
