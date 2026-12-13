@@ -6,6 +6,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { createCliCaptureRunner } from './helpers/cli-capture-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { loadOrCreateDashboardSecret } from '../src/dashboard/auth.js';
+import { HOST_DELIVERY_EVENT } from '../src/core/plugins/events/contract.js';
+import { observeChats } from './helpers/plugin-grant.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { OncallGroupStore } from '../src/services/oncall-group-store.js';
 import { attachOncallGroupButton } from '../src/im/lark/oncall-group.js';
@@ -99,6 +102,56 @@ describe('real CLI send into a running reply card', () => {
       expect(JSON.stringify(visible)).toMatch(/running checks.*isolated the issue/);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 75_000);
+
+  it('reports progress and final writes to the host when the original reply card is updated', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-reply-receipt-'));
+    const dataDir = join(root, 'data');
+    const ipcPort = 49501;
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      mkdirSync(join(dataDir, 'dashboard-daemons'), { recursive: true });
+      loadOrCreateDashboardSecret(join(root, '.botmux', '.dashboard-secret'));
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: key.sessionId, turnId: key.turnId }));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'codex', replyCardMode: 'unified',
+        replyCardNativeCot: true, pluginGrants: { observer: observeChats([HOST_DELIVERY_EVENT], ['oc_test']) },
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'codex', chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      await store.prepare(key, { mode: 'unified', nativeCot: true, chatId: 'oc_test', rootId: 'om_root' });
+      const send = (kind: 'progress' | 'final' | undefined, body: string) => {
+        writeFileSync(join(dataDir, 'dashboard-daemons', 'test.json'), JSON.stringify({
+          larkAppId: key.larkAppId, ipcPort, lastHeartbeat: Date.now(),
+        }));
+        return runCaptureCli(['send', '--no-mention', ...(kind ? ['--response-kind', kind] : []), body], {
+          cwd: fileURLToPath(new URL('..', import.meta.url)),
+          env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+            BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+            BOTMUX_DAEMON_IPC_PORT: String(ipcPort), BOTMUX_TEST_NATIVE_COT_BARRIER: 'ready-hidden',
+            BOTMUX_TEST_HOST_RECEIPTS: '1', BOTMUX_TEST_PATCH_CHAT_ID: 'oc_test' },
+          timeout: 30_000,
+        });
+      };
+      const assertReceipt = async (kind: 'progress' | 'final' | undefined, body: string, operation: 'send' | 'update') => {
+        const result = await send(kind, body);
+        expect(result.status, String(result.stderr)).toBe(0);
+        const prefix = 'CAPTURE_HOST_RECEIPT=';
+        const receipts = String(result.stdout).split('\n').filter(line => line.startsWith(prefix));
+        expect(receipts, String(result.stdout)).toHaveLength(1);
+        const receipt = JSON.parse(receipts[0].slice(prefix.length));
+        expect(receipt).toMatchObject({ messageId: 'om_separate_message', operation });
+        if (kind) expect(receipt.responseKind).toBe(kind);
+        else expect(receipt).not.toHaveProperty('responseKind');
+      };
+      await assertReceipt(undefined, 'Starting.', 'send');
+      await assertReceipt('progress', 'Still working.', 'update');
+      await assertReceipt('final', 'Here is the answer.', 'update');
+      expect(store.read(key)?.finalDelivered).toBe(true);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 35_000);
 
   it.concurrent.each([
     { cliId: 'traex', timing: 'first', unified: true },
