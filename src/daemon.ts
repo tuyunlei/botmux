@@ -47300,6 +47300,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         providerUuid: request.providerUuid,
         hookContext: request.hookContext,
         needsAttentionFrom: request.needsAttentionFrom,
+        responseKind: request.responseKind,
       });
       assertProtectedFinalCertain();
       const output = await enqueueDurableLarkFinalOutput({
