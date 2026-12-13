@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { HOST_DELIVERY_EVENT, HOST_TURN_EVENTS, WEBHOOK_EVENT, type EventScope, type EventV1, type LarkExchangeV1 } from './contract.js';
+import type { TurnSendKind } from '../../../services/turn-send-ledger.js';
 import type { FeishuMessageLocation } from './feishu.js';
 import { proposalIdFromTurnId } from './proposal-contract.js';
 
@@ -29,13 +30,17 @@ export type HostEventRequest =
     op: 'delivery'; appId: string; operation: 'send' | 'update'; messageId: string;
     chatId?: string; threadId?: string; parentId?: string; operationId?: string;
     revision?: string | number; messageType?: string; content?: string;
-    needsAttentionFrom?: string; correlation?: Correlation;
+    needsAttentionFrom?: string; responseKind?: TurnSendKind; correlation?: Correlation;
     publicationOrigin?: PublicationOrigin;
   }
   | { op: 'webhook'; appId: string; event: Draft; fingerprint: string }
   | { op: 'exchange'; appId: string; exchange: LarkExchangeV1 };
 /** Turn and delivery acknowledgements, built by the daemon from the request. */
 export type HostReceipt = Exclude<HostEventRequest, { op: 'webhook' } | { op: 'exchange' }>;
+
+export function isDeliveryResponseKind(value: unknown): value is TurnSendKind {
+  return value === 'progress' || value === 'auxiliary' || value === 'final';
+}
 
 export function isAttentionRecipient(value: unknown): value is string {
   return typeof value === 'string' && /^ou_[a-zA-Z0-9_-]{1,128}$/.test(value);
@@ -95,6 +100,7 @@ export function buildHostEvent(
     receivedAt: Date.now(), provenance: 'live', subject: { kind: 'message', id: messageId }, correlation,
     data: { operation, messageType: request.messageType, parentId, revision,
       ...(content === undefined ? {} : { content }),
+      ...(request.responseKind === undefined ? {} : { responseKind: request.responseKind }),
       ...(operation === 'send' && scope.kind === 'chat' && publicationOrigin?.chatId === scope.id
         ? { publicationOrigin } : {}),
       ...(operation === 'send' && request.needsAttentionFrom ? { needsAttentionFrom: request.needsAttentionFrom } : {}) },
@@ -143,6 +149,7 @@ export function parseHostEventRequest(raw: unknown): HostEventRequest | undefine
       || !optional(raw.revision, value => text(value) || count(value))
       || !optional(raw.content, value => raw.revision !== undefined && text(value, MAX_DELIVERY_CONTENT_BYTES)
         && Buffer.byteLength(JSON.stringify(value)) <= MAX_DELIVERY_CONTENT_BYTES)
+      || !optional(raw.responseKind, isDeliveryResponseKind)
       || !optional(raw.needsAttentionFrom, value => raw.operation === 'send' && isAttentionRecipient(value))
       || !optional(raw.publicationOrigin, value => raw.operation === 'send'
         && raw.correlation === undefined && parsePublicationOrigin(value))
