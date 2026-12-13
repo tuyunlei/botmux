@@ -98,6 +98,10 @@ import type { HostedTunnelStateSnapshot } from '../src/im/lark/hosted/tunnel-sta
 import { _resetCacheForTest as resetSeen, claimMessageOnce, hasClaimedMessage, markListenerPreflightPending } from '../src/services/seen-message-store.js';
 import { _resetCacheForTest as resetTriggered } from '../src/services/triggered-message-store.js';
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
+import { EventJournal } from '../src/core/plugins/events/journal.js';
+import * as observerRuntime from '../src/core/plugins/events/runtime.js';
+import type { deliverPluginEvent } from '../src/core/plugins/events/service.js';
+import { observeChats } from './helpers/plugin-grant.js';
 
 const HOUR = 60 * 60_000;
 const MIN = 60_000;
@@ -170,6 +174,38 @@ function start(bot: Bot, options: Record<string, unknown> = {}) {
   runtime.connect();
   cleanups.push(() => runtime.close());
   return runtime;
+}
+
+const receiveType = 'im.message.receive_v1';
+const recallType = 'im.message.recalled_v1';
+
+function startObserved(bot: Bot, chats: string[], options?: Record<string, unknown>) {
+  const journal = new EventJournal(join(config.session.dataDir, `${bot.appId}-events.sqlite`));
+  const types = new Set([receiveType, recallType]);
+  const deliver = vi.fn<typeof deliverPluginEvent>(async () => undefined);
+  const observer = observerRuntime.createEventObserverRuntime({
+    appId: bot.appId,
+    botOpenId: () => bot.openId,
+    openJournal: () => journal,
+    observers: () => [{
+      pluginId: 'gap-observer', types, proposeTypes: new Set([receiveType]),
+      grant: observeChats([...types], chats, ['turn.start', 'raw']),
+    }],
+    deliver,
+    report: vi.fn(),
+    proposals: {
+      dataDir: config.session.dataDir,
+      host: { ready: () => true, canStart: () => true, start: vi.fn(), action: vi.fn() },
+    },
+  });
+  // Supply the test subscription without running a plugin HTTP service.
+  const configureObserver = vi.spyOn(observerRuntime, 'startBotEventObservers')
+    .mockReturnValueOnce({ ...observer, types });
+  try {
+    return { runtime: start(bot, options), deliver, settled: observer.settled };
+  } finally {
+    configureObserver.mockRestore();
+  }
 }
 
 const lifecycle = (bot: Bot) => net.transports.get(bot.appId)!.lifecycle;
@@ -595,7 +631,7 @@ describe('单机长断线补收', () => {
     const bot = newBot();
     const chatId = 'oc_gap_main';
     net.chats.set(bot.appId, [{ chatId }]);
-    start(bot);
+    const { deliver, settled } = startObserved(bot, [chatId]);
     bot.link.lastInboundAt = T0;
     lifecycle(bot).onReady();
     await drain();
@@ -646,7 +682,60 @@ describe('单机长断线补收', () => {
 
     expect(turnIds(bot)).toEqual(['om_gap_live', 'om_gap_asked', 'om_gap_unrelated']);
     expect(again.audit.handedToEntry).toBe(0);
+    await settled();
+    expect(deliver.mock.calls.map(([, event, , propose]) => [event.subject?.id, event.provenance, propose])).toEqual([
+      ['om_gap_live', 'live', true],
+      ['om_gap_asked', 'recovered', undefined],
+      ['om_gap_unrelated', 'recovered', undefined],
+    ]);
   });
+
+  it.each(['live', 'recovered'] as const)(
+    'keeps reserved protocol out of %s plugin observations while retaining ordinary group messages',
+    async provenance => {
+      const fixedChatId = 'oc_internal';
+      const otherChatId = 'oc_ordinary';
+      const consume = vi.fn(async () => ({ kind: 'consumed' as const }));
+      const bot = newBot({ extraHandlers: {
+        internalTaskIngressChatId: fixedChatId,
+        handleInternalTaskMessage: consume,
+        captureHumanInput: () => true,
+      } });
+      const { runtime, deliver, settled } = startObserved(bot, [fixedChatId, otherChatId],
+        provenance === 'recovered' ? { enqueuePrimary: vi.fn() } : undefined);
+      async function emit(id: string, chatId: string, text: string) {
+        const data = {
+          message: wsEvent({ id, chatId, at: T0, mentions: [], text }).message,
+          sender: { sender_type: 'app', sender_id: { app_id: 'cli_peer' } },
+        };
+        if (provenance === 'live') {
+          await receive(bot, data);
+          return;
+        }
+        const partitionKey = `lark-message-routing:${bot.appId}:${chatId}`;
+        const event = { eventId: id, partitionKey, visibleAt: T0, createdAt: T0, payload: {} };
+        await runtime.processDurableMessage({
+          eventType: 'lark.im.message.receive_v1', eventId: id, partitionKey, larkAppId: bot.appId,
+          messageId: id, attempts: 1, data: { ...data, __durableRecovery: { source: 'lark-history' } },
+        }, {
+          claim: { event, claimEpoch: 1, claimUntil: Date.now() + MIN, workerId: 'worker', attempts: 1 },
+          signal: new AbortController().signal,
+          queuePostAdmissionOutput: () => undefined,
+        });
+      }
+      const protocol = 'BOTMUX_INTERNAL_TASK:{"version":999}';
+      await emit('om_reserved', fixedChatId, protocol);
+      await emit('om_ordinary', fixedChatId, 'ordinary group discussion');
+      await emit('om_other_group', otherChatId, protocol);
+      expect(consume).toHaveBeenCalledOnce();
+      expect(consume).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'om_reserved', text: protocol }));
+      await settled();
+      expect(deliver.mock.calls.map(([, event]) => [event.subject?.id, event.provenance]).sort()).toEqual([
+        ['om_ordinary', provenance],
+        ['om_other_group', provenance],
+      ]);
+    },
+  );
 
   it('不到 2 分钟的短断线不扫历史', async () => {
     const bot = newBot();
