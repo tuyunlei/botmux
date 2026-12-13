@@ -171,6 +171,9 @@ let providerFileUploadSequence = 0;
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
     console.log('CAPTURE_REPLY=' + JSON.stringify({ method, path: url.pathname, body }));
     data = { code: 0, data: {} };
+  } else if (url.pathname.includes('/im/v1/messages/') && method === 'PATCH' && process.env.BOTMUX_TEST_HOST_RECEIPTS === '1') {
+    console.log('CAPTURE_REPLY=' + JSON.stringify({ method, path: url.pathname }));
+    data = { code: 0, data: { update_time: '1700000000000' } };
   } else if (url.pathname.includes('/im/v1/messages/') && process.env.BOTMUX_TEST_PATCH_CHAT_ID) {
     const chatId = process.env.BOTMUX_TEST_PATCH_CHAT_ID;
     data = { code: 0, data: { items: [{ message_id: 'om_patch',
@@ -389,8 +392,13 @@ if (process.env.BOTMUX_TEST_DEFERRED_TOPIC_DAEMON === '1') {
   });
 }
 if (process.env.BOTMUX_TEST_NATIVE_COT_BARRIER) {
-  __setLoopbackTransportForTests(async (url) => {
+  __setLoopbackTransportForTests(async (url, init) => {
     const path = new URL(url).pathname;
+    if (path === '/api/plugin-events/host' && process.env.BOTMUX_TEST_HOST_RECEIPTS === '1') {
+      const receipt = typeof init.body === 'string' ? JSON.parse(init.body) : {};
+      if (receipt.op === 'delivery') console.log('CAPTURE_HOST_RECEIPT=' + JSON.stringify(receipt));
+      return new Response(null, { status: 204 });
+    }
     if (!path.endsWith('/reply-card-ready')) throw new Error(`Unexpected native CoT test route: ${path}`);
     console.log('CAPTURE_NATIVE_READY');
     // ready = live native thinking; ready-hidden = display failed/switched off;
