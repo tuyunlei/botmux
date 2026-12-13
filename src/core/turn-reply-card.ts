@@ -318,12 +318,12 @@ export async function updateTurnReplyCard(
       }, groupContextAuthorOrigin);
       return messageId;
     },
-    patch: async (messageId, card) => {
+    patch: async (messageId, card, responseKind?: import('../services/turn-send-ledger.js').TurnSendKind) => {
       card = prepareLocalAddressContent(card, 'interactive', localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
       await patchReplyCardWithAuditRedaction(ds.larkAppId, card, `${event.kind} turn=${turnId.substring(0, 8)}`,
         body => patchPublishedGroupCard(ds.larkAppId, ds.chatId, messageId, body, sessionAnchorId(ds),
           groupContextAuthorOrigin, beforeEffect, { sessionId: ds.session.sessionId,
-            turnId, dispatchAttempt: options.dispatchAttempt }));
+            turnId, dispatchAttempt: options.dispatchAttempt }, responseKind));
       acknowledged.set(messageId, 'primary'); indexOncall(messageId, card);
     },
     isWithdrawn: error => error instanceof MessageWithdrawnError,
@@ -730,8 +730,9 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
     getDurableAskResult: (ask, messageId) => readExplicitAskCardResult(join(config.session.dataDir, 'explicit-ask-receipts'), ask, messageId),
     send: async () => { throw new Error('Recovery may only update an existing reply card'); },
     // The persisted pendingPatch was vetted before this restart.
-    patch: (id, card) => replayVettedBody(card, 'interactive', () => patchReplyCardWithAuditRedaction(record.larkAppId, card,
-      `recover turn=${record.turnId.substring(0, 8)}`, body => patchPublishedGroupCard(record.larkAppId, record.chatId, id, body, record.rootId))),
+    patch: (id, card, responseKind) => replayVettedBody(card, 'interactive', () => patchReplyCardWithAuditRedaction(record.larkAppId, card,
+      `recover turn=${record.turnId.substring(0, 8)}`, body => patchPublishedGroupCard(record.larkAppId, record.chatId, id, body, record.rootId,
+        undefined, undefined, undefined, responseKind))),
     sendOverflow: async (text, uuid) => {
       text = sanitizeLocalAddressText(text, localContext);
       const file = join(store.directory, `${store.id(record)}-reply.md`);

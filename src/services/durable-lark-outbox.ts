@@ -1,4 +1,5 @@
-import { isAttentionRecipient } from '../core/plugins/events/host-events.js';
+import type { TurnSendKind } from './turn-send-ledger.js';
+import { isAttentionRecipient, isDeliveryResponseKind } from '../core/plugins/events/host-events.js';
 import type { SendMessageFn, ReplyMessageFn } from '../cli/send-dispatch.js';
 import { describeSendFailure } from '../cli/send-dispatch.js';
 import type { ManagedHookOrigin } from './hook-runner.js';
@@ -53,6 +54,7 @@ export interface DurableLarkOutboxEnvelope {
   providerUuid: string;
   hookContext?: { [key: string]: DurableJson };
   needsAttentionFrom?: string;
+  responseKind?: TurnSendKind;
 }
 
 export interface DurableLarkOutboxInput {
@@ -65,6 +67,7 @@ export interface DurableLarkOutboxInput {
   providerUuid: string;
   hookContext?: Record<string, unknown>;
   needsAttentionFrom?: string;
+  responseKind?: TurnSendKind;
   visibleAt?: number;
   createdAt?: number;
 }
@@ -98,6 +101,7 @@ export interface DurableLarkOutboxDeps {
     larkAppId: string,
     messageId: string,
     content: string,
+    options?: { responseKind: TurnSendKind },
   ) => Promise<void | boolean>;
 }
 
@@ -176,12 +180,17 @@ function envelope(value: unknown): DurableLarkOutboxEnvelope {
   if (recipient !== undefined && (!isAttentionRecipient(recipient) || parsedTarget.kind === 'update')) {
     throw new Error('durable Lark attention recipient requires a new message and a valid open_id');
   }
+  const responseKind = item.responseKind;
+  if (responseKind !== undefined && !isDeliveryResponseKind(responseKind)) {
+    throw new Error('durable Lark response kind is invalid');
+  }
   return {
     version: DURABLE_LARK_OUTBOX_VERSION,
     type: 'botmux.lark.outbound',
     messageId,
     larkAppId,
     target: parsedTarget,
+    ...(responseKind === undefined ? {} : { responseKind }),
     ...(recipient === undefined ? {} : { needsAttentionFrom: recipient }),
     content: content(item.content),
     msgType,
@@ -204,6 +213,7 @@ export function durableLarkOutboxMessage(input: DurableLarkOutboxInput): Durable
     content: input.content,
     msgType: input.msgType ?? 'text',
     providerUuid: input.providerUuid,
+    ...(input.responseKind === undefined ? {} : { responseKind: input.responseKind }),
     ...(input.needsAttentionFrom ? { needsAttentionFrom: input.needsAttentionFrom } : {}),
     ...(input.hookContext ? { hookContext: input.hookContext } : {}),
   });
@@ -222,6 +232,31 @@ export function parseDurableLarkOutboxRecord(record: DurableOutboxRecord): Durab
     throw new Error('durable Lark outbox message identity does not match its row');
   }
   return parsed;
+}
+
+/**
+ * A receipt's response kind belongs to the first enqueue, including rows
+ * written before the field existed. Change only that metadata on a retry so
+ * normal fenced enqueue still checks the body, target and all other fields.
+ */
+export async function durableLarkOutboxRetryMessage(
+  store: Pick<DurableOutboxStore, 'readOutbox'>,
+  message: DurableOutboxMessage,
+): Promise<DurableOutboxMessage | undefined> {
+  const payload = message.payload;
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+    || payload.type !== 'botmux.lark.outbound' || payload.version !== DURABLE_LARK_OUTBOX_VERSION) return;
+  const prior = await store.readOutbox(message.messageId);
+  const earlier = record(prior?.payload);
+  if (prior?.sessionKey !== message.sessionKey || earlier?.type !== payload.type || earlier.version !== payload.version) return;
+  const responseKind = earlier.responseKind;
+  if (responseKind === payload.responseKind
+    || (responseKind !== undefined && !isDeliveryResponseKind(responseKind))) return;
+
+  const retryPayload = { ...payload };
+  if (responseKind === undefined) delete retryPayload.responseKind;
+  else retryPayload.responseKind = responseKind;
+  return { ...message, payload: retryPayload };
 }
 
 /** Re-uploading identical bytes can issue a new Lark file key. Present the
@@ -461,6 +496,7 @@ export async function deliverDurableLarkOutbox(
         ...(hookAuthority.hookOrigin ? { hookOrigin: hookAuthority.hookOrigin } : {}),
       };
   const outboundOptions = { ...hookOptions,
+    ...(parsed.responseKind === undefined ? {} : { responseKind: parsed.responseKind }),
     ...(parsed.needsAttentionFrom ? { needsAttentionFrom: parsed.needsAttentionFrom } : {}) };
 
   try {
@@ -495,6 +531,7 @@ export async function deliverDurableLarkOutbox(
               parsed.larkAppId,
               updateTarget.messageId,
               parsed.content,
+              ...(parsed.responseKind === undefined ? [] : [{ responseKind: parsed.responseKind }]),
             );
             if (updated === false) throw new Error('durable Lark update transport did not confirm the patch');
             return updateTarget.messageId;
