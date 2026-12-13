@@ -990,6 +990,22 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
     expect(scope.log).not.toHaveBeenCalledWith(expect.stringContaining('turnOpen=true'));
   });
 
+  it.each([
+    { input: '/compact', status: 'DONE', interrupted: false },
+    { input: '/compact', status: 'RUNNING', interrupted: true },
+    { input: 'Continue the build', status: 'DONE', interrupted: true },
+  ])('only treats a completed native compact as settled ($input/$status)', ({ input, status, interrupted }) => {
+    writePaired([
+      userRecord(1, '2026-12-01T16:00:00Z', HOST_TURN_ID, 'Previous task'),
+      plannerRecord(2, '2026-12-01T16:00:05Z', 'Finished.'),
+      { ...userRecord(3, '2026-12-01T16:01:00Z', HOST_TURN_ID, input), content: `<USER_REQUEST>
+${input}
+</USER_REQUEST>` },
+      { step_index: 4, created_at: '2026-12-01T16:01:01Z', type: 'CHECKPOINT', status },
+    ]);
+    expect(runScan().pendingRestartInterruption).toEqual(interrupted ? { turnOpen: true, tasks: [] } : undefined);
+  });
+
   describe('baseline-existing cold resume with a journaled trailing final', () => {
     const now = Date.now();
     const tHost = now - 60_000;

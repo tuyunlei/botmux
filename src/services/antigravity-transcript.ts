@@ -3473,6 +3473,8 @@ export function drainAntigravityTranscriptForRestartScan(
   let crossTurnWakeupSignals: AntigravityWakeupSignal[] = [];
   const observedGenericSteps = new Set<number>();
 
+  let adjacentCompactInput: CodexBridgeEvent | undefined;
+
   const consumeRecord = (lineStart: number, obj: any): void => {
     const explicitTs = typeof obj?.created_at === 'string' ? Date.parse(obj.created_at) : Number.NaN;
     const hasExplicitTs = Number.isFinite(explicitTs);
@@ -3488,6 +3490,17 @@ export function drainAntigravityTranscriptForRestartScan(
     const prevEventsLen = events.length;
     const type = obj?.type;
     const recordStep = recordStepIndex(obj);
+
+    // A native /compact can finish at a checkpoint without a planner answer.
+    // Close only its own USER_INPUT, keeping any earlier turn or task evidence.
+    const compactInput = adjacentCompactInput;
+    adjacentCompactInput = undefined;
+    if (type === 'CHECKPOINT' && obj.status === 'DONE' && compactInput
+      && (recordStep === undefined || compactInput.logicalStep === undefined || recordStep > compactInput.logicalStep)) {
+      events.pop();
+      state = clearAntigravityTranscriptTurnState(state);
+      return;
+    }
 
     if (type === 'GENERIC' && recordStep !== undefined) {
       observedGenericSteps.add(recordStep);
@@ -3633,6 +3646,12 @@ export function drainAntigravityTranscriptForRestartScan(
       ...foldRecord(path, lineStart, obj, foldTs, events, state, false, preamble.eventGeneration),
       ...cursor,
     };
+
+    const lastEvent = events.at(-1);
+    if (isExplicitUserInput(obj) && events.length > prevEventsLen
+      && lastEvent?.kind === 'user' && lastEvent.text.trim() === '/compact') {
+      adjacentCompactInput = lastEvent;
+    }
 
     // If a non-USER_INPUT step legitimately settled a legacy command task via
     // foreground recovery (not merely reset by a folded USER_INPUT), retire its
