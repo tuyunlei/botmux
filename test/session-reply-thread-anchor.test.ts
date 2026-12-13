@@ -297,7 +297,8 @@ describe('sessionReply chat-scope chokepoint — shared fold-back anchoring', ()
     });
     if (state === 'available') {
       await expect(send).resolves.toBe('om_private');
-      expect(mocks.sendUserMessage).toHaveBeenCalledExactlyOnceWith(APP, 'ou_a', 'private answer', 'text', undefined);
+      expect(mocks.sendUserMessage).toHaveBeenCalledExactlyOnceWith(APP, 'ou_a', 'private answer', 'text', undefined, undefined,
+        expect.objectContaining({ responseKind: 'auxiliary' }));
       expect(mocks.replyMessage).toHaveBeenCalledTimes(1);
     } else {
       await expect(send).rejects.toThrow(state === 'deleted' ? 'TOPIC_SEND_BLOCKED' : 'TOPIC_SEND_CHECK_FAILED');
@@ -331,7 +332,8 @@ describe('sessionReply chat-scope chokepoint — shared fold-back anchoring', ()
       expect(mocks.replyMessage).toHaveBeenCalledWith(APP, 'om_topic', 'sent privately',
         'text', true, undefined, undefined, { suppressHook: true });
     }
-    expect(mocks.sendUserMessage).toHaveBeenCalledWith(APP, 'ou_a', 'private answer', 'text', undefined);
+    expect(mocks.sendUserMessage).toHaveBeenCalledWith(APP, 'ou_a', 'private answer', 'text', undefined, undefined,
+      expect.objectContaining({ responseKind: 'auxiliary' }));
     expect(mocks.sendMessage).not.toHaveBeenCalled();
   });
 

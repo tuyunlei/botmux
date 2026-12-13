@@ -8,6 +8,8 @@ import type {
 } from '../src/services/durable-coordination.js';
 import { createDurableSessionFacade, type DurableSessionFacadeStore } from '../src/services/durable-session-facade.js';
 import type { DurableLarkMessageClaim } from '../src/services/durable-inbox-shadow.js';
+import { durableLarkOutboxMessage } from '../src/services/durable-lark-outbox.js';
+import { canonicalJson } from '../src/utils/canonical-input-hash.js';
 import { enqueueDurableLarkSessionOutput } from '../src/services/durable-lark-session-output.js';
 import {
   admitDurableLarkSession,
@@ -181,6 +183,35 @@ describe('durable Lark Session output', () => {
     })).resolves.toMatchObject({ kind: expected });
     expect(store.writeSession).toHaveBeenCalledOnce();
     await facade.stop();
+  });
+
+  it.each([
+    { first: undefined, retry: 'final', text: 'done', expected: 'accepted' },
+    { first: 'progress', retry: undefined, text: 'done', expected: 'accepted' },
+    { first: undefined, retry: 'final', text: 'different', expected: 'outbox_conflict' },
+  ] as const)('retries frozen Lark output across receipt formats ($first/$retry, $expected)', async ({ first, retry, text, expected }) => {
+    const { store } = fakeStore();
+    const facade = createDurableSessionFacade({ store, ownerId: 'output-boot' });
+    try {
+      const common = {
+        messageId: 'outbox-1', sessionKey: 'om_root::cli_test', larkAppId: 'cli_test',
+        target: { kind: 'send' as const, chatId: 'oc_chat' }, providerUuid: 'provider-1',
+      };
+      const prior = { ...outbox('delivered'), ...durableLarkOutboxMessage({ ...common, content: 'done', responseKind: first }) };
+      vi.mocked(store.readOutbox).mockResolvedValue(prior);
+      vi.mocked(store.enqueueOutbox).mockImplementation(async ({ message }) =>
+        ({ kind: canonicalJson(message.payload) === canonicalJson(prior.payload) ? 'duplicate' : 'conflict' }));
+      const message = durableLarkOutboxMessage({ ...common, content: text, responseKind: retry });
+      const result = await enqueueDurableLarkSessionOutput({ facade, store, inbound: inbound(), session: session(), message });
+      expect(result.kind).toBe(expected);
+      expect(store.enqueueOutbox).toHaveBeenCalledTimes(2);
+      if (result.kind === 'accepted') {
+        expect(result.inserted).toBe(false);
+        await expect(result.settlement).resolves.toEqual({ kind: 'delivered', record: prior });
+      }
+    } finally {
+      await facade.stop();
+    }
   });
 
   it('does not enqueue output when Session ownership is occupied', async () => {
