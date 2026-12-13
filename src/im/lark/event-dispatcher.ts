@@ -218,11 +218,49 @@ import {
 import { resolveBotLoopBreaker } from '../../core/bot-loop-breaker-config.js';
 import { readGlobalConfig } from '../../global-config.js';
 
+function classifyInternalTaskIngress(larkAppId: string, handlers: EventHandlers, data: any):
+  | { kind: 'artifact' | 'unsupported' }
+  | { kind: 'protocol'; providerInput: InternalTaskProviderInput }
+  | undefined {
+  const { message, sender } = data ?? {};
+  if (!handlers.handleInternalTaskMessage || !handlers.internalTaskIngressChatId
+    || message?.chat_id !== handlers.internalTaskIngressChatId
+    || !['app', 'bot'].includes(sender?.sender_type)) return;
+  const providerInput = {
+    receiverAppId: larkAppId, messageId: message.message_id,
+    chatId: message.chat_id, rootId: message.root_id || message.message_id,
+    sender: { type: sender.sender_type, appId: sender.sender_id?.app_id,
+      openId: sender.sender_id?.open_id, unionId: sender.sender_id?.union_id },
+  };
+  if (['image', 'file', 'audio', 'media'].includes(message.message_type)
+    && handlers.isInternalTaskArtifactPeer?.(providerInput) === true) return { kind: 'artifact' };
+  if (isUnsupportedInternalTaskWire(message)) return { kind: 'unsupported' };
+  const text = extractInternalTaskProtocolText(message);
+  if (text !== undefined) return { kind: 'protocol', providerInput: { ...providerInput, text } };
+}
+
 /** Plugin observers get the same sanitized copy that routing, listeners and the
  * model get: a protected plugin result never reaches an event journal raw.
  * A redaction failure skips the observation (fail closed), as capture does. */
-function observedLarkMessage(data: any): any | undefined {
-  try { return redactProtectedLarkEvent(data, config.session.dataDir); } catch { return undefined; }
+function observedLarkMessage(larkAppId: string, handlers: EventHandlers, data: any): any | undefined {
+  try {
+    const redacted = redactProtectedLarkEvent(data, config.session.dataDir);
+    const event = redacted?.event ?? redacted;
+    if (classifyInternalTaskIngress(larkAppId, handlers, normalizeInboundTextEvent(event))) return;
+    return redacted;
+  } catch { return undefined; }
+}
+
+function observeLarkReceive(
+  larkAppId: string,
+  handlers: EventHandlers,
+  observe: ReturnType<typeof startBotEventObservers>,
+  data: any,
+  metadata?: Parameters<NonNullable<typeof observe>['tap']>[2],
+): void {
+  if (!observe) return;
+  const observed = observedLarkMessage(larkAppId, handlers, data);
+  if (observed) observe.tap(MESSAGE_RECEIVED, observed, metadata);
 }
 
 function vcMeetingEventPayloadForLog(data: any): string {
@@ -6087,8 +6125,7 @@ async function pollMessageListenersOnce(
       if (signal?.aborted) return;
       if (silenceSubstitute) continue;
       const data = larkReceiveEventFromHistoryMessage(message, chatId);
-      const observedData = observe ? observedLarkMessage(data) : undefined;
-      if (observedData) observe?.tap(MESSAGE_RECEIVED, observedData, { provenance: 'polled' });
+      observeLarkReceive(larkAppId, handlers, observe, data, { provenance: 'polled' });
       const rawSender = historyMessageSender(message);
       const resolved = resolveListenerSenderIdentity(rawSender, appIdToOpenId);
       const match = await evaluateMessageListenerWithDocumentTitles({
@@ -7971,30 +8008,13 @@ export function createLarkEventDispatcherRuntime(
   };
 
   function internalTaskIngress(data: any): ReturnType<InternalTaskIngressHandler> | undefined {
-    if (!handlers.handleInternalTaskMessage) return undefined;
-    const message = data?.message;
-    if (!handlers.internalTaskIngressChatId || message?.chat_id !== handlers.internalTaskIngressChatId
-      || !['app', 'bot'].includes(data?.sender?.sender_type)) return undefined;
-    const sender = data?.sender;
-    const providerInput = {
-      receiverAppId: larkAppId, messageId: message.message_id,
-      chatId: message.chat_id, rootId: message.root_id || message.message_id,
-      sender: { type: sender?.sender_type, appId: sender?.sender_id?.app_id,
-        openId: sender?.sender_id?.open_id, unionId: sender?.sender_id?.union_id },
-    };
-    if (['image', 'file', 'audio', 'media'].includes(message.message_type)
-      && handlers.isInternalTaskArtifactPeer?.(providerInput) === true) {
-      // Artifact manifests arrive in durable envelopes. Attachment bytes remain
-      // on Lark and are read through the receiver's own authorized bot identity.
-      return Promise.resolve({ kind: 'consumed' as const });
-    }
-    if (isUnsupportedInternalTaskWire(message)) {
-      logger.warn('[internal-task] unsupported protocol wire quarantined');
-      return Promise.resolve({ kind: 'consumed' as const });
-    }
-    const text = extractInternalTaskProtocolText(message);
-    if (text === undefined) return undefined;
-    return handlers.handleInternalTaskMessage({ text, ...providerInput });
+    const input = classifyInternalTaskIngress(larkAppId, handlers, data);
+    if (!input) return undefined;
+    if (input.kind === 'protocol') return handlers.handleInternalTaskMessage?.(input.providerInput);
+    if (input.kind === 'unsupported') logger.warn('[internal-task] unsupported protocol wire quarantined');
+    // Artifact manifests arrive in durable envelopes. Attachment bytes remain
+    // on Lark and are read through the receiver's own authorized bot identity.
+    return Promise.resolve({ kind: 'consumed' });
   }
 
   async function processMessageEvent(
@@ -10389,7 +10409,8 @@ export function createLarkEventDispatcherRuntime(
       if (observed || !observe || (primary && (primary.context.signal.aborted
           || primary.context.claim.claimUntil <= Date.now()))) return;
       observed = true;
-      const observedData = observedLarkMessage(rawData);
+      if (classifyInternalTaskIngress(larkAppId, handlers, messageSnapshot)) return;
+      const observedData = observedLarkMessage(larkAppId, handlers, rawData);
       if (!observedData) return;
       observe.tap(MESSAGE_UPDATED_EVENT, observedData, {
         stableId: primary?.message.eventId,
@@ -11261,9 +11282,12 @@ export function createLarkEventDispatcherRuntime(
         || (runtimeOptions.enqueuePrimary && primaryMessageTypes.has(type))) continue;
       const native = Object.hasOwn(nativeHandlers, type) ? sdkHandlers[type] : undefined;
       sdkHandlers[type] = data => {
-        const observedData = type === MESSAGE_RECEIVED ? observedLarkMessage(data)
-          : REACTION_EVENTS.has(type) ? reactionEnvelope?.getStore() ?? data : data;
-        if (observedData) observe.tap(type, observedData);
+        if (type === MESSAGE_RECEIVED) {
+          observeLarkReceive(larkAppId, handlers, observe, data);
+        } else {
+          const observedData = REACTION_EVENTS.has(type) ? reactionEnvelope?.getStore() ?? data : data;
+          if (observedData) observe.tap(type, observedData);
+        }
         return native?.(data);
       };
     }
@@ -11545,6 +11569,7 @@ export function createLarkEventDispatcherRuntime(
       ingressGap ??= startIngressGapTracker({
         larkAppId,
         dispatch: data => {
+          observeLarkReceive(larkAppId, handlers, observe, data, { provenance: 'recovered' });
           void Promise.resolve(receiveMessageEntry!(data)).catch(err => logger.error(
             `[ingress-gap:${larkAppId}] dispatch failed msg=${data?.message?.message_id}: `
             + `${err instanceof Error ? err.message : String(err)}`,
@@ -11672,12 +11697,17 @@ export function createLarkEventDispatcherRuntime(
             && !context.signal.aborted && context.claim.claimUntil > Date.now()) {
             const data = message.data as any;
             const chatId = message.partitionKey.slice(`lark-message-routing:${larkAppId}:`.length);
-            observe.tap(message.eventType.slice('lark.'.length), data, {
+            const metadata = {
               stableId: message.eventId,
-              provenance: data?.__durableRecovery ? 'recovered' : 'live',
+              provenance: data?.__durableRecovery ? 'recovered' as const : 'live' as const,
               receivedAt: context.claim.event.createdAt,
               verifiedChatId: chatId === '__chatless__' ? undefined : chatId,
-            });
+            };
+            if (message.eventType === 'lark.im.message.receive_v1') {
+              observeLarkReceive(larkAppId, handlers, observe, data, metadata);
+            } else {
+              observe.tap(message.eventType.slice('lark.'.length), data, metadata);
+            }
           }
           if (message.eventType === 'lark.im.message.recalled_v1') {
             const ev = (message.data as any)?.event ?? message.data as any;
