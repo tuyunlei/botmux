@@ -56,13 +56,14 @@ describe('durable Session send client', () => {
       }), { status: 200, headers: { 'content-type': 'application/json' } }));
     const wait = vi.fn(async () => {});
 
-    await expect(dispatchDurableSessionMessage({ post, sleep: wait }, input))
+    await expect(dispatchDurableSessionMessage({ post, sleep: wait }, { ...input, responseKind: 'progress' }))
       .resolves.toBe('om_reconciled');
     expect(wait).toHaveBeenCalledExactlyOnceWith(1_000);
     expect(post).toHaveBeenCalledTimes(2);
     expect(post.mock.calls[1]).toEqual(post.mock.calls[0]);
     expect(post.mock.calls[1][2]).toMatchObject({
       turnId: 'om_turn',
+      responseKind: 'progress',
       providerUuid: 'bts_123',
     });
   });

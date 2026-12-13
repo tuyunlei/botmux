@@ -17,7 +17,7 @@ import {
   exchangeSpoolPath, exchangeSpoolPending, feishuLane, spoolLarkExchange, STREAMING_INTERVAL_MS,
 } from '../src/core/plugins/events/lark-exchange.js';
 import { feishuEvent } from '../src/core/plugins/events/feishu.js';
-import { parseHostEventRequest } from '../src/core/plugins/events/host-events.js';
+import { buildHostEvent, parseHostEventRequest } from '../src/core/plugins/events/host-events.js';
 import { createEventObserverRuntime } from '../src/core/plugins/events/runtime.js';
 import { postPluginEvent } from '../src/core/plugins/events/service.js';
 import { registerLarkConnectionHealth } from '../src/im/lark/transport/connection-health.js';
@@ -188,6 +188,21 @@ describe('exchange events', () => {
     // Other operations are never coalesced.
     expect(keep(exchange())).toBe(true);
     expect(keep(exchange())).toBe(true);
+  });
+
+  it('accepts only valid optional response kinds and preserves delivery identity', () => {
+    const delivery = { op: 'delivery', appId, operation: 'update', messageId: 'om_card', operationId: 'version-2' } as const;
+    const legacy = buildHostEvent(delivery, () => undefined);
+    expect(legacy.data).not.toHaveProperty('responseKind');
+    for (const responseKind of ['progress', 'auxiliary', 'final'] as const) {
+      const request = parseHostEventRequest({ ...delivery, responseKind });
+      if (request?.op !== 'delivery') throw new Error('delivery receipt was rejected');
+      const event = buildHostEvent(request, () => undefined);
+      expect(event.id).toBe(legacy.id);
+      expect(event.data).toHaveProperty('responseKind', responseKind);
+    }
+    expect(parseHostEventRequest({ ...delivery, responseKind: 'terminal' })).toBeUndefined();
+    expect(parseHostEventRequest({ ...delivery, responseKind: null })).toBeUndefined();
   });
 
   it('an exchange crosses the daemon IPC only in its exact shape', () => {

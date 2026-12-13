@@ -16280,7 +16280,9 @@ async function cmdSend(
   // behavior, but bind it to a fresh challenge of this command's original
   // protected claim. The Lark client treats fence failure as hook-only loss so
   // an already-delivered primary is never reported failed and duplicated.
-  const outboundMessageOptions = (suppressHook = false, titleOnly = false) => {
+  const outboundMessageOptions = (
+    suppressHook = false, titleOnly = false, receiptKind: TurnSendKind | null = responseKind ?? null,
+  ) => {
     const hookOptions = suppressHook
       ? { suppressHook: true as const }
       : isolatedAttestationContext
@@ -16292,6 +16294,7 @@ async function cmdSend(
       beforeWrite: fenceScheduledProviderWrite,
       ...(hookOptions ?? {}),
       ...(!titleOnly && needsAttentionFrom ? { needsAttentionFrom } : {}),
+      ...(!titleOnly && receiptKind !== null ? { responseKind: receiptKind } : {}),
       ...(groupContextAuthorOrigin ? { groupContextAuthorOrigin } : {}),
       ...outboundReceiptOptions(),
     };
@@ -17995,7 +17998,7 @@ async function cmdSend(
           const privateDeliveryTargetOpenId = pickTurnReplyTarget(s, currentTurnId)?.senderOpenId;
           const privateMessageId = !explicitQuote && !sendInto && !overrideChatId
             ? await sendPrivateReply(s, currentTurnId, canonicalOutput.content, canonicalOutput.msgType, deliveryUuid,
-                { beforeWrite: fenceScheduledProviderWrite, responseKind: effectiveResponseKind, needsAttentionFrom })
+                { beforeWrite: fenceScheduledProviderWrite, needsAttentionFrom, scheduledResponseKind: effectiveResponseKind, responseKind })
             : undefined;
           if (privateMessageId !== undefined) {
             privateReplyDeliveredRecipient = privateDeliveryTargetOpenId ?? '';
@@ -18781,6 +18784,7 @@ async function cmdSend(
     msgType: string,
     uuid?: string,
     suppressHook?: boolean,
+    receiptKind: TurnSendKind | null = responseKind ?? null,
   ): Promise<string> => {
     // This closure also carries attachments, so every Lark call re-checks the
     // exact durable attempt/member instead of inheriting the early cmd gate.
@@ -18788,7 +18792,7 @@ async function cmdSend(
     if (!sendInto && !overrideChatId) {
       const privateDeliveryTargetOpenId = pickTurnReplyTarget(s, currentTurnId)?.senderOpenId;
       const privateMessageId = await sendPrivateReply(s, currentTurnId, content, msgType, uuid,
-        { beforeWrite: fenceScheduledProviderWrite, responseKind: effectiveResponseKind, needsAttentionFrom });
+        { beforeWrite: fenceScheduledProviderWrite, needsAttentionFrom, scheduledResponseKind: effectiveResponseKind, responseKind: receiptKind ?? undefined });
       if (privateMessageId !== undefined) {
         privateReplyDeliveredRecipient = privateDeliveryTargetOpenId ?? '';
         return privateMessageId;
@@ -18814,7 +18818,7 @@ async function cmdSend(
             type,
             rootUuid,
             hookContext,
-            { ...outboundMessageOptions(!!suppressHook), onRootTopic },
+            { ...outboundMessageOptions(!!suppressHook, false, receiptKind), onRootTopic },
           );
         },
         // The optional title is the root seed and the actual alert follows as
@@ -18834,7 +18838,7 @@ async function cmdSend(
             true,
             replyUuid,
             hookContext,
-            outboundMessageOptions(!!suppressHook),
+            outboundMessageOptions(!!suppressHook, false, receiptKind),
           );
         },
       });
@@ -18853,7 +18857,7 @@ async function cmdSend(
           msgType,
           uuid,
           hookContext,
-          outboundMessageOptions(!!suppressHook),
+          outboundMessageOptions(!!suppressHook, false, receiptKind),
         )
       : await replyMessage(
           appId,
@@ -18863,7 +18867,7 @@ async function cmdSend(
           sendTarget.mode === 'thread',
           uuid,
           hookContext,
-          outboundMessageOptions(!!suppressHook),
+          outboundMessageOptions(!!suppressHook, false, receiptKind),
         );
   };
   const dispatch = async (
@@ -18994,6 +18998,7 @@ async function cmdSend(
     msgType: string,
     originAlreadyRevalidated = false,
     uuid?: string,
+    receiptKind: TurnSendKind | null = responseKind ?? null,
   ): Promise<string> => {
     // `dispatchPrimaryMessage` may call replyMessage directly for a quote, so
     // fence immediately before preparing/performing that primary effect too.
@@ -19078,6 +19083,7 @@ async function cmdSend(
           : uuid ?? sendRequestScopedUuid('session.durable_send', sid) ?? `dms_${randomUUID().replace(/-/g, '')}`,
         hookContext,
         needsAttentionFrom,
+        responseKind: receiptKind ?? undefined,
       });
       primaryQuotedId = canonicalOutput.quoteTargetId ?? null;
       return messageId;
@@ -19137,12 +19143,14 @@ async function cmdSend(
                 type,
                 uuid,
                 hookContext,
-                outboundMessageOptions(!!suppressHook),
+                outboundMessageOptions(!!suppressHook, false, receiptKind),
               );
             }
-          : dispatchAfterOriginGate,
+          : (body, type, providerUuid, suppressHook) =>
+              dispatchAfterOriginGate(body, type, providerUuid, suppressHook, receiptKind),
         beforeWrite: fenceScheduledProviderWrite,
         ...outboundReceiptOptions(),
+        ...(receiptKind === null ? {} : { responseKind: receiptKind }),
         ...(needsAttentionFrom ? { needsAttentionFrom } : {}),
         beforeEffect: originAlreadyRevalidated
           ? undefined
@@ -19265,7 +19273,7 @@ async function cmdSend(
             const path = previewCardPath(dataDir, appId, sid, preview.key);
             const callbacks = createPreviewCardUpsert(path, {
               post: postUuid => dispatchPrimaryUnlocked(primaryContent, msgType, false, postUuid),
-              patch: id => updateMessage(appId, id, primaryContent, { beforeWrite: fenceScheduledProviderWrite }),
+              patch: id => updateMessage(appId, id, primaryContent, { beforeWrite: fenceScheduledProviderWrite, responseKind }),
               isTerminalPatchError: error => error instanceof MessageWithdrawnError
                 || error instanceof MessageUpdateExpiredError,
             });
@@ -20388,21 +20396,24 @@ async function cmdSend(
               return readiness?.nativeThinkingVisible === true;
             },
             deliveredTarget: () => createdReplyTarget,
-            send: async (body, uuid) => {
+            responseKind,
+            send: async (body, uuid, receiptKind) => {
               unifiedContentPublished = true;
-              const messageId = await dispatchPrimaryUnlocked(body, 'interactive', undefined, completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : (uuid ?? providerUuid));
+              const messageId = await dispatchPrimaryUnlocked(body, 'interactive', undefined,
+                completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : (uuid ?? providerUuid),
+                receiptKind ?? null);
               if (messageId) createdReplyTarget = takeLarkDeliveryTarget(appId, messageId) ?? createdReplyTarget;
               return messageId;
             },
-            patch: (id, body) => {
+            patch: (id, body, receiptKind) => {
               unifiedContentPublished = true;
               return patchPublishedGroupCard(appId, targetChatId, id, body, replyRecord.rootId,
-              effectiveResponseKind === 'final' ? groupContextAuthorOrigin : undefined,
-              async (lookup) => {
-                await revalidateIsolatedOriginBeforeEffect(lookup);
-                revalidateVcMeetingManagedSend();
-                beginScheduledProviderEffect();
-              });
+                effectiveResponseKind === 'final' ? groupContextAuthorOrigin : undefined,
+                async (lookup) => {
+                  await revalidateIsolatedOriginBeforeEffect(lookup);
+                  revalidateVcMeetingManagedSend();
+                  beginScheduledProviderEffect();
+                }, receiptKind === undefined ? undefined : { responseKind: receiptKind });
             },
             isWithdrawn: error => error instanceof MessageWithdrawnError,
             render: record => {
