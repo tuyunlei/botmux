@@ -13,6 +13,7 @@ import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { config } from '../../config.js';
 import { emitHookEvent, type ManagedHookOrigin } from '../../services/hook-runner.js';
 import { logger } from '../../utils/logger.js';
+import type { TurnSendKind } from '../../services/turn-send-ledger.js';
 import type { publishDeliveryConfirmed as PublishDeliveryConfirmed } from '../../core/plugins/events/lifecycle.js';
 import type { PublicationOrigin } from '../../core/plugins/events/host-events.js';
 import type { EventV1 } from '../../core/plugins/events/contract.js';
@@ -313,6 +314,7 @@ export interface OutboundMessageOptions {
   receiptPublicationOrigin?: PublicationOrigin;
   /** Participant whose attention the author requests for this new message. */
   needsAttentionFrom?: string;
+  responseKind?: TurnSendKind;
   /** Revalidate the frozen source immediately before every provider attempt. */
   beforeWrite?: (topicMessageLookup?: TopicMessageLookup) => void | Promise<void>;
   onReplyRejected?: (error: unknown) => void;
@@ -506,6 +508,7 @@ export async function sendMessage(
       messageType: msgType, correlation: deliveryChatId === chatId ? options?.receiptCorrelation : undefined,
       ...await deliveryContent(body, msgType, res.data?.update_time ?? res.data?.create_time),
       ...(options?.receiptPublicationOrigin ? { publicationOrigin: options.receiptPublicationOrigin } : {}),
+      ...(options?.responseKind === undefined ? {} : { responseKind: options.responseKind }),
       ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
@@ -675,6 +678,7 @@ export async function replyMessage(
       ...await deliveryContent(body, msgType, res.data?.update_time ?? res.data?.create_time),
       correlation: options?.receiptCorrelation,
       ...(options?.receiptPublicationOrigin ? { publicationOrigin: options.receiptPublicationOrigin } : {}),
+      ...(options?.responseKind === undefined ? {} : { responseKind: options.responseKind }),
       ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
     logger.info(`Replied ${replyId} to message ${effectiveTargetId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: effectiveTargetId }, body, msgType,
@@ -1111,7 +1115,7 @@ export async function sendUserMessage(
   msgType: string = 'text',
   uuid?: string,
   requestOptions?: LarkRequestOptions,
-  options?: Pick<OutboundMessageOptions, 'beforeWrite' | 'needsAttentionFrom'>,
+  options?: Pick<OutboundMessageOptions, 'beforeWrite' | 'needsAttentionFrom' | 'responseKind'>,
 ): Promise<string> {
   return (await sendUserMessageReceipt(larkAppId, openId, content, msgType, uuid, requestOptions, options)).messageId;
 }
@@ -1123,7 +1127,7 @@ export async function sendUserMessageReceipt(
   msgType = 'text',
   uuid?: string,
   requestOptions?: LarkRequestOptions,
-  options?: Pick<OutboundMessageOptions, 'beforeWrite' | 'needsAttentionFrom'>,
+  options?: Pick<OutboundMessageOptions, 'beforeWrite' | 'needsAttentionFrom' | 'responseKind'>,
 ): Promise<{ messageId: string; chatId?: string }> {
   assertLarkTransport(larkAppId, 'sendUserMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
@@ -1178,6 +1182,7 @@ export async function sendUserMessageReceipt(
       await publishDeliveryConfirmed({ appId: larkAppId, operation: 'send', messageId,
         chatId: res.data?.chat_id, messageType: msgType,
         ...await deliveryContent(body, msgType, res.data?.update_time ?? res.data?.create_time),
+        ...(options?.responseKind === undefined ? {} : { responseKind: options.responseKind }),
         ...(options?.needsAttentionFrom ? { needsAttentionFrom: options.needsAttentionFrom } : {}) });
       logger.info(`Sent DM ${messageId} to user ${openId}`);
       return { messageId, chatId: res.data?.chat_id };
@@ -2079,7 +2084,7 @@ export async function deleteEphemeralCard(larkAppId: string, messageId: string, 
 }
 
 export interface MessageUpdateAcknowledgement { update_time?: string | number }
-type MessageUpdateOptions = Pick<OutboundMessageOptions, 'beforeWrite' | 'receiptCorrelation'> & { retry?: false };
+type MessageUpdateOptions = Pick<OutboundMessageOptions, 'beforeWrite' | 'receiptCorrelation' | 'responseKind'> & { retry?: false };
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string): Promise<void>;
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: MessageUpdateOptions): Promise<void>;
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string, returnAcknowledgement: true): Promise<MessageUpdateAcknowledgement | undefined>;
@@ -2125,6 +2130,7 @@ export async function updateMessage(
     await publishDeliveryConfirmed({ appId: larkAppId, operation: 'update', messageId,
       operationId: operationId ??= randomUUID(), messageType: 'interactive',
       ...await deliveryContent(stampedContent, 'interactive', res.data?.update_time),
+      responseKind: typeof optionsOrAck === 'object' ? optionsOrAck.responseKind : undefined,
       correlation: typeof optionsOrAck === 'object' ? optionsOrAck.receiptCorrelation : undefined });
     if (returnAcknowledgement) return res.data;
   }, typeof optionsOrAck === 'object' && optionsOrAck.retry === false ? { retryMaxAttempts: 0 } : undefined);
@@ -2221,7 +2227,7 @@ export async function updateCardJson(larkAppId: string, cardId: string, messageI
     await publishDeliveryConfirmed({ appId: larkAppId, operation: 'update', messageId,
       operationId: uuid, messageType: 'interactive',
       ...await deliveryContent(content, 'interactive', sequence),
-      correlation: options?.receiptCorrelation });
+      responseKind: options?.responseKind, correlation: options?.receiptCorrelation });
   });
 }
 

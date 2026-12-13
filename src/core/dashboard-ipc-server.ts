@@ -60,7 +60,8 @@ import { gatewayMergedTurnsEnabled, isCoreOnlyProcess, isNativeGatewayCoreProces
 import {projectCoreOnlyReminderState} from './core-only-reminder-state.js';
 import { getTerminalAdvertisedPort } from './terminal-url.js';
 import { readDurableProcessIdentity } from '../utils/process-identity.js';
-import { isAttentionRecipient } from './plugins/events/host-events.js';
+import type { TurnSendKind } from '../services/turn-send-ledger.js';
+import { isAttentionRecipient, isDeliveryResponseKind } from './plugins/events/host-events.js';
 import { isFeedGroupSelection, setChatFeedGroup } from '../services/chat-feed-groups.js';
 import { readOncallDeploymentEnv } from '../services/oncall-deployment-config.js';
 import { loadOncallPresetOptions } from '../services/oncall-preset-options.js';
@@ -781,6 +782,7 @@ export interface DurableSessionSendRequest {
   providerUuid: string;
   hookContext?: Record<string, unknown>;
   needsAttentionFrom?: string;
+  responseKind?: TurnSendKind;
 }
 
 export type DurableSessionSendResult =
@@ -3676,6 +3678,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/durable-send', async (req, res, param
       || typeof body.content !== 'string'
       || typeof body.msgType !== 'string'
       || typeof body.providerUuid !== 'string'
+      || (body.responseKind !== undefined && !isDeliveryResponseKind(body.responseKind))
       || (body.needsAttentionFrom !== undefined && !isAttentionRecipient(body.needsAttentionFrom))
       || !target || typeof target !== 'object' || Array.isArray(target)
       || (hookContext !== undefined
@@ -3693,6 +3696,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/durable-send', async (req, res, param
       content: body.content,
       msgType: body.msgType,
       providerUuid: body.providerUuid,
+      ...(isDeliveryResponseKind(body.responseKind) ? { responseKind: body.responseKind } : {}),
       ...(isAttentionRecipient(body.needsAttentionFrom) ? { needsAttentionFrom: body.needsAttentionFrom } : {}),
       ...(hookContext === undefined ? {} : { hookContext: hookContext as Record<string, unknown> }),
     });
