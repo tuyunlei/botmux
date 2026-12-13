@@ -9,9 +9,12 @@ import { BridgeTurnQueue } from '../src/services/bridge-turn-queue.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { unwrapCursorUserInput } from '../src/services/cursor-transcript.js';
 import { extractMessageContentForFingerprint } from '../src/adapters/cli/claude-code.js';
+import { traexComposerHoldsInput } from '../src/adapters/cli/traex-footer.js';
 import { Aggregator } from '../src/dashboard/aggregator.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
+import { screenMayShowCredential } from '../src/core/cli-startup-blocker.js';
+import { diagnoseSubmitFailure } from '../src/services/submit-failure-diagnosis.js';
 import {
   claudeNativeSessionIdFromJsonlPath,
   createQueuedActivationReceiptObserver,
@@ -155,6 +158,9 @@ function createActivationSubmitHarness(opts: {
     captureBackendScreen: vi.fn(() => ''),
     diagnoseBackendSubmitFailure: vi.fn(() => ({ reason: 'unknown', evidence: 'none' })),
     claudeComposerHoldsInput: () => false,
+    traexComposerHoldsInput,
+    screenMayShowCredential,
+    diagnoseSubmitFailure,
     shouldWaitThroughBusyTurn: () => false,
     SUBMIT_DIAG_ACTIVE_SILENCE_MAX_EXTRA: 3,
     SUBMIT_DIAG_BUSY_SILENCE_MAX_EXTRA: 12,
@@ -177,6 +183,7 @@ function createActivationSubmitHarness(opts: {
     publishCliInputBacklog: vi.fn(),
   });
 
+  scope.screenShowsCredentialPage = loadWorkerFunction('screenShowsCredentialPage', scope);
   scope.submitActivityEvidenceSince = loadWorkerFunction('submitActivityEvidenceSince', scope);
   scope.probeAuthoritativeQueuedActivationEvidence = loadWorkerFunction('probeAuthoritativeQueuedActivationEvidence', scope);
   scope.observeAuthoritativeClaudeTurnStart = loadWorkerFunction('observeAuthoritativeClaudeTurnStart', scope);
