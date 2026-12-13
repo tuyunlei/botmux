@@ -3,6 +3,7 @@ import type {
   DurableOutboxMessage,
   DurableOutboxStore,
 } from './durable-coordination.js';
+import { durableLarkOutboxRetryMessage } from './durable-lark-outbox.js';
 import type { DurableLarkAdmissionReceipt } from './durable-lark-admission.js';
 import type { DurableLarkMessageClaim } from './durable-inbox-shadow.js';
 import type { DurableSessionFacade } from './durable-session-facade.js';
@@ -58,13 +59,19 @@ export async function enqueueDurableLarkSessionOutput(input: {
     return { kind: 'session_unavailable', reason: admitted.kind };
   }
   notePhase('admitted');
-  const output = await enqueueDurableOutboxWithSettlement({
+  const enqueue = (message: DurableOutboxMessage) => enqueueDurableOutboxWithSettlement({
     store: input.store,
-    enqueue: { lease: admitted.lease, message: input.message },
+    enqueue: { lease: admitted.lease, message },
     ...(input.intervalMs === undefined ? {} : { intervalMs: input.intervalMs }),
     ...(input.signal ? { signal: input.signal } : {}),
   });
-  if (output.kind === 'conflict') return { kind: 'outbox_conflict' };
+  let output = await enqueue(input.message);
+  if (output.kind === 'conflict') {
+    const retry = await durableLarkOutboxRetryMessage(input.store, input.message);
+    if (!retry) return { kind: 'outbox_conflict' };
+    output = await enqueue(retry);
+    if (output.kind === 'conflict') return { kind: 'outbox_conflict' };
+  }
   if (output.kind === 'stale_lease') return output;
   notePhase('enqueued');
   return {
