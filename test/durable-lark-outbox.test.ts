@@ -159,6 +159,7 @@ describe('durable Lark outbox adapter', () => {
 
   it('replies to the frozen parent and suppresses hooks during UUID reconciliation', async () => {
     const record = row({
+      responseKind: 'progress',
       target: { kind: 'reply', messageId: 'om_parent', replyInThread: true },
     });
     const transport = deps();
@@ -180,17 +181,17 @@ describe('durable Lark outbox adapter', () => {
       true,
       'bts_0123456789abcdef0123456789abcdef',
       { sessionId: 'session-1' },
-      { suppressHook: true },
+      { suppressHook: true, responseKind: 'progress' },
     );
     expect(transport.sendMessage).not.toHaveBeenCalled();
   });
 
   it('updates one stable card target idempotently through the durable outbox', async () => {
-    const record = row({ target: { kind: 'update', messageId: 'om_card' }, msgType: 'interactive' });
+    const record = row({ target: { kind: 'update', messageId: 'om_card' }, msgType: 'interactive', responseKind: 'final' });
     const transport = deps();
     const result = await deliverDurableLarkOutbox(
       record,
-      context(record),
+      context(record, 2),
       transport,
       { now: () => 2_000 },
     );
@@ -205,7 +206,7 @@ describe('durable Lark outbox adapter', () => {
         targetId: 'om_card',
       },
     });
-    expect(transport.updateMessage).toHaveBeenCalledWith('cli_test', 'om_card', 'hello');
+    expect(transport.updateMessage).toHaveBeenCalledWith('cli_test', 'om_card', 'hello', { responseKind: 'final' });
     expect(transport.sendMessage).not.toHaveBeenCalled();
     expect(transport.replyMessage).not.toHaveBeenCalled();
   });

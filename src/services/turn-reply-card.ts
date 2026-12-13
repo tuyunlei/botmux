@@ -1,3 +1,4 @@
+import type { TurnSendKind } from './turn-send-ledger.js';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -133,10 +134,10 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   /** Persist a provider-confirmed image rejection across publishers/retries. */
   omitImages?: boolean;
   messageId?: string;
-  pendingCreate?: { content: string; atMs: number; /** Owner of the create whose acceptance is uncertain; reused on replay (Kimi 6252876691 P2-2). */ senderPluginId?: string };
+  pendingCreate?: { content: string; atMs: number; responseKind?: TurnSendKind; /** Owner of the create whose acceptance is uncertain; reused on replay (Kimi 6252876691 P2-2). */ senderPluginId?: string };
   lastCard?: string;
   /** Exact PATCH awaiting provider acknowledgement; replay never creates a card. */
-  pendingPatch?: { content: string; final: boolean; /** Target owner of the patch content, snapshotted before the uncertain PATCH (Kimi 6253156567). */ senderPluginId?: string };
+  pendingPatch?: { content: string; final: boolean; responseKind?: TurnSendKind; /** Target owner of the patch content, snapshotted before the uncertain PATCH (Kimi 6253156567). */ senderPluginId?: string };
   /** A final PATCH was superseded by a newer render while its provider result was
    * unresolved. Unlike pendingPatch content, this historical uncertainty survives
    * re-rendering and is cleared only by positive final-delivery evidence. */
@@ -277,8 +278,9 @@ export interface TurnReplyCardTransport {
   getLiveAsk?(askId: string): PendingAsk | undefined;
   /** Exact display-only result from the durable receipt after handoff release. */
   getDurableAskResult?(ask: PendingAsk, messageId?: string): AskResult | undefined;
-  send(content: string, uuid: string): Promise<string>;
-  patch(messageId: string, content: string): Promise<void>;
+  responseKind?: TurnSendKind;
+  send(content: string, uuid: string, responseKind?: TurnSendKind): Promise<string>;
+  patch(messageId: string, content: string, responseKind?: TurnSendKind): Promise<void>;
   beforeEffect(): void | Promise<void>;
   /** Runs under the publication lock, before the first answer POST. Resolves
    * true only when the native thinking display is live for this turn. */
@@ -1126,6 +1128,8 @@ export class TurnReplyCardStore {
         }, imageFallback);
 
       const delivery: ReplyCardDeliveryEvidence = { action: 'none' };
+      const final = !!record.finalCard && !(event.kind === 'terminal' && event.disconnected);
+      const responseKind = final ? 'final' : io.responseKind;
       try {
         if (!record.messageId) {
           // Reuse the exact first POST body and provider UUID after an unknown
@@ -1136,13 +1140,17 @@ export class TurnReplyCardStore {
           record.pendingCreate ??= {
             content: card,
             atMs: Date.now(),
+            ...(responseKind === undefined ? {} : { responseKind }),
             ...(record.senderPluginId ? { senderPluginId: record.senderPluginId } : {}),
           };
           if (Date.now() - record.pendingCreate.atMs > 4 * 60_000) {
             throw new Error('Reply-card send result is unknown; automatic resend window expired');
           }
           this.write(key, record);
-          record.messageId = await publish(record.pendingCreate.content, body => io.send(body, `brc_${this.id(key)}`));
+          const pendingCreate = record.pendingCreate;
+          record.messageId = await publish(pendingCreate.content, body => io.send(
+            body, `brc_${this.id(key)}`, ...(pendingCreate.responseKind === undefined ? [] : [pendingCreate.responseKind]),
+          ));
           if (!record.messageId) throw new Error('Missing reply-card message ID');
           const createdTarget = io.deliveredTarget?.();
           if (createdTarget) record.deliveredTarget = createdTarget;
@@ -1163,11 +1171,12 @@ export class TurnReplyCardStore {
             : undefined;
           record.pendingPatch = {
             content: card,
-            final: !!record.finalCard && !(event.kind === 'terminal' && event.disconnected),
+            final,
+            ...(responseKind === undefined ? {} : { responseKind }),
             ...(patchOwner ? { senderPluginId: patchOwner } : {}),
           };
           this.write(key, record);
-          await publish(card, body => io.patch(messageId, body));
+          await publish(card, body => io.patch(messageId, body, ...(responseKind === undefined ? [] : [responseKind])));
           record.lastCard = card;
           // Only a genuinely new authoritative final with an explicit publisher
           // may replace the owner. Terminal/progress/recovery PATCHes retain the
@@ -1310,7 +1319,8 @@ export class TurnReplyCardStore {
           this.write(key, record);
         }
         await io.beforeEffect();
-        await io.patch(record.messageId!, content);
+        const responseKind = pending.final ? 'final' : pending.responseKind;
+        await io.patch(record.messageId!, content, ...(responseKind === undefined ? [] : [responseKind]));
       }, imageFallback);
       record.lastCard = pending.content;
       if (contentChanged) {

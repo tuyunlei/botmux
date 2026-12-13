@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { TurnSendKind } from '../services/turn-send-ledger.js';
 import type { DurableLarkOutboxTarget } from '../services/durable-lark-outbox.js';
 
 export function durablePrimaryFinalProviderUuid(input: {
@@ -25,6 +26,7 @@ export interface DurableSessionSendInput {
   providerUuid: string;
   hookContext?: Record<string, unknown>;
   needsAttentionFrom?: string;
+  responseKind?: TurnSendKind;
 }
 
 export interface DurableSessionSendDeps {
@@ -65,6 +67,7 @@ export async function dispatchDurableSessionMessage(
     content: input.content,
     msgType: input.msgType,
     providerUuid: input.providerUuid,
+    ...(input.responseKind === undefined ? {} : { responseKind: input.responseKind }),
     ...(input.needsAttentionFrom ? { needsAttentionFrom: input.needsAttentionFrom } : {}),
     ...(input.hookContext ? { hookContext: input.hookContext } : {}),
   };

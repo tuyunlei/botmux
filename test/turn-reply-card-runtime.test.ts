@@ -574,7 +574,7 @@ describe('reply-card runtime eligibility and recovery', () => {
 
       await sweepInterruptedReplyCards(ds.larkAppId);
       expect(updateMessage).toHaveBeenLastCalledWith(ds.larkAppId, 'om_reply', record.pendingPatch!.content,
-        { returnAcknowledgement: true });
+        { returnAcknowledgement: true, responseKind: 'final' });
       expect(store.read(key)?.pendingPatch).toBeUndefined();
     });
 
