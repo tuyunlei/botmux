@@ -135,6 +135,28 @@ describe('one reply card per turn', () => {
   const progressElements = (record: TurnReplyCardRecord, locale: 'zh' | 'en' = 'zh') =>
     cardElements(record, locale).filter((element: any) => String(element.element_id ?? '').startsWith('botmux_turn_progress'));
 
+  it('replays the original progress create and marks the acknowledged final patch separately', async () => {
+    vi.mocked(io.send).mockRejectedValueOnce(new Error('POST result unknown'));
+    await expect(store.update(key, { kind: 'progress', text: 'Working' }, { ...io, responseKind: 'progress' }))
+      .rejects.toThrow('POST result unknown');
+    const firstCreate = vi.mocked(io.send).mock.calls[0];
+    expect(firstCreate[2]).toBe('progress');
+
+    const reopened = new TurnReplyCardStore(dir);
+    vi.mocked(io.patch).mockRejectedValueOnce(new Error('PATCH result unknown'));
+    await expect(reopened.update(key, finalEvent(), io)).rejects.toThrow('PATCH result unknown');
+    expect(vi.mocked(io.send).mock.calls[1]).toEqual(firstCreate);
+    expect(reopened.read(key)?.finalDelivered).toBeFalsy();
+
+    const finalPatch = vi.mocked(io.patch).mock.calls[0];
+    expect(finalPatch).toEqual([firstCreate[1], expect.stringContaining('完整答复'), 'final']);
+    const final = await reopened.update(key, finalEvent(), io);
+    expect(vi.mocked(io.patch).mock.calls[1]).toEqual(finalPatch);
+    expect(final.record.finalDelivered).toBe(true);
+    await reopened.update(key, finalEvent(), io);
+    expect(io.patch).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps native CoT progress off the answer surface and publishes one final after reopening', async () => {
     const nativeKey = await nativeTurn('om_native_quiet');
     for (const event of [{ kind: 'start' as const }, { kind: 'progress' as const, text: 'I will check the evidence.' },
