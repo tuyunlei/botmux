@@ -1,3 +1,4 @@
+import type { TrustedCaller } from '../../../types.js';
 import { sessionKey, type DaemonSession } from '../../types.js';
 import { PROPOSAL_CAPABILITIES } from '../grants.js';
 import type { EventV1 } from './contract.js';
@@ -76,6 +77,19 @@ export function reactionStartProposers(observers: EventObserver[], chat: string)
     && eventAllows(observer.grant, 'observe', chatEvent(REACTION_CREATED, chat))
     && eventAllows(observer.grant, 'turn.start', chatEvent(REACTION_CREATED, chat))
     && eventAllows(observer.grant, 'observe', chatEvent(REACTION_DELETED, chat)));
+}
+
+/** Use the provider actor of an admitted proposal, including a reaction. */
+export function verifiedProposalCaller(
+  event: EventV1, appId: string, trusted: boolean,
+  canTalk: (chatId: string, openId: string, unionId?: string) => boolean,
+): TrustedCaller | undefined {
+  const actor = event.actor;
+  if (!trusted || event.provenance !== 'live' || event.source.kind !== 'feishu'
+    || event.source.appId !== appId || event.scope.kind !== 'chat'
+    || actor?.kind !== 'user' || !actor.openId || !canTalk(event.scope.id, actor.openId, actor.unionId)) return;
+  return { senderType: 'user', requestLarkAppId: appId, requestUserOpenId: actor.openId,
+    ...(actor.unionId ? { requestUserUnionId: actor.unionId } : {}) };
 }
 
 /** Select an existing same-bot session and keep the reacted topic as the reply location. */
