@@ -62,7 +62,7 @@ describe('runtime plugin persistent-pane wiring', () => {
     const pendingCall = 'markRuntimePluginStampPending(config.session.dataDir, cfg.sessionId,';
     const pending = worker.indexOf(pendingCall);
     const resolve = worker.indexOf('resolveAgentRuntime(');
-    const spawn = worker.indexOf('backend.spawn(spawnBin, spawnArgs');
+    const spawn = worker.indexOf('spawnWithColdResumeCheck(backend, spawnBin, spawnArgs');
     const write = worker.indexOf('writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint, {');
     expect(pending).toBeGreaterThan(-1);
     // The call stays gated on a fresh (non-reattach) launch and requires
@@ -86,6 +86,20 @@ describe('runtime plugin persistent-pane wiring', () => {
     const publicationGuard = worker.lastIndexOf('if (!willReattachPersistent) {', write);
     expect(publicationGuard).toBeGreaterThan(-1);
     expect(write - publicationGuard).toBeLessThan(500);
+  });
+
+  // 源码结构护栏(K2)：启动入口必须在同一同步调用内复核 tmux 源和 hc 目标，
+  // 避免异步启动准备期间所有权变化后仍打开后端。
+  it('rechecks cold-resume ownership before opening the backend', () => {
+    const helper = worker.indexOf('function spawnWithColdResumeCheck(');
+    expect(helper).toBeGreaterThan(-1);
+    const body = worker.slice(helper, worker.indexOf('async function spawnCliBody(', helper));
+    const tmuxCheck = body.indexOf('probeColdResumeTmuxSources(coldResume.sources)');
+    const hcCheck = body.indexOf('probeHcTerminal(selected)');
+    const spawn = body.indexOf('backend.spawn(bin, args, opts)');
+    expect(tmuxCheck).toBeGreaterThan(-1);
+    expect(hcCheck).toBeGreaterThan(tmuxCheck);
+    expect(spawn).toBeGreaterThan(hcCheck);
   });
 
   // 源码结构护栏(K2)：最终指纹定稿失败发生在窗格已创建之后，仅抛错不足以消除暖复用——
@@ -215,7 +229,7 @@ describe('runtime plugin persistent-pane wiring', () => {
     expect(plan).toBeGreaterThan(-1);
     const guard = worker.indexOf('deferredPiPromptChannelWithheld({');
     expect(guard).toBeGreaterThan(plan);
-    const spawn = worker.indexOf('backend.spawn(spawnBin, spawnArgs');
+    const spawn = worker.indexOf('spawnWithColdResumeCheck(backend, spawnBin, spawnArgs');
     expect(guard).toBeLessThan(spawn);
     const block = worker.slice(guard, guard + 420);
     expect(block).toContain('runtimePluginActive: !!runtime');
@@ -232,7 +246,7 @@ describe('runtime plugin persistent-pane wiring', () => {
     expect(buildKeys).toBeGreaterThan(-1);
     const guard = worker.indexOf('runtimePluginWithheldEnvKeys({');
     expect(guard).toBeGreaterThan(buildKeys);
-    const spawn = worker.indexOf('backend.spawn(spawnBin, spawnArgs');
+    const spawn = worker.indexOf('spawnWithColdResumeCheck(backend, spawnBin, spawnArgs');
     expect(guard).toBeLessThan(spawn);
     const block = worker.slice(buildKeys, guard + 520);
     expect(block).toContain("cliAdapter.id === 'dsh-tui'");
