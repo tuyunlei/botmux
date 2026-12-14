@@ -7904,7 +7904,7 @@ async function readDeferredTopicBindingForSend(
 export async function resolveLinkRefsThroughSessionHost(
   input: import('./services/link-ref-resolver.js').OutboundLinkRefPayload,
   options: {
-    mode?: 'observe' | 'enabled';
+    mode?: 'disabled' | 'observe' | 'enabled';
     responseKind?: TurnSendKind;
     sessionId?: string;
     appId?: string;
@@ -14533,20 +14533,24 @@ async function cmdSend(
   const targetKey = (turnId: string) => ({ larkAppId: s.larkAppId!, sessionId: sid, turnId });
   const idleQuote = sameSessionQuote && !currentTurnId;
   const finalQuoteRequested = responseKind === 'final' || responseKind === undefined;
-  const idleQuoteRecord = idleQuote && finalQuoteRequested
-    ? turnSendLedger.findQuotedFinal({ larkAppId: s.larkAppId, sessionId: sid }, explicitQuote)
-    : undefined;
   const quoteCandidates = sameSessionQuote
     ? Object.entries(s.turnReplyContexts ?? {}).filter(([turnId, ctx]) =>
       (ctx.sourceMessageId ?? turnId) === explicitQuote)
     : [];
-  const quotedTurnId = idleQuoteRecord?.turnId ?? (quoteCandidates.length === 1 ? quoteCandidates[0]![0] : undefined);
+  const routedQuoteTurnId = quoteCandidates.length === 1 ? quoteCandidates[0]![0] : undefined;
+  const routedQuoteRecord = routedQuoteTurnId && finalQuoteRequested
+    ? turnSendLedger.read(targetKey(routedQuoteTurnId)) : undefined;
+  // Prefer the exact per-turn record on the hot path. The durable lookup also
+  // covers a new active turn or an idle worker after the route ages out.
+  const routedBinding = routedQuoteRecord?.final?.quotedFinalOrigin ?? routedQuoteRecord?.publication?.quotedFinalOrigin;
+  const quotedRecord = sameSessionQuote && finalQuoteRequested && (idleQuote || routedBinding?.quoteMessageId !== explicitQuote)
+    ? turnSendLedger.findQuotedFinal({ larkAppId: s.larkAppId, sessionId: sid }, explicitQuote) ?? routedQuoteRecord
+    : routedQuoteRecord;
+  const quotedTurnId = quotedRecord?.turnId ?? routedQuoteTurnId;
   const quotedContext = quotedTurnId ? s.turnReplyContexts?.[quotedTurnId] : undefined;
   const quotedMember = liveMarkerCtx?.queuedTurns?.find(turn =>
     turn.turnId === quotedTurnId && turn.inputConsumed === true && turn.dispatchAttempt === undefined
     && !turn.trustedCaller?.taskContinuation && turn.trustedCaller?.source !== 'schedule_creator');
-  const quotedRecord = idleQuoteRecord ?? (quotedTurnId && finalQuoteRequested
-    ? turnSendLedger.read(targetKey(quotedTurnId)) : undefined);
   const persistedQuote = quotedRecord?.final?.quotedFinalOrigin ?? quotedRecord?.publication?.quotedFinalOrigin;
   const canUseQuoteBinding = !dutyTurn && !trustedRelayCtx && !vcMeetingManagedSendOrigin
     && (!originSession || originSession.larkAppId === s.larkAppId)
@@ -14557,26 +14561,28 @@ async function cmdSend(
     && !quotedContext?.crossChatOrigin && !s.replyTargets?.[quotedTurnId]?.crossChatOrigin;
   const activeQuoteOrigin = !!liveMarkerCtx?.turnId
     && liveMarkerCtx.turnId === (originTurnId ?? currentTurnId)
-    && liveMarkerCtx.dispatchAttempt === originDispatchAttempt
-    && !!parseReplyMessageTarget(quotedContext?.target);
+    && liveMarkerCtx.dispatchAttempt === originDispatchAttempt;
+  const quotedRoute = parseReplyMessageTarget(quotedContext?.target);
   // An idle worker can recover a committed receipt, but has no execution
   // authority to issue a new provider write, even with a pending UUID.
   const idleQuoteReplayOnly = idleQuote
     && (responseKind === 'final' || persistedQuote !== undefined);
   const quotedFinalOrigin = canUseQuoteBinding && persistedQuote?.quoteMessageId === explicitQuote
-    && (activeQuoteOrigin || (idleQuoteReplayOnly && !liveMarkerCtx?.turnId && !!quotedRecord?.final))
+    && ((activeQuoteOrigin && (!!quotedRoute || !!persistedQuote?.replayContext || !!quotedRecord?.final))
+      || (idleQuoteReplayOnly && !liveMarkerCtx?.turnId && !!quotedRecord?.final))
     ? persistedQuote
-    : canUseQuoteBinding && activeQuoteOrigin && quotedMember && quotedTurnId !== currentTurnId
+    : canUseQuoteBinding && activeQuoteOrigin && !!quotedRoute && quotedMember && quotedTurnId !== currentTurnId
       && (responseKind === 'final' || (responseKind === undefined
         && quotedMember.absorbedIntoTurnId === liveMarkerCtx?.turnId
         && quotedMember.absorbedIntoDispatchAttempt === liveMarkerCtx?.dispatchAttempt))
       ? { quoteMessageId: explicitQuote!, originTurnId: liveMarkerCtx!.turnId!, originDispatchAttempt }
       : undefined;
   const settledTurnId = quotedFinalOrigin ? quotedTurnId! : undefined;
-  const quotedReplayContext = idleQuoteReplayOnly ? quotedFinalOrigin?.replayContext : undefined;
+  const quotedReplayOnly = idleQuoteReplayOnly || (!!settledTurnId && !!quotedRecord?.final);
+  const quotedReplayContext = quotedFinalOrigin?.replayContext;
   // Older finals only stored delivery placement. Reconstruct what is available
   // and still require the exact fingerprint. A mismatch stays replay-only.
-  const evictedQuoteMarker = idleQuoteReplayOnly && settledTurnId && !quotedContext
+  const evictedQuoteMarker = settledTurnId && !quotedContext
     && quotedRecord?.final?.marker?.targetChatId === s.chatId ? quotedRecord.final.marker : undefined;
   if (settledTurnId) {
     effectiveResponseKind = 'final';
@@ -14585,6 +14591,10 @@ async function cmdSend(
   }
   if (idleQuoteReplayOnly && !settledTurnId) {
     console.error('botmux send: 当前会话没有活动轮次，且无可复用的引用答复回执。');
+    process.exit(2);
+  }
+  if (persistedQuote && !settledTurnId) {
+    console.error('botmux send: 当前轮次或回复位置无法核实原引用答复。');
     process.exit(2);
   }
   if (sameSessionQuote && currentTurnId && effectiveResponseKind === 'final' && !settledTurnId
@@ -14618,6 +14628,8 @@ async function cmdSend(
   }
   const deliveryTurnId = settledTurnId ?? currentTurnId;
   const deliveryDispatchAttempt = settledTurnId ? undefined : originDispatchAttempt;
+  const deliverySourceTurnId = quotedFinalOrigin?.originTurnId ?? currentTurnId;
+  const deliverySourceAttempt = quotedFinalOrigin ? quotedFinalOrigin.originDispatchAttempt : originDispatchAttempt;
   // Snapshot mid-turn absorbed queued turns BEFORE any provider I/O so a
   // follow-up arriving/absorbed while Lark HTTP is in flight can never be
   // silently settled by a final formulated before it existed.
@@ -14831,7 +14843,7 @@ async function cmdSend(
   const frozenTurnDispatch = originSessionId === sid
     ? exactOriginDispatch
     : undefined;
-  const selectedReplyContext = replyMessageId !== currentTurnId || explicitReplyTo
+  const selectedReplyContext = settledTurnId || replyMessageId !== currentTurnId || explicitReplyTo
     ? s.turnReplyContexts?.[replyMessageId ?? ''] : undefined;
   // Ordinary structured turns have no Codex App dispatch entry. Their own
   // per-turn context is the daemon-frozen original destination used by both
@@ -15007,7 +15019,7 @@ async function cmdSend(
   // native authorship of this command's output.
   const groupContextAuthorOrigin = originSessionId === sid && originSession?.larkAppId === s.larkAppId
     ? readGroupContextAuthorOrigin({
-        appId: s.larkAppId, chatId: originSession.chatId, sessionId: sid, turnId: currentTurnId,
+        appId: s.larkAppId, chatId: originSession.chatId, sessionId: sid, turnId: deliverySourceTurnId,
         nativeSessionId: originSession.cliSessionId,
         cliId: originSession.cliLaunchSnapshot?.cliId ?? originSession.cliId,
         workerGeneration: originSession.workerGeneration,
@@ -15311,7 +15323,7 @@ async function cmdSend(
     customCard = { ...buildSendDiffCard(diffInput, extractCardText(stripTrailingOaiMemoryCitation(content))).card };
   }
   const customFinal = !!customCard && effectiveResponseKind === 'final';
-  if (effectiveResponseKind === 'final' && currentTurnId
+  if (effectiveResponseKind === 'final' && currentTurnId && !(settledTurnId && quotedRecord?.final)
     && (process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1' || process.env.BOTMUX_READ_ISOLATED !== '1')) {
     const protectedStore = new ProtectedResultStore(sendDataDir);
     const protectedAppId = originSession?.larkAppId ?? s.larkAppId;
@@ -15380,16 +15392,16 @@ async function cmdSend(
       process.exit(2);
     }
   }
+  const trustedLinkRefModes = [
+    liveMarkerCtx?.linkRefMode,
+    isolatedManagedOriginCtx?.linkRefMode,
+    trustedRelayLinkRefMode,
+  ];
+  const liveLinkRefMode = trustedLinkRefModes.includes('enabled')
+    ? 'enabled'
+    : trustedLinkRefModes.find((mode): mode is 'observe' => mode === 'observe') ?? ancestorCtx?.linkRefMode;
+  const linkRefMode = quotedReplayContext?.linkRefMode ?? liveLinkRefMode ?? (settledTurnId ? 'disabled' : undefined);
   try {
-    const trustedLinkRefModes = [
-      liveMarkerCtx?.linkRefMode,
-      isolatedManagedOriginCtx?.linkRefMode,
-      trustedRelayLinkRefMode,
-    ];
-    const linkRefMode = trustedLinkRefModes.includes('enabled')
-      ? 'enabled'
-      : trustedLinkRefModes.find((mode): mode is 'observe' => mode === 'observe')
-        ?? ancestorCtx?.linkRefMode;
     const resolved = await resolveLinkRefsThroughSessionHost({
       text: content,
       ...(preparedText === undefined ? {} : { preparedText }),
@@ -15447,8 +15459,17 @@ async function cmdSend(
   const defaultFollowedThreadMention = replyingToFollowedThread && !mentionBack && !noMention && mentionArgs.length === 0;
   // #750: legacySender is consulted only for a true no-turn send. A turn-scoped
   // map miss never borrows the mutable latest quote slot for mention-back.
-  const replyTargetSenderOpenId = explicitVcMeetingImOrigin?.replyTargetSenderOpenId
-    ?? crossChatSenderForSend({
+  const exactQuotedRequester = settledTurnId ? pickTurnReplyRequester(s, settledTurnId) : undefined;
+  // Early receipts without a snapshot hashed the original execution sender.
+  const olderQuoteSender = settledTurnId && persistedQuote && !quotedReplayContext
+    ? pickTurnReplyTarget(s, persistedQuote.originTurnId)?.senderOpenId
+      ?? s.turnReplyContexts?.[persistedQuote.originTurnId]?.replyTargetSenderOpenId
+      ?? (!currentTurnId ? s.quoteTargetSenderOpenId : undefined)
+    : undefined;
+  const quotedSenderFrozen = quotedReplayContext?.replyTargetSenderIsBot !== undefined;
+  const replyTargetSenderOpenId = settledTurnId
+    ? (quotedSenderFrozen ? quotedReplayContext?.replyTargetSenderOpenId : exactQuotedRequester?.openId)
+    : explicitVcMeetingImOrigin?.replyTargetSenderOpenId ?? crossChatSenderForSend({
       crossChatOrigin: currentTurnCrossChatOrigin,
       sendingToOriginSessionChat,
       frozenTurnSender: frozenTurnDispatch?.replyTargetSenderOpenId,
@@ -15459,7 +15480,9 @@ async function cmdSend(
       originLastCaller: s.lastCallerOpenId,
       originOwner: s.ownerOpenId,
     });
-  const replyTargetSenderIsBot = currentTurnCrossChatOrigin && sendingToOriginSessionChat
+  const replyTargetSenderIsBot = settledTurnId
+    ? (quotedSenderFrozen ? quotedReplayContext?.replyTargetSenderIsBot ?? undefined : exactQuotedRequester?.isBot)
+    : currentTurnCrossChatOrigin && sendingToOriginSessionChat
     ? (replyTargetSenderOpenId ? (s.quoteTargetSenderIsBot ?? s.lastCallerIsBot ?? false) : undefined)
     : frozenTurnDispatch?.replyTargetSenderIsBot
       ?? s.turnReplyContexts?.[currentTurnId ?? '']?.replyTargetSenderIsBot
@@ -15467,10 +15490,13 @@ async function cmdSend(
       ?? (currentTurnId && s.quoteTargetId === currentTurnId ? s.quoteTargetSenderIsBot : undefined);
   const proposalRequesterIsExactHuman = !!currentTurnId
     && !!replyTargetSenderOpenId
-    && collectTurnWindowParticipants(s, currentTurnId).participants
-      .some(participant => participant.openId === replyTargetSenderOpenId && participant.isBot === false);
+    && (settledTurnId ? replyTargetSenderIsBot === false
+      : collectTurnWindowParticipants(s, currentTurnId).participants
+        .some(participant => participant.openId === replyTargetSenderOpenId && participant.isBot === false));
   if (completionProposalVisible) {
-    if (!currentTurnId) completionProposalOmittedReason = 'missing_origin_turn';
+    const savedDisposition = quotedReplayContext?.completionProposalOmittedReason;
+    if (savedDisposition !== undefined) completionProposalOmittedReason = savedDisposition ?? undefined;
+    else if (!currentTurnId) completionProposalOmittedReason = 'missing_origin_turn';
     else if (!replyTargetSenderOpenId?.startsWith('ou_') || !proposalRequesterIsExactHuman) {
       completionProposalOmittedReason = 'missing_exact_human_requester';
     }
@@ -15743,7 +15769,8 @@ async function cmdSend(
       mentionBack,
       noMention,
       ...(noAutoMention ? { noAutoMention: true } : {}),
-      replyTargetSenderOpenId: quotedReplayContext ? quotedReplayContext.replyTargetSenderOpenId : replyTargetSenderOpenId,
+      replyTargetSenderOpenId: quotedReplayContext ? quotedReplayContext.replyTargetSenderOpenId
+        : olderQuoteSender ?? replyTargetSenderOpenId,
     },
     presentation: {
       voice: asVoice,
@@ -16045,12 +16072,14 @@ async function cmdSend(
     sentAtMs?: number,
     marker?: import('./services/turn-send-ledger.js').TurnSendLedgerMarkerSource,
     legacyRenderedContent?: string,
+    providerUuidOverride?: string,
   ): Promise<{ messageId: string; replayed: boolean; sentAtMs?: number; matchedLegacy?: boolean }> => {
     return turnSendKey
       ? turnSendLedger.execute(turnSendKey, effectiveResponseKind, renderedContent, dispatch, {
           ...(sentAtMs !== undefined ? { sentAtMs } : {}),
           ...(marker ? { marker } : {}),
           ...(legacyRenderedContent !== undefined ? { legacyRenderedContent } : {}),
+          ...(providerUuidOverride ? { providerUuid: providerUuidOverride } : {}),
           // Structured identity (not the version-pinned serialization) drives
           // the version-independent provider-UUID lineage key (R22 Option B).
           identityInput: turnRequestIdentityInput,
@@ -16061,8 +16090,13 @@ async function cmdSend(
               ...quotedFinalOrigin,
               ...(frozenTurnReplyTarget ? { replayContext: {
                 frozenReplyTarget: frozenTurnReplyTarget,
+                sourceReplyTarget: sourceTopicTarget,
                 turnReplyTarget: turnReplyTargetIdentity,
                 replyTargetSenderOpenId,
+                replyTargetSenderIsBot: replyTargetSenderIsBot ?? null,
+                linkRefMode,
+                ledgerProviderUuid: true,
+                ...(completionProposalFile ? { completionProposalOmittedReason: completionProposalOmittedReason ?? null } : {}),
               } } : {}),
             },
           } : {}),
@@ -16270,8 +16304,8 @@ async function cmdSend(
           )
         : undefined;
     }
-    if (idleQuoteReplayOnly && !existingTurnPrimary) {
-      throw new Error('当前会话没有活动轮次，原引用答复回执不可用');
+    if (quotedReplayOnly && !existingTurnPrimary) {
+      throw new Error('原引用答复回执不可用');
     }
   } catch (error) {
     console.error(`botmux send refused: ${error instanceof Error ? error.message : String(error)}`);
@@ -16388,9 +16422,9 @@ async function cmdSend(
   // Source routing deliberately ignores explicit destination overrides.
   // Destination overrides do not transfer the source's policy or identity.
   const topicSourceSession = originSession ?? s;
-  const topicSourceTurnId = originSession ? originTurnId : currentTurnId;
+  const topicSourceTurnId = quotedFinalOrigin?.originTurnId ?? (originSession ? originTurnId : currentTurnId);
   const topicSourceTurn = pickTurnReplyTarget(topicSourceSession, topicSourceTurnId);
-  const sourceTopicTarget = exactOriginDispatch?.replyTarget ?? resolveSendTarget({
+  const sourceTopicTarget = quotedReplayContext?.sourceReplyTarget ?? exactOriginDispatch?.replyTarget ?? resolveSendTarget({
     topLevel: false, chatScope: topicSourceSession.scope === 'chat', chatId: topicSourceSession.chatId,
     rootMessageId: topicSourceSession.messageListenerRun?.sourceMessageId ?? topicSourceSession.rootMessageId, replyTargetRootId: topicSourceTurn?.rootMessageId,
     replyTargetTurnId: topicSourceTurn?.turnId,
@@ -17155,7 +17189,7 @@ async function cmdSend(
     authenticatedTurnId: authoritativeOriginTurnCtx?.turnId, session: scheduledOrigin });
   // Oncall is session-scoped even when the CLI's turn lease has retired.
   // Reuse a proven existing turn for card indexing without changing send authority.
-  const oncallTurnId = currentTurnId ?? new OncallGroupStore(resolveDataDir()).latest(appId, sid)?.questionId;
+  const oncallTurnId = deliveryTurnId ?? new OncallGroupStore(resolveDataDir()).latest(appId, sid)?.questionId;
   const nativeOncallLink = !privateOncallIntake && effectiveResponseKind === 'final' && !asVoice && !sendTopLevel && !overrideChatId && !sendInto && !vcMeetingManagedSendOrigin
     ? await prepareNativeOncallCard(appId, s.chatId, oncallTurnId ?? '', sid) : undefined;
   const withOncallGroup = (card: string): string => {
@@ -17203,7 +17237,7 @@ async function cmdSend(
   // persisted per-turn participant window — no group-stats round-trip. Explicit
   // VC turns and explicit replies to the followed thread have a single
   // inbound sender bound to the exact destination, so they skip this gate.
-  if (mentionBack && !explicitVcMeetingImOrigin && !sendTopLevel && !replyingToFollowedThread
+  if (mentionBack && !settledTurnId && !explicitVcMeetingImOrigin && !sendTopLevel && !replyingToFollowedThread
     && !(currentTurnCrossChatOrigin && sendingToOriginSessionChat)) {
     const window = collectTurnWindowParticipants(s, currentTurnId);
     const selectedWindow = selectedReplyContext ? collectTurnWindowParticipants(s, replyMessageId) : window;
@@ -17221,7 +17255,7 @@ async function cmdSend(
   // renders as a trailing <at>.
   const mentionReplySender = replyingToFollowedThread
     ? followedThreadRequester?.openId
-    : selectedReplyContext ? turnReplyTarget?.senderOpenId ?? selectedReplyContext.replyTargetSenderOpenId
+    : !settledTurnId && selectedReplyContext ? turnReplyTarget?.senderOpenId ?? selectedReplyContext.replyTargetSenderOpenId
       : replyTargetSenderOpenId;
   if (defaultFollowedThreadMention && followedThreadRequester?.isBot === undefined) {
     console.error(`botmux send: 跨群轮次 ${currentTurnId} 无法确认真人触发者，回复将静默发送。`);
@@ -17248,7 +17282,7 @@ async function cmdSend(
 
   let completionProposalRecord: CompletionProposalRecord | undefined;
   let completionProposalStore: ReturnType<typeof createCompletionProposalStore> | undefined;
-  if (completionProposalVisible && currentTurnId && replyTargetSenderOpenId) {
+  if (completionProposalVisible && deliverySourceTurnId && replyTargetSenderOpenId) {
     try {
       completionProposalStore = createCompletionProposalStore(dataDir);
       completionProposalRecord = completionProposalStore.prepare({
@@ -17259,8 +17293,8 @@ async function cmdSend(
         chatType: s.chatType === 'p2p' ? 'p2p' : 'group',
         scope: sendTarget.mode === 'thread' ? 'thread' : 'chat',
         anchor: sendTarget.mode === 'thread' ? sendTarget.rootMessageId : targetChatId,
-        originTurnId: currentTurnId,
-        ...(originDispatchAttempt !== undefined ? { originDispatchAttempt } : {}),
+        originTurnId: deliverySourceTurnId,
+        ...(deliverySourceAttempt !== undefined ? { originDispatchAttempt: deliverySourceAttempt } : {}),
         requesterOpenId: replyTargetSenderOpenId,
       });
     } catch (error) {
@@ -17793,6 +17827,9 @@ async function cmdSend(
     terminalCarrier: TurnTerminalCarrierKind = 'standard_reply_card',
   ): Promise<string> => {
     const handoffDeliveryId = await prepareMentionHandoff();
+    // Earlier quoted proposal sends used the proposal UUID directly. Keep it
+    // for their pending retries. New sends checkpoint the actual provider UUID.
+    const ledgerOwnsUuid = !!settledTurnId && (!quotedRecord?.publication || quotedReplayContext?.ledgerProviderUuid);
     let result: Awaited<ReturnType<typeof executeTurnPrimary>>;
     try {
       result = await executeTurnPrimary(
@@ -17808,11 +17845,13 @@ async function cmdSend(
             });
             return upsertPreviewCard(path, preview.actions, callbacks.create, callbacks.patch, callbacks.options);
           }
-          return dispatchPrimaryUnlocked(primaryContent, msgType, originAlreadyRevalidated, uuid ?? providerUuid);
+          return dispatchPrimaryUnlocked(primaryContent, msgType, originAlreadyRevalidated,
+            ledgerOwnsUuid ? providerUuid : uuid ?? providerUuid);
         },
         primarySentAtMs,
         () => primaryMarkerMetadata(markerContent, terminalCarrier),
         legacyTurnRequestIdentity,
+        ledgerOwnsUuid ? uuid : undefined,
       );
     } catch (error) {
       await bindMentionHandoff(handoffDeliveryId, undefined);
@@ -18137,7 +18176,10 @@ async function cmdSend(
     // --no-mention 显式不 @ 任何人 → 连 footer 的"发送给/cc"寻址 <at> 也清空，
     // 否则 footer 仍会 @ 人，与 --no-mention 语义和"未@任何人"输出自相矛盾
     // （Codex review P2）。--top-level 同样无特定收件人。
-    const frozenFooterAddressingSource = explicitVcMeetingImOrigin?.replyTargetSenderOpenId
+    const frozenFooterAddressingSource = settledTurnId
+      ? { ...s, lastCallerOpenId: replyTargetSenderOpenId, lastCallerIsBot: replyTargetSenderIsBot,
+          quoteTargetSenderOpenId: replyTargetSenderOpenId, quoteTargetSenderIsBot: replyTargetSenderIsBot }
+      : explicitVcMeetingImOrigin?.replyTargetSenderOpenId
       ? { ...s, lastCallerOpenId: explicitVcMeetingImOrigin.replyTargetSenderOpenId }
       : currentTurnCrossChatOrigin && sendingToOriginSessionChat
         ? { ...s, lastCallerOpenId: replyTargetSenderOpenId ?? s.ownerOpenId, lastCallerIsBot: replyTargetSenderIsBot }
@@ -18152,13 +18194,13 @@ async function cmdSend(
       ? { sendTo: undefined as string | undefined, cc: [] as string[] }
       : buildFooterAddressing(frozenFooterAddressingSource, {
           isOncall: !!oncallEntry,
-          isSubstitute: isChatScope && turnReplyTarget?.turnId === currentTurnId && turnReplyTarget?.substitute === true,
+          isSubstitute: isChatScope && turnReplyTarget?.turnId === deliveryTurnId && turnReplyTarget?.substitute === true,
           hasExplicitMention: mentions.length > 0,
           hasExplicitBotMention: explicitKnownBotMention,
           knownBotOpenIds,
         });
     let replyRenderSnapshot: ReplyCardRenderSnapshot | undefined;
-    const readReplyRenderSnapshot = async () => replyRenderSnapshot ??= await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
+    const readReplyRenderSnapshot = async () => replyRenderSnapshot ??= await readReplyCardRenderSnapshotForSend(s, appId, deliverySourceTurnId, deliverySourceAttempt);
     // Hiding the footer must not discard the recipient of an exact cross-chat reply.
     // The implicit/default recipient additionally needs confirmed-human evidence;
     // explicit --mention/--mention-back directives keep their existing semantics.
