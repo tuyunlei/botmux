@@ -631,6 +631,43 @@ describe('independent quoted finals for consumed queue entries', () => {
       expect(f.final('om_history')).toBeUndefined();
     } finally { f.dispose(); }
   }, 40_000);
+
+  it.each(['answer with attachment', ''])('replays an evicted quoted final with a file (body=%j)', async body => {
+    const f = setup([{ turnId: 'om_D', inputConsumed: true, absorbedIntoTurnId: 'om_B' }]);
+    const file = join(f.home, 'evidence.txt');
+    const stagedFile = join(f.home, 'restaged.txt');
+    const args = ['--quote', 'om_D', '--no-mention', '--files'];
+    const env = { ...f.env, BOTMUX_TEST_CAPTURE_HTTP: '1' };
+    const outboundPosts = (stdout: string) => capture(stdout, 'CAPTURE_HTTP=')
+      .filter(request => request.method === 'POST' && ['message', 'file', 'image'].includes(request.type));
+    try {
+      writeFileSync(file, 'fixture bytes');
+      const first = await f.run([...args, file], body, fixture, { ...env, BOTMUX_TEST_FINAL_CRASH: 'after-ledger' });
+      expect(first.status, first.stderr).toBe(87);
+      expect(first.writes.map(write => write.path)).toEqual(['/open-apis/im/v1/messages/om_D/reply']);
+      const original = f.final('om_D')!;
+      const idle = { sessionId: 'sid', turnId: null };
+      writeFileSync(f.markerPath, JSON.stringify(idle));
+      f.evictReplyRoute('om_D', 'ou_later_sender');
+      writeFileSync(stagedFile, 'fixture bytes');
+
+      for (const path of [file, stagedFile]) {
+        const retry = await f.run([...args, path], body, fixture, env);
+        expect(outboundPosts(retry.stdout)).toEqual([]);
+        expect(retry.status, retry.stderr).toBe(0);
+        expect(JSON.parse(retry.stdout.trim().split('\n').at(-1)!)).toMatchObject({
+          messageId: original.messageId, turnId: 'om_D', replayed: true,
+        });
+      }
+
+      writeFileSync(file, 'changed bytes');
+      const changed = await f.run([...args, file], body, fixture, env);
+      expect(changed.status, changed.stderr).toBe(2);
+      expect(outboundPosts(changed.stdout)).toEqual([]);
+      expect(f.final('om_D')).toEqual(original);
+      expect(f.marker()).toEqual(idle);
+    } finally { f.dispose(); }
+  }, 40_000);
 });
 
 describe('parseAbsorbedHostBinding & parseSettledAbsorbedTurns fail-closed validation', () => {
