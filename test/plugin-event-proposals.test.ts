@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ProposalStore } from '../src/core/plugins/events/proposal-store.js';
-import { canPropose, drainProposals, reactionProposalTarget, submitProposals, type ProposalHost } from '../src/core/plugins/events/proposals.js';
+import { canPropose, drainProposals, reactionProposalTarget, submitProposals, verifiedProposalCaller, type ProposalHost } from '../src/core/plugins/events/proposals.js';
 import type { EventV1 } from '../src/core/plugins/events/contract.js';
 import type { EventObserver } from '../src/core/plugins/events/grants.js';
 import { REACTION_CREATED, REACTION_DELETED } from '../src/core/plugins/events/feishu.js';
@@ -29,6 +29,23 @@ const event: EventV1 = {
   actor: { kind: 'user', openId: 'ou_fixture' }, subject: { kind: 'message', id: message },
   nativeDisposition: 'eligible', nativeRevision: 0, data: { messageId: message },
 };
+it.each([event, { ...event, kind: 'reaction.created', providerType: REACTION_CREATED }])(
+  'binds a trusted proposal to the allowed provider actor for $kind', input => {
+    const actor = { kind: 'user' as const, openId: 'ou_requester', unionId: 'on_requester' };
+    const current = { ...input, actor };
+    const permitted = vi.fn(() => true);
+    expect(verifiedProposalCaller(current, app, true, permitted)).toEqual({
+      senderType: 'user', requestLarkAppId: app, requestUserOpenId: actor.openId,
+      requestUserUnionId: actor.unionId,
+    });
+    expect(permitted).toHaveBeenCalledWith(chatId, actor.openId, actor.unionId);
+    expect(verifiedProposalCaller(current, app, true, () => false)).toBeUndefined();
+    expect(verifiedProposalCaller(current, app, false, permitted)).toBeUndefined();
+    expect(verifiedProposalCaller(current, 'cli_other', true, permitted)).toBeUndefined();
+    expect(verifiedProposalCaller({ ...current, source: { kind: 'host', appId: app } }, app, true, permitted)).toBeUndefined();
+  },
+);
+
 const proposer: EventObserver = {
   pluginId, types: new Set([type]), proposeTypes: new Set([type]),
   grant: [{ events: [type], scope: { chats: [chatId] }, capabilities: ['observe', 'turn.start', 'reaction.add'] }],
