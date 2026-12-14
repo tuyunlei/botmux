@@ -205,6 +205,18 @@ describe('host-only schedule authority store', () => {
     expect(scheduledTaskPersonOf(store.getRecord(legacyApp, 'legacy01'))).toBe('none');
   });
 
+  it('persists the requester message separately from its execution turn', () => {
+    store.createDirect(task('aabb1234'), {
+      turnId: 'trg_proposal_verified', maxTasksPerTurn: 1,
+      sourceMessageId: 'om_request', sourceSessionId: 'session_request',
+    });
+    expect(store.getRecord(APP, 'aabb1234')).toMatchObject({
+      kind: 'direct',
+      sourceMessageId: 'om_request', sourceSessionId: 'session_request',
+      targetTurnId: 'trg_proposal_verified',
+    });
+  });
+
   it('accepts ownerless legacy rows but refuses an explicit app mismatch before the marker', () => {
     const ownerless = task('owner000', { larkAppId: undefined });
     const mismatched = task('wrongapp', { larkAppId: 'cli_other' });
