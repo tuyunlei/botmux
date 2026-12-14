@@ -15443,6 +15443,7 @@ async function cmdSend(
       effectiveResponseKind = 'final';
     }
   }
+  const durableFinal = !!turnSendKey && effectiveResponseKind === 'final';
   const fileOnlyPrimaryRequested = !customCard && !asChoice && shouldSendAsPureFile(primaryShape);
   // A file-only final intentionally has no card body. Its attachment is the
   // user-visible primary content, so inspect it only when link validation or a
@@ -15457,9 +15458,7 @@ async function cmdSend(
     // marker; non-regular files keep the stat identity in attachmentIdentity
     // and take the zero-pre-read path when there are no expected links.
     const fileOnlyRegular = statSync(files[0]).isFile();
-    const needsTurnFingerprint = !!currentTurnId
-      && effectiveResponseKind === 'final'
-      && fileOnlyRegular;
+    const needsTurnFingerprint = durableFinal && fileOnlyRegular;
     if (expectedLinks.length > 0 || needsTurnFingerprint) {
       const inspection = await inspectFileOnlyAttachment(
         files[0],
@@ -15558,7 +15557,6 @@ async function cmdSend(
   // a lost relay response without being rejected as a different attachment.
   // A non-regular --files (one-shot FIFO) can only be read once, by the upload,
   // so it keeps the stat identity; relay staging always writes regular files.
-  const durableFinal = !!currentTurnId && effectiveResponseKind === 'final';
   const attachmentIdentity = async (path: string) => durableFinal && statSync(path).isFile()
     ? { sha256: (await inspectFileOnlyAttachment(path, [], true)).sha256! }
     : sendAttachmentIdentity(path);
