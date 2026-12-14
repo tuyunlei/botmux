@@ -14,6 +14,7 @@ import {
 } from './provider-uuid-registry.js';
 import type { TurnRequestIdentityInput } from '../core/turn-request-identity.js';
 import type { SessionReplyTarget, TurnReplyTarget } from '../core/reply-target.js';
+import type { LinkRefMode } from './link-ref-types.js';
 import type {
   BridgeReplyMarkerSnapshot,
   RecordBridgeReplyMarkerInput,
@@ -55,8 +56,16 @@ export interface QuotedFinalOrigin {
   /** Frozen fingerprint inputs that can outlive the session's reply routing. */
   replayContext?: {
     frozenReplyTarget: SessionReplyTarget;
+    sourceReplyTarget?: SessionReplyTarget;
     turnReplyTarget?: Pick<TurnReplyTarget, 'turnId' | 'rootMessageId' | 'quoteOnly'>;
     replyTargetSenderOpenId?: string;
+    /** null means the sender was bound but its bot status was unknown. */
+    replyTargetSenderIsBot?: boolean | null;
+    linkRefMode?: LinkRefMode;
+    /** The UUID persisted by the ledger is the one sent to the provider. */
+    ledgerProviderUuid?: true;
+    /** null indicates that the original proposal qualified for an interactive card. */
+    completionProposalOmittedReason?: string | null;
   };
 }
 
