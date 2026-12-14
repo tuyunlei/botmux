@@ -358,7 +358,7 @@ function setupSendFixture(opts: {
     markerPath,
     dispose: () => disposeTempDir(home),
     marker: () => JSON.parse(readFileSync(markerPath, 'utf8')),
-    run: async (args: string[] = [], text = 'answer A and B', script = fixture) => {
+    run: async (args: string[] = [], text = 'answer A and B', script = fixture, env: NodeJS.ProcessEnv = {}) => {
       const hasMentionArg = args.some(a => a === '--mention-back' || a === '--no-mention' || a === '--mention' || a.startsWith('--mention='));
       const finalArgs = hasMentionArg ? args : ['--mention-back', ...args];
       const result = await runFixtureScript(script, ['send', ...finalArgs, text], {
@@ -370,6 +370,7 @@ function setupSendFixture(opts: {
         BOTMUX_TURN_ID: 'om_A',
         BOTMUX_LARK_APP_ID: 'cli_test',
         ...(opts.replyDelivery ? { BOTMUX_REPLY_DELIVERY: opts.replyDelivery } : {}),
+        ...env,
       });
       const writes = String(result.stdout)
         .split('\n')
@@ -773,6 +774,35 @@ describe('Claude transcript -> BridgeTurnQueue -> worker marker -> botmux send e
   });
 
   concurrentBatch('batch 2', () => {
+  it.concurrent('keeps an unquoted ordinary send with the host and a quoted final with the absorbed input', async () => {
+    const f = setupSendFixture({
+      queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
+    });
+    try {
+      const host = await f.run(['--no-mention'], 'Ordinary host message');
+      expect(host.status, String(host.stderr)).toBe(0);
+      expect(host.writes).toHaveLength(1);
+      expect(f.marker()).toMatchObject({ turnId: 'om_A', queuedTurns: [{ turnId: 'om_B', absorbedIntoTurnId: 'om_A' }] });
+
+      const placement = { chat_id: 'oc_test', thread_id: 'omt_fixture' };
+      const member = await f.run(['--quote', 'om_B', '--response-kind', 'final', '--no-mention'], 'Separate answer for B', fixture, {
+        BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify({ om_root: placement, om_B: placement }),
+      });
+      expect(member.status, String(member.stderr)).toBe(0);
+      expect(member.writes).toHaveLength(1);
+      const markers = readFileSync(join(f.data, 'turn-sends', 'sid.jsonl'), 'utf8')
+        .trim().split('\n').map(line => JSON.parse(line));
+      expect(markers).toEqual([
+        expect.objectContaining({ turnId: 'om_A' }),
+        expect.objectContaining({ turnId: 'om_B', responseKind: 'final' }),
+      ]);
+      const ledger = new TurnSendLedger(f.data);
+      const key = { larkAppId: 'cli_test', sessionId: 'sid' };
+      expect(ledger.read({ ...key, turnId: 'om_A' })?.final).toBeUndefined();
+      expect(ledger.read({ ...key, turnId: 'om_B' })?.final).toBeDefined();
+    } finally { f.dispose(); }
+  }, 30_000);
+
   it.concurrent('② unconsumed B (not yet absorbed) still advances to B and requires a separate final', async () => {
     const f = setupSendFixture({
       queuedTurns: [{ turnId: 'om_B' }],
