@@ -128,6 +128,30 @@ function chat(ds: DaemonSession) {
 }
 
 describe('restart status card × worker lifecycle', () => {
+  it.each([{ silent: true }, { silent: false }, undefined])(
+    'restarts through IPC with notification options %j', async options => {
+      const { ds, worker } = arm();
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/${ds.session.sessionId}/restart`, {
+        method: 'POST',
+        ...(options ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(options) } : {}),
+      });
+      expect(response.status).toBe(200);
+      const sent = worker.send.mock.calls.map((call: any[]) => call[0]).find((msg: any) => msg.type === 'restart');
+      expect(sent?.attemptId).toBeTruthy();
+      worker.emit('message', { type: 'restart_result', attemptId: sent.attemptId, status: 'succeeded' });
+      await vi.waitFor(() => expect(workerPool.isSessionRestartInFlight(ds)).toBe(false));
+      if (options?.silent) {
+        expect(lark.create).not.toHaveBeenCalled();
+        expect(lark.reply).not.toHaveBeenCalled();
+        expect(lark.patch).not.toHaveBeenCalled();
+      } else {
+        await vi.waitFor(() => expect(lark.patch).toHaveBeenCalledTimes(1));
+        expect(lark.reply).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
+
   it('a worker suspended mid-restart (e.g. /cd on tmux) cancels the card at once', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     workerPool.__testOnly_setSuspendBackingVerifier(() => true);
