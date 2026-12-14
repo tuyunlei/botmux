@@ -292,6 +292,8 @@ export interface SubstituteOwnerTurnPolicy {
 }
 
 export interface ReplyTargetEntry {
+  /** Source message bound to the sender by trusted host ingress. */
+  verifiedRequest?: { turnId: string; messageId: string };
   rootMessageId?: string;
   updatedAt: string;
   quoteOnly?: boolean;
