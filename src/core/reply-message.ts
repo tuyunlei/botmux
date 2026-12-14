@@ -24,7 +24,7 @@ export function selectReplyMessageId(
       .at(-1);
     if (consumed && parseReplyMessageTarget(session.turnReplyContexts?.[consumed.turnId]?.target)) return consumed.turnId;
     const settled = marker.settledAbsorbedTurns
-      ?.filter(turn => turn.hostTurnId === executionTurnId && turn.hostDispatchAttempt === marker.dispatchAttempt)
+      ?.filter(turn => !turn.ownFinal && turn.hostTurnId === executionTurnId && turn.hostDispatchAttempt === marker.dispatchAttempt)
       .at(-1);
     if (settled && parseReplyMessageTarget(session.turnReplyContexts?.[settled.turnId]?.target)) return settled.turnId;
   }
