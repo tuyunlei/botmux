@@ -15375,19 +15375,25 @@ async function cmdSend(
   const quotedRecord = quotedTurnId && (responseKind === 'final' || responseKind === undefined)
     ? turnSendLedger.read(targetKey(quotedTurnId)) : undefined;
   const persistedQuote = quotedRecord?.final?.quotedFinalOrigin ?? quotedRecord?.publication?.quotedFinalOrigin;
-  const canSettleQuote = !dutyTurn && !trustedRelayCtx && !vcMeetingManagedSendOrigin
+  const canUseQuoteBinding = !dutyTurn && !trustedRelayCtx && !vcMeetingManagedSendOrigin
     && (!originSession || originSession.larkAppId === s.larkAppId)
     && !isSlashSend && !s.chatId.startsWith('doc:') && !durableCoordinationPrimary && !preview && !scheduleRemoveSelfRequested
     && !privateReplyEnabled(s) && !s.deferredScheduleRun
-    && liveMarkerCtx?.sessionId === sid && !!liveMarkerCtx.turnId
-    && liveMarkerCtx.turnId === (originTurnId ?? currentTurnId)
-    && liveMarkerCtx.dispatchAttempt === originDispatchAttempt
+    && liveMarkerCtx?.sessionId === sid
     && !!quotedTurnId && quotedRecord?.dispatchAttempt === undefined
     && !quotedContext?.crossChatOrigin && !s.replyTargets?.[quotedTurnId]?.crossChatOrigin
     && !!parseReplyMessageTarget(quotedContext?.target);
-  const quotedFinalOrigin = canSettleQuote && persistedQuote?.quoteMessageId === explicitQuote
+  const activeQuoteOrigin = !!liveMarkerCtx?.turnId
+    && liveMarkerCtx.turnId === (originTurnId ?? currentTurnId)
+    && liveMarkerCtx.dispatchAttempt === originDispatchAttempt;
+  // An idle worker can recover a committed receipt, but has no execution
+  // authority to issue a new provider write, even with a pending UUID.
+  const idleQuoteReplayOnly = sameSessionQuote && !currentTurnId
+    && (responseKind === 'final' || persistedQuote !== undefined);
+  const quotedFinalOrigin = canUseQuoteBinding && persistedQuote?.quoteMessageId === explicitQuote
+    && (activeQuoteOrigin || (idleQuoteReplayOnly && !liveMarkerCtx?.turnId && !!quotedRecord?.final))
     ? persistedQuote
-    : canSettleQuote && quotedMember && quotedTurnId !== currentTurnId
+    : canUseQuoteBinding && activeQuoteOrigin && quotedMember && quotedTurnId !== currentTurnId
       && (responseKind === 'final' || (responseKind === undefined
         && quotedMember.absorbedIntoTurnId === liveMarkerCtx?.turnId
         && quotedMember.absorbedIntoDispatchAttempt === liveMarkerCtx?.dispatchAttempt))
@@ -15398,6 +15404,10 @@ async function cmdSend(
     effectiveResponseKind = 'final';
     scheduledOriginRun = undefined;
     scheduledSendAttempt = undefined;
+  }
+  if (idleQuoteReplayOnly && !settledTurnId) {
+    console.error('botmux send: 当前会话没有活动轮次，且无可复用的引用答复回执。');
+    process.exit(2);
   }
   if (sameSessionQuote && currentTurnId && effectiveResponseKind === 'final' && !settledTurnId
     && explicitQuote !== currentTurnId && explicitQuote !== s.turnReplyContexts?.[currentTurnId]?.sourceMessageId) {
@@ -17219,6 +17229,9 @@ async function cmdSend(
             turnSendKey, effectiveResponseKind, turnRequestIdentity, legacyTurnRequestIdentity,
           )
         : undefined;
+    }
+    if (idleQuoteReplayOnly && !existingTurnPrimary) {
+      throw new Error('当前会话没有活动轮次，原引用答复回执不可用');
     }
   } catch (error) {
     console.error(`botmux send refused: ${error instanceof Error ? error.message : String(error)}`);
