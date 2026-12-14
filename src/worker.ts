@@ -55811,7 +55811,9 @@ async function spawnCliBody(
     childEnv.BOTMUX_STATUSLINE_GEN = launchGen;
     statuslineLaunchGenAtSpawn = { generation: spawnGeneration, token: launchGen };
     const statuslineDataDir = process.env.SESSION_DATA_DIR ?? config.session?.dataDir;
-    if (statuslineDataDir) clearStatuslineSnapshot(statuslineDataDir, cfg.sessionId);
+    if (statuslineDataDir) {
+      clearStatuslineSnapshot(statuslineDataDir, cfg.sessionId, cliAdapter.id === 'antigravity' ? launchGen : undefined);
+    }
   } else {
     delete childEnv.BOTMUX_STATUSLINE_GEN;
   }
