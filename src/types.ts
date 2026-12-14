@@ -283,6 +283,8 @@ export interface TurnParticipant {
  * routing metadata. `substituteOwnerDelivery` is scope-independent and never
  * participates in card suppression or footer addressing. */
 export interface ReplyTargetEntry {
+  /** Source message bound to the sender by trusted host ingress. */
+  verifiedRequest?: { turnId: string; messageId: string };
   rootMessageId?: string;
   updatedAt: string;
   quoteOnly?: boolean;
