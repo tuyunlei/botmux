@@ -354,6 +354,17 @@ function setupSendFixture(opts: {
     markerPath,
     dispose: () => disposeTempDir(home),
     marker: () => JSON.parse(readFileSync(markerPath, 'utf8')),
+    evictReplyRoute: (turnId: string, sender: string) => {
+      for (let index = 0; index < 256; index++) {
+        const later = `om_later_${index}`;
+        ds.session.quoteTargetId = later;
+        ds.session.quoteTargetSenderOpenId = sender;
+        beginReplyTargetTurn(ds, 'om_root', later, new Date().toISOString(), { senderOpenId: sender, inThread: true });
+      }
+      expect(ds.session.turnReplyContexts?.[turnId]).toBeUndefined();
+      expect(ds.session.replyTargets?.[turnId]).toBeUndefined();
+      seedPersistedSessionRows(data, 'cli_test', { sid: ds.session });
+    },
     run: async (args: string[] = [], text = 'answer A and B', script = fixture, env: NodeJS.ProcessEnv = {}) => {
       const hasMentionArg = args.some(a => a === '--mention-back' || a === '--no-mention' || a === '--mention' || a.startsWith('--mention='));
       const finalArgs = hasMentionArg ? args : ['--mention-back', ...args];
@@ -571,6 +582,53 @@ describe('independent quoted finals for consumed queue entries', () => {
       }
       expect(f.final('om_B')).toBeUndefined();
       expect(f.marker().queuedTurns).toHaveLength(2);
+    } finally { f.dispose(); }
+  }, 40_000);
+
+  it.each([
+    { boundary: 'before-ledger', olderReceipt: false },
+    { boundary: 'after-ledger', olderReceipt: false },
+    { boundary: 'after-ledger', olderReceipt: true },
+  ])('handles an implicit final crash $boundary after routing is evicted (older receipt=$olderReceipt)', async ({ boundary, olderReceipt }) => {
+    const f = setup([{ turnId: 'om_D', inputConsumed: true, absorbedIntoTurnId: 'om_B' }]);
+    const key = { ...ledgerKey, turnId: 'om_D' };
+    const args = ['--quote', 'om_D', '--no-mention'];
+    const env = { ...f.env, BOTMUX_TEST_CAPTURE_HTTP: '1' };
+    try {
+      const first = await f.run(args, 'answer om_D', fixture, { ...env, BOTMUX_TEST_FINAL_CRASH: boundary });
+      expect(first.status, first.stderr).toBe(boundary === 'before-ledger' ? 86 : 87);
+      expect(first.writes).toHaveLength(1);
+      const original = f.ledger.read(key);
+      expect(original?.publication ?? original?.final).toMatchObject({
+        quotedFinalOrigin: { quoteMessageId: 'om_D', originTurnId: 'om_B' },
+      });
+      if (olderReceipt) {
+        // Older releases persisted placement and the fingerprint but no replay context.
+        delete original!.final!.quotedFinalOrigin!.replayContext;
+        writeFileSync(f.ledger.recordPath(key), JSON.stringify(original));
+      }
+      const idle = { sessionId: 'sid', turnId: null };
+      writeFileSync(f.markerPath, JSON.stringify(idle));
+      f.evictReplyRoute('om_D', olderReceipt ? 'ou_user_a' : 'ou_later_sender');
+
+      const retry = await f.run(args, 'answer om_D', fixture, env);
+      expect(capture(retry.stdout, 'CAPTURE_HTTP=').filter(request => request.method === 'POST' && request.type === 'message'))
+        .toEqual([]);
+      expect(retry.status, retry.stderr).toBe(boundary === 'before-ledger' ? 2 : 0);
+      expect(f.ledger.read(key)).toEqual(original);
+      expect(f.marker()).toEqual(idle);
+      if (boundary === 'after-ledger') {
+        expect(JSON.parse(retry.stdout.trim().split('\n').at(-1)!)).toMatchObject({
+          messageId: original?.final?.messageId, turnId: 'om_D', replayed: true,
+        });
+        const different = await f.run(args, 'different answer', fixture, env);
+        expect(different.status).toBe(2);
+        expect(different.writes).toEqual([]);
+      }
+      const ordinary = await f.run(['--quote', 'om_history', '--no-mention'], 'ordinary idle quote', fixture, env);
+      expect(ordinary.status, ordinary.stderr).toBe(0);
+      expect(ordinary.writes.map(write => write.path)).toEqual(['/open-apis/im/v1/messages/om_history/reply']);
+      expect(f.final('om_history')).toBeUndefined();
     } finally { f.dispose(); }
   }, 40_000);
 });
