@@ -14236,19 +14236,22 @@ function advanceQueuedTypeAheadTurn(reason: string): boolean {
       : undefined;
     const absorbedIntoFinishedHost = !!memberHostTurnId
       && turnTerminalEmitted(memberHostTurnId, head.absorbedIntoDispatchAttempt);
-    if (alreadySettled || absorbedIntoFinishedHost) {
-      if (absorbedIntoFinishedHost && typeof rememberSettledAbsorbedTurn === 'function' && memberHostTurnId) {
+    const ownFinalDelivered = typeof absorbedOwnFinalDelivered === 'function'
+      && head.inputConsumed === true && absorbedOwnFinalDelivered(head);
+    if (alreadySettled || absorbedIntoFinishedHost || ownFinalDelivered) {
+      if (absorbedIntoFinishedHost && !alreadySettled && typeof rememberSettledAbsorbedTurn === 'function' && memberHostTurnId) {
         rememberSettledAbsorbedTurn({
           turnId: head.turnId,
           ...(head.dispatchAttempt !== undefined ? { dispatchAttempt: head.dispatchAttempt } : {}),
           hostTurnId: memberHostTurnId,
+          ...(ownFinalDelivered ? { ownFinal: true as const } : {}),
           ...(head.absorbedIntoDispatchAttempt !== undefined ? { hostDispatchAttempt: head.absorbedIntoDispatchAttempt } : {}),
         });
       }
       const canTombstone = head.dispatchAttempt === undefined;
       dropQueuedTurnRecord(head.turnId, head.dispatchAttempt, { tombstone: canTombstone });
       droppedAny = true;
-      log(`Skipped type-ahead turn ${head.turnId.slice(0, 12)} already absorbed into host turn (${reason})`);
+      log(`Skipped settled type-ahead turn ${head.turnId.slice(0, 12)} (${reason})`);
       continue;
     }
     break;
@@ -14375,10 +14378,16 @@ function advanceQueuedTypeAheadTurnAfterFinal(): void {
   if (!existsSync(markerPath)) writeCliPidMarker();
   if (!existsSync(markerPath)) return;
   const authorized = authorization.kind === 'ledger' ? authorization.turnIds : new Set<string>();
+  const appId = typeof lastInitConfig !== 'undefined' ? lastInitConfig?.larkAppId : undefined;
+  const queuedFinalLedger = appId && typeof sessionId === 'string'
+    ? new TurnSendLedger(dataDir) : undefined;
   try {
     advanceAncestorSessionTurn(dataDir, markerPid, hostTurnId, {
       consumedDispatchAttempt: currentBotmuxDispatchAttempt,
       canSettleAbsorbed: turn => authorized.has(turn.turnId),
+      queuedFinal: turn => queuedFinalLedger?.queuedFinalSettlement({
+        larkAppId: appId!, sessionId: sessionId!,
+      }, turn),
     });
   } catch (error: any) {
     // Do not use the generic queue advance as a fallback: its terminal-fold
@@ -26107,7 +26116,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       const settledEntry = typeof settledAbsorbedTurnsByKey !== 'undefined'
         ? settledAbsorbedTurnsByKey.get(settledKey)
         : undefined;
-      const settledByMarker = !!settledEntry
+      const settledByMarker = !!settledEntry && !settledEntry.ownFinal
         && settledEntry.hostTurnId === candidate.absorbedIntoTurnId
         && settledEntry.hostDispatchAttempt === candidate.absorbedIntoDispatchAttempt;
       // When a durable TurnSendLedger final exists, it is the sole settlement
@@ -33345,7 +33354,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         const settledEntry = typeof settledAbsorbedTurnsByKey !== 'undefined'
           ? settledAbsorbedTurnsByKey.get(settledKey)
           : undefined;
-        const settledByMarker = !!settledEntry
+        const settledByMarker = !!settledEntry && !settledEntry.ownFinal
           && settledEntry.hostTurnId === turn.turnId
           && settledEntry.hostDispatchAttempt === turn.dispatchAttempt;
         const settledByHostFinal = hostLedger.kind === 'ledger'
