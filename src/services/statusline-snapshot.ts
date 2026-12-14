@@ -55,6 +55,11 @@ export interface StatuslineSnapshot {
   /** Worker 每次真正拉起 CLI 进程时分配的启动代际令牌（BOTMUX_STATUSLINE_GEN），
    *  用于隔离垂死旧进程的迟到写入与防止新代际被旧代际去重吞掉。 */
   launchGen?: string;
+  antigravity?: {
+    buckets: Partial<Record<AntigravityBucketId, AntigravityStatuslineBucket>>;
+    accountSha256: string | null;
+    pid?: number;
+  };
   /** 写入时刻（ms）。 */
   ts: number;
 }
@@ -140,6 +145,37 @@ interface AntigravityQuotaEntry {
 const GEMINI_CODENAME_VARIANTS = ['argon', 'neon', 'hydrogen', 'carbon'] as const;
 const GEMINI_TIER_VARIANTS = ['flash', 'pro'] as const;
 const EFFORT_SUFFIX_TOKENS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'thinking']);
+
+const ANTIGRAVITY_BUCKET_IDS = ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly'] as const;
+type AntigravityBucketId = typeof ANTIGRAVITY_BUCKET_IDS[number];
+
+interface AntigravityStatuslineBucket {
+  remainingFraction: number;
+  resetsAtMs?: number;
+  resetRelative?: true;
+}
+
+function antigravityStatuslineBuckets(raw: unknown, now: number): NonNullable<StatuslineSnapshot['antigravity']>['buckets'] {
+  const buckets: NonNullable<StatuslineSnapshot['antigravity']>['buckets'] = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return buckets;
+  for (const id of ANTIGRAVITY_BUCKET_IDS) {
+    const value = (raw as Record<string, unknown>)[id];
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const bucket = value as Record<string, unknown>;
+    const fraction = finiteNumber(bucket.remaining_fraction);
+    if (bucket.disabled === true || fraction === undefined || fraction < 0 || fraction > 1) continue;
+    const seconds = finiteNumber(bucket.reset_in_seconds);
+    const relative = seconds === undefined ? undefined : now + seconds * 1000;
+    const absolute = resetsAtMs(bucket.reset_time);
+    const reset = absolute ?? (relative !== undefined && Number.isFinite(relative) ? Math.max(1, relative) : undefined);
+    buckets[id] = {
+      remainingFraction: fraction,
+      resetsAtMs: reset,
+      ...(absolute === undefined && reset !== undefined ? { resetRelative: true } : {}),
+    };
+  }
+  return buckets;
+}
 
 function hasToken(text: string, token: string): boolean {
   return new RegExp(`(?:^|[^a-z0-9])${token}(?:$|[^a-z0-9])`).test(text);
@@ -395,6 +431,9 @@ export function parseStatuslinePayload(raw: unknown, now: number = Date.now()): 
   const five = rl?.five_hour && typeof rl.five_hour === 'object' ? rl.five_hour : undefined;
   const seven = rl?.seven_day && typeof rl.seven_day === 'object' ? rl.seven_day : undefined;
   const snap: StatuslineSnapshot = { ts: now };
+  if (isAntigravity) {
+    snap.antigravity = { buckets: antigravityStatuslineBuckets(o.quota, now), accountSha256: null };
+  }
   const set = <K extends keyof StatuslineSnapshot>(k: K, v: StatuslineSnapshot[K] | undefined) => {
     if (v !== undefined) (snap as any)[k] = v;
   };
@@ -537,9 +576,22 @@ export function readStatuslineSnapshot(
 
 /** 仅清理快照文件但保留目录（沙盒 bwrap 按目录 bind-mount，删目录会换 inode）。
  *  用于模型切换 / CLI 重启等启动代际边界，防止旧快照在新帧到达前残留。任何错误吞掉。 */
-export function clearStatuslineSnapshot(dataDir: string, sessionId: string): void {
+export function statuslineGenerationPath(dataDir: string, sessionId: string): string {
+  return join(statuslineDir(dataDir, sessionId), 'generation');
+}
+
+export function clearStatuslineSnapshot(dataDir: string, sessionId: string, antigravityLaunchGen?: string): void {
   const path = statuslineFilePath(dataDir, sessionId);
+  const generation = statuslineGenerationPath(dataDir, sessionId);
   cache.delete(path);
+  try {
+    if (antigravityLaunchGen) {
+      mkdirSync(statuslineDir(dataDir, sessionId), { recursive: true, mode: 0o700 });
+      atomicWriteFileSync(generation, antigravityLaunchGen, { mode: 0o600 });
+    } else {
+      rmSync(generation, { force: true });
+    }
+  } catch { /* The collector requires a matching generation. */ }
   try { rmSync(path, { force: true }); } catch { /* best-effort */ }
 }
 
