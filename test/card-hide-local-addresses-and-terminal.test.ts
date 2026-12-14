@@ -208,6 +208,7 @@ describe('default config preserves exact existing card output', () => {
     const ds = makeDaemonSession({ cliId: 'atomcode', chatType: 'group' });
 
     const turnFailedJson = buildSessionTurnFailedCard(ds, {
+      turnId: ds.session.lastFailedTurn!.turnId,
       status: 'failed',
       errorCode: 'cli_exit',
       reason: `Process exited in ${LOCAL_WORKDIR} for ${RAW_SESSION_ID}`,
@@ -304,6 +305,7 @@ describe('hiddenStreamingCardButtons: ["terminal"]', () => {
     const ds = makeDaemonSession({ chatType });
 
     const turnFailedJson = buildSessionTurnFailedCard(ds, {
+      turnId: ds.session.lastFailedTurn!.turnId,
       status: 'failed',
       errorCode: 'cli_exit',
       reason: 'CLI exited unexpectedly',
@@ -372,9 +374,14 @@ describe('hiddenStreamingCardButtons: ["terminal"]', () => {
     setupBot({ hiddenStreamingCardButtons: ['stop', 'close'] });
     setTerminalProxyPort(8800);
     const ds = makeDaemonSession();
-    const turnJson = buildSessionTurnFailedCard(ds, { status: 'failed', errorCode: 'cli_exit' });
+    const turnJson = buildSessionTurnFailedCard(ds, {
+      turnId: 'another-turn',
+      status: 'failed',
+      errorCode: 'cli_exit',
+    });
     expect(turnJson).toContain(VIEW_TOKEN);
     expect(extractActions(turnJson).some(a => a.multi_url)).toBe(true);
+    expect(extractActions(turnJson).some(a => a.value?.action === 'retry_turn')).toBe(false);
   });
 });
 
@@ -493,6 +500,7 @@ describe('hideLocalAddresses: true', () => {
     const ds = makeDaemonSession({ chatType });
 
     const turnFailedJson = buildSessionTurnFailedCard(ds, {
+      turnId: ds.session.lastFailedTurn!.turnId,
       status: 'failed',
       errorCode: 'cli_exit',
       reason: `Worker crashed in ${LOCAL_WORKDIR} (http://127.0.0.1:45678/?viewToken=${VIEW_TOKEN}, session ${RAW_SESSION_ID})`,
