@@ -8598,6 +8598,11 @@ const server = createServer(async (req, res) => {
         : typeof row?.chatId === 'string' && row.chatId
           ? row.chatId
           : undefined;
+      let restartOptions: unknown;
+      if (op === 'restart') {
+        try { restartOptions = await readJsonBody(req, 1024); }
+        catch { return jsonRes(res, 400, { ok: false, error: 'invalid_restart_options' }); }
+      }
       // Defensive client-side deadline: the daemon side of every op here replies
       // promptly (close resolves its fence on the worker's flushed ACK; restart/
       // resume/start return after a fire-and-forget IPC). Close gets a separate
@@ -8613,6 +8618,10 @@ const server = createServer(async (req, res) => {
                 body: JSON.stringify({ rootId, closeSource: 'dashboard' }),
               }
             : {}),
+          ...(op === 'restart' ? {
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(restartOptions),
+          } : {}),
           signal: AbortSignal.timeout(dashboardSessionActionTimeoutMs(op)),
         });
       } catch (err: any) {

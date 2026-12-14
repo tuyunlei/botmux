@@ -148,18 +148,13 @@ export function currentTurnIdFromEnv(
   return resolveCurrentTurnProvenance({
     dataDir: env.SESSION_DATA_DIR,
     envSessionId: env.BOTMUX_SESSION_ID,
+    requestMessageId: env.BOTMUX_REQUEST_MESSAGE_ID,
     startPid,
   })?.turnId;
 }
 
-/**
- * The person who confirms by running this command: the caller of the current
- * turn, only when a human message opened it (`om_…` / `join_…`) AND the
- * provenance proves that caller is a human (a peer bot's message opens an
- * `om_` turn too). A wake-up the main bot acted on by itself — even one a
- * newer message overtook — has no confirmer. Undefined = unknown; callers
- * record nothing rather than guess. May throw like the provenance resolver.
- */
+/** A verified human requester may confirm. A workflow event wake carries
+ * its own run authority and cannot confirm on behalf of a person. */
 export function currentTurnConfirmerFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   startPid: number = process.ppid,
@@ -168,10 +163,10 @@ export function currentTurnConfirmerFromEnv(
   const provenance = resolveCurrentTurnProvenance({
     dataDir: env.SESSION_DATA_DIR,
     envSessionId: env.BOTMUX_SESSION_ID,
+    requestMessageId: env.BOTMUX_REQUEST_MESSAGE_ID,
     startPid,
   });
-  if (!provenance || !isHumanInboundTurnId(provenance.turnId)) return undefined;
-  if (provenance.callerProvenHuman !== true) return undefined;
+  if (provenance?.callerProvenHuman !== true) return undefined;
   if (provenance.workflowRunEvent || provenance.overtakenWorkflowRunEvent) return undefined;
   return provenance.callerOpenId;
 }
@@ -184,6 +179,7 @@ export function chatBindingFromEnv(
     const provenance = resolveCurrentTurnProvenance({
       dataDir: env.SESSION_DATA_DIR,
       envSessionId: env.BOTMUX_SESSION_ID,
+      requestMessageId: env.BOTMUX_REQUEST_MESSAGE_ID,
       startPid,
     });
     if (provenance) {
@@ -1502,7 +1498,9 @@ export async function cmdWorkflowHost(
               const identity = await resolveV3HandoffIdentity(
                 plan.binding,
                 await (deps.handoffIdentityPolicy ?? liveHandoffIdentityPolicy)(bots),
-                { humanTurn: isHumanInboundTurnId((deps.resolveCurrentTurnId ?? currentTurnIdFromEnv)()) },
+                { humanTurn: deps.resolveCurrentTurnId
+                  ? isHumanInboundTurnId(deps.resolveCurrentTurnId())
+                  : currentTurnConfirmerFromEnv() === plan.binding.ownerOpenId && !!plan.binding.ownerOpenId },
                 { targets: plan.targets, nameOf },
               );
               handoffIdentity = identity.record;
