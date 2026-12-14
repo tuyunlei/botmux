@@ -30,6 +30,7 @@ const ALL_BOT_CONFIG_INVARIANT_CODES: readonly BotConfigInvariantError[] = [
   'codex_browser_requires_codex_app',
   'codex_browser_config_conflict',
   'existing_app_server_sandbox_conflict',
+  'explicit_send_only_requires_send_delivery',
   'invalid_sandbox_network_policy',
   'reply_delivery_unsupported',
   'sandbox_network_policy_requires_local_pty_oncall',
@@ -128,6 +129,20 @@ const SYNC_INVARIANT_SCENARIOS: readonly SyncInvariantScenario[] = [
     agent: { sandbox: { mode: 'scratch' } },
     validateDaemonWrite: (entry, body) => {
       entry.sandbox = body.mode;
+      return botConfigInvariantError(entry);
+    },
+  },
+  {
+    code: 'explicit_send_only_requires_send_delivery',
+    endpointSuffix: '/prompt-injection',
+    expectedSyncI18nKey: 'botDefaults.explicitSendOnlyRequiresSendDelivery',
+    expectedBotDefaultsI18nKey: 'botDefaults.explicitSendOnlyRequiresSendDelivery',
+    httpStatus: 400,
+    diskEntry: { cliId: 'claude-code', backendType: 'pty', explicitSendOnly: true, promptInjection: 'default' },
+    snapshot: { ...BASE_BOT },
+    agent: { promptInjection: { mode: 'none' } },
+    validateDaemonWrite: (entry, body) => {
+      entry.promptInjection = body.promptInjection;
       return botConfigInvariantError(entry);
     },
   },
