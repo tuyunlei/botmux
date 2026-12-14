@@ -6,6 +6,7 @@
  *   - 轻量入口的模块图只含叶子模块，不会被顺手 import 拖回整张 CLI 模块图。
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
@@ -25,6 +26,7 @@ import {
   tgidHasLiveThread,
 } from '../src/services/statusline-command.js';
 import {
+  clearStatuslineSnapshot,
   parseStatuslinePayload,
   readStatuslineSnapshot,
   statuslineFilePath,
@@ -283,6 +285,49 @@ int main(int argc, char **argv) {
 }
 
 describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执行', () => {
+  it('exports four Antigravity buckets with the current generation and only a digest of the native email', async () => {
+    const dataDir = makeDir();
+    const session = 'sess-agy-account';
+    const file = statuslineFilePath(dataDir, session);
+    const env = { ...baseEnv(dataDir, session), BOTMUX_STATUSLINE_GEN: 'gen-1' };
+    const reset = new Date(Date.now() + 3600_000).toISOString();
+    const email = 'Owner@Example.test';
+    const raw = JSON.stringify({
+      product: 'antigravity',
+      email,
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.75, reset_time: reset },
+        'gemini-weekly': { remaining_fraction: 0.9, reset_time: reset },
+        '3p-5h': { remaining_fraction: 1 },
+        '3p-weekly': { remaining_fraction: 0.2, reset_time: reset },
+        'gemini-other-weekly': { remaining_fraction: 0.5, reset_time: reset },
+      },
+    });
+    await runHookCommand(env, raw);
+    expect(JSON.parse(readFileSync(file, 'utf-8')).antigravity.accountSha256).toBeNull();
+    clearStatuslineSnapshot(dataDir, session, 'gen-1');
+    await runHookCommand(env, raw);
+    const written = readFileSync(file, 'utf-8');
+    expect(written).not.toContain(email);
+    expect(JSON.parse(written)).toMatchObject({
+      launchGen: 'gen-1',
+      antigravity: {
+        pid: process.pid,
+        accountSha256: createHash('sha256').update(email.toLowerCase()).digest('hex'),
+        buckets: {
+          'gemini-5h': { remainingFraction: 0.75, resetsAtMs: Date.parse(reset) },
+          'gemini-weekly': { remainingFraction: 0.9, resetsAtMs: Date.parse(reset) },
+          '3p-5h': { remainingFraction: 1 },
+          '3p-weekly': { remainingFraction: 0.2, resetsAtMs: Date.parse(reset) },
+        },
+      },
+    });
+    expect(Object.keys(JSON.parse(written).antigravity.buckets)).toHaveLength(4);
+    clearStatuslineSnapshot(dataDir, session, 'gen-2');
+    await runHookCommand(env, raw);
+    expect(() => readFileSync(file, 'utf-8')).toThrow();
+  }, 30_000);
+
   it('native effort changes and disappearance reach disk through the actual hook command', async () => {
     const dataDir = makeDir(); const env = baseEnv(dataDir, 'sess-effort');
     for (const level of ['high', 'medium', undefined]) {
