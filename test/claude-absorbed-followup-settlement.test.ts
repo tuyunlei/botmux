@@ -513,6 +513,47 @@ describe('independent quoted finals for consumed queue entries', () => {
     } finally { f.dispose(); }
   }, 40_000);
 
+  it.each(['before-ledger', 'after-ledger'])('handles a crash %s after the live worker goes idle', async boundary => {
+    const f = setup([{ turnId: 'om_D', inputConsumed: true }]);
+    const key = { ...ledgerKey, turnId: 'om_D' };
+    try {
+      const crashed = await f.quote('om_D', { BOTMUX_TEST_FINAL_CRASH: boundary });
+      expect(crashed.status, crashed.stderr).toBe(boundary === 'before-ledger' ? 86 : 87);
+      expect(crashed.writes).toHaveLength(1);
+      const original = f.ledger.read(key);
+      expect(original?.publication ?? original?.final).toMatchObject({
+        quotedFinalOrigin: { quoteMessageId: 'om_D', originTurnId: 'om_B' },
+      });
+      const idle = { sessionId: 'sid', turnId: null };
+      writeFileSync(f.markerPath, JSON.stringify(idle));
+      const retry = await f.quote('om_D', { BOTMUX_TEST_CAPTURE_HTTP: '1' });
+      expect(retry.status, retry.stderr).toBe(boundary === 'before-ledger' ? 2 : 0);
+      expect(capture(retry.stdout, 'CAPTURE_HTTP=').filter(request => request.method === 'POST' && request.type === 'message'))
+        .toEqual([]);
+      expect(f.ledger.read(key)).toEqual(original);
+      expect(f.marker()).toEqual(idle);
+      if (boundary === 'after-ledger') {
+        expect(JSON.parse(retry.stdout.trim().split('\n').at(-1)!)).toMatchObject({
+          messageId: original?.final?.messageId, turnId: 'om_D', replayed: true,
+        });
+        expect(f.replyEvents()).toMatchObject({ om_B: [], om_D: [original?.final?.messageId] });
+        const different = await f.run([...finalArgs, '--quote', 'om_D'], 'different answer', fixture, f.env);
+        expect(different.status).toBe(2);
+        expect(different.writes).toEqual([]);
+      }
+
+      // A fresh quoted final needs native consumption proof. An ordinary send
+      // from the same idle session still publishes without an active turn.
+      const unrelated = await f.quote('om_history');
+      expect(unrelated.status).toBe(2);
+      expect(unrelated.writes).toEqual([]);
+      const ordinary = await f.run(finalArgs, 'ordinary idle send', fixture, f.env);
+      expect(ordinary.status, ordinary.stderr).toBe(0);
+      expect(ordinary.writes.map(write => write.path)).toEqual(['/open-apis/im/v1/messages/om_root/reply']);
+      expect(f.marker()).toEqual(idle);
+    } finally { f.dispose(); }
+  }, 40_000);
+
   it('refuses historical, unwritten, cross-chat and wrong-topic quotes without settling anything', async () => {
     const f = setup([{ turnId: 'om_D', inputConsumed: true }, { turnId: 'om_E' }]);
     try {
