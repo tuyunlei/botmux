@@ -28,7 +28,7 @@ import { stageSessionTurnInbound, recordSessionTurnInput, readSessionTurns } fro
 import { recordBridgeReplyMarker } from '../src/services/bridge-reply-marker.js';
 import { sendCompletionHintKey } from '../src/services/send-completion-hint.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
-import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
+import { TURN_SEND_LEDGER_COMPLETED_RETENTION_MS, TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
 import { promptSuggestionReportTurn } from '../src/utils/prompt-suggestion-publisher.js';
 import { atomicWriteFileSync } from '../src/utils/atomic-write.js';
@@ -298,6 +298,7 @@ function setupSendFixture(opts: {
   replyDelivery?: 'send' | 'transcript';
   replyCardMode?: 'legacy' | 'unified';
   crossPrincipalInterruption?: boolean;
+  backendType?: DaemonSession['session']['backendType'];
 } = {}) {
   const home = makeTempDir('claude-absorbed-send-');
   const data = join(home, 'data');
@@ -340,6 +341,7 @@ function setupSendFixture(opts: {
       scope: sessionScope,
       chatType: sessionScope === 'thread' ? 'group' : 'p2p',
       workingDir: home,
+      ...(opts.backendType ? { backendType: opts.backendType } : {}),
     },
   } as DaemonSession;
   for (const turn of turns) {
@@ -372,10 +374,10 @@ function setupSendFixture(opts: {
       expect(ds.session.replyTargets?.[turnId]).toBeUndefined();
       seedPersistedSessionRows(data, 'cli_test', { sid: ds.session });
     },
-    run: async (args: string[] = [], text = 'answer A and B', script = fixture, env: NodeJS.ProcessEnv = {}) => {
+    run: async (args: string[] = [], text: string | null = 'answer A and B', script = fixture, env: NodeJS.ProcessEnv = {}) => {
       const hasMentionArg = args.some(a => a === '--mention-back' || a === '--no-mention' || a === '--mention' || a.startsWith('--mention='));
       const finalArgs = hasMentionArg ? args : ['--mention-back', ...args];
-      const result = await runFixtureScript(script, ['send', ...finalArgs, text], {
+      const result = await runFixtureScript(script, ['send', ...finalArgs, ...(text === null ? [] : [text])], {
         PATH: process.env.PATH,
         HOME: home,
         BOTS_CONFIG: join(home, 'bots.json'),
@@ -403,11 +405,12 @@ describe('independent quoted finals for consumed queue entries', () => {
   const capture = (stdout: string, prefix: string) => stdout.split('\n')
     .filter(line => line.startsWith(prefix)).map(line => JSON.parse(line.slice(prefix.length)));
 
-  function setup(queuedTurns: Array<Record<string, unknown>>) {
+  function setup(queuedTurns: Array<Record<string, unknown>>, senders: Record<string, string> = {}, backendType?: 'tmux') {
     const f = setupSendFixture({
-      turns: ids.map(id => ({ id, root: 'om_root', sender: 'ou_user_a' })),
+      turns: ids.map(id => ({ id, root: 'om_root', sender: senders[id] ?? 'ou_user_a' })),
       extraMarkerFields: { turnId: 'om_B', identityTurnId: 'om_B' },
       queuedTurns,
+      backendType,
     });
     const ledger = new TurnSendLedger(f.data);
     for (const turnId of ids) {
@@ -504,30 +507,130 @@ describe('independent quoted finals for consumed queue entries', () => {
     } finally { f.dispose(); }
   }, 50_000);
 
-  it.each(['before-ledger', 'after-ledger'])('recovers a crash %s with a shifted marker', async boundary => {
+  const shiftedCases = [
+    ...['before-ledger', 'after-ledger'].flatMap(boundary => [
+      { boundary, shape: 'text', differentSender: false, evicted: false, idle: false },
+      { boundary, shape: 'text', differentSender: true, evicted: false, idle: false },
+      { boundary, shape: 'file', differentSender: true, evicted: true, idle: false },
+      { boundary, shape: 'card', differentSender: true, evicted: true, idle: false },
+      { boundary, shape: 'proposal', differentSender: true, evicted: true, idle: false },
+    ]),
+    { boundary: 'after-ledger', shape: 'card', differentSender: true, evicted: true, idle: true },
+    { boundary: 'after-ledger', shape: 'proposal', differentSender: true, evicted: true, idle: true },
+  ];
+  it.each(shiftedCases)('recovers a crash $boundary with a shifted marker ($shape, changed sender=$differentSender, evicted=$evicted, idle=$idle)', async ({
+    boundary, shape, differentSender, evicted, idle,
+  }) => {
     const f = setup([
       { turnId: 'om_C', inputConsumed: true },
       { turnId: 'om_D', inputConsumed: true },
-    ]);
+    ], differentSender ? { om_C: 'ou_user_c', om_D: 'ou_user_durable' } : {}, shape === 'proposal' ? 'tmux' : undefined);
     try {
-      const crashed = await f.quote('om_D', { BOTMUX_TEST_FINAL_CRASH: boundary });
+      const file = join(f.home, 'test.txt');
+      writeFileSync(file, 'same bytes');
+      const proposal = join(f.home, 'proposal.json');
+      writeFileSync(proposal, JSON.stringify({ title: 'Review notes', body: 'Summarize the review', acceptLabel: 'Accept', dismissLabel: 'Dismiss' }));
+      const card = (content: string) => JSON.stringify({
+        schema: '2.0', body: { elements: [{ tag: 'markdown', content }] },
+      });
+      const request = (changed = false) => {
+        const text = changed ? 'different answer' : 'answer om_D';
+        return {
+          args: [...finalArgs, '--quote', 'om_D',
+            ...(shape === 'file' ? ['--files', file]
+              : shape === 'card' ? ['--card-json', card(text)]
+              : shape === 'proposal' ? ['--completion-proposal-file', proposal] : [])],
+          text: shape === 'card' ? null : shape === 'file' ? '' : text,
+        };
+      };
+      const env = { ...f.env, BOTMUX_TEST_CAPTURE_HTTP: '1' };
+      const run = ({ args, text }: ReturnType<typeof request>, extra = {}) => f.run(args, text, fixture, { ...env, ...extra });
+      const crashed = await run(request(), { BOTMUX_TEST_FINAL_CRASH: boundary });
       expect(crashed.status, crashed.stderr).toBe(boundary === 'before-ledger' ? 86 : 87);
       expect(crashed.writes).toHaveLength(1);
+      expect(crashed.writes[0].path).toBe('/open-apis/im/v1/messages/om_D/reply');
       const original = f.ledger.read({ ...ledgerKey, turnId: 'om_D' });
       expect(original?.publication ?? original?.final).toMatchObject({
-        quotedFinalOrigin: { quoteMessageId: 'om_D', originTurnId: 'om_B' },
+        quotedFinalOrigin: { quoteMessageId: 'om_D', originTurnId: 'om_B',
+          replayContext: { replyTargetSenderOpenId: differentSender ? 'ou_user_durable' : 'ou_user_a' } },
       });
-      writeFileSync(f.markerPath, JSON.stringify({
+      if (shape === 'proposal') {
+        expect(crashed.writes[0].body.content).toContain('completion_proposal_decide');
+        if (boundary === 'before-ledger') expect(original?.publication?.providerUuid).toBe(crashed.writes[0].body.uuid);
+      }
+      writeFileSync(f.markerPath, JSON.stringify(idle ? { sessionId: 'sid', turnId: null } : {
         ...f.marker(), turnId: 'om_C', queuedTurnId: 'om_D',
         queuedTurns: [{ turnId: 'om_D', inputConsumed: true }],
       }));
-      const retry = await f.quote('om_D');
+      if (evicted) f.evictReplyRoute('om_D', 'ou_later_sender');
+
+      if (shape === 'file') writeFileSync(file, 'new! bytes');
+      const noProviderWrites = (stdout: string) => expect(capture(stdout, 'CAPTURE_HTTP=')
+        .filter(entry => entry.method === 'POST' && ['file', 'image', 'message'].includes(entry.type))).toEqual([]);
+      const changed = await run(request(true));
+      expect(changed.status, changed.stderr).toBe(2);
+      noProviderWrites(changed.stdout);
+      if (shape === 'file') writeFileSync(file, 'same bytes');
+      const differentRecipient = await run({ ...request(), args: [
+        ...request().args.filter(arg => arg !== '--no-mention'), '--mention', 'ou_other',
+      ] });
+      expect(differentRecipient.status, differentRecipient.stderr).toBe(2);
+      noProviderWrites(differentRecipient.stdout);
+
+      const retry = await run(request());
       expect(retry.status, retry.stderr).toBe(0);
       expect(retry.writes).toEqual([]);
-      expect(f.marker().turnId).toBe('om_C');
+      if (boundary === 'before-ledger') {
+        expect(capture(retry.stdout, 'CAPTURE_DEDUPED=')).toMatchObject([{ uuid: crashed.writes[0].body.uuid }]);
+      } else {
+        noProviderWrites(retry.stdout);
+        expect(JSON.parse(retry.stdout.trim().split('\n').at(-1)!)).toMatchObject({
+          messageId: original?.final?.messageId, replayed: true, turnId: 'om_D',
+        });
+      }
+      expect(f.marker().turnId).toBe(idle ? null : 'om_C');
       expect(f.marker().queuedTurns).toBeUndefined();
-      expect(f.final('om_D')).toMatchObject({ quotedFinalOrigin: { originTurnId: 'om_B' } });
+      expect(f.final('om_D')).toMatchObject({
+        quotedFinalOrigin: { originTurnId: 'om_B', replayContext: { replyTargetSenderOpenId: differentSender ? 'ou_user_durable' : 'ou_user_a' } },
+      });
       expect(f.replyEvents()).toMatchObject({ om_B: [], om_C: [], om_D: [f.final('om_D')!.messageId] });
+    } finally { f.dispose(); }
+  }, 40_000);
+
+  it('addresses mention-back to the consumed quoted sender and keeps that address after eviction', async () => {
+    const f = setup([{ turnId: 'om_D', inputConsumed: true }], { om_C: 'ou_user_c', om_D: 'ou_user_durable' });
+    const args = ['--quote', 'om_D', '--response-kind', 'final', '--mention-back'];
+    try {
+      const first = await f.run(args, 'answer D', fixture, { ...f.env, BOTMUX_TEST_FINAL_CRASH: 'before-ledger' });
+      expect(first.status, first.stderr).toBe(86);
+      expect(first.writes[0].body.content).toContain('ou_user_durable');
+      expect(first.writes[0].body.content).not.toContain('ou_user_a');
+      writeFileSync(f.markerPath, JSON.stringify({ sessionId: 'sid', turnId: 'om_C' }));
+      f.evictReplyRoute('om_D', 'ou_later_sender');
+      const retry = await f.run(args, 'answer D', fixture, f.env);
+      expect(retry.status, retry.stderr).toBe(0);
+      expect(retry.writes).toEqual([]);
+      expect(capture(retry.stdout, 'CAPTURE_DEDUPED=')).toMatchObject([{ uuid: first.writes[0].body.uuid }]);
+      expect(f.final('om_D')?.quotedFinalOrigin?.replayContext?.replyTargetSenderOpenId).toBe('ou_user_durable');
+    } finally { f.dispose(); }
+  }, 40_000);
+
+  it('does not republish if a committed quoted receipt expires during active replay', async () => {
+    const f = setup([{ turnId: 'om_D', inputConsumed: true }]);
+    try {
+      const first = await f.quote('om_D', { BOTMUX_TEST_FINAL_CRASH: 'after-ledger' });
+      expect(first.status, first.stderr).toBe(87);
+      const key = { ...ledgerKey, turnId: 'om_D' };
+      const row = f.ledger.read(key)!;
+      row.final!.deliveredAtMs = Date.now() - TURN_SEND_LEDGER_COMPLETED_RETENTION_MS - 1000;
+      writeFileSync(f.ledger.recordPath(key), JSON.stringify(row));
+      unlinkSync(join(f.ledger.directory, '.completed-prune'));
+      writeFileSync(f.markerPath, JSON.stringify({ sessionId: 'sid', turnId: 'om_C' }));
+      const retry = await f.quote('om_D', { BOTMUX_TEST_CAPTURE_HTTP: '1' });
+      expect(retry.status, retry.stderr).toBe(2);
+      expect(capture(retry.stdout, 'CAPTURE_HTTP=').filter(entry => entry.method === 'POST' && entry.type === 'message')).toEqual([]);
+      expect(f.ledger.read(key)).toBeUndefined();
+      expect(f.marker().turnId).toBe('om_C');
     } finally { f.dispose(); }
   }, 40_000);
 
