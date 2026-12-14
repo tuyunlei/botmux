@@ -1,3 +1,4 @@
+import { selectHumanRequest } from '../src/core/current-turn-provenance.js';
 import { configuredCliExecutionMode, delegatedCliExecutionAllowed } from '../src/core/cli-execution-mode.js';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID } from '../src/core/schedule-result-targets.js';
 import { matchingScheduleBotGrant } from '../src/core/schedule-bot-grant.js';
@@ -49,10 +50,13 @@ const route = source.statements.find(node => ts.isExpressionStatement(node)
 const handler = (route.expression as ts.CallExpression).arguments[2];
 const callerHelper = source.statements.find(node => ts.isFunctionDeclaration(node)
   && node.name?.text === 'scheduleCallerForTurn');
+const requestHelper = source.statements.find(node => ts.isFunctionDeclaration(node)
+  && node.name?.text === 'scheduleRequestForTurn');
 const workingDirHelper = source.statements.find(node => ts.isFunctionDeclaration(node)
   && node.name?.text === 'capabilityScheduleWorkingDir');
 const code = ts.transpileModule(`${callerHelper?.getText(source) ?? ''}
 ${workingDirHelper?.getText(source) ?? ''}
+${requestHelper?.getText(source) ?? ''}
 const handler = ${handler.getText(source)}`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 }).outputText;
@@ -104,7 +108,9 @@ function harness(overrides: Record<string, unknown> = {}) {
     readGlobalConfig: () => ({ scheduleDelegation: { createEnabled: true } }),
     getBot: () => ({ config: { triggerUserAuth: { enabled: true,
       tools: ['lark-cli', 'bytedcli'] } } }),
-    pickTurnReplyTarget, dispatchCallerFromReply, registryTurnMayAuthenticateHuman,
+    pickTurnReplyTarget, dispatchCallerFromReply, registryTurnMayAuthenticateHuman, selectHumanRequest,
+    findAuthenticatedAncestorSessionContext: vi.fn(),
+    readAttestedProcessStartIdentity: () => 'live', config,
     isSilentMessageListenerSession, messageListenerSendBlocked,
     getMessageChatId: vi.fn(async (): Promise<string | null> => null),
     dispatchUserForTurn: async () => ({
@@ -1200,6 +1206,75 @@ describe('schedules created by a silent message listener task', () => {
 
 describe('until-done schedule creation', () => {
   const untilDone = { deadline: '2026-11-20T00:00:00.000Z' };
+
+  function proposalWithTwoPeople() {
+    const h = directHumanHarness();
+    const turnId = 'trg_proposal_verified';
+    const followup = 'om_from_second_person';
+    const dispatchAttempt = 3;
+    const sessionId = h.ds.session.sessionId;
+    Object.assign(h.ds.managedTurnOrigin, { turnId, dispatchAttempt });
+    h.ds.activeInteractiveTurn = undefined;
+    h.ds.session.replyTargets = {
+      [turnId]: { senderOpenId: 'ou_first', participants: [{ openId: 'ou_first', isBot: false }],
+        verifiedRequest: { turnId, messageId: 'om_first' } },
+      [followup]: { senderOpenId: 'ou_second', participants: [{ openId: 'ou_second', isBot: false }],
+        verifiedRequest: { turnId: followup, messageId: followup } },
+    };
+    h.ds.localProcessAttestation = { cliPid: 456, cliProcStart: 'live' };
+    const marker = { markerPid: 456, procStart: 'live', sessionId, turnId, dispatchAttempt,
+      queuedTurns: [{ turnId: followup, inputConsumed: true,
+        absorbedIntoTurnId: turnId, absorbedIntoDispatchAttempt: dispatchAttempt }] };
+    h.scope.findAuthenticatedAncestorSessionContext.mockReturnValue(marker);
+    h.scope.getDashboardAdminOpenIds = () => ['ou_first', 'ou_second'];
+    h.scope.listChatMemberOpenIds = async () => ['ou_first', 'ou_second'];
+    Object.assign(h.body, { originTurnId: turnId, originDispatchAttempt: dispatchAttempt });
+    Object.assign(h.body.task, { untilDone: { deadline: '2099-01-01T00:00:00Z' }, notify: ['expired'] });
+    return { h, marker, followup, turnId };
+  }
+
+  it('creates until-done for the trusted proposal requester even after the quote advances', async () => {
+    const { h, marker, turnId } = proposalWithTwoPeople();
+    marker.queuedTurns[0].inputConsumed = false;
+    h.ds.session.quoteTargetId = 'om_from_second_person';
+    expect(await h.run()).toMatchObject({ status: 201 });
+    expect(h.scope.scheduler.addTask).toHaveBeenCalledWith(expect.objectContaining({
+      owner: { kind: 'human', openId: 'ou_first', unionId: 'on_user' },
+      notify: ['expired'], untilDone: expect.anything(),
+    }), expect.objectContaining({ directTurn: expect.objectContaining({ turnId, sourceMessageId: 'om_first' }) }));
+  });
+
+  it('attributes an explicitly chosen absorbed request to its own sender and message', async () => {
+    const { h, followup } = proposalWithTwoPeople();
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_request_unproven' } });
+    h.body.requestMessageId = followup;
+    expect(await h.run()).toMatchObject({ status: 201 });
+    expect(h.scope.scheduler.addTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      owner: { kind: 'human', openId: 'ou_second', unionId: 'on_user' },
+    }), expect.objectContaining({ directTurn: expect.objectContaining({ turnId: followup, sourceMessageId: followup }) }));
+  });
+
+  it('refuses stale capability and withdrawal of native consumption before commit', async () => {
+    const { h, followup, marker } = proposalWithTwoPeople();
+    h.body.requestMessageId = followup;
+    h.body.originCapability = 'a'.repeat(64);
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_delegation_origin_unproven' } });
+    h.body.originCapability = h.ds.managedTurnOrigin.capability;
+    h.scope.resolveUnionIdFromOpenId = async () => {
+      marker.queuedTurns[0].inputConsumed = false;
+      return 'on_user';
+    };
+    expect(await h.run()).toMatchObject({ status: 409, value: { error: 'schedule_delegation_turn_changed' } });
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+
+  it('refuses an unproven trigger even when it quotes a known human', async () => {
+    const { h, followup, turnId } = proposalWithTwoPeople();
+    delete h.ds.session.replyTargets[turnId].verifiedRequest;
+    h.body.requestMessageId = followup;
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_request_unproven' } });
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
 
   it('passes until-done and notify settings from a direct human turn to addTask', async () => {
     const h = directHumanHarness();

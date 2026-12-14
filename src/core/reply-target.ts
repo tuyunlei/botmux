@@ -263,26 +263,6 @@ export interface TurnReplyTarget extends Omit<ReplyTargetEntry, 'updatedAt'> {
   updatedAt?: string;
 }
 
-/** Whether `turnId`'s per-turn registry entry may authenticate schedule /
- * workflow mutations as a human caller. Shared by the daemon
- * (scheduleCallerForTurn) and the CLI-side provenance resolver so both enforce
- * ONE rule:
- * - `om_` turns are real Lark messages — the daemon writes their entry at turn
- *   begin with the real sender;
- * - `join_<uuid>` is the daemon-minted auto-start-on-join first turn — its
- *   entry is written at session birth with the operator who added the bot;
- * - recovery-minted continuations are excluded STRUCTURALLY, never by prefix:
- *   ordinary auto-recovery clones the original entry under a new turn id
- *   (ordinaryTurnRecovery.currentTurnId ≠ logicalTurnId), failed-turn recovery
- *   re-dispatches as failedTurnRecovery.turnId, and readonly task continuation
- *   clones the same way (readonlyTaskContinuation.currentTurnId ≠
- *   logicalTurnId). A copied identity is not a new human request —
- *   user-triggered retry included (fail-closed until a maintainer decides
- *   explicit retry should re-authenticate). The `!== logicalTurnId` half is
- *   load-bearing in all three: an ARMED-but-not-yet-continued recovery state
- *   keeps logicalTurnId === currentTurnId on the live turn;
- * - every other synthetic mint (trg_, bmx-*, …) is refused here regardless of
- *   what its registry entry carries. */
 /** Whether `turnId` names a turn a human message opened (`om_…` inbound
  *  message, `join_…` auto-start join). Every synthetic turn — `schedule:…`,
  *  `trg_…`, `board:…`, `workflow-event:…` — has no human behind it. */
@@ -295,7 +275,7 @@ export function registryTurnMayAuthenticateHuman(
     ordinaryTurnRecovery?: { logicalTurnId: string; currentTurnId: string };
     failedTurnRecovery?: { turnId: string };
     readonlyTaskContinuation?: { logicalTurnId: string; currentTurnId: string };
-    replyTargets?: Record<string, { crossChatOrigin?: unknown; senderOpenId?: string }>;
+    replyTargets?: Record<string, { crossChatOrigin?: unknown; senderOpenId?: string; verifiedRequest?: ReplyTargetEntry['verifiedRequest'] }>;
     turnReplyContexts?: Record<string, { crossChatOrigin?: unknown; target?: unknown }>;
   },
   turnId: string,
@@ -311,10 +291,13 @@ function turnIdIsFreshHumanInbound(
     ordinaryTurnRecovery?: { logicalTurnId: string; currentTurnId: string };
     failedTurnRecovery?: { turnId: string };
     readonlyTaskContinuation?: { logicalTurnId: string; currentTurnId: string };
+    replyTargets?: Record<string, { verifiedRequest?: ReplyTargetEntry['verifiedRequest'] }>;
   },
   turnId: string,
 ): boolean {
-  if (!isHumanInboundTurnId(turnId)) return false;
+  // Old rows predate explicit ingress evidence. Keep their native/join compatibility.
+  const proof = s.replyTargets?.[turnId]?.verifiedRequest;
+  if (proof ? proof.turnId !== turnId || !proof.messageId : !isHumanInboundTurnId(turnId)) return false;
   const ordinary = s.ordinaryTurnRecovery;
   if (ordinary && ordinary.currentTurnId === turnId && turnId !== ordinary.logicalTurnId) return false;
   if (s.failedTurnRecovery?.turnId === turnId) return false;
@@ -361,7 +344,7 @@ export function registryCrossChatHumanSender(
     readonlyTaskContinuation?: { logicalTurnId: string; currentTurnId: string };
     replyTargets?: Record<string, {
       crossChatOrigin?: unknown;
-      senderOpenId?: string;
+      senderOpenId?: string; verifiedRequest?: ReplyTargetEntry['verifiedRequest'];
       participants?: Array<{ openId?: string; isBot?: boolean }>;
     }>;
     turnReplyContexts?: Record<string, { crossChatOrigin?: unknown }>;
@@ -626,7 +609,7 @@ export function beginReplyTargetTurn(
   replyRootId: string | undefined,
   turnId: string,
   nowIso = new Date().toISOString(),
-  opts?: { quoteOnly?: boolean; substitute?: boolean; substituteReplyAsOwner?: boolean; senderOpenId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; recordOnly?: boolean; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
+  opts?: { quoteOnly?: boolean; substitute?: boolean; substituteReplyAsOwner?: boolean; senderOpenId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; verifiedSourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; recordOnly?: boolean; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
 ): void {
   if (isLarkChatId(replyRootId)) replyRootId = undefined;
   // #597: the frozen per-turn dispatch context — the authoritative reply target
@@ -694,9 +677,11 @@ export function beginReplyTargetTurn(
   // flag remains chat-only so card/footer semantics cannot change.
   const isChatScope = ds.scope === 'chat';
   const targets = { ...(ds.session.replyTargets ?? {}) };
+  const verifiedMessageId = opts?.verifiedSourceMessageId ?? (!opts?.synthetic ? opts?.sourceMessageId : undefined);
   targets[turnId] = {
     ...(isChatScope && replyRootId ? { rootMessageId: replyRootId } : {}),
     updatedAt: nowIso,
+    ...(verifiedMessageId ? { verifiedRequest: { turnId, messageId: verifiedMessageId } } : {}),
     ...(isChatScope ? { quoteOnly: opts?.quoteOnly, substitute: opts?.substitute } : {}),
     ...(opts?.substitute && opts?.substituteReplyAsOwner === true ? {
       substituteOwnerDelivery: true,

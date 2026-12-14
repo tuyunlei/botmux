@@ -34,6 +34,7 @@ const MAIN = 'cli_real';
 const TASK_ID = 'abcdef12';
 const SCHEDULED_TURN = `schedule:${TASK_ID}:12345678-1234-1234-1234-123456789abc`;
 const HUMAN_TURN = 'om_owner_message';
+const PROPOSAL_TURN = 'trg_proposal_verified';
 const OWNER = 'ou_task_owner';
 const BOTS = [
   { larkAppId: MAIN, name: 'main', cliId: 'claude-code', workingDir: '/tmp', triggerUserAuth: { enabled: true, tools: ['lark-cli', 'bytedcli'] } },
@@ -60,7 +61,14 @@ function sessionTurn(turnId: string, pid: number) {
     sessionId: 'sess-1', status: 'active', scope: 'thread', larkAppId: MAIN, chatId: 'oc_a', chatType: 'group',
     rootMessageId: 'om_root', ownerOpenId: 'ou_session_owner',
     // OWNER's own message is the live quote turn.
-    ...(turnId === HUMAN_TURN ? { quoteTargetId: HUMAN_TURN, lastCallerOpenId: OWNER } : {}),
+    ...(turnId !== SCHEDULED_TURN ? {
+      quoteTargetId: HUMAN_TURN,
+      lastCallerOpenId: OWNER,
+      replyTargets: { [turnId]: { senderOpenId: OWNER,
+        participants: [{ openId: OWNER, isBot: false }],
+        verifiedRequest: { turnId, messageId: HUMAN_TURN },
+      } },
+    } : {}),
   } });
   const botDir = join(dirname(dataDir), 'bots', MAIN);
   mkdirSync(botDir, { recursive: true });
@@ -121,8 +129,8 @@ describe('Saved Workflow run from a scheduled turn', () => {
     expect(materialized.executorNote).toMatch(/这个 run 不带发起人身份.*write → cli_doc/);
   });
 
-  it('the same person\'s own message does freeze them', async () => {
-    const { run, asked } = await savedRun(HUMAN_TURN);
+  it.each([HUMAN_TURN, PROPOSAL_TURN])('freezes the verified requester for %s', async turnId => {
+    const { run, asked } = await savedRun(turnId);
     const materialized = await run;
     expect(asked).toEqual([[MAIN, OWNER]]);
     expect(frozenHandoffIdentity(loadAuthorizedV3Run(materialized.runDir).envelope)).toMatchObject({ openId: OWNER, unionId: 'on_task_owner' });
@@ -199,8 +207,8 @@ describe('Gate-2 approve-dag from a scheduled turn (default current-turn provena
     expect(envelope.authorization).toMatchObject({ handoffIdentity: { unavailable: 'not_human_turn' } });
   });
 
-  it('the initiator\'s own message approves and freezes them', async () => {
-    const { runDir, asked, error } = await approveIn(HUMAN_TURN);
+  it.each([HUMAN_TURN, PROPOSAL_TURN])('the verified initiator approves and freezes them for %s', async turnId => {
+    const { runDir, asked, error } = await approveIn(turnId);
     expect(error).toBeUndefined();
     expect(asked).toEqual([[MAIN, OWNER]]);
     expect(frozenHandoffIdentity(loadAuthorizedV3Run(runDir).envelope)).toMatchObject({ openId: OWNER, unionId: 'on_task_owner' });

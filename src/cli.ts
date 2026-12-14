@@ -105,6 +105,7 @@ import { resolveBotmuxDataDir } from './core/data-dir.js';
 import { LarkTurnRecall } from './services/lark-turn-recall.js';
 import {
   CurrentTurnProvenanceError,
+  HumanRequestSelectionError,
   resolveCurrentTurnProvenance,
 } from './core/current-turn-provenance.js';
 import { ENTRY_SUBCOMMANDS, entryForSubcommand, resolveEntrySpawn } from './core/self-spawn.js';
@@ -8640,6 +8641,29 @@ async function cmdSessionSwitchBackend(argv: string[]): Promise<void> {
   if (failed > 0) process.exitCode = 1;
 }
 
+async function cmdSessionRestart(argv: string[]): Promise<void> {
+  const usage = '用法: botmux session restart <session-id> [--silent]';
+  if (argv.includes('--help') || argv.includes('-h')) {
+    console.log(usage);
+    return;
+  }
+  const ids = argv.filter(arg => arg !== '--silent');
+  if (ids.length !== 1 || ids[0].startsWith('-')) throw new Error(usage);
+  const session = loadSessions().get(ids[0]);
+  if (session?.status !== 'active' || !session.larkAppId) throw new Error('未找到活跃会话');
+  const daemon = findDaemon(session.larkAppId);
+  if (!daemon?.ipcPort) throw new Error('当前 Bot daemon 不在线');
+  const response = await fetchDaemonIpc(daemon.ipcPort,
+    `/api/sessions/${encodeURIComponent(session.sessionId)}/restart`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ silent: argv.includes('--silent') }),
+    }, loadDaemonIpcSecret());
+  const body = await response.json() as { ok?: boolean; message?: string; error?: string };
+  if (!response.ok || !body.ok) throw new Error(body.message ?? body.error ?? `HTTP ${response.status}`);
+  console.log('已提交会话重启');
+}
+
 async function cmdSessionRename(argv: string[]): Promise<void> {
   if (argv.includes('--help') || argv.includes('-h')) {
     console.log(`botmux session rename — 更新当前会话的 botmux 标题
@@ -10115,6 +10139,7 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
   start       启动 daemon，并启动 mode=auto 的插件 service
               可用 --companion-secret-file <绝对路径> --companion-bot <appId> 开启封闭本机 Companion API
   stop        停止 daemon（默认不停止插件 service；--with-plugin 显式停止 mode=auto 的插件 service）
+  session restart <session-id> [--silent]  重启单个会话，--silent 跳过飞书通知
   restart     重启 daemon（同样接受 --companion-secret-file / --companion-bot；--with-plugin 显式先停再启动 auto service）
   deployment identity|verify --json
               查询构建身份或执行本机配置的部署前验证；必选测试失败时拒绝启动、重启或切换全局命令
@@ -10587,8 +10612,10 @@ async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' =
     provenance = resolveCurrentTurnProvenance({
       dataDir,
       envSessionId: process.env.BOTMUX_SESSION_ID,
+      requestMessageId: process.env.BOTMUX_REQUEST_MESSAGE_ID,
     });
   } catch (hostError) {
+    if (hostError instanceof HumanRequestSelectionError || process.env.BOTMUX_REQUEST_MESSAGE_ID !== undefined) throw hostError;
     // A one-shot is marked completed as soon as its model turn is dispatched,
     // before that turn has finished. Only in that exact state may the daemon's
     // live process/turn proof bridge the short authorization window. Historical
@@ -10676,7 +10703,7 @@ async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' =
     // the same verdict authoritatively). macOS can retain host ancestry while
     // denying bots.json, so consult the managed origin even when PID
     // provenance succeeded.
-    attested ??= await attestCurrentOrigin();
+    if (process.env.BOTMUX_REQUEST_MESSAGE_ID === undefined) attested ??= await attestCurrentOrigin();
     if (attested) {
       if (attested.sessionId !== provenance.sessionId || attested.turnId !== provenance.turnId
         || attested.larkAppId !== provenance.larkAppId || attested.callerOpenId !== provenance.callerOpenId) {
@@ -10697,14 +10724,16 @@ async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' =
       ownerUnionId = requireScheduleCreatorUnionId(authorizeOwnerlessScheduleCreator(caller));
     }
   } else {
-    attested ??= await attestCurrentOrigin();
+    if (process.env.BOTMUX_REQUEST_MESSAGE_ID === undefined) attested ??= await attestCurrentOrigin();
     try {
       await requireScheduleCallerOperator({
         dataDir,
         appId: s.larkAppId,
         provenance,
         attested,
-        attest: attestCurrentOrigin,
+        attest: () => process.env.BOTMUX_REQUEST_MESSAGE_ID === undefined
+          ? attestCurrentOrigin()
+          : Promise.resolve(undefined),
       });
     } catch (operatorErr) {
       // The check above is the administrator allowlist verdict. A talker task
@@ -11204,6 +11233,7 @@ Context flags: --session-id, --lark-app-id, --chat-id, --working-dir/--repo`);
 }
 
 async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
+  const requestMessageId = process.env.BOTMUX_REQUEST_MESSAGE_ID;
   const remoteRunnerSessionTool = rest.includes('--remote-runner-session-tool');
   if (remoteRunnerSessionTool && process.env.BOTMUX_HOST_RELAY_AUTHORIZED !== '1') {
     console.error('botmux schedule refused: --remote-runner-session-tool requires the owning worker\'s live turn authority');
@@ -11399,9 +11429,18 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
 
     let cur = frozenRelaySession ?? await detectCurrentSession() ?? await detectConfinedCurrentSession();
     let creatorAuthError: unknown;
+    let expectedRequestTurnId: string | undefined;
     if (!trustedRemoteRunnerRelay) {
-      try { cur = await detectAuthenticatedCurrentSession() ?? cur; }
-      catch (error) { creatorAuthError = error; }
+      try {
+        const authenticated = await detectAuthenticatedCurrentSession();
+        if (authenticated) {
+          cur = authenticated;
+          expectedRequestTurnId = authenticated.turnId;
+        }
+      } catch (error) {
+        if (error instanceof HumanRequestSelectionError) throw error;
+        creatorAuthError = error;
+      }
     }
     // Match both `--run-as x` and `--run-as=x`: the includes() idiom used for
     // other flags only catches the spaced form, and an agent in a session using
@@ -11632,7 +11671,9 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
             path: SCHEDULE_DELEGATED_ADD_ROUTE,
             sessionId: cur.sessionId,
             larkAppId,
+            requireOriginClaim: requestMessageId !== undefined,
             body: {
+              requestMessageId, expectedRequestTurnId,
               ...(trustedRemoteRunnerRelay ? { remoteRunnerSessionTool: true } : {}),
               ...(remoteRunnerControllerOpenId ? { remoteRunnerControllerOpenId } : {}),
               task: {
@@ -11671,6 +11712,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
             // particular, a delegated child must surface the explicit
             // no-grandchildren or per-turn quota refusal.
             if (daemonMessage) throw new Error(daemonMessage);
+            if (body.error === 'schedule_request_unproven' && body.detail) throw new Error(body.detail);
             if (creatorAuthError) throw creatorAuthError;
             throw new Error(body.detail ?? body.error ?? `HTTP ${response.status}`);
           }
@@ -11749,7 +11791,9 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
           path: SCHEDULE_MANAGED_MUTATE_ROUTE,
           sessionId: cur?.sessionId ?? '',
           larkAppId: larkAppId!,
-          body: { action: 'update', id: task.id, larkAppId, messageTrigger: addMessageTrigger },
+          requireOriginClaim: requestMessageId !== undefined,
+          body: { action: 'update', id: task.id, larkAppId, messageTrigger: addMessageTrigger,
+            requestMessageId, expectedRequestTurnId },
         });
         const body = await response.json() as { ok?: boolean; error?: string; task?: ManagedScheduleUpdateReceipt };
         if (response.ok && body.ok === true && body.task && 'messageTrigger' in body.task) receipt = body.task;
@@ -11798,9 +11842,10 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
   const scheduledSelfManageCandidate = !!mutationSession?.turnId
     && mutationSession.turnId.startsWith('schedule:')
     && (pauseOrRemove || sub === 'done');
-  if (!trustedRemoteRunnerRelay
-      && sub !== 'update' && mutationSession && !scheduledSelfManageCandidate && !pauseOrRemove) {
-    await detectAuthenticatedCurrentSession('operate', id);
+  let expectedRequestTurnId: string | undefined;
+  if (!trustedRemoteRunnerRelay && requestMessageId === undefined
+      && (sub === 'update' || (mutationSession && !scheduledSelfManageCandidate && !pauseOrRemove))) {
+    expectedRequestTurnId = (await detectAuthenticatedCurrentSession('operate', id))?.turnId;
   }
   const managedMutation = async (
     action: 'update' | 'remove' | 'pause' | 'resume' | 'run' | 'done',
@@ -11831,7 +11876,9 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
         path: SCHEDULE_MANAGED_MUTATE_ROUTE,
         sessionId: mutationSession?.sessionId ?? '',
         larkAppId: mutationAppId,
+        requireOriginClaim: requestMessageId !== undefined,
         body: {
+          requestMessageId, expectedRequestTurnId,
           ...(trustedRemoteRunnerRelay ? { remoteRunnerSessionTool: true } : {}),
           ...(remoteRunnerControllerOpenId ? { remoteRunnerControllerOpenId } : {}),
           action,
@@ -11843,9 +11890,9 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     } catch (error) {
       throw new Error(`无法连接当前 Bot daemon；未执行任何定时任务修改：${error instanceof Error ? error.message : String(error)}`);
     }
-    const body = await response.json() as { ok?: boolean; error?: string; replay?: boolean; task?: ManagedScheduleUpdateReceipt };
+    const body = await response.json() as { ok?: boolean; error?: string; detail?: string; replay?: boolean; task?: ManagedScheduleUpdateReceipt };
     if (!response.ok || body.ok !== true) {
-      throw new Error(scheduleIpcErrorMessage(body.error)
+      throw new Error(scheduleIpcErrorMessage(body.error) ?? body.detail
         ?? (body.error ? describeUntilDoneError(body.error) : `HTTP ${response.status}`));
     }
     return { replay: body.replay === true, ...(body.task && typeof body.task === 'object' ? { task: body.task } : {}) };
@@ -11859,7 +11906,6 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       // the rest through the Dashboard's compound edit, which rebinds a
       // protected precondition host-side.
       const updates = scheduleUpdate!;
-      if (!trustedRemoteRunnerRelay) await detectAuthenticatedCurrentSession('operate', id);
       const { task } = await managedMutation('update', { ...updates });
       if (updates.schedule !== undefined && task?.schedule !== updates.schedule) {
         // A daemon from before frequency edits ignores the field it does not
@@ -25233,11 +25279,8 @@ async function proveLiveScheduledTurn(
 }
 
 /**
- * The verified caller of THIS turn and the session it runs in. Unlike
- * detectAuthenticatedCurrentSession (schedule ownership), it does not require
- * caller === session owner: in a group the session owner can be whoever spoke
- * first, and the bot's real owner must still be able to invite there. Who may
- * invite is decided separately by {@link assertBotsInviteCallerIsOperator}.
+ * Verify the caller of this request independently of the session owner.
+ * Who may invite is decided separately by {@link assertBotsInviteCallerIsOperator}.
  * Returns null only when there is no botmux turn at all.
  */
 async function authenticateBotsInviteTurn(): Promise<BotsInviteTurn | null> {
@@ -25250,8 +25293,10 @@ async function authenticateBotsInviteTurn(): Promise<BotsInviteTurn | null> {
     // target chat is scoped to where that human spoke).
     provenance = resolveCurrentTurnProvenance({
       dataDir, envSessionId: process.env.BOTMUX_SESSION_ID, allowCrossChatFollowedTurn: true,
+      requestMessageId: process.env.BOTMUX_REQUEST_MESSAGE_ID,
     });
   } catch (hostError) {
+    if (hostError instanceof HumanRequestSelectionError || process.env.BOTMUX_REQUEST_MESSAGE_ID !== undefined) throw hostError;
     // Auto-completed one-shot scheduled tasks are disabled while their turn is
     // still running; bridge via the daemon's exact-turn liveness proof before
     // falling back to the managed-origin (bwrap) attestation.
@@ -28144,6 +28189,11 @@ switch (command) {
     // `botmux session rename` lives in cli.ts (same file as
     // postSessionCliIpc/findAncestorSessionContext, no import cycle); every
     // other session subcommand stays in cli/session-command.ts.
+    if (process.argv[3] === 'restart') {
+      try { await cmdSessionRestart(process.argv.slice(4)); }
+      catch (error) { console.error(String(error)); process.exitCode = 1; }
+      break;
+    }
     if (process.argv[3] === 'rename') {
       await cmdSessionRename(process.argv.slice(4));
       break;
