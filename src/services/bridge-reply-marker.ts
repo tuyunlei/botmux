@@ -24,6 +24,9 @@ export interface RecordBridgeReplyMarkerInput {
   turnId?: string;
   dispatchAttempt?: number;
   replyTurnId?: string;
+  /** Execution provenance for an independently answered queued input. */
+  originTurnId?: string;
+  originDispatchAttempt?: number;
   terminalCarrier?: BridgeSendMarker['terminalCarrier'];
   replyCardResponseKind?: BridgeSendMarker['replyCardResponseKind'];
   terminalIndependent?: true;
@@ -122,6 +125,8 @@ function buildBridgeReplyMarker(input: RecordBridgeReplyMarkerInput): BridgeSend
     ...(input.taskDelivery ? { taskDelivery: input.taskDelivery } : {}),
     ...(input.turnId ? { turnId: input.turnId } : {}),
     ...(input.replyTurnId ? { replyTurnId: input.replyTurnId } : {}),
+    ...(input.originTurnId ? { originTurnId: input.originTurnId } : {}),
+    ...(input.originDispatchAttempt !== undefined ? { originDispatchAttempt: input.originDispatchAttempt } : {}),
     ...(input.dispatchAttempt !== undefined ? { dispatchAttempt: input.dispatchAttempt } : {}),
     ...(input.terminalCarrier ? { terminalCarrier: input.terminalCarrier } : {}),
     ...(input.replyCardResponseKind ? { replyCardResponseKind: input.replyCardResponseKind } : {}),
