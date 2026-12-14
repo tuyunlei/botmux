@@ -25,12 +25,14 @@
  * atomic-write），`test/statusline-entry-imports.test.ts` 守着这条边界。
  */
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolveBotmuxDataDir } from '../core/data-dir.js';
 import {
   parseStatuslinePayload,
   STATUSLINE_WRITE_DEDUPE_MS,
   statuslineFilePath,
+  statuslineGenerationPath,
   writeStatuslineSnapshot,
   type StatuslineSnapshot,
 } from './statusline-snapshot.js';
@@ -81,7 +83,7 @@ function contentKey(
   ignoreFiveHourReset = false,
   ignoreSevenDayReset = false,
 ): string {
-  const { ts: _ts, ...rest } = snap;
+  const { ts: _ts, antigravity: _antigravity, ...rest } = snap;
   if (ignoreFiveHourReset) delete rest.fiveHourResetsAtMs;
   if (ignoreSevenDayReset) delete rest.sevenDayResetsAtMs;
   return JSON.stringify(Object.keys(rest).sort().map(k => [k, (rest as Record<string, unknown>)[k]]));
@@ -136,16 +138,45 @@ export function shouldSkipStatuslineWrite(
   if (ignoreSevenDayReset && !relativeResetEquivalent(prevSnap.sevenDayResetsAtMs, next.sevenDayResetsAtMs, next.ts, age)) {
     return false;
   }
+  const prevAgy = prevSnap.antigravity;
+  const nextAgy = next.antigravity;
+  if (prevAgy || nextAgy) {
+    if (!prevAgy?.buckets || !nextAgy || prevAgy.accountSha256 !== nextAgy.accountSha256 || prevAgy.pid !== nextAgy.pid) return false;
+    const ids = Object.keys(nextAgy.buckets) as (keyof typeof nextAgy.buckets)[];
+    if (Object.keys(prevAgy.buckets).length !== ids.length) return false;
+    for (const id of ids) {
+      const previous = prevAgy.buckets[id];
+      const current = nextAgy.buckets[id];
+      if (!previous || !current || previous.remainingFraction !== current.remainingFraction
+        || previous.resetRelative !== current.resetRelative) return false;
+      if (current.resetRelative) {
+        if (!relativeResetEquivalent(previous.resetsAtMs, current.resetsAtMs, next.ts, age)) return false;
+      } else if (previous.resetsAtMs !== current.resetsAtMs) return false;
+    }
+  }
   return contentKey(prevSnap, ignoreFiveHourReset, ignoreSevenDayReset)
     === contentKey(next, ignoreFiveHourReset, ignoreSevenDayReset);
 }
 
 function persistSnapshot(raw: Buffer, sessionId: string): void {
-  const snap = parseStatuslinePayload(JSON.parse(raw.toString('utf-8')));
+  const payload = JSON.parse(raw.toString('utf-8'));
+  const snap = parseStatuslinePayload(payload);
   if (!snap) return;
   const launchGen = process.env.BOTMUX_STATUSLINE_GEN?.trim();
   if (launchGen) snap.launchGen = launchGen;
   const dataDir = resolveBotmuxDataDir();
+  if (snap.antigravity && launchGen) {
+    let expected: string | undefined;
+    try { expected = readFileSync(statuslineGenerationPath(dataDir, sessionId), 'utf-8'); } catch { /* Old or unmanaged pane. */ }
+    if (expected && expected !== launchGen) return;
+    // agy 1.5.29 supplies the authenticated email in its own quota frame.
+    // The worker's exec hook is a direct child of that same agy process.
+    const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+    if (expected === launchGen && process.ppid > 1 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      snap.antigravity.accountSha256 = createHash('sha256').update(email).digest('hex');
+      snap.antigravity.pid = process.ppid;
+    }
+  }
   let prevRaw: string | undefined;
   try { prevRaw = readFileSync(statuslineFilePath(dataDir, sessionId), 'utf-8'); } catch { /* 首次 / 不可读 */ }
   if (shouldSkipStatuslineWrite(prevRaw, snap)) return;
