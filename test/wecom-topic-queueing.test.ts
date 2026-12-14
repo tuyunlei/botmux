@@ -3,8 +3,18 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WecomBridge } from '../src/im/wecom/gateway/bridge.js';
-import { CoreRejectedError } from '../src/im/wecom/gateway/core-client.js';
+import { CoreRejectedError, WecomHttpCore } from '../src/im/wecom/gateway/core-client.js';
 import type { WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
+import { startIpcServer, setIpcAuthSecret, setLarkAppId } from '../src/core/dashboard-ipc-server.js';
+import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
+import * as workerPool from '../src/core/worker-pool.js';
+import * as sessionStore from '../src/services/session-store.js';
+import { recordCompleted } from '../src/services/async-trigger-store.js';
+import { recordTurnAbsorption, sameChatReplyDestination } from '../src/core/turn-absorption.js';
+import type { DaemonSession } from '../src/core/types.js';
+import { config } from '../src/config.js';
+import { absorbedMemberForReply } from '../src/core/session-marker.js';
+import { needsSeparateAbsorbedAnswer, SILENT_REPLY_ROUTE } from '../src/core/absorbed-reply-route.js';
 
 /**
  * 同一容器里的连续消息：受理、排队、折入、停止。
@@ -171,7 +181,7 @@ describe('新容器里快速连发', () => {
 
 describe('被折进当前轮的消息', () => {
   /** core 报告「这一轮被折进了 t1」。 */
-  function absorbedHarness(streams = false) {
+  function absorbedHarness(streams = false, result?: WecomHttpCore['result']) {
     const dir = mkdtempSync(join(tmpdir(), 'wecom-absorb-'));
     const replies: string[] = [];
     let n = 0;
@@ -191,7 +201,7 @@ describe('被折进当前轮的消息', () => {
         }),
         // 契约：一个 steer 组只产出一份合并答复，组内每条都拿到相同内容
         // （trigger-types.ts: "every earlier member completes with the SAME content"）。
-        result: vi.fn(async (_sessionId: string, triggerId: string) => ({
+        result: result ?? vi.fn(async (_sessionId: string, triggerId: string) => ({
           ok: true,
           state: 'completed',
           triggerId,
@@ -204,6 +214,60 @@ describe('被折进当前轮的消息', () => {
     } as any);
     return { bridge, replies, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
   }
+
+  it.each([true, false])('uses the HTTP absorption result for consecutive inputs (live host: %s) without changing Feishu reply attribution', async live => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'wecom-live-absorption-'));
+    const previousDataDir = config.session.dataDir;
+    config.session.dataDir = dataDir;
+    const appId = 'cli_wecom_absorption';
+    const secret = 'wecom-absorption-fixture';
+    setLarkAppId(appId);
+    setIpcAuthSecret(secret);
+    const session = { sessionId: 's1', larkAppId: appId, chatId: 'http_async_fixture', scope: 'chat', status: 'active' } as const;
+    const active = { session, larkAppId: appId, scope: 'chat', chatId: session.chatId } as DaemonSession;
+    const findActive = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(active);
+    const findPersisted = vi.spyOn(sessionStore, 'getSession').mockReturnValue(session as ReturnType<typeof sessionStore.getSession>);
+    const server = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const client = new WecomHttpCore(`http://127.0.0.1:${server.port}`, (input, init) => {
+      const url = new URL(String(input));
+      return fetchDaemonIpc(server.port, url.pathname + url.search, init ?? {}, secret);
+    });
+    const { bridge, replies, cleanup } = absorbedHarness(false, client.result.bind(client));
+    try {
+      expect(sameChatReplyDestination(active, 't1', 't2')).toBe(true);
+      recordTurnAbsorption(active, 't2', 't1');
+      recordCompleted('s1', 't1', '合并后的答复', Date.now(), appId);
+      recordCompleted('s1', 't2', '合并后的答复', Date.now(), appId);
+      expect(await client.result('s1', 't2')).toMatchObject({ absorbedIntoTurnId: 't1' });
+      if (!live) {
+        // A restarted core still has the durable output, with no live host mapping.
+        findActive.mockReturnValue(undefined);
+        expect(await client.result('s1', 't2')).not.toHaveProperty('absorbedIntoTurnId');
+      }
+      await bridge.receive(singleMessage('m1', '第一条'));
+      await bridge.receive(singleMessage('m2', '第二条'));
+      await settle(bridge);
+      expect(replies).toEqual(Array(live ? 1 : 2).fill('合并后的答复'));
+
+      const member = { turnId: 'om_member', inputConsumed: true as const, absorbedIntoTurnId: 'om_host' };
+      const marker = { sessionId: 'feishu-session', turnId: 'om_host', queuedTurns: [member] };
+      const route = { replyRoute: 'thread:om_host', needsReply: true as const };
+      expect(sameChatReplyDestination({ ...active, chatId: 'oc_feishu' }, 'om_host', 'om_member')).toBe(false);
+      expect(needsSeparateAbsorbedAnswer(route, route)).toBe(false);
+      expect(needsSeparateAbsorbedAnswer(route, { replyRoute: SILENT_REPLY_ROUTE })).toBe(true);
+      expect(absorbedMemberForReply(marker, 'om_member')).toBe(member);
+      expect(absorbedMemberForReply(marker, undefined)).toBeUndefined();
+    } finally {
+      cleanup();
+      await server.close();
+      findActive.mockRestore();
+      findPersisted.mockRestore();
+      setIpcAuthSecret(null);
+      setLarkAppId('');
+      config.session.dataDir = previousDataDir;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 
   it('被吸收的那一轮不重复投递同一份答复', async () => {
     const { bridge, replies, cleanup } = absorbedHarness();
