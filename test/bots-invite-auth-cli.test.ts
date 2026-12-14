@@ -53,7 +53,7 @@ function makeFixture(): Fixture {
 }
 
 /** Seed the SQLite session row + the strict PID marker for the test process. */
-function seedMarkerTurn(f: Fixture, callerOpenId: string): void {
+function seedMarkerTurn(f: Fixture, callerOpenId: string, proposalTurnId?: string): void {
   seedPersistedSessionRows(f.dataDir, APP, {
     [SID]: {
       sessionId: SID,
@@ -67,6 +67,10 @@ function seedMarkerTurn(f: Fixture, callerOpenId: string): void {
       cliId: 'claude-code',
       quoteTargetId: TURN,
       lastCallerOpenId: callerOpenId,
+      ...(proposalTurnId ? { replyTargets: { [proposalTurnId]: {
+        senderOpenId: callerOpenId, participants: [{ openId: callerOpenId, isBot: false }],
+        verifiedRequest: { turnId: proposalTurnId, messageId: TURN },
+      } } } : {}),
     },
   });
   // The spawned CLI's parent is this test process; the strict marker walk
@@ -75,7 +79,7 @@ function seedMarkerTurn(f: Fixture, callerOpenId: string): void {
   if (!procStart) throw new Error('cannot read test process start identity');
   writeFileSync(
     join(f.dataDir, '.botmux-cli-pids', String(process.pid)),
-    JSON.stringify({ sessionId: SID, turnId: TURN, procStart }),
+    JSON.stringify({ sessionId: SID, turnId: proposalTurnId ?? TURN, procStart }),
     { mode: 0o600 },
   );
 }
@@ -375,10 +379,11 @@ describe('bots invite --bot authorization glue (real CLI)', () => {
     }
   }, 180_000);
 
-  it('denies a marker-attested turn whose caller is not an allowed operator of the default registry', () => {
+  it.each([undefined, 'trg_proposal_verified'])(
+    'enforces the operator gate for the verified request in %s', proposalTurnId => {
     const f = makeFixture();
     try {
-      seedMarkerTurn(f, 'ou_intruder');
+      seedMarkerTurn(f, 'ou_intruder', proposalTurnId);
       writeRegistry(f, ['ou_owner']);
       const r = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, INVITE_ARGS);
       expect(r.code, r.out).toBe(1);
