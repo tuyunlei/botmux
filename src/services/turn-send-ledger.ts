@@ -13,6 +13,7 @@ import {
   type ProviderUuidRegistryStore,
 } from './provider-uuid-registry.js';
 import type { TurnRequestIdentityInput } from '../core/turn-request-identity.js';
+import type { SessionReplyTarget, TurnReplyTarget } from '../core/reply-target.js';
 import type {
   BridgeReplyMarkerSnapshot,
   RecordBridgeReplyMarkerInput,
@@ -51,6 +52,12 @@ export interface QuotedFinalOrigin {
   quoteMessageId: string;
   originTurnId: string;
   originDispatchAttempt?: number;
+  /** Frozen fingerprint inputs that can outlive the session's reply routing. */
+  replayContext?: {
+    frozenReplyTarget: SessionReplyTarget;
+    turnReplyTarget?: Pick<TurnReplyTarget, 'turnId' | 'rootMessageId' | 'quoteOnly'>;
+    replyTargetSenderOpenId?: string;
+  };
 }
 
 export interface TurnSendLedgerRecord extends TurnSendLedgerKey {
@@ -378,6 +385,36 @@ export class TurnSendLedger {
   read(key: TurnSendLedgerKey): TurnSendLedgerRecord | undefined {
     const path = this.existingPath(key);
     return path ? this.readPath(path) : undefined;
+  }
+
+  /** Quoted finals were introduced after the per-session layout. Read only
+   * this session's records, including uncertain publications and aliased turns. */
+  findQuotedFinal(
+    session: Pick<TurnSendLedgerKey, 'larkAppId' | 'sessionId'>,
+    quoteMessageId: string,
+  ): TurnSendLedgerRecord | undefined {
+    const directory = this.sessionDirectory(session.sessionId);
+    if (!existsSync(directory)) return undefined;
+    for (const parent of [this.directory, directory]) {
+      const stat = lstatSync(parent);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error('Unsafe turn-send ledger directory');
+    }
+    let match: TurnSendLedgerRecord | undefined;
+    for (const file of readdirSync(directory)) {
+      if (!TURN_SEND_LEDGER_RECORD_RE.test(file)) continue;
+      let record: TurnSendLedgerRecord;
+      try { record = this.readPath(join(directory, file)); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw error;
+      }
+      if (record.larkAppId !== session.larkAppId) continue;
+      const origin = record.final?.quotedFinalOrigin ?? record.publication?.quotedFinalOrigin;
+      if (origin?.quoteMessageId !== quoteMessageId) continue;
+      if (match) throw new Error('Ambiguous quoted final in turn-send ledger');
+      match = record;
+    }
+    return match;
   }
 
   readFinalForAttempt(key: TurnSendLedgerKey): TurnSendLedgerRecord['final'] {
