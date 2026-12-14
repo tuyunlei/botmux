@@ -123,7 +123,8 @@ function parseScope(value: unknown): EventScope | undefined {
 function parseCorrelation(value: unknown): boolean {
   return record(value) && optional(value.sessionId, text) && optional(value.turnId, text)
     && optional(value.dispatchAttempt, count) && optional(value.sourceMessageId, text)
-    && optional(value.proposalId, text);
+    && optional(value.proposalId, text)
+    && optional(value.originTurnId, text) && optional(value.originDispatchAttempt, count);
 }
 
 function parsePublicationOrigin(value: unknown): boolean {

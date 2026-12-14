@@ -75,7 +75,7 @@ export interface EventV1 {
   provenance: 'live' | 'recovered' | 'polled';
   actor?: { kind: 'app' | 'user' | 'unknown'; openId?: string; userId?: string; unionId?: string; appId?: string };
   subject?: { kind: string; id: string };
-  correlation?: { sessionId?: string; turnId?: string; dispatchAttempt?: number; sourceMessageId?: string; proposalId?: string };
+  correlation?: { sessionId?: string; turnId?: string; dispatchAttempt?: number; sourceMessageId?: string; proposalId?: string; originTurnId?: string; originDispatchAttempt?: number };
   /** The host chooses the receiving session from the reacted message's location.
    * Older hosts omit this field and route to the correlated sender instead. */
   reactionTargetMode?: 'location';
