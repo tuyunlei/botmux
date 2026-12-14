@@ -4,7 +4,6 @@ import { dirname, resolve } from 'node:path';
 
 import { loadBotConfigs, type BotConfig } from '../bot-registry.js';
 import { resolveCurrentTurnProvenance } from '../core/current-turn-provenance.js';
-import { isHumanInboundTurnId } from '../core/reply-target.js';
 import { parseScheduledTurnId } from '../core/scheduled-turn-provenance.js';
 import { findOnlineDaemon } from '../utils/daemon-discovery.js';
 import type { RawParamInput } from '../workflows/shared/params.js';
@@ -122,6 +121,7 @@ export function contextFromEnv(
   const provenance = resolveCurrentTurnProvenance({
     dataDir,
     envSessionId: env.BOTMUX_SESSION_ID,
+    requestMessageId: env.BOTMUX_REQUEST_MESSAGE_ID,
     startPid,
   });
   if (!provenance) {
@@ -134,7 +134,7 @@ export function contextFromEnv(
     ...(provenance.rootMessageId ? { rootMessageId: provenance.rootMessageId } : {}),
     sessionId: provenance.sessionId,
     turnId: provenance.turnId,
-    humanTurn: isHumanInboundTurnId(provenance.turnId),
+    humanTurn: provenance.callerProvenHuman === true,
     ...(parseScheduledTurnId(provenance.turnId) ? { scheduledTurnId: provenance.turnId } : {}),
   };
 }
