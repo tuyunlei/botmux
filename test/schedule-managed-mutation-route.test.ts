@@ -1,3 +1,5 @@
+import { config } from '../src/config.js';
+import { selectHumanRequest } from '../src/core/current-turn-provenance.js';
 import { assertScheduleBotGrantActive } from '../src/core/schedule-bot-grant.js';
 import { authorizeScheduleSelfManage as realAuthorizeSelfManage } from '../src/core/schedule-delegated-runtime.js';
 import { mkdtempSync, readFileSync, realpathSync } from 'node:fs';
@@ -26,10 +28,13 @@ const route = source.statements.find(node => ts.isExpressionStatement(node)
 const handler = (route.expression as ts.CallExpression).arguments[2];
 const callerHelper = source.statements.find(node => ts.isFunctionDeclaration(node)
   && node.name?.text === 'scheduleCallerForTurn');
+const requestHelper = source.statements.find(node => ts.isFunctionDeclaration(node)
+  && node.name?.text === 'scheduleRequestForTurn');
 const workingDirHelper = source.statements.find(node => ts.isFunctionDeclaration(node)
   && node.name?.text === 'capabilityScheduleWorkingDir');
 const code = ts.transpileModule(`${callerHelper?.getText(source) ?? ''}
 ${workingDirHelper?.getText(source) ?? ''}
+${requestHelper?.getText(source) ?? ''}
 const handler = ${handler.getText(source)}`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 }).outputText;
@@ -57,7 +62,9 @@ function harness(action = 'pause', turnId = 'om_human', id = 'a1b2c3d4') {
     findActiveBySessionId: () => ds, authorizeSessionScopedIpc,
     realpathSync,
     validateRoleLibraryPath: vi.fn((): { ok: boolean; resolvedPath?: string } => ({ ok: false })),
-    pickTurnReplyTarget, dispatchCallerFromReply, registryTurnMayAuthenticateHuman,
+    pickTurnReplyTarget, dispatchCallerFromReply, registryTurnMayAuthenticateHuman, selectHumanRequest,
+    findAuthenticatedAncestorSessionContext: vi.fn(),
+    readAttestedProcessStartIdentity: () => 'live', config,
     isTrustedHostIpcRequest: () => false,
     getDashboardAdminOpenIds: () => ['ou_admin'],
     // Talker policy inputs (core/schedule-talker): off unless a test enables it.
@@ -108,6 +115,24 @@ function harness(action = 'pause', turnId = 'om_human', id = 'a1b2c3d4') {
   const run = new Function('scope', `with (scope) { ${code}; return handler; }`)(scope);
   return { ds, record, scheduler, authorizeScheduleSelfManage, scope, run: () => run({}, {}) };
 }
+
+it.each(['update', 'resume', 'run', 'done'])(
+  'uses the verified proposal caller for %s', async action => {
+    const turnId = 'trg_proposal_verified';
+    const h = harness(action, turnId);
+    h.record.kind = 'direct';
+    h.record.task.enabled = true;
+    h.ds.activeInteractiveTurn = undefined;
+    h.ds.session.quoteTargetId = 'om_unrelated';
+    h.ds.session.replyTargets = { [turnId]: {
+      senderOpenId: 'ou_admin', participants: [{ openId: 'ou_admin', isBot: false }],
+      verifiedRequest: { turnId, messageId: 'om_request' },
+    } };
+    expect(await h.run()).toMatchObject({ status: 200 });
+    delete h.ds.session.replyTargets[turnId].verifiedRequest;
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_current_human_required' } });
+  },
+);
 
 function configureProviderActor(
   h: ReturnType<typeof harness>,
