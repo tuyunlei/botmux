@@ -5306,7 +5306,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prune', async (_req, res, params) => 
  *  card button; routing stays the dashboard's own (chat-scope: flat group →
  *  chat message, topic group → threaded reply to the root; thread-scope →
  *  threaded reply). Best-effort; never blocks the HTTP response. */
-function dashboardRestartObserver(ds: DaemonSession): RestartObserver {
+function dashboardRestartObserver(ds: DaemonSession, silent: boolean): RestartObserver {
   const sessionId = ds.session.sessionId;
   const warnUnsettled = (status: string) => {
     if (status === 'failed' || status === 'timed_out') logger.warn(`[restart] dashboard restart of ${sessionId} ${status}`);
@@ -5314,7 +5314,7 @@ function dashboardRestartObserver(ds: DaemonSession): RestartObserver {
   // No-transport session (apiOnly bot or HTTP virtual chat) has no Feishu chat
   // to post into — the raw sendMessage/replyMessage below bypass sessionReply's
   // gate. Best-effort path; a silent skip is correct.
-  if (!ds.larkAppId
+  if (silent || !ds.larkAppId
     || !larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })) {
     return { source: 'dashboard', notify: warnUnsettled };
   }
@@ -5554,7 +5554,13 @@ ipcRoute('POST', '/api/sessions/:sessionId/mode', async (req, res, params) => {
   });
 });
 
-ipcRoute('POST', '/api/sessions/:sessionId/restart', async (_req, res, params) => {
+ipcRoute('POST', '/api/sessions/:sessionId/restart', async (req, res, params) => {
+  const body = await readJsonBodyOrBadJson<{ silent?: boolean }>(req, res, 1024);
+  if (body === BAD_JSON) return;
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || (body.silent !== undefined && typeof body.silent !== 'boolean')) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_restart_options' });
+  }
   const initial = findActiveBySessionId(params.sessionId);
   if (!initial) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
   return withBotTurnMutation(initial.larkAppId, () => {
@@ -5609,7 +5615,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/restart', async (_req, res, params) =
   // still-alive pane, so the revive is a real relaunch rather than a reattach
   // to the wedged CLI — and its result can update the status card.
   const revived = !ds.worker || ds.worker.killed;
-  const restart = requestSessionRestart(ds, dashboardRestartObserver(ds), { allowUnconfirmedActivationReplay: true });
+  const restart = requestSessionRestart(ds, dashboardRestartObserver(ds, body.silent === true), { allowUnconfirmedActivationReplay: true });
   if (!restart) return jsonRes(res, 409, { ok: false, error: 'session_transferring' });
   if (restart.startFailure) {
     return jsonRes(res, 502, { ok: false, error: ipcErrorText(restart.startFailure.error) });

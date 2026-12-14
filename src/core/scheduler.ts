@@ -3291,7 +3291,7 @@ export function addTask(params: {
   /** Server-authoritative live turn that created this direct task (never from a
    *  request body). Recorded in the authority row's target_turn_id column only —
    *  not in the task JSON — and counted against maxTasksPerTurn. */
-  directTurn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number };
+  directTurn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number; sourceMessageId?: string; sourceSessionId?: string };
   /** Internal consent supplied by a verified human creation entry, never by a task body. */
   personalRunAuthorizationActor?: import('./schedule-personal-run-authorization.js').SchedulePersonalRunActor;
   /** The live turn whose agent creates this task; the creation observer reads what that turn published. */
@@ -3419,7 +3419,7 @@ export function addTask(params: {
  * path. */
 export function authoritativeCreateFor(
   appId: string | undefined,
-  directTurn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number },
+  directTurn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number; sourceMessageId?: string; sourceSessionId?: string },
   personalRunActor?: import('./schedule-personal-run-authorization.js').SchedulePersonalRunActor,
 ): ((task: ScheduledTask) => ScheduledTask) | undefined {
   assertScheduleAuthorityAvailable();
