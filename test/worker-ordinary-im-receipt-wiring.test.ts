@@ -25,10 +25,10 @@ type Notify = (
   evidence: { fullContentMatch: boolean; sourceJsonlPath?: string },
 ) => void;
 
-it('records the exact pending Codex successor even if the previous terminal shares its drain', () => {
+it('records the pending Codex successor and preserves the Antigravity absorption receipt across reconnect', () => {
   const queue = new CodexBridgeQueue(() => 1000);
-  const receipt = vi.fn();
-  const scope = {
+  const send = vi.fn();
+  const scope: Record<string, any> = {
     startupNativeInputSeen:false, sessionId:'session', cliSpawnGeneration:1,
     currentBotmuxTurnId:'A', currentBotmuxDispatchAttempt:1,
     lastInitConfig:{cliId:'codex',internalParentWaitEnabled:true}, codexRpcEngine:undefined,
@@ -36,8 +36,15 @@ it('records the exact pending Codex successor even if the previous terminal shar
     nativeSessionForkPending:()=>false, turnTerminalEmitted:()=>false,
     inflightInputs:{onTurnStarted:vi.fn()}, queuedActivationReceipts:{},
     isAuthoritativeStructuredTranscriptTurn, inputDeliveryEvidence:{observeAuthoritativeReceipt:vi.fn()},
-    acknowledgeNativeInputConsumed:receipt,
+    acknowledgedAntigravityConsumption: new Set(),
+    queuedTypeAheadTurns: [{ turnId: 'om_folded', dispatchAttempt: 3 }],
+    send, writeCliPidMarker: vi.fn(), scheduleConsumedQueuedTurnAdvance: vi.fn(),
+    markerQueuedTurnStillLive: () => true, markerIdentityTurnId: () => false,
   };
+  scope.markReplyInputConsumed = loadWorkerFunction('markReplyInputConsumed', scope);
+  scope.acknowledgeNativeInputConsumed = loadWorkerFunction('acknowledgeNativeInputConsumed', scope);
+  scope.ownedSubmitConsumptionProofKind = loadWorkerFunction('ownedSubmitConsumptionProofKind', scope);
+  scope.codexHistoryMatchProvesConsumption = loadWorkerFunction('codexHistoryMatchProvesConsumption', scope);
   const observe = loadWorkerFunction<(turn:any, evidence:any)=>void>('observeAuthoritativeStructuredTurnStart',scope);
   queue.setTurnStartObserver(observe);
   queue.mark('A','first input',0,1);
@@ -51,9 +58,11 @@ it('records the exact pending Codex successor even if the previous terminal shar
     {...b,uuid:'ub',timestampMs:40,kind:'user',text:'second input'},
   ]);
   expect(queue.drainEmittable().map(t=>t.turnId)).toEqual(['A']);
-  expect(receipt.mock.calls).toEqual([
-    ['A','codex_history_match','native','native-a',1],
-    ['B','codex_history_match','native','native-b',2],
+  expect(send.mock.calls.map(([message]) => message)).toEqual([
+    { type: 'native_input_consumed', turnId: 'A', proofKind: 'codex_history_match',
+      nativeSessionId: 'native', nativeTurnId: 'native-a', dispatchAttempt: 1 },
+    { type: 'native_input_consumed', turnId: 'B', proofKind: 'codex_history_match',
+      nativeSessionId: 'native', nativeTurnId: 'native-b', dispatchAttempt: 2 },
   ]);
   const successor = queue.peek()[0]!;
   observe({...successor},{exactUserInputMatch:true});
@@ -62,7 +71,28 @@ it('records the exact pending Codex successor even if the previous terminal shar
   scope.currentBotmuxDispatchAttempt=2;
   scope.turnTerminalEmitted=()=>true;
   observe(successor,{exactUserInputMatch:true});
-  expect(receipt).toHaveBeenCalledTimes(2);
+  expect(send).toHaveBeenCalledTimes(2);
+
+  scope.lastInitConfig = { cliId: 'antigravity' };
+  const folded = {
+    turnId: 'om_folded', dispatchAttempt: 3, started: true, exactUserInputMatch: true,
+    sourceSessionId: 'native', absorbedIntoTurnId: 'om_host', absorbedIntoDispatchAttempt: 4,
+  };
+  observe(folded, { exactUserInputMatch: true });
+  const queued = structuredClone(scope.queuedTypeAheadTurns[0]);
+  scope.queuedTypeAheadTurns = [];
+  loadWorkerFunction('mergeMarkerQueuedTurnIntoMemory', scope)(queued);
+  observe(folded, { exactUserInputMatch: true });
+  expect(scope.queuedTypeAheadTurns).toEqual([{
+    turnId: 'om_folded', dispatchAttempt: 3, inputConsumed: true,
+    absorbedIntoTurnId: 'om_host', absorbedIntoDispatchAttempt: 4,
+  }]);
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(send).toHaveBeenLastCalledWith({
+    type: 'native_input_consumed', turnId: 'om_folded', proofKind: 'antigravity_transcript_user_input',
+    nativeSessionId: 'native', dispatchAttempt: 3, absorbedIntoTurnId: 'om_host', absorbedIntoDispatchAttempt: 4,
+  });
+  expect(scope.writeCliPidMarker).toHaveBeenCalledTimes(1);
 });
 
 describe('Antigravity transcript turn consumption receipt', () => {
