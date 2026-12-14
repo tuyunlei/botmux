@@ -22,6 +22,9 @@ import { isValidMarkerIdentityTurnId } from '../src/core/turn-id-shape.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { buildBridgeSendMarkerContent } from '../src/services/bridge-fallback-gate.js';
 import { BridgeTurnQueue, makeFingerprint, normaliseForFingerprint } from '../src/services/bridge-turn-queue.js';
+import { loadOrCreateDashboardSecret } from '../src/dashboard/auth.js';
+import { buildHostEvent, type HostReceipt } from '../src/core/plugins/events/host-events.js';
+import { stageSessionTurnInbound, recordSessionTurnInput, readSessionTurns } from '../src/services/session-turns.js';
 import { recordBridgeReplyMarker } from '../src/services/bridge-reply-marker.js';
 import { sendCompletionHintKey } from '../src/services/send-completion-hint.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
@@ -373,6 +376,163 @@ function setupSendFixture(opts: {
     },
   };
 }
+
+describe('independent quoted finals for consumed queue entries', () => {
+  const placement = { chat_id: 'oc_test', thread_id: 'omt_topic' };
+  const ids = ['om_A', 'om_B', 'om_C', 'om_D', 'om_E', 'om_F', 'om_history'];
+  const ledgerKey = { larkAppId: 'cli_test', sessionId: 'sid' };
+  const finalArgs = ['--response-kind', 'final', '--no-mention'];
+  const capture = (stdout: string, prefix: string) => stdout.split('\n')
+    .filter(line => line.startsWith(prefix)).map(line => JSON.parse(line.slice(prefix.length)));
+
+  function setup(queuedTurns: Array<Record<string, unknown>>) {
+    const f = setupSendFixture({
+      turns: ids.map(id => ({ id, root: 'om_root', sender: 'ou_user_a' })),
+      extraMarkerFields: { turnId: 'om_B', identityTurnId: 'om_B' },
+      queuedTurns,
+    });
+    const ledger = new TurnSendLedger(f.data);
+    for (const turnId of ids) {
+      stageSessionTurnInbound(f.data, 'sid', turnId, {
+        via: 'lark', messageId: turnId, text: turnId, attachments: [], mentions: [],
+        placement: { kind: 'thread', rootMessageId: 'om_root' },
+      });
+      recordSessionTurnInput({ dataDir: f.data, sessionId: 'sid', turnId, input: turnId, cliId: 'claude-code' });
+    }
+    loadOrCreateDashboardSecret(join(f.home, '.botmux', '.dashboard-secret'));
+    mkdirSync(join(f.data, 'dashboard-daemons'), { recursive: true });
+    writeFileSync(join(f.data, 'dashboard-daemons', 'test.json'), JSON.stringify({
+      larkAppId: 'cli_test', ipcPort: 49501, lastHeartbeat: Date.now(),
+    }));
+    const env = {
+      BOTMUX_TEST_UUID_STORE: join(f.home, 'provider-uuids.json'),
+      BOTMUX_TEST_NATIVE_COT_BARRIER: 'ready-hidden',
+      BOTMUX_TEST_HOST_RECEIPTS: '1',
+      BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify(Object.fromEntries([...ids, 'om_root'].map(id => [id, placement]))),
+    };
+    return {
+      ...f, ledger, env,
+      final: (turnId: string) => ledger.readFinalForAttempt({ ...ledgerKey, turnId }),
+      quote: (id: string, extra = {}) => f.run([...finalArgs, '--quote', id], `answer ${id}`, fixture, {
+        ...env, BOTMUX_TEST_UUID_STORE: join(f.home, `provider-${id}.json`), ...extra,
+      }),
+      replyEvents: () => Object.fromEntries(readSessionTurns(f.data, 'sid', 0, 50).turns
+        .map(turn => [turn.turnId, turn.replies.map(reply => reply.messageId)])),
+    };
+  }
+
+  it.each([false, true])('answers D and E independently before F (parallel=%s)', async parallel => {
+    const f = setup([
+      { turnId: 'om_C', inputConsumed: true, absorbedIntoTurnId: 'om_A' },
+      { turnId: 'om_D', inputConsumed: true, absorbedIntoTurnId: 'om_A' },
+      { turnId: 'om_E', inputConsumed: true },
+    ]);
+    try {
+      const replies = parallel ? await Promise.all([f.quote('om_D'), f.quote('om_E')])
+        : [await f.quote('om_D'), await f.quote('om_E')];
+      for (const [index, id] of ['om_D', 'om_E'].entries()) {
+        const result = replies[index]!;
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.writes.map(write => write.path)).toEqual([`/open-apis/im/v1/messages/${id}/reply`]);
+        const [receipt] = capture(result.stdout, 'CAPTURE_HOST_RECEIPT=') as HostReceipt[];
+        expect(buildHostEvent(receipt!, () => undefined)).toMatchObject({
+          kind: 'delivery.confirmed',
+          scope: { kind: 'chat', id: 'oc_test', threadId: 'omt_topic' },
+          data: { parentId: id, responseKind: 'final' },
+          correlation: { turnId: id, originTurnId: 'om_B', sourceMessageId: id },
+        });
+        expect(f.final(id)).toMatchObject({
+          marker: { replyTurnId: id, originTurnId: 'om_B' },
+          quotedFinalOrigin: { quoteMessageId: id, originTurnId: 'om_B' },
+        });
+        expect(result.stderr).not.toContain(t('ai.send.after_success_steer_advanced', undefined, 'zh'));
+        expect(result.stderr).not.toContain('BOTMUX_NOTHING_TO_SEND');
+      }
+      expect(f.marker()).toMatchObject({ turnId: 'om_B', queuedTurns: [{ turnId: 'om_C' }] });
+      expect(f.marker().queuedTurns.map((entry: QueuedTypeAheadTurn) => entry.turnId)).toEqual(['om_C']);
+      // The worker can later retire inputs without a standalone answer and admit
+      // the next native input. Replaying an earlier final must leave F alone.
+      const worker = createWorkerHarness(f.data, [
+        { turnId: 'om_C', inputConsumed: true },
+        { turnId: 'om_D', inputConsumed: true },
+        { turnId: 'om_E', inputConsumed: true },
+        { turnId: 'om_F', inputConsumed: true },
+      ]);
+      worker.scope.currentBotmuxTurnId = 'om_B';
+      worker.scope.settledAbsorbedTurnsByKey = new Map();
+      for (const name of ['settledAbsorbedKey', 'rememberSettledAbsorbedTurn', 'syncSettledAbsorbedTurnsFromParsed']) {
+        worker.scope[name] = loadWorkerFunction(name, worker.scope);
+      }
+      worker.scope.emittedTurnTerminals.claim('sid', 'om_B', undefined, 'completed');
+      worker.scope.emittedTurnTerminals.claim('sid', 'om_C', undefined, 'completed');
+      expect(worker.scope.advanceQueuedTypeAheadTurn('prompt_ready')).toBe(true);
+      expect(worker.scope.currentBotmuxTurnId).toBe('om_F');
+      expect(f.marker().turnId).toBe('om_F');
+      expect((await f.quote('om_D')).writes).toEqual([]);
+      expect(f.final('om_F')).toBeUndefined();
+      const next = await f.run(finalArgs, 'independent answer', fixture, f.env);
+      expect(next.status, next.stderr).toBe(0);
+      expect(next.writes).toHaveLength(1);
+      const markers = readFileSync(join(f.data, 'turn-sends', 'sid.jsonl'), 'utf8')
+        .trim().split('\n').map(line => JSON.parse(line));
+      expect(markers.filter(marker => marker.responseKind === 'final').map(marker => marker.turnId).sort())
+        .toEqual(['om_D', 'om_E', 'om_F']);
+      expect(f.replyEvents()).toMatchObject({
+        om_B: [], om_C: [], om_D: [f.final('om_D')!.messageId],
+        om_E: [f.final('om_E')!.messageId], om_F: [f.final('om_F')!.messageId],
+      });
+      expect(f.final('om_B')).toBeUndefined();
+      expect(f.final('om_C')).toBeUndefined();
+    } finally { f.dispose(); }
+  }, 50_000);
+
+  it.each(['before-ledger', 'after-ledger'])('recovers a crash %s with a shifted marker', async boundary => {
+    const f = setup([
+      { turnId: 'om_C', inputConsumed: true },
+      { turnId: 'om_D', inputConsumed: true },
+    ]);
+    try {
+      const crashed = await f.quote('om_D', { BOTMUX_TEST_FINAL_CRASH: boundary });
+      expect(crashed.status, crashed.stderr).toBe(boundary === 'before-ledger' ? 86 : 87);
+      expect(crashed.writes).toHaveLength(1);
+      const original = f.ledger.read({ ...ledgerKey, turnId: 'om_D' });
+      expect(original?.publication ?? original?.final).toMatchObject({
+        quotedFinalOrigin: { quoteMessageId: 'om_D', originTurnId: 'om_B' },
+      });
+      writeFileSync(f.markerPath, JSON.stringify({
+        ...f.marker(), turnId: 'om_C', queuedTurnId: 'om_D',
+        queuedTurns: [{ turnId: 'om_D', inputConsumed: true }],
+      }));
+      const retry = await f.quote('om_D');
+      expect(retry.status, retry.stderr).toBe(0);
+      expect(retry.writes).toEqual([]);
+      expect(f.marker().turnId).toBe('om_C');
+      expect(f.marker().queuedTurns).toBeUndefined();
+      expect(f.final('om_D')).toMatchObject({ quotedFinalOrigin: { originTurnId: 'om_B' } });
+      expect(f.replyEvents()).toMatchObject({ om_B: [], om_C: [], om_D: [f.final('om_D')!.messageId] });
+    } finally { f.dispose(); }
+  }, 40_000);
+
+  it('refuses historical, unwritten, cross-chat and wrong-topic quotes without settling anything', async () => {
+    const f = setup([{ turnId: 'om_D', inputConsumed: true }, { turnId: 'om_E' }]);
+    try {
+      for (const [target, place] of [
+        ['om_history', placement], ['om_E', placement],
+        ['om_D', { ...placement, chat_id: 'oc_other' }],
+        ['om_D', { ...placement, thread_id: 'omt_other' }],
+      ] as const) {
+        const response = await f.quote(target, {
+          BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify({ om_root: placement, [target]: place }),
+        });
+        expect(response.status, response.stderr).toBe(2);
+        expect(response.writes).toEqual([]);
+        expect(f.final(target)).toBeUndefined();
+      }
+      expect(f.final('om_B')).toBeUndefined();
+      expect(f.marker().queuedTurns).toHaveLength(2);
+    } finally { f.dispose(); }
+  }, 40_000);
+});
 
 describe('parseAbsorbedHostBinding & parseSettledAbsorbedTurns fail-closed validation', () => {
   it('accepts absorbed binding only when inputConsumed is true and host differs from turnId', () => {

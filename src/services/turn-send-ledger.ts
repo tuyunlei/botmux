@@ -18,6 +18,8 @@ import type {
   RecordBridgeReplyMarkerInput,
 } from './bridge-reply-marker.js';
 import { ProtectedResultStore } from './protected-result-store.js';
+import type { QueuedTypeAheadTurn, SettledAbsorbedTurn } from '../core/session-marker.js';
+import { isValidMarkerIdentityTurnId } from '../core/turn-id-shape.js';
 import { parseScheduledTurnId } from '../core/scheduled-turn-id.js';
 
 export type TurnSendLedgerMarker = BridgeReplyMarkerSnapshot;
@@ -45,11 +47,17 @@ export interface TurnSendLedgerKey {
   dispatchAttempt?: number;
 }
 
+export interface QuotedFinalOrigin {
+  quoteMessageId: string;
+  originTurnId: string;
+  originDispatchAttempt?: number;
+}
+
 export interface TurnSendLedgerRecord extends TurnSendLedgerKey {
   version: 1;
   /** A provider call may have committed before its response/receipt was saved.
    * Shared by explicit sends and the opted-in ordinary bridge publisher. */
-  publication?: { fingerprint: string; providerUuid: string; startedAtMs: number };
+  publication?: { fingerprint: string; providerUuid: string; startedAtMs: number; quotedFinalOrigin?: QuotedFinalOrigin };
   nonIdempotentSequence?: {
     fingerprint: string;
     target: string;
@@ -61,6 +69,8 @@ export interface TurnSendLedgerRecord extends TurnSendLedgerKey {
   };
   final?: {
     fingerprint: string;
+    /** The key identifies the answered input. This identifies its sender execution. */
+    quotedFinalOrigin?: QuotedFinalOrigin;
     messageId: string;
     deliveredAtMs: number;
     /** Exact pre-dispatch send timestamp used for structured reply event_key
@@ -209,6 +219,25 @@ export class TurnSendLedger {
     return join(this.sessionDirectory(key.sessionId), `${this.id(key)}.json`);
   }
 
+  queuedFinalSettlement(
+    session: Pick<TurnSendLedgerKey, 'larkAppId' | 'sessionId'>,
+    turn: QueuedTypeAheadTurn,
+  ): SettledAbsorbedTurn | undefined {
+    if (turn.inputConsumed !== true) return undefined;
+    const origin = this.readFinalForAttempt({
+      ...session, turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt,
+    })?.quotedFinalOrigin;
+    if (!origin) return undefined;
+    return {
+      turnId: turn.turnId,
+      dispatchAttempt: turn.dispatchAttempt,
+      hostTurnId: turn.absorbedIntoTurnId ?? origin.originTurnId,
+      hostDispatchAttempt: turn.absorbedIntoTurnId
+        ? turn.absorbedIntoDispatchAttempt : origin.originDispatchAttempt,
+      ownFinal: true,
+    };
+  }
+
   /** Scheduled-send failure observation for this turn. It is pruned with the
    * record: once the receipt is gone, a leftover failure would read as current. */
   scheduleFailurePath(key: TurnSendLedgerKey): string {
@@ -299,6 +328,15 @@ export class TurnSendLedger {
       || (record.final.sentAtMs !== undefined
         && (!Number.isSafeInteger(record.final.sentAtMs) || record.final.sentAtMs <= 0)))) {
       throw new Error('Invalid turn-send final record');
+    }
+    for (const origin of [record.publication?.quotedFinalOrigin, record.final?.quotedFinalOrigin]) {
+      if (origin === undefined) continue;
+      if (!origin || !/^om_[a-zA-Z0-9_-]+$/.test(origin.quoteMessageId)
+        || !isValidMarkerIdentityTurnId(origin.originTurnId) || origin.originTurnId === record.turnId
+        || (origin.originDispatchAttempt !== undefined
+          && (!Number.isSafeInteger(origin.originDispatchAttempt) || origin.originDispatchAttempt < 1))) {
+        throw new Error('Invalid quoted final origin');
+      }
     }
     const sequence = record.nonIdempotentSequence;
     if (record.publication && (!/^[a-f0-9]{64}$/.test(record.publication.fingerprint)
@@ -626,7 +664,7 @@ export class TurnSendLedger {
     kind: TurnSendKind,
     renderedContent: string,
     dispatch: (providerUuid?: string) => Promise<string>,
-    options: { fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean; legacyRenderedContent?: string; identityInput?: TurnRequestIdentityInput } = {},
+    options: { quotedFinalOrigin?: QuotedFinalOrigin; fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean; legacyRenderedContent?: string; identityInput?: TurnRequestIdentityInput } = {},
   ): Promise<TurnSendLedgerResult> {
     this.ensureSessionDirectory(key);
     return withFileLock(this.recordPath(key), async () => {
@@ -777,7 +815,10 @@ export class TurnSendLedger {
       options.beforeDispatch?.();
       if (kind === 'final' && (publication || options.fenced || this.handoffFenced(key))) {
         if (!providerUuid || !/^[A-Za-z0-9_-]{1,50}$/.test(providerUuid)) throw new Error('Invalid final provider UUID');
-        record.publication ??= { fingerprint, providerUuid, startedAtMs: Date.now() };
+        record.publication ??= {
+          fingerprint, providerUuid, startedAtMs: Date.now(),
+          ...(options.quotedFinalOrigin ? { quotedFinalOrigin: options.quotedFinalOrigin } : {}),
+        };
         this.write(key, record);
       }
       const sentAtMs = record.publication?.startedAtMs ?? Date.now();
@@ -809,8 +850,10 @@ export class TurnSendLedger {
         const finalFingerprint = legacyGrounding && legacyFingerprint !== undefined
           ? legacyFingerprint
           : this.fingerprint(renderedContent);
+        const quotedFinalOrigin = record.publication?.quotedFinalOrigin;
         record.final = {
           fingerprint: finalFingerprint,
+          ...(quotedFinalOrigin ? { quotedFinalOrigin } : {}),
           messageId,
           deliveredAtMs: Date.now(),
           ...(normalizedSentAtMs !== undefined ? { sentAtMs: normalizedSentAtMs } : {}),
