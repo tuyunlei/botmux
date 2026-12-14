@@ -1,3 +1,5 @@
+import { selectHumanRequest } from './core/current-turn-provenance.js';
+import { findAuthenticatedAncestorSessionContext } from './core/session-marker.js';
 import { recoverInternalParentWakeActions } from './services/internal-parent-recovery.js';
 import { sessionContractPrimary } from './core/session-contract-primary.js';
 import {InternalTaskProgramPump} from './services/internal-task-program-pump.js';
@@ -50,7 +52,7 @@ import { advancePendingStreamingCardTurn } from './core/streaming-card-post-slot
 import { resolveNativeScheduledControlActor } from './core/scheduled-control-actor.js';
 import { startBotEventObservers } from './core/plugins/events/runtime.js';
 import { feishuProposalAction } from './core/plugins/events/feishu-actions.js';
-import { reactionProposalTarget } from './core/plugins/events/proposals.js';
+import { reactionProposalTarget, verifiedProposalCaller } from './core/plugins/events/proposals.js';
 import { proposalTurnId, startDeliveryPlan } from './core/plugins/events/proposal-contract.js';
 import { publishTurnLifecycle } from './core/plugins/events/lifecycle.js';
 import { LarkTurnRecall, larkRecallNoticeRequest, offerLarkRecallNotices } from './services/lark-turn-recall.js';
@@ -512,7 +514,7 @@ import {
 } from './core/tmux-upgrade.js';
 import { preferredManagedTmuxSocket } from './adapters/backend/tmux-socket.js';
 import { isBotAdmin } from './im/lark/grant-owner.js';
-import { readProcessStartIdentity } from './utils/process-identity.js';
+import { readAttestedProcessStartIdentity, readProcessStartIdentity } from './utils/process-identity.js';
 import { entryNeedsContactResolve } from './setup/bot-config-editor.js';
 import { missingCliExecutableAfterRetry } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
@@ -12406,18 +12408,37 @@ function capabilityScheduleWorkingDir(ds: DaemonSession, workingDir: string): st
   return v.ok ? v.resolvedPath : undefined;
 }
 
-/** Resolve schedule control from the exact live turn, not the busy/idle hint.
- * The caller must still pass the route's managed-origin proof. Registry-based
- * recovery of the caller follows the shared registryTurnMayAuthenticateHuman
- * rule: real message turns and the daemon-minted auto-start join turn may
- * resolve their recorded human; recovery continuations (their entry is a copy
- * of the original turn's, not a new human request) and all other synthetic
- * prefixes stay excluded. */
+// Callers are derived from the exact live turn or its authenticated registry entry.
 function scheduleCallerForTurn(ds: DaemonSession, turnId: string): TrustedCaller | undefined {
   const active = ds.activeInteractiveTurn;
   if (active?.turnId === turnId) return active.caller;
   if (!registryTurnMayAuthenticateHuman(ds.session, turnId)) return undefined;
   return dispatchCallerFromReply(ds.larkAppId, pickTurnReplyTarget(ds.session, turnId));
+}
+
+function scheduleRequestForTurn(ds: DaemonSession, requestMessageId: unknown) {
+  const origin = ds.managedTurnOrigin;
+  if (!origin?.turnId || (requestMessageId !== undefined && typeof requestMessageId !== 'string')) {
+    return { error: 'schedule_request_unproven' } as const;
+  }
+  const sessionId = ds.session.sessionId;
+  const processProof = ds.localProcessAttestation;
+  let marker;
+  try {
+    marker = processProof?.cliPid && processProof.cliProcStart
+      && readAttestedProcessStartIdentity(processProof.cliPid) === processProof.cliProcStart
+      ? findAuthenticatedAncestorSessionContext(config.session.dataDir, processProof.cliPid)
+      : undefined;
+  } catch { /* a stale process cannot vouch for an absorbed request */ }
+  const liveMarker = marker && marker.markerPid === processProof?.cliPid
+    && marker.sessionId === sessionId && marker.turnId === origin.turnId
+    && marker.dispatchAttempt === origin.dispatchAttempt
+    && (marker.identityTurnId ?? marker.turnId) === (origin.identityTurnId ?? origin.turnId)
+    ? marker : undefined;
+  const request = selectHumanRequest(ds.session, liveMarker ?? origin, requestMessageId);
+  if (request.error) return { error: 'schedule_request_unproven', detail: request.error } as const;
+  const turnId = request.turnId ?? origin.identityTurnId ?? origin.turnId;
+  return { turnId, sourceMessageId: request.sourceMessageId, caller: scheduleCallerForTurn(ds, turnId) };
 }
 
 // Managed schedule creation. The caller supplies task input only; creator
@@ -12532,6 +12553,22 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
   if (!ds.managedTurnOrigin?.turnId || ds.workerGeneration === undefined) {
     return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_origin_unproven' });
   }
+  const originProof = ds.managedTurnOrigin;
+  const turnId = ds.managedTurnOrigin.turnId;
+  const generation = ds.workerGeneration;
+  const request = scheduleRequestForTurn(ds, body.requestMessageId);
+  if (request.error) return jsonRes(res, 403, { ok: false, ...request });
+  if (body.expectedRequestTurnId !== undefined && body.expectedRequestTurnId !== request.turnId) {
+    return jsonRes(res, 409, { ok: false, error: 'schedule_delegation_turn_changed' });
+  }
+  if (request.turnId !== (originProof.identityTurnId ?? originProof.turnId)
+    && !authorizeSessionScopedIpc({
+      trustedHost: false, sessionExists: true, receiverSession: false, allowReceiver: false,
+      sessionId, liveOrigin: originProof, claimedCapability: body.originCapability,
+      claimedTurnId: body.originTurnId, claimedDispatchAttempt: body.originDispatchAttempt,
+    }).ok) {
+    return jsonRes(res, 403, { ok: false, error: 'schedule_request_unproven' });
+  }
   // Every fire of a task aimed at the source group posts there, so a silent
   // listener task may only schedule into other groups.
   if (isSilentMessageListenerSession(ds.session)) {
@@ -12558,7 +12595,7 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       ? 'schedule_session_tool_scope_invalid' : 'schedule_working_dir_forbidden' });
   }
   task.workingDir = realpathSync(task.workingDir);
-  const reply = pickTurnReplyTarget(ds.session, ds.managedTurnOrigin.turnId);
+  const reply = pickTurnReplyTarget(ds.session, request.turnId);
   const expectedRoot = reply?.rootMessageId
     ?? ((ds.scope ?? ds.session.scope) === 'thread' ? ds.session.rootMessageId : undefined);
   if (remoteRunnerSessionTool) {
@@ -12580,8 +12617,6 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       return jsonRes(res, 400, { ok: false, error: 'schedule_session_tool_root_forbidden' });
     }
   }
-  const turnId = ds.managedTurnOrigin.turnId;
-  const generation = ds.workerGeneration;
   let controlOpenId: string | undefined;
   let controlUnionId: string | undefined;
   let grantId: string;
@@ -12594,7 +12629,7 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
   let scheduledChildParent: import('./services/schedule-authority-store.js').ScheduleAuthorityRecord | undefined;
   let scheduledChildParsed: ReturnType<typeof scheduler.parseSchedule> | undefined;
   let scheduledChildMaxTasksPerTurn: number | undefined;
-  const caller = scheduleCallerForTurn(ds, turnId);
+  const caller = request.caller;
   const directHuman = caller?.senderType === 'user'
     && !caller.source && caller.requestLarkAppId === ds.larkAppId;
   const providerActor = caller?.senderType === 'bot'
@@ -12605,7 +12640,7 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
   }
   const direct = directHuman || providerActor;
   const scheduledParentTaskId = parseScheduledTurnId(turnId);
-  const capability = ds.managedTurnOrigin.capability;
+  const capability = originProof.capability;
   // A direct human who is not a bot administrator but may talk here, admitted
   // under the bot's scheduleCreateByTalkers policy (core/schedule-talker).
   let talkerOwner = false;
@@ -12810,8 +12845,11 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
     if (talkerOwner && !evaluateTalk(ds.larkAppId, ds.chatId, controlOpenId, undefined, controlUnionId, ds.chatType).allowed) {
       return jsonRes(res, 403, { ok: false, error: 'schedule_talker_operator_denied' });
     }
+    const currentRequest = scheduleRequestForTurn(ds, body.requestMessageId);
     if (ds.managedTurnOrigin?.turnId !== turnId || ds.workerGeneration !== generation
-      || ds.managedTurnOrigin.capability !== capability) {
+      || ds.managedTurnOrigin.capability !== capability || currentRequest.error
+      || currentRequest.turnId !== request.turnId
+      || currentRequest.caller?.requestUserOpenId !== caller?.requestUserOpenId) {
       return jsonRes(res, 409, { ok: false, error: 'schedule_delegation_turn_changed' });
     }
     if (botGrantHolds && !botGrantHolds()) {
@@ -12883,9 +12921,9 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
         created = scheduler.addTask({ ...baseParams, ...untilDoneParams, id: task.id,
           owner: { kind: 'human', openId: controlOpenId, unionId: controlUnionId },
           ...(talkerOwner ? { ownerAccess: 'talk' as const } : {}) }, {
-          // turnId is the live managed origin read above — never the request body.
           directTurn: {
-            turnId,
+            turnId: request.turnId,
+            ...(request.sourceMessageId ? { sourceMessageId: request.sourceMessageId, sourceSessionId: sessionId } : {}),
             // A talker may commit one task per turn; the per-person quota above
             // bounds the total.
             maxTasksPerTurn: talkerOwner ? 1 : (readGlobalConfig().scheduleDelegation?.maxTasksPerTurn
@@ -12894,7 +12932,7 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
               maxLiveTasksPerOwner: talkerSchedulePolicy(getBot(ds.larkAppId).config).maxTasksPerUser,
             } : {}),
           },
-          creatingTurn: { sessionId: ds.session.sessionId, turnId },
+          creatingTurn: { sessionId: ds.session.sessionId, turnId: request.turnId },
           ...(directHuman && !talkerOwner && bytecloudBrokerEnabled(getBot(ds.larkAppId).config.triggerUserAuth)
             && canOperate(ds.larkAppId, task.chatId, controlOpenId, controlUnionId)
             ? { personalRunAuthorizationActor: { larkAppId: ds.larkAppId,
@@ -13193,7 +13231,18 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
     claimedDispatchAttempt: body?.originDispatchAttempt,
   });
   const turnId = ds?.managedTurnOrigin?.turnId;
-  const caller = ds && turnId ? scheduleCallerForTurn(ds, turnId) : undefined;
+  const request = ds && turnId ? scheduleRequestForTurn(ds, body.requestMessageId) : undefined;
+  if (request?.error && verified.ok) return jsonRes(res, 403, { ok: false, ...request });
+  if (ds && verified.ok && body.expectedRequestTurnId !== undefined && body.expectedRequestTurnId !== request?.turnId) {
+    return jsonRes(res, 409, { ok: false, error: 'schedule_mutation_turn_changed' });
+  }
+  if (request?.turnId && request.turnId !== (ds?.managedTurnOrigin?.identityTurnId ?? turnId)
+    && !authorizeSessionScopedIpc({
+      trustedHost: false, sessionExists: true, receiverSession: false, allowReceiver: false,
+      sessionId, liveOrigin: ds?.managedTurnOrigin, claimedCapability: body.originCapability,
+      claimedTurnId: body.originTurnId, claimedDispatchAttempt: body.originDispatchAttempt,
+    }).ok) return jsonRes(res, 403, { ok: false, error: 'schedule_request_unproven' });
+  const caller = request?.caller;
   const hostAdmin = trustedHost && !ds && body?.larkAppId === selfDaemonLarkAppId;
   const currentHuman = !!ds && caller?.senderType === 'user' && !caller.source
     && caller.requestLarkAppId === ds.larkAppId
@@ -27908,12 +27957,14 @@ export function pluginProposalTriggerOptions(id: string, start: {
   queueAfterActiveTurn?: boolean;
   delegatedMessage: NonNullable<TriggerSessionInternalOptions['delegatedMessage']>;
   feishuInputFragments?: TriggerSessionInternalOptions['feishuInputFragments'];
+  delegatedMessageCaller?: TrustedCaller;
   authorized: () => boolean;
 }): TriggerSessionInternalOptions {
   return {
     stableTurnId: proposalTurnId(id), atMostOnce: true, queueBehindOpening: true,
     ...(start.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
     delegatedMessage: start.delegatedMessage,
+    ...(start.delegatedMessageCaller ? { delegatedMessageCaller: start.delegatedMessageCaller } : {}),
     ...(start.feishuInputFragments ? { feishuInputFragments: start.feishuInputFragments } : {}),
     validateBeforeDispatch: () => { if (!start.authorized()) throw new Error('event_proposal_grant_revoked'); },
   };
@@ -42438,6 +42489,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             && ['chat', 'shared'].includes(resolveRegularGroupMode(cfg.larkAppId, chatId))
             && await getChatMode(cfg.larkAppId, chatId, { forceRefresh: true }) === 'group';
           const root = rootMessageId ?? (foldsIntoChat ? undefined : sourceRoot);
+          const currentRequester = () => verifiedProposalCaller(event, cfg.larkAppId, trusted,
+            (chat, openId, unionId) => evaluateTalk(cfg.larkAppId, chat, openId, undefined, unionId, 'group').allowed);
+          const delegatedMessageCaller = currentRequester();
           const result = await triggerSessionTurn({
             // Trust comes from the host grant, never from the proposal.
             source: { type: 'plugin', connectorId: plugin, requestId: event.id },
@@ -42451,7 +42505,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             delegatedMessage: route?.delegatedMessage
               ?? { messageId, replyRootId: sourceRoot ?? messageId, quoteOnly: !sourceRoot },
             ...(plugin === 'group-router-events' ? { feishuInputFragments: intent.inputFragments ?? [{ text: intent.input }] } : {}),
-            authorized,
+            delegatedMessageCaller,
+            authorized: () => authorized() && (!delegatedMessageCaller || !!currentRequester()),
           }));
           if (result.ok && result.action !== 'ignored' && result.triggerId && result.target?.sessionId) {
             return { turnId: result.triggerId, sessionId: result.target.sessionId, chatId,

@@ -31,12 +31,12 @@ describe('resolveCurrentTurnProvenance', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  function writeMarker(sessionId: string, turnId: string): void {
+  function writeMarker(sessionId: string, turnId: string, fields: Record<string, unknown> = {}): void {
     const procStart = readProcessStartIdentity(process.pid);
     if (!procStart) throw new Error('test process start identity unavailable');
     writeFileSync(
       join(dataDir, '.botmux-cli-pids', String(process.pid)),
-      JSON.stringify({ sessionId, turnId, procStart }),
+      JSON.stringify({ sessionId, turnId, procStart, ...fields }),
     );
   }
 
@@ -687,6 +687,54 @@ describe('resolveCurrentTurnProvenance', () => {
         envSessionId: 'sess-1',
         startPid: process.pid,
       })).toThrow(CurrentTurnProvenanceError);
+    });
+  });
+
+  describe('host-verified requests', () => {
+    const proposal = 'trg_proposal_verified';
+    const screenshot = 'om_screenshot';
+    const request = 'om_reminder';
+    const human = (turnId: string, messageId: string, openId: string) => ({
+      senderOpenId: openId, participants: [{ openId, isBot: false }],
+      verifiedRequest: { turnId, messageId },
+    });
+    const proposalEntry = human(proposal, 'om_proposal_source', 'ou_first');
+    const followUpEntry = human(request, request, 'ou_second');
+    const resolve = (requestMessageId?: string) =>
+      resolveCurrentTurnProvenance({ dataDir, startPid: process.pid, requestMessageId });
+
+    it('authenticates a proposal through its original source even when an unrelated quote advances', () => {
+      writeMarker('sess-1', proposal, { queuedTurnId: screenshot });
+      writeSession({ quoteTargetId: screenshot, replyTargets: { [proposal]: proposalEntry } });
+      expect(resolve()).toMatchObject({ turnId: proposal, sourceMessageId: 'om_proposal_source',
+        callerOpenId: 'ou_first', callerProvenHuman: true });
+    });
+
+    it('selects only the named request when two people share a native execution', () => {
+      const queuedTurns = [
+        { turnId: request, inputConsumed: true, absorbedIntoTurnId: proposal, absorbedIntoDispatchAttempt: 4 },
+        { turnId: screenshot },
+      ];
+      writeMarker('sess-1', proposal, { dispatchAttempt: 4, queuedTurns });
+      writeSession({ quoteTargetId: screenshot, replyTargets: {
+        [proposal]: proposalEntry, [request]: followUpEntry, [screenshot]: human(screenshot, screenshot, 'ou_first'),
+      } });
+      expect(() => resolve()).toThrow(/BOTMUX_REQUEST_MESSAGE_ID/);
+      expect(resolve(request)).toMatchObject({ turnId: request, sourceMessageId: request, callerOpenId: 'ou_second' });
+      expect(resolve('om_proposal_source')).toMatchObject({ turnId: proposal, callerOpenId: 'ou_first' });
+      expect(() => resolve(screenshot)).toThrow(CurrentTurnProvenanceError);
+      writeMarker('sess-1', proposal, { dispatchAttempt: 5, queuedTurns });
+      expect(() => resolve(request)).toThrow(CurrentTurnProvenanceError);
+    });
+
+    it('refuses copied provenance and an external trigger trying to borrow absorbed input', () => {
+      const trigger = 'trg_external';
+      writeMarker('sess-1', trigger, { queuedTurns: [
+        { turnId: request, inputConsumed: true, absorbedIntoTurnId: trigger },
+      ] });
+      writeSession({ quoteTargetId: request, replyTargets: { [trigger]: proposalEntry, [request]: followUpEntry } });
+      expect(() => resolve()).toThrow(CurrentTurnProvenanceError);
+      expect(() => resolve(request)).toThrow(CurrentTurnProvenanceError);
     });
   });
 

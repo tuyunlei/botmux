@@ -1,5 +1,5 @@
 import { readSessionRowCopiesAcrossStores } from '../services/session-store.js';
-import { findAuthenticatedAncestorSessionContext } from './session-marker.js';
+import { findAuthenticatedAncestorSessionContext, type AncestorSessionContext } from './session-marker.js';
 import {
   registryCrossChatHumanSender,
   registryEntryProvesHumanSender,
@@ -43,6 +43,7 @@ interface PersistedTurnSession {
   replyTargets?: Record<string, {
     rootMessageId?: string;
     senderOpenId?: string;
+    verifiedRequest?: { turnId: string; messageId: string };
     participants?: Array<{ openId?: string; isBot?: boolean }>;
     crossChatOrigin?: CrossChatTurnOrigin;
   }>;
@@ -58,6 +59,7 @@ export interface CurrentTurnProvenance {
   sessionId: string;
   turnId: string;
   callerOpenId: string;
+  sourceMessageId?: string;
   larkAppId: string;
   chatId: string;
   chatType?: 'group' | 'p2p';
@@ -87,8 +89,8 @@ export interface CurrentTurnProvenance {
    * that opened the turn: the durable per-turn registry records them as a
    * non-bot participant (registryEntryProvesHumanSender), or the live quote
    * chain's sender is them with Lark's `isBot === false`. Absent for a
-   * bot-opened turn (a peer bot's message also has an `om_` id), for every
-   * synthetic turn, and for an old record that carries no such evidence.
+   * bot-opened turn, for an unattended trigger, and for a legacy row without
+   * that evidence.
    * Consumers that record "the person who confirmed" require it.
    */
   callerProvenHuman?: true;
@@ -143,11 +145,15 @@ function readPersistedSession(dataDir: string, sessionId: string): PersistedTurn
   return matches[0] as PersistedTurnSession;
 }
 
+export class HumanRequestSelectionError extends CurrentTurnProvenanceError {}
+
 export interface ResolveCurrentTurnProvenanceOptions {
   dataDir: string;
   /** Inherited session id is only a stale/detached detector, never identity. */
   envSessionId?: string;
   startPid?: number;
+  /** An untrusted selector. Only this execution's verified requests can match it. */
+  requestMessageId?: string;
   /** Exact daemon-backed liveness proof for an auto-disabled one-shot. */
   isScheduledTurnLive?: (turnId: string) => boolean;
   /** Run-bound verifier for daemon-minted workflow event turns. Without it
@@ -218,6 +224,7 @@ export function resolveCurrentTurnProvenance(
   // run-bound verifier; every other command refuses it.
   const workflowEvent = parseWorkflowEventTurnId(marker.turnId);
   if (workflowEvent) {
+    if (options.requestMessageId !== undefined) throw new HumanRequestSelectionError('当前回合没有可选择的真人请求');
     if (!options.verifyWorkflowEventTurn) {
       throw new CurrentTurnProvenanceError(
         `turn ${marker.turnId} 是 workflow 事件唤醒的回合，只能用于该 run 的流程命令`,
@@ -283,6 +290,7 @@ export function resolveCurrentTurnProvenance(
   // per-turn capability and re-read the host schedule authority. The CLI-side
   // projection below is only a preflight, never the final owner boundary.
   if (parseScheduledTurnId(marker.turnId)) {
+    if (options.requestMessageId !== undefined) throw new HumanRequestSelectionError('当前回合没有可选择的真人请求');
     const auth = authorizeScheduledTurn({
       turnId: marker.turnId,
       dataDir: options.dataDir,
@@ -323,15 +331,15 @@ export function resolveCurrentTurnProvenance(
     };
   }
 
-  // The marker can name a newer envelope while preserving the original
-  // execution principal. Authenticate that principal's turn, never the
-  // overtaking envelope's human, when the two ids differ.
+  const identityTurnId = marker.identityTurnId ?? marker.turnId;
   const crossChat = options.allowCrossChatFollowedTurn
-    ? registryCrossChatHumanSender(session, marker.identityTurnId ?? marker.turnId)
+    ? registryCrossChatHumanSender(session, identityTurnId)
     : undefined;
-  const human = crossChat
-    ? crossChatHumanProvenance(marker.sessionId, marker.turnId, session, crossChat)
-    : authenticateHumanTurn(marker.sessionId, marker.turnId, session);
+  const selected = selectHumanRequest(session, marker, options.requestMessageId);
+  if (selected.error) throw new HumanRequestSelectionError(selected.error);
+  const human = crossChat && !options.requestMessageId
+    ? crossChatHumanProvenance(marker.sessionId, identityTurnId, session, crossChat)
+    : authenticateHumanTurn(marker.sessionId, selected.turnId ?? identityTurnId, session);
   // Backstop for a wake turn folded into this one (a type-ahead CLI merges
   // input that arrives mid-turn, and the marker keeps naming the running
   // turn; the daemon only delivers wakes to an idle session, so this should
@@ -411,6 +419,46 @@ function queuedWakeRunOf(
   return undefined;
 }
 
+/** Shared by local CLI provenance and daemon admission. A quote pointer is
+ * UI state. Only native-read evidence bound to this physical host attempt can
+ * make another input eligible. A selector identifies a request, never a user. */
+export function selectHumanRequest(
+  session: Parameters<typeof registryTurnMayAuthenticateHuman>[0] & Pick<PersistedTurnSession, 'replyTargets'>,
+  marker: Pick<AncestorSessionContext,
+    'turnId' | 'identityTurnId' | 'dispatchAttempt' | 'queuedTurns' | 'settledAbsorbedTurns'>,
+  requestMessageId?: string,
+): { turnId?: string; sourceMessageId?: string; error?: undefined }
+  | { error: string; turnId?: undefined; sourceMessageId?: undefined } {
+  const identityTurnId = marker.identityTurnId ?? marker.turnId;
+  const requestFor = (turnId: string) => {
+    const entry = session.replyTargets?.[turnId];
+    if (!registryTurnMayAuthenticateHuman(session, turnId) || !registryEntryProvesHumanSender(entry)) return;
+    return { turnId, sourceMessageId: entry.verifiedRequest?.messageId ?? turnId };
+  };
+  const original = identityTurnId ? requestFor(identityTurnId) : undefined;
+  const absorbed = original ? (marker.queuedTurns ?? []).flatMap(item => {
+    if (marker.settledAbsorbedTurns?.some(settled => settled.turnId === item.turnId
+      && settled.dispatchAttempt === item.dispatchAttempt && settled.hostTurnId === marker.turnId
+      && settled.hostDispatchAttempt === marker.dispatchAttempt)) return [];
+    if (item.inputConsumed !== true || item.absorbedIntoTurnId !== marker.turnId
+      || item.absorbedIntoDispatchAttempt !== marker.dispatchAttempt || item.turnId === identityTurnId) return [];
+    const request = requestFor(item.turnId);
+    return request ? [request] : [];
+  }) : [];
+  if (requestMessageId !== undefined) {
+    const matches = [original, ...absorbed].filter(request => request?.sourceMessageId === requestMessageId);
+    if (matches.length === 1 && matches[0]) return matches[0];
+    return { error: '指定的消息未绑定到当前执行中的已验证真人请求' };
+  }
+  if (absorbed.some(request => request.sourceMessageId !== original?.sourceMessageId)) {
+    return { error: '当前执行包含多条真人请求，请用 BOTMUX_REQUEST_MESSAGE_ID 指定发起本次操作的消息' };
+  }
+  return original ? {
+    turnId: original.turnId,
+    sourceMessageId: session.replyTargets?.[original.turnId]?.verifiedRequest?.messageId,
+  } : {};
+}
+
 /** The human path: authenticate `turnId` of `sessionId` as the human who
  *  opened it (generation join on the live quote/reply chain, or the durable
  *  per-turn registry). */
@@ -424,20 +472,7 @@ function authenticateHumanTurn(
   if (!nonEmpty(session.larkAppId) || !nonEmpty(session.chatId)) {
     throw new CurrentTurnProvenanceError(`session ${sessionId} 缺少 larkAppId/chatId`);
   }
-  // quoteTargetId / currentReplyTarget are the live UI quote chain: a queued
-  // follow-up (submitQueuedMessage) advances both to the NEXT turn's message
-  // while this turn is still running, so they cannot vouch for the running
-  // turn on their own — Session.quoteTargetId is documented as "never
-  // authority for a queued/running turn". When the generation join on them
-  // fails, fall back to the durable per-turn registry under EXACTLY the rule
-  // the daemon's scheduleCallerForTurn applies (registryTurnMayAuthenticateHuman
-  // + registryEntryProvesHumanSender): real message turns and the auto-start
-  // join turn may authenticate their recorded human sender; recovery
-  // continuations (whose entry is a clone of the original turn's, written at
-  // recovery time — NOT a fresh human request) and every other synthetic id
-  // stay fail-closed, identical to the daemon side. The process marker still
-  // proves the CLI runs inside THIS turn's worker; a turn with no qualifying
-  // registry record fails closed exactly as before.
+  // Prefer the exact registry, which survives a queued message updating the UI quote.
   const turnEntry = registryTurnMayAuthenticateHuman(session, marker.turnId)
     ? session.replyTargets?.[marker.turnId]
     : undefined;
@@ -460,7 +495,7 @@ function authenticateHumanTurn(
   // daemon applies (registryEntryProvesHumanSender), so bot-opened turns never
   // resolve a caller through the fallback.
   const registrySender = registryEntryProvesHumanSender(turnEntry) ? turnEntry.senderOpenId : undefined;
-  const callerOpenId = quoteJoinHolds ? session.lastCallerOpenId : registrySender;
+  const callerOpenId = registrySender ?? (quoteJoinHolds ? session.lastCallerOpenId : undefined);
   if (!nonEmpty(callerOpenId)) {
     throw new CurrentTurnProvenanceError(
       quoteJoinHolds
@@ -505,6 +540,7 @@ function authenticateHumanTurn(
     sessionId: marker.sessionId,
     turnId: marker.turnId,
     callerOpenId,
+    ...(registrySender && turnEntry?.verifiedRequest?.messageId ? { sourceMessageId: turnEntry.verifiedRequest.messageId } : {}),
     larkAppId: session.larkAppId,
     chatId: session.chatId,
     ...(session.chatType === 'group' || session.chatType === 'p2p'

@@ -614,7 +614,7 @@ export class ScheduleAuthorityStore {
     }
   }
 
-  createDirect(task: ScheduledTask, turn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number },
+  createDirect(task: ScheduledTask, turn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number; sourceMessageId?: string; sourceSessionId?: string },
     personalRunActor?: SchedulePersonalRunActor): ScheduledTask {
     const appId = task.larkAppId;
     if (typeof appId !== 'string' || !appId) {
@@ -674,11 +674,11 @@ export class ScheduleAuthorityStore {
       this.db.prepare(`
         INSERT INTO schedule_authority_tasks
           (schema_version, app_id, task_id, kind, state, task_json, canonical_hash,
-           control_open_id, control_union_id, run_scopes_json, target_turn_id, created_at, updated_at)
-        VALUES (1, ?, ?, 'direct', ?, ?, ?, ?, ?, '[]', ?, ?, ?)
+           control_open_id, control_union_id, run_scopes_json, target_turn_id, source_message_id, source_session_id, created_at, updated_at)
+        VALUES (1, ?, ?, 'direct', ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?)
       `).run(
         appId, task.id, stateFor(task), JSON.stringify(task), taskHash(task),
-        task.ownerOpenId ?? null, task.ownerUnionId ?? null, turn?.turnId ?? null, now, now,
+        task.ownerOpenId ?? null, task.ownerUnionId ?? null, turn?.turnId ?? null, turn?.sourceMessageId ?? null, turn?.sourceSessionId ?? null, now, now,
       );
       if (personalRunActor) {
         if (isTalkerScheduledTask(task)) throw new Error('schedule_personal_auth_talker');

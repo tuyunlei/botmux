@@ -72,7 +72,7 @@ import type { TriggerErrorCode, TriggerRequest, TriggerResponse } from '../servi
 import { triggerEnvDigest } from '../services/trigger-env.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import { logger } from '../utils/logger.js';
-import type { CliTurnPayload, LarkAttachment } from '../types.js';
+import type { CliTurnPayload, LarkAttachment, TrustedCaller } from '../types.js';
 import { withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { stagePendingRepoSetup } from './pending-repo-journal.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from './session-mutation-guard.js';
@@ -127,6 +127,8 @@ export interface TriggerSessionInternalOptions {
   operatorAttachments?: LarkAttachment[];
   operatorCorrection?: true;
   delegatedMessage?: { messageId: string; replyRootId?: string; quoteOnly: boolean };
+  /** Host-verified requester behind delegatedMessage, separate from its quote author. */
+  delegatedMessageCaller?: TrustedCaller;
   feishuInputFragments?: readonly FeishuInputFragment[];
   /** A session whose opening is still starting (worker not forked yet) takes
    *  this turn into its opening FIFO instead of refusing it as not runnable.
@@ -1427,13 +1429,20 @@ async function dispatchSessionTurn(
   // steerable is what later allows a follow-up to steer INTO its turn (codex
   // requires both root and head positively authorized).
   const steerRequested = req.options?.steer === true;
+  const delegatedCaller = internal?.delegatedMessage && internal.delegatedMessageCaller;
   const prepareTriggerPresentation = (target: DaemonSession, exactTurn: boolean): void => {
     const delegated = exactTurn ? internal?.delegatedMessage : undefined;
     let changed = false;
-    if (exactTurn && !target.session.turnReplyContexts?.[triggerId]) {
+    if (exactTurn && (!target.session.turnReplyContexts?.[triggerId]
+      || (delegatedCaller && !target.session.replyTargets?.[triggerId]?.verifiedRequest))) {
       beginReplyTargetTurn(target, delegated?.replyRootId, triggerId, undefined, {
         synthetic: true, recordOnly: true, quoteOnly: delegated?.quoteOnly, sourceMessageId: delegated?.messageId,
         ...(delegated ? { inThread: !delegated.quoteOnly } : {}),
+        ...(delegated && delegatedCaller?.requestUserOpenId ? {
+          senderOpenId: delegatedCaller.requestUserOpenId,
+          participants: [{ openId: delegatedCaller.requestUserOpenId, isBot: false }],
+          verifiedSourceMessageId: delegated.messageId,
+        } : {}),
       });
       changed = true;
     }
@@ -2216,6 +2225,7 @@ async function dispatchSessionTurn(
         target, prompt, larkAppId, chatId, codexAppText, codexAppApplicationContext,
         owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot, internal?.operatorAttachments,
       );
+      if (delegatedCaller) content.trustedCaller = delegatedCaller;
     } catch (err) {
       withdrawSharedTopicSeed();
       throw err;
@@ -2448,7 +2458,7 @@ async function dispatchSessionTurn(
               const dispatchAttempt = prepareExistingDispatch(false);
               armFinalOutputSuppression(target, dispatchAttempt);
               const accepted = sendWorkerInput(target, content, triggerId, {
-                ...(owner ? { trustedCaller: content.trustedCaller } : {}),
+                ...(content.trustedCaller ? { trustedCaller: content.trustedCaller } : {}),
                 ...(runAs !== undefined || operatorCorrection?.requested || (privateHistory && !steerRequested
                   && (!isHistoryInput(triggerId) || (target.session.cliLaunchSnapshot?.cliId ?? target.session.cliId) !== 'codex-app'))
                   ? { queueAfterActiveTurn: true as const } : {}),
@@ -2499,7 +2509,7 @@ async function dispatchSessionTurn(
           const dispatchAttempt = prepareExistingDispatch(false);
           armFinalOutputSuppression(target, dispatchAttempt);
           accepted = sendWorkerInput(target, content, triggerId, {
-            ...(owner ? { trustedCaller: content.trustedCaller } : {}),
+            ...(content.trustedCaller ? { trustedCaller: content.trustedCaller } : {}),
             ...(runAs !== undefined ? { queueAfterActiveTurn: true as const } : {}),
             ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
             // At-most-once: a keyed follow-up delivered to a LIVE worker must be
@@ -2565,7 +2575,7 @@ async function dispatchSessionTurn(
         armFinalOutputSuppression(target, dispatchAttempt);
         armLoudFinalSuppression(target);
         accepted = sendWorkerInput(target, content, triggerId, {
-          ...(owner ? { trustedCaller: content.trustedCaller } : {}),
+          ...(content.trustedCaller ? { trustedCaller: content.trustedCaller } : {}),
           ...(runAs !== undefined ? { queueAfterActiveTurn: true as const } : {}),
           ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
           ...(internal?.atMostOnce ? { atMostOnce: true } : {}),
@@ -3232,6 +3242,7 @@ async function dispatchSessionTurn(
   // (codex canSteer requires the root itself to be positively authorized), so a
   // later follow-up can natively turn/steer into it. No-op for non-codex CLIs.
   if (steerRequested) promptInput.codexAppSteerable = true;
+  if (delegatedCaller) promptInput.trustedCaller = delegatedCaller;
   try {
     if (runAsPerson) {
       // The opening turn belongs to the named person: its reply target records them
