@@ -45,6 +45,8 @@ export interface SettledAbsorbedTurn {
   dispatchAttempt?: number;
   hostTurnId: string;
   hostDispatchAttempt?: number;
+  /** The queued input received its own final. */
+  ownFinal?: true;
 }
 
 export interface AncestorSessionContext {
@@ -172,6 +174,7 @@ export function parseSettledAbsorbedTurns(value: unknown): SettledAbsorbedTurn[]
       turnId: rec.turnId,
       ...(attempt !== undefined ? { dispatchAttempt: attempt } : {}),
       hostTurnId: rec.hostTurnId,
+      ...(rec.ownFinal === true ? { ownFinal: true as const } : {}),
       ...(hostAttempt !== undefined ? { hostDispatchAttempt: hostAttempt } : {}),
     });
   }
@@ -255,8 +258,8 @@ function parseIdentityBoundSessionMarker(raw: string): IdentityBoundSessionMarke
             const absorbed = parseAbsorbedHostBinding(t, turnId);
             return {
               turnId,
-              ...(t.inputConsumed === true ? { inputConsumed: true as const } : {}),
-              ...(absorbed ?? {}),
+              ...(t.inputConsumed === true && (t.dispatchAttempt === undefined || attempt !== undefined)
+                ? { inputConsumed: true as const, ...(absorbed ?? {}) } : {}),
               ...(attempt !== undefined ? { dispatchAttempt: attempt } : {}),
               ...(t.linkRefMode === 'observe' || t.linkRefMode === 'enabled'
                 ? { linkRefMode: t.linkRefMode }
@@ -502,6 +505,10 @@ export interface AdvanceAncestorSessionTurnOptions {
     turn: QueuedTypeAheadTurn,
     marker: AncestorSessionContext,
   ) => boolean;
+  /** Resolve independent final receipts under the same lock as queue promotion. */
+  queuedFinal?: (turn: QueuedTypeAheadTurn) => SettledAbsorbedTurn | undefined;
+  /** An independently answered queue entry cannot complete the active turn. */
+  settleQueuedOnlyForSession?: string;
   /** Runs inside the PID-marker lock before the marker is read. A final sender
    *  uses this to publish its bridge-send marker and advance the queue as one
    *  ordered cross-process transition. Called even when the PID file vanished,
@@ -640,13 +647,28 @@ export function advanceAncestorSessionTurn(
       if (initialQueuedCount === 0) {
         return { advanced: false, turnId: marker.turnId };
       }
-      const { settled, remaining: queuedTurns } = selectAbsorbedTurnsToSettle(
+      const settleOnly = opts?.settleQueuedOnlyForSession !== undefined;
+      if (settleOnly && marker.sessionId !== opts.settleQueuedOnlyForSession) {
+        return { advanced: false, turnId: marker.turnId };
+      }
+      const ownFinals = new Map<string, SettledAbsorbedTurn>();
+      const finalKey = (turn: Pick<QueuedTypeAheadTurn, 'turnId' | 'dispatchAttempt'>) =>
+        `${turn.turnId}\0${turn.dispatchAttempt ?? ''}`;
+      if (opts?.queuedFinal) {
+        for (const turn of marker.queuedTurns ?? []) {
+          const final = turn.inputConsumed === true ? opts.queuedFinal(turn) : undefined;
+          if (final) ownFinals.set(finalKey(turn), final);
+        }
+      }
+      const { settled: hostSettled, remaining } = selectAbsorbedTurnsToSettle(
         marker,
         consumedTurnId,
-        opts?.canSettleAbsorbed,
+        settleOnly ? undefined : opts?.canSettleAbsorbed,
       );
+      const queuedTurns = remaining.filter(turn => !ownFinals.has(finalKey(turn)));
+      const settled = [...hostSettled.filter(turn => !ownFinals.has(finalKey(turn))), ...ownFinals.values()];
       const mergedSettled = mergeSettledAbsorbedTurns(marker.settledAbsorbedTurns, settled);
-      if (queuedTurns.length === 0) {
+      if (settleOnly || queuedTurns.length === 0) {
         if (settled.length === 0) return { advanced: false, turnId: marker.turnId };
         // Preserve every host-turn field on disk verbatim (capability,
         // identityTurnId, callerOpenId, backgroundHeld, etc.) when staying on
@@ -654,6 +676,13 @@ export function advanceAncestorSessionTurn(
         const preservedHost = rawObj ? { ...rawObj } : (JSON.parse(raw) as Record<string, unknown>);
         delete preservedHost.queuedTurnId;
         delete preservedHost.queuedTurns;
+        if (queuedTurns.length) {
+          preservedHost.queuedTurnId = queuedTurns[0]!.turnId;
+          // Retain fields the reader does not need to interpret.
+          const retained = new Set(queuedTurns.map(finalKey));
+          preservedHost.queuedTurns = (rawObj?.queuedTurns as QueuedTypeAheadTurn[]).filter(turn =>
+            turn && retained.has(finalKey(turn)));
+        }
         if (mergedSettled && mergedSettled.length > 0) {
           preservedHost.settledAbsorbedTurns = mergedSettled;
         }
