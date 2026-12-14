@@ -78,6 +78,22 @@ if (stubbedLargeUpload) {
   syncBuiltinESMExports();
 }
 
+const finalCrash = process.env.BOTMUX_TEST_FINAL_CRASH;
+if (finalCrash) {
+  const { TurnSendLedger } = await import('../../src/services/turn-send-ledger.js');
+  const execute = TurnSendLedger.prototype.execute;
+  TurnSendLedger.prototype.execute = async function (key, kind, content, dispatch, options) {
+    if (kind !== 'final') return execute.call(this, key, kind, content, dispatch, options);
+    const result = await execute.call(this, key, kind, content, async uuid => {
+      const messageId = await dispatch(uuid);
+      if (finalCrash === 'before-ledger') process.exit(86);
+      return messageId;
+    }, options);
+    if (finalCrash === 'after-ledger') process.exit(87);
+    return result;
+  };
+}
+
 const topicLookups = new Map<string, number>();
 let providerMessageSequence = 0;
 let providerFileUploadSequence = 0;
@@ -123,9 +139,12 @@ let providerPatchSequence = 0;
     const uuidStore = process.env.BOTMUX_TEST_UUID_STORE;
     const seen: Record<string, string> = uuidStore && fs.existsSync(uuidStore)
       ? JSON.parse(fs.readFileSync(uuidStore, 'utf8')) : {};
+    const quoteParent = url.pathname.endsWith('/reply') ? url.pathname.split('/').at(-2) : undefined;
+    const placement = quoteParent && process.env.BOTMUX_TEST_MESSAGE_PLACEMENTS
+      ? JSON.parse(process.env.BOTMUX_TEST_MESSAGE_PLACEMENTS)[quoteParent] : undefined;
     if (uuid && seen[uuid]) {
       console.log('CAPTURE_DEDUPED=' + JSON.stringify({ uuid, messageId: seen[uuid] }));
-      return { data: { code: 0, data: { message_id: seen[uuid] } }, status: 200, statusText: 'OK', headers: {}, config };
+      return { data: { code: 0, data: { message_id: seen[uuid], ...placement } }, status: 200, statusText: 'OK', headers: {}, config };
     }
     // BOTMUX_TEST_MESSAGE_FAULTS: a file holding a JSON list, one entry taken
     // per message POST: "reset" fails before Feishu accepts the message,
@@ -165,7 +184,7 @@ let providerPatchSequence = 0;
         console.log('CAPTURE_FAULT=' + JSON.stringify({ fault, uuid }));
         throw connectionReset();
       }
-      data = { code: 0, data: { message_id: messageId } };
+      data = { code: 0, data: { message_id: messageId, ...placement } };
     }
   } else if (url.pathname.includes('/cardkit/') && process.env.BOTMUX_TEST_CARD_COMMAND === '1') {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;

@@ -8,6 +8,7 @@ import {
 export { normalizeInteractiveCardInput, type NormalizedInteractiveCardResult } from '../core/interactive-card-input.js';
 import type { ManagedHookOrigin } from '../services/hook-runner.js';
 import type { OutboundMessageOptions } from '../im/lark/client.js';
+import type { QuotedFinalOrigin } from '../services/turn-send-ledger.js';
 import type { GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 
 export type SendMessageFn = (
@@ -42,6 +43,8 @@ export function receiptOptionsForSend(input: {
   originTurnId?: string;
   originDispatchAttempt?: number;
   originSourceMessageId?: string;
+  settledTurnId?: string;
+  quotedFinalOrigin?: QuotedFinalOrigin;
   sessionChatId: string;
   overrideChatId?: string;
   sendInto?: string;
@@ -55,6 +58,13 @@ export function receiptOptionsForSend(input: {
     sessionId, turnId: originTurnId, dispatchAttempt: originDispatchAttempt,
     ...(sourceMessageId ? { sourceMessageId } : {}),
   };
+  if (input.settledTurnId && input.quotedFinalOrigin) {
+    const { quoteMessageId, originTurnId, originDispatchAttempt } = input.quotedFinalOrigin;
+    return { receiptCorrelation: {
+      sessionId, turnId: input.settledTurnId, sourceMessageId: quoteMessageId,
+      originTurnId, originDispatchAttempt,
+    } };
+  }
   if (sendInto) {
     // The provider chooses the destination of --into. The host checks the actual
     // chat before exposing this origin, separately from the routing correlation.
