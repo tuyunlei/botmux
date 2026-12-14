@@ -473,9 +473,8 @@ function authenticateHumanTurn(
     throw new CurrentTurnProvenanceError(`session ${sessionId} 缺少 larkAppId/chatId`);
   }
   // Prefer the exact registry, which survives a queued message updating the UI quote.
-  const turnEntry = registryTurnMayAuthenticateHuman(session, marker.turnId)
-    ? session.replyTargets?.[marker.turnId]
-    : undefined;
+  const turnMayAuthenticateHuman = registryTurnMayAuthenticateHuman(session, marker.turnId);
+  const turnEntry = turnMayAuthenticateHuman ? session.replyTargets?.[marker.turnId] : undefined;
   const quoteJoinHolds = nonEmpty(session.quoteTargetId) && session.quoteTargetId === marker.turnId;
   const slotJoinHolds = !!replyTarget && nonEmpty(replyTarget.turnId) && replyTarget.turnId === marker.turnId;
   if (!quoteJoinHolds && !turnEntry) {
@@ -525,11 +524,10 @@ function authenticateHumanTurn(
   const registryRefutes = !!thisTurnEntry?.participants?.some(
     p => p.openId === callerOpenId && p.isBot !== false,
   );
-  const callerProvenHuman = !registryRefutes && (quoteJoinHolds
-    ? (session.quoteTargetSenderIsBot === false && session.quoteTargetSenderOpenId === callerOpenId)
-      || (registryTurnMayAuthenticateHuman(session, marker.turnId)
-        && registryEntryProvesHumanSender(thisTurnEntry) && thisTurnEntry.senderOpenId === callerOpenId)
-    : registrySender === callerOpenId);
+  const callerProvenHuman = turnMayAuthenticateHuman && !registryRefutes && (
+    registrySender === callerOpenId || (quoteJoinHolds
+      && session.quoteTargetSenderIsBot === false && session.quoteTargetSenderOpenId === callerOpenId)
+  );
 
   // 刻意保守：chat scope 下 quoteJoinHolds && !slotJoinHolds（quote 链在本轮、
   // reply 单槽已被排队消息推进）时 root 两不取——按现有写入序列两者同批推进，
