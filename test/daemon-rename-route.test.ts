@@ -1046,6 +1046,7 @@ describe('Router/native cold topic ordering', () => {
     }, { larkAppId: APP, activeSessions }, pluginProposalTriggerOptions(proposalId, {
       queueAfterActiveTurn: true,
       delegatedMessage: { messageId: SOURCE, replyRootId: ROOT, quoteOnly: false },
+      delegatedMessageCaller: { requestLarkAppId: APP, requestUserOpenId: OWNER, senderType: 'user' },
       authorized,
     }));
   }
@@ -1120,7 +1121,12 @@ describe('Router/native cold topic ordering', () => {
       await runSessionTurn(ds.session.sessionId, () => undefined);
       const delegatedSends = vi.mocked(ds.worker!.send).mock.calls
         .filter(([msg]) => (msg as { turnId?: string }).turnId === proposalTurnId(id));
-      expect(delegatedSends).toEqual([[expect.objectContaining({ type: 'message' })]]);
+      expect(delegatedSends).toEqual([[expect.objectContaining({
+        type: 'message', trustedCaller: expect.objectContaining({ requestUserOpenId: OWNER, senderType: 'user' }),
+      })]]);
+      expect(ds.session.replyTargets?.[proposalTurnId(id)]).toMatchObject({
+        senderOpenId: OWNER, verifiedRequest: { turnId: proposalTurnId(id), messageId: SOURCE },
+      });
       expect(ds.session.queuedActivationTail ?? []).toEqual([]);
     } finally {
       fence.release();
