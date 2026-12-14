@@ -18,6 +18,36 @@ const key = {
 };
 
 describe('TurnSendLedger', () => {
+  it('finds a quoted input by its provider message within the exact bot and session', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'quoted-final-lookup-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      const quoteMessageId = 'om_followup';
+      const options = { fenced: true, quotedFinalOrigin: { quoteMessageId, originTurnId: 'om_host' } };
+      await ledger.execute({ ...key, larkAppId: 'cli_other' }, 'final', 'answer', async () => 'om_other_bot', options);
+      await ledger.execute({ ...key, sessionId: 'other_session' }, 'final', 'answer', async () => 'om_other_session', options);
+      expect(ledger.findQuotedFinal(key, quoteMessageId)).toBeUndefined();
+      let firstUuid: string | undefined;
+      await expect(ledger.execute(key, 'final', 'answer', async (uuid, context) => {
+        firstUuid = uuid;
+        context!.checkpointCard({ uuid: uuid!, content: 'frozen diagram' });
+        throw new Error('provider disconnected');
+      }, options)).rejects.toThrow('provider disconnected');
+      expect(ledger.findQuotedFinal(key, quoteMessageId)?.publication?.standaloneCard)
+        .toEqual({ uuid: firstUuid, content: 'frozen diagram' });
+      await ledger.execute(key, 'final', 'answer', async (uuid, context) => {
+        expect(uuid).toBe(firstUuid);
+        expect(context!.standaloneCard?.content).toBe('frozen diagram');
+        return 'om_answer';
+      }, options);
+      expect(ledger.findQuotedFinal(key, quoteMessageId)).toMatchObject({
+        turnId: key.turnId, final: { messageId: 'om_answer' },
+      });
+      await ledger.execute({ ...key, turnId: 'other_turn' }, 'final', 'answer', async () => 'om_other_answer', options);
+      expect(() => ledger.findQuotedFinal(key, quoteMessageId)).toThrow();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it('preserves the opt-in of the original bot and turn once admitted', () => {
     const root = mkdtempSync(join(tmpdir(), 'im-reply-admission-'));
     try {
