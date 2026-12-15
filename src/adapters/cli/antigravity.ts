@@ -235,17 +235,24 @@ function antigravityTranscriptExistenceUnknown(conversationId: string, brainDir?
   return false;
 }
 
-/** agy's `(*History).Append` (1.5.12): `display = strings.TrimSpace(input)`;
- *  over 8192 bytes it keeps the first 8192 raw bytes plus `…`, and the JSON
- *  encoder turns the 1–3 bytes of a character cut at the boundary into U+FFFD
- *  (3 bytes each). A truncated display is therefore 8195..8201 UTF-8 bytes
- *  ending in `…` — 5 of 6 botmux writes in one 2026-12-14 session, every one of
- *  them reported "submit not confirmed" because only an exact match counted. */
+/** agy's `(*History).Append`: `display = strings.TrimSpace(input)`.
+ *  - Legacy agy (1.5.12): kept the first 8192 raw bytes plus `…`, and Go's
+ *    JSON encoder turned 1–3 orphaned UTF-8 bytes at the boundary into U+FFFD
+ *    (3 bytes each), producing 8195..8201 UTF-8 bytes (`prefix` = 8192..8198).
+ *  - Current agy (1.5.29+): truncates at a valid UTF-8 rune boundary so the
+ *    entire `display` including the 3-byte `…` fits within 8192 bytes,
+ *    producing 8189..8192 UTF-8 bytes (`prefix` = 8186..8189). */
 const HISTORY_DISPLAY_LIMIT_BYTES = 8192;
 const HISTORY_TRUNCATION_MARK = '…';
-/** Bytes of the input compared against a truncated display: clear of the
- *  boundary where a split character became U+FFFD. */
-const HISTORY_TRUNCATED_PREFIX_BYTES = HISTORY_DISPLAY_LIMIT_BYTES - 4;
+const HISTORY_TRUNCATION_MARK_BYTES = Buffer.byteLength(HISTORY_TRUNCATION_MARK, 'utf8');
+/** Shortest prefix agy can emit when truncating UTF-8-safely so `prefix + '…'`
+ *  fits within 8192 bytes: a 4-byte rune starting at byte 8186 would push the
+ *  total to 8193 (> 8192), so agy stops at 8186. */
+const HISTORY_TRUNCATED_MIN_PREFIX_BYTES = HISTORY_DISPLAY_LIMIT_BYTES - HISTORY_TRUNCATION_MARK_BYTES - 3;
+/** Bytes of the input compared against a truncated display: clear of both
+ *  UTF-8-safe truncation (8186..8189) and legacy raw-byte U+FFFD truncation
+ *  (8189..8192). */
+const HISTORY_TRUNCATED_PREFIX_BYTES = HISTORY_TRUNCATED_MIN_PREFIX_BYTES;
 
 /** The submitted content as history.jsonl's `display` records it, normalized
  *  the way submit attribution compares agy's records. */
@@ -319,10 +326,22 @@ function historyDeltaContains(
     }
   }
   const exact = historyMarker(content);
-  const trimmed = content.trim();
-  const truncatedHead = scope.allowTruncatedHead && Buffer.byteLength(trimmed, 'utf8') > HISTORY_DISPLAY_LIMIT_BYTES
-    ? normalizeAntigravitySubmittedText(utf8PrefixWithin(trimmed, HISTORY_TRUNCATED_PREFIX_BYTES))
-    : undefined;
+  const rawTrimmed = content.trim();
+  const truncatedHeads: string[] = [];
+  if (scope.allowTruncatedHead) {
+    if (Buffer.byteLength(exact, 'utf8') > HISTORY_DISPLAY_LIMIT_BYTES) {
+      truncatedHeads.push(utf8PrefixWithin(exact, HISTORY_TRUNCATED_PREFIX_BYTES));
+    }
+    // Legacy keyed/unnormalized paths can preserve raw CRLF in history.jsonl so
+    // an input > 8192 raw bytes (even when <= 8192 after CRLF -> LF) may still
+    // be truncated at the raw byte cap by agy. Keep its normalized prefix too.
+    if (rawTrimmed !== exact && Buffer.byteLength(rawTrimmed, 'utf8') > HISTORY_DISPLAY_LIMIT_BYTES) {
+      const rawHead = normalizeAntigravitySubmittedText(
+        utf8PrefixWithin(rawTrimmed, HISTORY_TRUNCATED_PREFIX_BYTES),
+      );
+      if (!truncatedHeads.includes(rawHead)) truncatedHeads.push(rawHead);
+    }
+  }
   let truncatedHit = false;
   for (const line of buf.toString('utf8').split('\n')) {
     if (!line.includes('"display"')) continue;
@@ -330,22 +349,34 @@ function historyDeltaContains(
     try { rec = JSON.parse(line); } catch { continue; }
     if (typeof rec?.display !== 'string') continue;
     const display: string = rec.display;
-    if (historyMarker(display) === exact) return 'exact';
-    if (truncatedHead === undefined || !isTruncatedHistoryDisplay(display)) continue;
+    const normalizedDisplay = normalizeAntigravitySubmittedText(display);
+    if (normalizedDisplay.trim() === exact) {
+      if (!isTruncatedHistoryDisplay(display)) return 'exact';
+      // A display at the 8 KiB truncation boundary ending in '…' is
+      // indistinguishable from a distinct longer prompt sharing that 8 KiB
+      // prefix. Downgrade to 'truncated' so it requires pane-private history,
+      // matching conversationId, and owned USER_INPUT SHA-256 verification.
+      if (!scope.allowTruncatedHead) continue;
+      if (conversationId && typeof rec.conversationId === 'string' && rec.conversationId
+        && rec.conversationId.toLowerCase() !== conversationId.toLowerCase()) continue;
+      truncatedHit = true;
+      continue;
+    }
+    if (truncatedHeads.length === 0 || !isTruncatedHistoryDisplay(display)) continue;
     if (conversationId && typeof rec.conversationId === 'string' && rec.conversationId
       && rec.conversationId.toLowerCase() !== conversationId.toLowerCase()) continue;
-    if (normalizeAntigravitySubmittedText(display).startsWith(truncatedHead)) truncatedHit = true;
+    if (truncatedHeads.some(head => normalizedDisplay.startsWith(head))) truncatedHit = true;
   }
   return truncatedHit ? 'truncated' : null;
 }
 
-/** A display agy cut at its byte limit: 8192 raw bytes (the last 1–3 of which
- *  may each have become a 3-byte U+FFFD) plus `…`. */
+/** A display agy cut at its 8192-byte limit:
+ *  - 1.5.29+: UTF-8-safe prefix + `…` <= 8192 bytes → prefix is 8186..8189 bytes.
+ *  - 1.5.12:  raw 8192 bytes (up to 3 cut bytes → U+FFFD, +6) + `…` → 8192..8198 bytes. */
 function isTruncatedHistoryDisplay(display: string): boolean {
   if (!display.endsWith(HISTORY_TRUNCATION_MARK)) return false;
-  const bytes = Buffer.byteLength(display, 'utf8') - Buffer.byteLength(HISTORY_TRUNCATION_MARK, 'utf8');
-  // A cut 4-byte character leaves 3 bytes → three U+FFFD = 9 bytes, +6 over.
-  return bytes >= HISTORY_DISPLAY_LIMIT_BYTES && bytes <= HISTORY_DISPLAY_LIMIT_BYTES + 6;
+  const bytes = Buffer.byteLength(display, 'utf8') - HISTORY_TRUNCATION_MARK_BYTES;
+  return bytes >= HISTORY_TRUNCATED_MIN_PREFIX_BYTES && bytes <= HISTORY_DISPLAY_LIMIT_BYTES + 6;
 }
 
 const HISTORY_POLL_MS = 100;
