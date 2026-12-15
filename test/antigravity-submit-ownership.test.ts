@@ -33,9 +33,23 @@ function historyLine(display: string, conversationId?: string): string {
 
 const HISTORY_DISPLAY_BYTES = 8_192;
 
-/** agy truncates display at a raw UTF-8 byte offset, even inside a codepoint. */
+/** agy 1.5.12 truncates display at a raw UTF-8 byte offset, even inside a codepoint. */
 function truncatedDisplay(content: string): string {
   return `${Buffer.from(content, 'utf8').subarray(0, HISTORY_DISPLAY_BYTES).toString('utf8')}…`;
+}
+
+/** agy 1.5.29+ truncates on a valid UTF-8 rune boundary so `prefix + '…'` fits within 8,192 bytes. */
+function utf8SafeTruncatedDisplay(content: string): string {
+  const maxPrefixBytes = HISTORY_DISPLAY_BYTES - Buffer.byteLength('…', 'utf8');
+  let bytes = 0;
+  let end = 0;
+  for (const ch of content.trim()) {
+    const sz = Buffer.byteLength(ch, 'utf8');
+    if (bytes + sz > maxPrefixBytes) break;
+    bytes += sz;
+    end += ch.length;
+  }
+  return `${content.trim().slice(0, end)}…`;
 }
 
 /** The first Chinese character straddles byte 8,192 and becomes U+FFFD. */
@@ -738,5 +752,177 @@ describe('antigravity writeInput — truncated display in a pane-private history
     expect(plain((a as { recheck: () => unknown }).recheck())).toEqual({
       submitted: true, cliSessionId: cid, ownershipProven: true,
     });
+  });
+
+  it('confirms in-band when agy 1.5.29+ truncates UTF-8-safely within 8,192 total bytes including ellipsis', async () => {
+    const { adapter, history, stateDir } = launchPrivate();
+    const cid = randomUUID();
+    adapter.isSessionBusy?.({ cliSessionId: cid } as any);
+    // Exact 8,192 total bytes (8,189 ASCII prefix + 3-byte '…') — the dominant production shape.
+    const header = '<botmux_routing>utf8-safe 8192 total</botmux_routing>\n';
+    const content = `${header}${'a'.repeat(HISTORY_DISPLAY_BYTES - 3 - Buffer.byteLength(header))}tail after 8189 bytes`;
+    const display = utf8SafeTruncatedDisplay(content);
+    expect(Buffer.byteLength(display, 'utf8')).toBe(8_192);
+
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(display, cid));
+      privateUserInput(stateDir, cid, content);
+    }), content);
+    expect(result).toMatchObject({ submitted: true, ownershipProven: true, cliSessionId: cid });
+  });
+
+  it('confirms in-band when a 3-byte CJK or 4-byte emoji straddles the 8,189-byte UTF-8-safe boundary', async () => {
+    for (const [label, boundaryChar, padBytes, expectedTotalBytes] of [
+      ['3-byte CJK at byte 8187', '中', 8_187, 8_190],
+      ['4-byte emoji at byte 8186', '😀', 8_186, 8_189],
+    ] as const) {
+      const { adapter, history, stateDir } = launchPrivate();
+      const cid = randomUUID();
+      adapter.isSessionBusy?.({ cliSessionId: cid } as any);
+      const header = `<botmux_routing>${label}</botmux_routing>\n`;
+      const content = `${header}${'x'.repeat(padBytes - Buffer.byteLength(header))}${boundaryChar} trailing body`;
+      const display = utf8SafeTruncatedDisplay(content);
+      expect(Buffer.byteLength(display, 'utf8')).toBe(expectedTotalBytes);
+
+      const result = await adapter.writeInput(makePty(() => {
+        appendFileSync(history, historyLine(display, cid));
+        privateUserInput(stateDir, cid, content);
+      }), content);
+      expect(result, label).toMatchObject({ submitted: true, ownershipProven: true, cliSessionId: cid });
+    }
+  });
+
+  it('still stays unconfirmed on a UTF-8-safe 8,192-byte history line when USER_INPUT never lands in transcript', async () => {
+    // Reproduces production TLS timeout: agy appended the 8,192-byte truncated
+    // history line at +11ms, then errored before writing USER_INPUT to transcript.
+    const { adapter, history } = launchPrivate();
+    const cid = randomUUID();
+    adapter.isSessionBusy?.({ cliSessionId: cid } as any);
+    const content = `<botmux_routing>tls error</botmux_routing>\n${'z'.repeat(8_400)}`;
+    const display = utf8SafeTruncatedDisplay(content);
+    expect(Buffer.byteLength(display, 'utf8')).toBe(8_192);
+
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(display, cid));
+    }), content);
+    expect(result).toMatchObject({ submitted: false });
+    expect((result as { recheck: () => unknown }).recheck()).toBe(false);
+  });
+
+  it('does not let a same-prefix successor with UTF-8-safe 8,192-byte display claim a dropped submit', async () => {
+    const { adapter, history, stateDir } = launchPrivate();
+    const cid = randomUUID();
+    adapter.isSessionBusy?.({ cliSessionId: cid } as any);
+    const sharedPrefix = `<botmux_routing>shared 8kib head</botmux_routing>\n${'共享群背景'.repeat(600)}`;
+    const dropped = `${sharedPrefix}\n被吞掉的第一条消息AAA`;
+    const successor = `${sharedPrefix}\n后到的第二条消息BBB`;
+    const successorDisplay = utf8SafeTruncatedDisplay(successor);
+    expect(Buffer.byteLength(successorDisplay, 'utf8')).toBeLessThanOrEqual(8_192);
+    expect(Buffer.byteLength(successorDisplay, 'utf8')).toBeGreaterThanOrEqual(8_189);
+
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(successorDisplay, cid));
+    }), dropped);
+    expect(result).toMatchObject({ submitted: false });
+    expect((result as { recheck: () => unknown }).recheck()).toBe(false);
+
+    // Positive control: only dropped's own full-text USER_INPUT confirms it.
+    privateUserInput(stateDir, cid, dropped);
+    expect(plain((result as { recheck: () => unknown }).recheck())).toEqual({
+      submitted: true, cliSessionId: cid, ownershipProven: true,
+    });
+  });
+
+  it('rejects a display shorter than the minimum UTF-8-safe truncation floor (8,188 total bytes)', async () => {
+    const { adapter, history, stateDir } = launchPrivate();
+    const cid = randomUUID();
+    adapter.isSessionBusy?.({ cliSessionId: cid } as any);
+    const content = `<botmux_routing>floor check</botmux_routing>\n${'k'.repeat(8_400)}`;
+    const tooShort = `${content.slice(0, 8_185)}…`;
+    expect(Buffer.byteLength(tooShort, 'utf8')).toBe(8_188);
+
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(tooShort, cid));
+      privateUserInput(stateDir, cid, content);
+    }), content);
+    expect(result).toMatchObject({ submitted: false });
+  });
+
+  it('does not let a lost literal-ellipsis prompt at 8,192 bytes claim another longer prompt via the exact fast path', async () => {
+    // Prompt A literally ends with '…' and is 8,192 UTF-8 bytes; B shares the
+    // same 8,189-byte prefix plus a longer suffix, so agy 1.5.29's truncated
+    // history display for B equals A byte-for-byte.
+    const prefix = 'a'.repeat(HISTORY_DISPLAY_BYTES - Buffer.byteLength('…', 'utf8'));
+    const promptA = `${prefix}…`;
+    const promptB = `${prefix}different longer prompt body`;
+    expect(Buffer.byteLength(promptA, 'utf8')).toBe(8_192);
+    expect(utf8SafeTruncatedDisplay(promptB)).toBe(promptA);
+
+    // 1a. Pane-private history: foreign conversationId with B's truncated line must NOT confirm A.
+    const { adapter: foreignAdapter, history: foreignHistory } = launchPrivate();
+    const ownCid = randomUUID();
+    const foreignCid = randomUUID();
+    foreignAdapter.isSessionBusy?.({ cliSessionId: ownCid } as any);
+
+    const foreignResult = await foreignAdapter.writeInput(makePty(() => {
+      appendFileSync(foreignHistory, historyLine(utf8SafeTruncatedDisplay(promptB), foreignCid));
+    }), promptA);
+    expect(foreignResult).toMatchObject({ submitted: false });
+    expect((foreignResult as { recheck: () => unknown }).recheck()).toBe(false);
+
+    // 1b. Pane-private history: same conversationId with B's truncated line but NO USER_INPUT for A must NOT confirm A.
+    const { adapter: privAdapter, history: privHistory, stateDir } = launchPrivate();
+    privAdapter.isSessionBusy?.({ cliSessionId: ownCid } as any);
+
+    const sameCidResult = await privAdapter.writeInput(makePty(() => {
+      appendFileSync(privHistory, historyLine(utf8SafeTruncatedDisplay(promptB), ownCid));
+    }), promptA);
+    expect(sameCidResult).toMatchObject({ submitted: false });
+    expect((sameCidResult as { recheck: () => unknown }).recheck()).toBe(false);
+
+    // Positive control: once A's own full-text USER_INPUT lands, recheck proves ownership.
+    privateUserInput(stateDir, ownCid, promptA);
+    expect(plain((sameCidResult as { recheck: () => unknown }).recheck())).toEqual({
+      submitted: true, cliSessionId: ownCid, ownershipProven: true,
+    });
+
+    // 2. Shared history: B's truncated line without A's USER_INPUT must NOT confirm A either.
+    const shared = launch();
+    shared.startupLog();
+    const sharedResult = await shared.adapter.writeInput(makePty(() => {
+      appendFileSync(HISTORY, historyLine(utf8SafeTruncatedDisplay(promptB), foreignCid));
+    }), promptA);
+    expect(sharedResult).toMatchObject({ submitted: false });
+    expect((sharedResult as { recheck: () => unknown }).recheck()).toBe(false);
+  });
+
+  it('still confirms an ordinary short prompt literally ending in ellipsis via the exact fast path', async () => {
+    const { adapter, history } = launchPrivate();
+    const cid = randomUUID();
+    adapter.isSessionBusy?.({ cliSessionId: cid } as any);
+    const shortEllipsis = '继续帮我看下这个报错原因…';
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(shortEllipsis, cid));
+    }), shortEllipsis);
+    expect(result).toMatchObject({ submitted: true });
+    expect((result as { ownershipProven?: boolean }).ownershipProven).toBeUndefined();
+  });
+
+  it('still recognizes legacy raw-CRLF inputs > 8,192 raw bytes whose LF-normalized length is <= 8,192 bytes', async () => {
+    // 1,400 lines of "abcd\r\n" (6B raw / 5B LF) = 8,400 raw / 7,000 LF, plus 900B ASCII = 9,300 raw / 7,900 LF.
+    const content = `${'abcd\r\n'.repeat(1_400)}${'z'.repeat(900)}`;
+    expect(Buffer.byteLength(content, 'utf8')).toBe(9_300);
+    expect(Buffer.byteLength(content.replace(/\r\n/g, '\n'), 'utf8')).toBe(7_900);
+
+    // Unversioned/legacy keyed fallback preserves raw CRLF in writeInput's marker.
+    const { adapter, history, stateDir } = launchPrivate();
+    const cid = randomUUID();
+    adapter.isSessionBusy?.({ cliSessionId: cid } as any);
+    const rawTruncatedLegacy = `${Buffer.from(content, 'utf8').subarray(0, HISTORY_DISPLAY_BYTES).toString('utf8')}…`;
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(rawTruncatedLegacy, cid));
+      privateUserInput(stateDir, cid, content);
+    }), content);
+    expect(result).toMatchObject({ submitted: true, ownershipProven: true, cliSessionId: cid });
   });
 });
