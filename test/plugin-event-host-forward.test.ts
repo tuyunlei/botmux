@@ -7,33 +7,21 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { observeChats } from './helpers/plugin-grant.js';
-
-const { state, ipc } = vi.hoisted(() => ({
-  state: { config: {} as Record<string, unknown>, daemon: null as null | { larkAppId: string; ipcPort: number } },
-  ipc: { calls: [] as Array<{ port: number; path: string; body: unknown }>, status: 200 },
-}));
-vi.mock('../src/bot-registry.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/bot-registry.js')>(),
-  getBot: () => ({ config: state.config }),
-}));
-vi.mock('../src/utils/daemon-discovery.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/utils/daemon-discovery.js')>(),
-  findOnlineDaemon: () => state.daemon,
-}));
-vi.mock('../src/core/daemon-ipc-auth.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/core/daemon-ipc-auth.js')>(),
-  fetchDaemonIpc: async (port: number, path: string, init: RequestInit) => {
-    ipc.calls.push({ port, path, body: JSON.parse(String(init.body)) });
-    return new Response('{}', { status: ipc.status });
-  },
-}));
-
+import * as botRegistry from '../src/bot-registry.js';
+import * as daemonDiscovery from '../src/utils/daemon-discovery.js';
+import * as daemonIpc from '../src/core/daemon-ipc-auth.js';
 import { HOST_DELIVERY_EVENT } from '../src/core/plugins/events/contract.js';
 import { buildHostEvent, parseHostEventRequest } from '../src/core/plugins/events/host-events.js';
 import { publishDeliveryConfirmed, publishTurnLifecycle } from '../src/core/plugins/events/lifecycle.js';
 import { acceptHostEventRequest, claimEventJournal, errorSummary, HOST_EVENT_ROUTE, ownedEventJournal, releaseEventJournal } from '../src/core/plugins/events/publisher.js';
 import { logger } from '../src/utils/logger.js';
+import { observeChats } from './helpers/plugin-grant.js';
+
+const state: { config: Partial<botRegistry.BotConfig>; daemon: daemonDiscovery.OnlineDaemonInfo | null } = {
+  config: {},
+  daemon: null,
+};
+const ipc = { calls: [] as Array<{ port: number; path: string; body: unknown }>, status: 200 };
 
 const appId = 'cli_fixture';
 const chatId = 'oc_fixture_chat';
@@ -45,6 +33,12 @@ beforeEach(() => {
   state.daemon = { larkAppId: appId, ipcPort: 47123 };
   ipc.calls = [];
   ipc.status = 200;
+  vi.spyOn(botRegistry, 'getBot').mockImplementation(() => ({ config: state.config } as ReturnType<typeof botRegistry.getBot>));
+  vi.spyOn(daemonDiscovery, 'findOnlineDaemon').mockImplementation(() => state.daemon);
+  vi.spyOn(daemonIpc, 'fetchDaemonIpc').mockImplementation(async (port, path, init) => {
+    ipc.calls.push({ port, path, body: JSON.parse(String(init?.body)) });
+    return new Response('{}', { status: ipc.status });
+  });
 });
 afterEach(() => {
   releaseEventJournal(appId);
