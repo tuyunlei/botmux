@@ -9,7 +9,7 @@ import './helpers/require-fenced-data-dir.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { EventV1 } from '../src/core/plugins/events/contract.js';
 import { HOST_DELIVERY_EVENT } from '../src/core/plugins/events/contract.js';
 import { REACTION_CREATED, REACTION_DELETED } from '../src/core/plugins/events/feishu.js';
@@ -17,20 +17,8 @@ import type { EventObserver } from '../src/core/plugins/events/grants.js';
 import { EventJournal } from '../src/core/plugins/events/journal.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
-const { state, provider } = vi.hoisted(() => ({
-  state: { config: {} as Record<string, unknown>, observers: [] as unknown[] },
-  provider: { reply: vi.fn(), create: vi.fn() },
-}));
-vi.mock('../src/bot-registry.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/bot-registry.js')>(),
-  getBot: () => ({ config: state.config }),
-  getBotClient: () => ({ im: { v1: { message: provider } } }),
-}));
-vi.mock('../src/core/plugins/events/grants.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/core/plugins/events/grants.js')>(),
-  resolveEventObservers: () => state.observers,
-}));
-
+import * as botRegistry from '../src/bot-registry.js';
+import * as eventGrants from '../src/core/plugins/events/grants.js';
 import { publishDeliveryConfirmed } from '../src/core/plugins/events/lifecycle.js';
 import { acceptHostEventRequest, claimEventJournal, ownedEventJournal, releaseEventJournal } from '../src/core/plugins/events/publisher.js';
 import { createEventObserverRuntime } from '../src/core/plugins/events/runtime.js';
@@ -42,8 +30,25 @@ const chatId = 'oc_fixture_chat';
 const day = 24 * 60 * 60 * 1000;
 const correlation = { sessionId: 'fixture-session', turnId: 'om_source' };
 
+const state = { config: {} as Record<string, unknown>, observers: [] as EventObserver[] };
+const provider = { reply: vi.fn(), create: vi.fn() };
+
+beforeEach(() => {
+  state.config = {};
+  state.observers = [];
+  vi.spyOn(botRegistry, 'getBot').mockImplementation(() => ({ config: state.config }) as ReturnType<typeof botRegistry.getBot>);
+  vi.spyOn(botRegistry, 'getBotClient').mockReturnValue({ im: { v1: { message: provider } } } as ReturnType<typeof botRegistry.getBotClient>);
+  vi.spyOn(eventGrants, 'resolveEventObservers').mockImplementation(() => state.observers);
+});
+
 const cleanup: Array<() => void> = [];
-afterEach(() => { while (cleanup.length) cleanup.pop()!(); });
+afterEach(() => {
+  try {
+    while (cleanup.length) cleanup.pop()!();
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
 
 function tempDir() {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-sender-index-'));
@@ -258,7 +263,7 @@ it('indexes the sender of a confirmed send without journaling an unobserved rece
   expect(journal.confirmedSender(chatId, 'om_unattributed')).toBeUndefined();
   expect(journal.confirmedSender(chatId, 'om_before_grant')).toEqual(correlation);
   const db = openDatabaseSyncOrThrow(join(dir, 'plugin-events',
-    (await import('node:crypto')).createHash('sha256').update(appId).digest('hex') + '.sqlite'));
+    (await import('node:crypto')).createHash('sha256').update(appId).digest('hex') + '.sqlite'), { readOnly: true });
   try { expect(db.prepare('SELECT count(*) AS count FROM events').get()).toEqual({ count: 0 }); }
   finally { db.close(); }
 });
