@@ -4,7 +4,10 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as botRegistry from '../src/bot-registry.js';
+import * as larkConnection from '../src/im/lark/transport/connection.js';
+import * as larkClient from '../src/im/lark/client.js';
 import type { EventDispatcher } from '@larksuiteoapi/node-sdk';
 import type { EventV1 } from '../src/core/plugins/events/contract.js';
 import { HOST_DELIVERY_EVENT, HOST_TURN_EVENTS, WEBHOOK_EVENT } from '../src/core/plugins/events/contract.js';
@@ -33,26 +36,25 @@ const pluginId = 'event-observer-example';
 const chatId = 'oc_fixture_chat';
 const messageType = 'im.message.receive_v1';
 const reactionType = 'im.message.reaction.created_v1';
-const { state, capture, readMessage } = vi.hoisted(() => ({
-  state: { config: {} as Record<string, unknown>, botOpenId: 'ou_fixture_bot' },
-  capture: { dispatcher: undefined as EventDispatcher | undefined },
-  readMessage: vi.fn(),
-}));
-vi.mock('../src/bot-registry.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/bot-registry.js')>(),
-  getBot: () => state,
-  getBotOpenId: () => state.botOpenId,
-}));
-vi.mock('../src/im/lark/transport/connection.js', () => ({
-  startLarkConnection: (_app: string, _secret: string, dispatcher: EventDispatcher) => {
+const state = { config: {} as Record<string, unknown>, botOpenId: 'ou_fixture_bot' };
+const capture = { dispatcher: undefined as EventDispatcher | undefined };
+const readMessage = vi.fn();
+
+beforeEach(() => {
+  state.config = {};
+  capture.dispatcher = undefined;
+  readMessage.mockReset();
+  vi.spyOn(botRegistry, 'getBot').mockImplementation(() => state as ReturnType<typeof botRegistry.getBot>);
+  vi.spyOn(botRegistry, 'getBotOpenId').mockImplementation(() => state.botOpenId);
+  vi.spyOn(larkConnection, 'startLarkConnection').mockImplementation((_app, _secret, dispatcher) => {
     capture.dispatcher = dispatcher;
-    return { close: vi.fn(), getConnectionStatus: vi.fn() };
-  },
-}));
-vi.mock('../src/im/lark/client.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/im/lark/client.js')>(),
-  getMessageDetail: readMessage,
-}));
+    return {
+      close: vi.fn(),
+      getConnectionStatus: vi.fn(),
+    } as ReturnType<typeof larkConnection.startLarkConnection>;
+  });
+  vi.spyOn(larkClient, 'getMessageDetail').mockImplementation(readMessage);
+});
 
 const message = {
   sender: { sender_type: 'user', sender_id: { open_id: 'ou_fixture_sender' } },
@@ -72,7 +74,11 @@ function push(type: string, event: unknown, eventId: string) {
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
+  try {
+    while (cleanup.length) await cleanup.pop()!();
+  } finally {
+    vi.restoreAllMocks();
+  }
 });
 
 function tempDir() {
