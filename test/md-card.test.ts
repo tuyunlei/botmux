@@ -1520,7 +1520,7 @@ describe('buildCardBodyElements image rows', () => {
     const rows = out.filter(e => e.tag === 'column_set');
     expect(rows).toHaveLength(1);
     expect(rows[0].columns.map((c: any) => c.elements[0].img_key)).toEqual(['img_v2_k1', 'img_v2_k2']);
-    expect(rows[0].columns[0].elements[0].mode).toBe('fit_horizontal');
+    expect(rows[0].columns[0].elements[0].scale_type).toBe('fit_horizontal');
     // a lone trailing image stays inline markdown, not a row
     const md = mdElements(out).map(e => e.content).join('\n');
     expect(md).toContain('![](img_v2_k3)');
@@ -1643,12 +1643,13 @@ describe('buildImageCardElements', () => {
     expect(buildImageCardElements('截图', [K[0]], undefined, undefined, 'fit_horizontal')).toEqual(legacy);
   });
 
-  it('sizes standalone placeholders and trailing images without resizing a grid', () => {
+  it('applies the same column count to standalone, grouped and trailing images', () => {
     const out = buildImageCardElements('![预览](img:0)\n\n![](img:1,2)', K, undefined, undefined, 'tiny');
     const rows = out.filter(e => e.tag === 'column_set');
     expect(rows[0].columns[0].elements[0]).toMatchObject({ img_key: K[0], scale_type: 'fit_horizontal', alt: { content: '预览' } });
     expect(rows[2].columns[0].elements[0]).toMatchObject({ img_key: K[3], scale_type: 'fit_horizontal' });
-    expect(rows[1]).toEqual(buildImageCardElements('![](img:0,1)', [K[1], K[2]])[0]);
+    expect(rows.map(row => row.columns.length)).toEqual([4, 4, 4]);
+    expect(rows[1].columns.map((column: any) => column.elements.map((img: any) => img.img_key))).toEqual([[K[1]], [K[2]], [], []]);
   });
 
   it('keeps fenced code, indented code, inline prose and remote images as Markdown', () => {
