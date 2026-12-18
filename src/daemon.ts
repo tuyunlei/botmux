@@ -43630,6 +43630,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       ),
       beforeSessionTurn: (data, ctx) => maybeCatchUpVcMeetingConsumerBeforeTurn(data, ctx),
       isSessionOwner: (anchor, appId) => activeSessions.has(sessionKey(anchor, appId)),
+      hasStoredThreadSession: (rootId, chatId, appId) =>
+        sessionStore.findActiveSessionsByRoot(rootId).some(s =>
+          s.larkAppId === appId && s.chatId === chatId && s.scope !== 'chat'),
       resolveSubtopicMentionlessHandoff: (rootId, chatId, appId) =>
         resolveManagedSubtopicMentionlessHandoff(subtopicHandoffDeps(), rootId, chatId, appId),
       resolveDurableSession: (ctx) => activeSessions.get(sessionKey(
