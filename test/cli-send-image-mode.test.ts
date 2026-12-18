@@ -101,11 +101,26 @@ describe('cmdSend outbound card JSON for --image-mode', () => {
     }
   });
 
-  it('keeps the two-image row with a sized default', () => {
-    const images = ['img_v3_left', 'img_v3_right'];
-    const row = buildImageCardElements('![](img:0,1)', images, process.cwd(), 'filesystem', 'tiny')[0];
-    expect(row).toEqual(buildImageCardElements('![](img:0,1)', images)[0]);
-    expect(row.columns.map((column: { elements: { img_key: string }[] }) => column.elements[0].img_key)).toEqual(images);
+  it.each([
+    ['tiny', 2, 4], ['tiny', 3, 4], ['tiny', 4, 4], ['tiny', 5, 5],
+    ['small', 2, 3], ['medium', 2, 2], ['fit_horizontal', 2, 2],
+  ] as const)('uses mode %s for %i images in %i columns', (mode, imageCount, columnCount) => {
+    const images = Array.from({ length: imageCount }, (_, index) => `img_v3_test_${index}`);
+    const indices = images.map((_, index) => index).join(',');
+    const row = buildImageCardElements(`![](img:${indices})`, images, undefined, undefined, mode)[0];
+    expect(row).toMatchObject({ tag: 'column_set', flex_mode: 'none' });
+    expect(row.columns).toHaveLength(columnCount);
+    for (const [index, column] of row.columns.entries()) {
+      expect(column).toMatchObject({ tag: 'column', width: 'weighted', weight: 1 });
+      if (index < imageCount) {
+        expect(column.elements).toHaveLength(1);
+        expect(column.elements[0]).toMatchObject({ tag: 'img', img_key: images[index], scale_type: 'fit_horizontal', preview: true });
+        expect(column.elements[0]).not.toHaveProperty('mode');
+        expect(column.elements[0]).not.toHaveProperty('size');
+      } else {
+        expect(column.elements).toEqual([]);
+      }
+    }
   });
 
   it.each([
