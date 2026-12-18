@@ -1829,7 +1829,7 @@ export function buildCardBodyElements(
   const elements: any[] = [];
   const layoutBudget: CardLayoutBudget = { promotedHeadings: 0, charts: 0, diagnostics };
   for (const seg of splitImageRowSegments(input, imageMode)) {
-    if (seg.type === 'imgrow') elements.push(imageRowElement(seg.keys));
+    if (seg.type === 'imgrow') elements.push(imageRowElement(seg.keys, imageMode));
     else if (seg.type === 'img') elements.push(singleImageLayout(seg.key, imageMode, seg.alt));
     else elements.push(...buildMarkdownElements(seg.content, layoutBudget));
   }
@@ -2108,30 +2108,32 @@ function fitBuiltCard(card: { body?: { elements?: any[] } }, label: string): boo
   return result.fits;
 }
 
-// Existing multi-image rows retain their legacy payload for compatibility.
-function singleImgElement(imgKey: string): any {
-  return { tag: 'img', img_key: imgKey, alt: { tag: 'plain_text', content: '' }, mode: 'fit_horizontal', preview: true };
-}
-
-/** Botmux width presets, not Feishu's square/cropping `size` presets. */
-function singleImageLayout(imgKey: string, mode: string, alt: string): any {
-  const img = {
+function fittedImageElement(imgKey: string, alt = '') {
+  return {
     tag: 'img', img_key: imgKey, alt: { tag: 'plain_text', content: alt },
     scale_type: 'fit_horizontal', preview: true,
   };
-  const columnCounts: Record<string, number> = { medium: 2, small: 3, tiny: 4 };
-  const count = columnCounts[mode];
-  if (!count) return img;
-  // Feishu normalizes unequal weights to 1. Use N equal columns instead:
-  // one image and N-1 empty columns. `none` preserves the fraction on narrow
-  // screens; fit_horizontal keeps the entire image without a fixed height.
+}
+
+const imageModeColumnCounts = new Map([['medium', 2], ['small', 3], ['tiny', 4]]);
+
+function singleImageLayout(imgKey: string, mode: string, alt: string): any {
+  const img = fittedImageElement(imgKey, alt);
+  const count = imageModeColumnCounts.get(mode) ?? 1;
+  if (count === 1) return img;
   return {
     tag: 'column_set', flex_mode: 'none', horizontal_spacing: '0px',
-    columns: Array.from({ length: count }, (_, index) => ({
-      tag: 'column', width: 'weighted', weight: 1,
-      elements: index === 0 ? [img] : [],
-    })),
+    columns: imageColumns([img], count),
   };
+}
+
+function imageColumns(images: ReturnType<typeof fittedImageElement>[], minColumns: number) {
+  // Feishu normalizes unequal weights to 1. Pad the row with equal-width
+  // empty columns and preserve the proportions on narrow screens.
+  return Array.from({ length: Math.max(images.length, minColumns) }, (_, index) => ({
+    tag: 'column', width: 'weighted', weight: 1,
+    elements: index < images.length ? [images[index]] : [],
+  }));
 }
 
 /**
@@ -2141,18 +2143,12 @@ function singleImageLayout(imgKey: string, mode: string, alt: string): any {
  * `img_combination` widget because the latter crops images to fill square-ish
  * cells, which would lop the sides off landscape images.
  */
-function imageRowElement(imgKeys: string[]): any {
+function imageRowElement(imgKeys: string[], mode: string) {
+  const images = imgKeys.map(key => fittedImageElement(key));
   return {
-    tag: 'column_set',
-    flex_mode: 'none',
-    horizontal_spacing: 'small',
-    columns: imgKeys.map(k => ({
-      tag: 'column',
-      width: 'weighted',
-      weight: 1,
-      vertical_align: 'center',
-      elements: [singleImgElement(k)],
-    })),
+    tag: 'column_set', flex_mode: 'none', horizontal_spacing: 'small',
+    columns: imageColumns(images, imageModeColumnCounts.get(mode) ?? 1)
+      .map(column => ({ ...column, vertical_align: 'center' })),
   };
 }
 
@@ -2257,8 +2253,7 @@ function splitImageRowSegments(input: string, imageMode = 'fit_horizontal'): Bod
  *
  *   - `![](img:3)`    — single index → image at the placeholder.
  *   - `![](img:0,1)`  — 2+ comma-separated indices → one row of images side by
- *                       side. Row width = group size: `img:0,1` two per row,
- *                       `img:0,1,2` three per row. Each placeholder is one row.
+ *                       side. Each placeholder is one row.
  *   - any image not named by a placeholder is appended on its own line.
  *
  * Placeholders are resolved to plain `![](img_key)` markdown (grouped ones onto
@@ -2266,8 +2261,8 @@ function splitImageRowSegments(input: string, imageMode = 'fit_horizontal'): Bod
  * pre-pass turns multi-image lines into the actual `column_set` rows. This keeps
  * one rendering path: a caller that embeds `![](img_key)` directly and puts two
  * on a line (e.g. the menu poster) gets the same grid without using `--images`.
- * `imageMode` overrides standalone single images only; inline Markdown images
- * and side-by-side rows retain their existing layout.
+ * `imageMode` sets a minimum column count for standalone images and image
+ * rows. Images embedded in prose remain inline Markdown.
  */
 export function buildImageCardElements(
   md: string,
