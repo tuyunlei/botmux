@@ -41,7 +41,7 @@ import { isSuperAgentDmConversationMode } from '../../core/superagent/model.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
 import { getChatInfo, findCurrentChatUserMembers, findChatUserMember, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt, type ChatModeResolution } from './client.js';
 import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
-import { threadPositionCache } from './thread-position-cache.js';
+import { parseThreadMessagePosition, threadPositionCache } from './thread-position-cache.js';
 import { buildMarkdownCard } from './md-card.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
 import * as larkClient from './client.js';
@@ -7182,6 +7182,8 @@ export interface EventHandlers {
   /** Check if this bot owns an active session anchored at the given id
    *  (rootMessageId for thread-scope, chatId for chat-scope). */
   isSessionOwner?: (anchor: string, larkAppId: string) => boolean;
+  /** Preserve independent thread owners that are stored but not loaded locally. */
+  hasStoredThreadSession?: (rootId: string, chatId: string, larkAppId: string) => boolean;
   /** Inspect a managed subtopic (`imported` / `dispatch` / `workstream`) anchored
    *  at `rootId` in `chatId`. When `sourceAnswersWithoutMention` is false, the
    *  project group's coordinator picks up mentionless human replies in that
@@ -7581,6 +7583,37 @@ async function maybeFoldMentionedRegularGroupThreadToChat(input: {
   }
   logger.info(`[reply-mode] mentioned thread root=${rootId.substring(0, 12)} folds into chat=${chatId.substring(0, 12)}`);
   return rootId;
+}
+
+/** Read back the exact first reply and the bot-authored mainline message it opened. */
+async function confirmBotMainlineTopic(
+  larkAppId: string,
+  chatId: string,
+  messageId: string,
+  rootId: string,
+  threadId: string,
+): Promise<boolean> {
+  const read = async (id: string) => {
+    const detail = await getMessageDetail(larkAppId, id, { userCardContent: false, timeoutMs: 2_000 });
+    const item = detail?.items?.[0];
+    return item?.message_id === id && item.chat_id === chatId && !item.deleted ? item : undefined;
+  };
+  try {
+    const first = await read(messageId);
+    if (!first || first.thread_id !== threadId || first.root_id !== rootId || first.parent_id !== rootId
+      || parseThreadMessagePosition(first.thread_message_position) !== 0) return false;
+    const root = await read(rootId);
+    if (!root || root.root_id || root.parent_id || (root.thread_id && root.thread_id !== threadId)) return false;
+    const author = historyMessageSender(root);
+    if (author.senderTypeRaw !== 'app' && author.senderTypeRaw !== 'bot') return false;
+    // The detail API can return the stable app ID and the app-scoped bot open ID together.
+    const appId = root.sender?.id_type === 'app_id' ? root.sender.id : root.sender?.app_id;
+    if (appId) return appId === larkAppId;
+    return !!author.senderOpenId && author.senderOpenId === getBot(larkAppId).botOpenId;
+  } catch (err) {
+    logger.debug(`[reply-mode] could not verify first topic reply ${messageId}: ${err}`);
+    return false;
+  }
 }
 
 /** Compute the scope + anchor for an inbound message:
@@ -11169,6 +11202,36 @@ export function createLarkEventDispatcherRuntime(
         logger.debug(`Ignoring p2p message from non-allowed user: ${senderOpenId}`);
         decline = { reason: 'p2p', talk: 'denied' };
         return;
+      }
+
+      // Group admission has already settled. The reply anchor set here cannot
+      // feed back into the mention-policy shortcut above.
+      if (chatType === 'group' && isAllowed && sender?.sender_type === 'user'
+          && source !== 'edit' && !explicitlyMentionedThisBot && !isControlCommand
+          && !messageListener && !substituteTrigger && !forceTopicApplied && !askTextReplyOnly
+          && !rootlessTopicRecovery && !yieldToImportedTopicHandler
+          && routing.scope === 'thread' && !ownsSession && unmentionedThreadReply
+          && routing.anchor === unmentionedThreadReply.rootMessageId
+          && unmentionedThreadReply.rootMessageId !== messageId
+          && message.parent_id === unmentionedThreadReply.rootMessageId
+          && /^omt_[\w-]+$/.test(unmentionedThreadReply.threadId)
+          && resolveRegularGroupMode(larkAppId, chatId) === 'chat'
+          && !mentionsAnotherMember(larkAppId, message) && !hasUnresolvedMentionPlaceholder(message)) {
+        const { rootMessageId: rootId, threadId } = unmentionedThreadReply;
+        const hasThreadOwner = () => handlers.isSessionOwner?.(rootId, larkAppId)
+          || handlers.hasStoredThreadSession?.(rootId, chatId, larkAppId);
+        if (!hasThreadOwner()
+            && await confirmBotMainlineTopic(larkAppId, chatId, messageId, rootId, threadId)
+            && await getChatModeStrict(larkAppId, chatId) === 'group'
+            && !(primary && (await runtimeOptions.readPrimarySession?.(sessionKey(rootId, larkAppId)))?.status === 'active')
+            && !hasThreadOwner()
+            && resolveRegularGroupMode(larkAppId, chatId) === 'chat') {
+          routing.scope = 'chat';
+          routing.anchor = chatId;
+          replyRootId = rootId;
+          ownsSession = handlers.isSessionOwner?.(chatId, larkAppId) ?? false;
+          logger.info(`[reply-mode] bot mainline topic root=${rootId} folds into chat=${chatId}`);
+        }
       }
 
       // Substitute intent may still answer "no response" below: substitute
