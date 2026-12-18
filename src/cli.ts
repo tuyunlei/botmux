@@ -10164,7 +10164,7 @@ function sendHelpBody(): string {
     '  send [content]                       发消息到当前话题（支持 stdin / --content-file；多行或含反引号/$ 正文请用 <<\'EOF\' 或 --content-file，勿放双引号内）',
     '       --help, -h                      打印本帮助并退出',
     '       --images <path>                 内联图片（可重复）',
-    `       --image-mode <mode>             独立单图：${SEND_IMAGE_MODES.join('|')}（默认：${defaultMode}）`,
+    `       --image-mode <mode>             单图及并排图宽度：${SEND_IMAGE_MODES.join('|')}（默认：${defaultMode}）`,
     '                                      medium/small/tiny 等比占宽 1/2、1/3、1/4，完整显示不裁剪',
     '       --files <path>                  附件（可重复）。只发一个文件且不 @ 人时可以不写正文；',
     '                                      多个附件或带 @ 时需要正文（位置参数 / --content-file / stdin）',
