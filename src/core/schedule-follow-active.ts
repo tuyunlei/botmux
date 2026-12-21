@@ -32,7 +32,39 @@ import * as scheduleStore from '../services/schedule-store.js';
 import { logger } from '../utils/logger.js';
 import type { ScheduledTask, Session } from '../types.js';
 
-export type FollowActiveCandidate = Pick<Session, 'chatId' | 'rootMessageId' | 'scope' | 'lastHumanMessageAt'>;
+export interface AcceptedActivityEntry {
+  /** Causal chain key: `<appId>:<taskId>` for scheduled task runs, or `''` for non-task inputs. */
+  key: string;
+  at: string;
+  seq?: number;
+}
+
+export type FollowActiveCandidate = Pick<Session, 'chatId' | 'rootMessageId' | 'scope' | 'lastHumanMessageAt'> & {
+  larkAppId?: string;
+  recentActivities?: readonly AcceptedActivityEntry[];
+};
+
+export function followActiveTaskCausalKey(task: Pick<ScheduledTask, 'larkAppId' | 'id'>): string {
+  return `${task.larkAppId ?? ''}:${task.id}`;
+}
+
+/** Update a session's bounded (max 2 distinct causal keys) activity tracker when
+ *  a real input is accepted. Does not touch `lastHumanMessageAt`. */
+export function recordAcceptedSessionActivity(
+  session: Pick<Session, 'recentActivities' | 'lastAcceptedActivitySeq'>,
+  key: string,
+  atIso: string = new Date().toISOString(),
+): void {
+  const nextSeq = (session.lastAcceptedActivitySeq ?? 0) + 1;
+  session.lastAcceptedActivitySeq = nextSeq;
+  const kept = (session.recentActivities ?? []).filter(entry => entry.key !== key);
+  kept.push({ key, at: atIso, seq: nextSeq });
+  kept.sort((a, b) => {
+    const dt = Date.parse(b.at) - Date.parse(a.at);
+    return dt !== 0 ? dt : (b.seq ?? 0) - (a.seq ?? 0);
+  });
+  session.recentActivities = kept.slice(0, 2);
+}
 
 function isThreadRootOf(chatId: string, s: FollowActiveCandidate): boolean {
   if (s.chatId !== chatId) return false;
@@ -41,16 +73,31 @@ function isThreadRootOf(chatId: string, s: FollowActiveCandidate): boolean {
   return true;
 }
 
-function hasHumanActivity(s: FollowActiveCandidate): boolean {
-  if (!s.lastHumanMessageAt) return false;
-  return Number.isFinite(Date.parse(s.lastHumanMessageAt));
+/** Find the newest accepted activity entry that does NOT belong to `excludeTaskKey`.
+ *  Legacy rows without `recentActivities` are treated as unknown (never backfilled
+ *  from `lastHumanMessageAt`). */
+function latestExternalActivity(
+  s: FollowActiveCandidate,
+  excludeTaskKey: string | undefined,
+): { atMs: number; seq: number } | undefined {
+  const entries = s.recentActivities;
+  if (!entries || entries.length === 0) return undefined;
+  let best: { atMs: number; seq: number } | undefined;
+  for (const entry of entries) {
+    if (!entry || (excludeTaskKey && entry.key === excludeTaskKey)) continue;
+    const atMs = Date.parse(entry.at);
+    if (!Number.isFinite(atMs)) continue;
+    const seq = typeof entry.seq === 'number' && Number.isFinite(entry.seq) ? entry.seq : 0;
+    if (!best || atMs > best.atMs || (atMs === best.atMs && seq > best.seq)) {
+      best = { atMs, seq };
+    }
+  }
+  return best;
 }
 
 /**
  * "Open" predicate. `candidates` are the ACTIVE thread-scope sessions of the
- * chat (across bots); a root that still appears among them is open. A root
- * nobody holds a session for — never engaged, or every session `/close`d —
- * reads as closed: a fire there would land where no session is listening.
+ * chat; a root that still appears among them is open.
  */
 export function isTopicOpen(
   chatId: string,
@@ -65,41 +112,48 @@ export function isTopicOpen(
 }
 
 /**
- * Step 1 predicate: open (see isTopicOpen) AND some session under the root
- * has seen a human message. A topic only ever written by bots — the task's
- * own fresh topic, another sentinel's — is open but not human-held.
+ * Step 1 predicate: open AND has accepted activity outside this task's own causal chain.
  */
 export function isTopicHumanHeld(
   chatId: string,
   rootMessageId: string | undefined,
   candidates: Iterable<FollowActiveCandidate>,
+  excludeTaskKey?: string,
 ): boolean {
   if (!rootMessageId) return false;
   for (const s of candidates) {
-    if (isThreadRootOf(chatId, s) && s.rootMessageId === rootMessageId && hasHumanActivity(s)) return true;
+    if (isThreadRootOf(chatId, s) && s.rootMessageId === rootMessageId
+      && latestExternalActivity(s, excludeTaskKey) !== undefined) {
+      return true;
+    }
   }
   return false;
 }
 
 /**
- * Step 2 selection: among thread-scope sessions of `chatId`, the root with the
- * newest human activity. Sessions without any human activity are ignored (a
- * topic only ever written by bots is not "where the person is"). Ties keep
- * the first candidate seen. Returns undefined when nothing qualifies.
+ * Step 2 selection: among open thread-scope sessions of `chatId`, pick the root
+ * with the newest accepted activity outside `excludeTaskKey` (ties break by seq,
+ * then stable lexicographical rootMessageId).
  */
 export function pickMostRecentHumanTopic(
   chatId: string,
   candidates: Iterable<FollowActiveCandidate>,
+  excludeTaskKey?: string,
 ): string | undefined {
   let bestRoot: string | undefined;
   let bestAt = -Infinity;
+  let bestSeq = -Infinity;
   for (const s of candidates) {
     if (!isThreadRootOf(chatId, s)) continue;
-    if (!hasHumanActivity(s)) continue;
-    const at = Date.parse(s.lastHumanMessageAt!);
-    if (at > bestAt) {
-      bestAt = at;
-      bestRoot = s.rootMessageId;
+    const latest = latestExternalActivity(s, excludeTaskKey);
+    if (!latest) continue;
+    const root = s.rootMessageId!;
+    if (latest.atMs > bestAt
+      || (latest.atMs === bestAt && latest.seq > bestSeq)
+      || (latest.atMs === bestAt && latest.seq === bestSeq && (!bestRoot || root < bestRoot))) {
+      bestAt = latest.atMs;
+      bestSeq = latest.seq;
+      bestRoot = root;
     }
   }
   return bestRoot;
@@ -107,14 +161,6 @@ export function pickMostRecentHumanTopic(
 
 export interface FollowActiveResolution {
   rootMessageId: string | undefined;
-  /** 'retained': step 1 — the last landing point is open and a human spoke there.
-   *  'active':   step 2 — a human-active topic elsewhere (the landing point is
-   *              closed, or open but bot-only).
-   *  'kept':     step 3 — no human-active topic anywhere; the landing point is
-   *              still open (bot-only), so stay rather than open another.
-   *  'fresh':    step 4 — nothing open; open a new topic.
-   *  'unknown':  the session lookup failed; keep the last landing point
-   *              rather than move on a reading we do not have. */
   source: 'retained' | 'active' | 'kept' | 'fresh' | 'unknown';
 }
 
@@ -122,20 +168,25 @@ export type ListFollowActiveCandidates = (chatId: string) => Iterable<FollowActi
 
 /** Resolve where a follow-active task should land right now. Never throws. */
 export function resolveFollowActiveRoot(
-  task: Pick<ScheduledTask, 'chatId' | 'rootMessageId'>,
+  task: Pick<ScheduledTask, 'chatId' | 'rootMessageId'> & { id?: string; larkAppId?: string },
   listCandidates: ListFollowActiveCandidates = sessionStore.findActiveThreadSessionsByChat,
 ): FollowActiveResolution {
   let candidates: FollowActiveCandidate[];
   try {
     candidates = Array.from(listCandidates(task.chatId));
+    if (task.larkAppId) {
+      // Never cross app boundaries when matching candidate roots for follow-active.
+      candidates = candidates.filter(c => !c.larkAppId || c.larkAppId === task.larkAppId);
+    }
   } catch (err) {
     logger.warn(`[scheduler] follow-active lookup failed for chat ${task.chatId}: ${err instanceof Error ? err.message : String(err)}`);
     return { rootMessageId: task.rootMessageId, source: 'unknown' };
   }
-  if (isTopicHumanHeld(task.chatId, task.rootMessageId, candidates)) {
+  const excludeTaskKey = task.id ? followActiveTaskCausalKey({ id: task.id, larkAppId: task.larkAppId }) : undefined;
+  if (isTopicHumanHeld(task.chatId, task.rootMessageId, candidates, excludeTaskKey)) {
     return { rootMessageId: task.rootMessageId, source: 'retained' };
   }
-  const picked = pickMostRecentHumanTopic(task.chatId, candidates);
+  const picked = pickMostRecentHumanTopic(task.chatId, candidates, excludeTaskKey);
   if (picked) return { rootMessageId: picked, source: 'active' };
   if (isTopicOpen(task.chatId, task.rootMessageId, candidates)) {
     return { rootMessageId: task.rootMessageId, source: 'kept' };

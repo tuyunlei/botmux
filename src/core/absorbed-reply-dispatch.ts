@@ -47,8 +47,9 @@ export function workerReplyRouteFor(
   if (!turnId) return {};
   let replyRoute: string;
   let replySourceMessageId: string | undefined;
+  let silent = false;
   try {
-    const silent = turnFinalIsSilent(ds, turnId, replyTurnId, dispatchAttempt);
+    silent = turnFinalIsSilent(ds, turnId, replyTurnId, dispatchAttempt);
     replyRoute = silent
       ? SILENT_REPLY_ROUTE
       : turnReplyRouteKey(ds, replyTurnId ?? turnId);
@@ -58,7 +59,10 @@ export function workerReplyRouteFor(
   }
   return {
     replyRoute,
-    ...(replySourceMessageId ? { needsReply: true as const, replySourceMessageId } : {}),
+    // Decouple needsReply from quoteability: any non-silent turn with a frozen
+    // visible reply destination needs an answer, even without an `om_` messageId.
+    ...(!silent && replyRoute ? { needsReply: true as const } : {}),
+    ...(replySourceMessageId ? { replySourceMessageId } : {}),
   };
 }
 
@@ -73,5 +77,5 @@ export function allowsAbsorbedMemberReply(ds: DaemonSession, output: {
 }): boolean {
   const host = output.absorbedHost;
   if (!host || output.sessionId !== ds.session.sessionId || host.turnId === output.turnId) return false;
-  return !turnFinalIsSilent(ds, output.turnId) && !!replySourceMessageIdFor(ds, output.turnId);
+  return !turnFinalIsSilent(ds, output.turnId) && Boolean(turnReplyRouteKey(ds, output.turnId));
 }
