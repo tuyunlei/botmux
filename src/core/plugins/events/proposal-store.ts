@@ -21,6 +21,44 @@ export interface NativeFacts { reason?: NativeDeclineReason; talk?: NativeOutcom
 interface StoredEffect { id: string; plugin: string; submission: string; event: string; state: ProposalState; details: string | null; created: number }
 type EffectSource = { message: string; chat: string; revision: number } | { reactionMessage: string; chat: string };
 
+interface ExpectedIdentityFields {
+  sessionId?: string;
+  workerGeneration?: number | string;
+  turnId?: string;
+  dispatchAttempt?: number | string;
+  executionKey?: string;
+}
+interface StoredExpectedExecution {
+  host?: ExpectedIdentityFields;
+  self?: ExpectedIdentityFields;
+}
+
+const parseExpectedScopes = (raw: string | null | undefined): StoredExpectedExecution => {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const hasNested = ('host' in parsed && parsed.host !== undefined && typeof parsed.host === 'object')
+      || ('self' in parsed && parsed.self !== undefined && typeof parsed.self === 'object');
+    if (hasNested) {
+      return {
+        ...(parsed.host && typeof parsed.host === 'object' ? { host: parsed.host as ExpectedIdentityFields } : {}),
+        ...(parsed.self && typeof parsed.self === 'object' ? { self: parsed.self as ExpectedIdentityFields } : {}),
+      };
+    }
+    // Legacy flat rows written by b83adc04f / 17c522d53 represent the append host tuple.
+    return { host: parsed as ExpectedIdentityFields };
+  } catch {
+    return {};
+  }
+};
+
+const cleanIdentityFields = (fields: Record<string, string | number | undefined> | undefined): ExpectedIdentityFields | undefined => {
+  if (!fields) return undefined;
+  const cleaned = Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined)) as ExpectedIdentityFields;
+  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+};
+
 const confirmationTupleKey = (delivery: 'appended' | 'started', extra?: Record<string, string>): string =>
   JSON.stringify([
     delivery,
@@ -77,6 +115,12 @@ export class ProposalStore {
           chat TEXT NOT NULL, message TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(chat,message)
         );
         CREATE TABLE IF NOT EXISTS pending_delivery_confirmations (
+          id TEXT PRIMARY KEY,
+          delivery TEXT NOT NULL CHECK(delivery IN ('appended','started')),
+          extra TEXT,
+          created INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pending_delivery_confirmation_tuples (
           id TEXT NOT NULL,
           tuple_key TEXT NOT NULL,
           delivery TEXT NOT NULL CHECK(delivery IN ('appended','started')),
@@ -108,33 +152,31 @@ export class ProposalStore {
           CREATE INDEX IF NOT EXISTS effect_state ON effects(state,created);
         `);
       }
-      // Migrate single-column pending_delivery_confirmations(id PK) to tuple-keyed PK(id, tuple_key).
+      // Restore legacy single-key pending_delivery_confirmations(id PK) if an intermediate
+      // build (17c522d53) altered it to (id, tuple_key), keeping tuple-keyed entries in
+      // pending_delivery_confirmation_tuples so b83adc04f ON CONFLICT(id) stays compatible.
       const pendingCols = new Set((this.db.prepare('PRAGMA table_info(pending_delivery_confirmations)').all() as Array<{ name: string }>).map(row => row.name));
-      if (!pendingCols.has('tuple_key')) {
-        const legacyRows = this.db.prepare('SELECT id, delivery, extra, created FROM pending_delivery_confirmations').all() as Array<{
-          id: string; delivery: 'appended' | 'started'; extra: string | null; created: number;
+      if (pendingCols.has('tuple_key')) {
+        const tupleRows = this.db.prepare('SELECT id, tuple_key, delivery, extra, created FROM pending_delivery_confirmations').all() as Array<{
+          id: string; tuple_key: string; delivery: 'appended' | 'started'; extra: string | null; created: number;
         }>;
-        this.db.exec(`
-          CREATE TABLE pending_delivery_confirmations_v2 (
-            id TEXT NOT NULL,
-            tuple_key TEXT NOT NULL,
-            delivery TEXT NOT NULL CHECK(delivery IN ('appended','started')),
-            extra TEXT,
-            created INTEGER NOT NULL,
-            PRIMARY KEY(id, tuple_key)
-          );
-        `);
-        const insertPending = this.db.prepare('INSERT OR REPLACE INTO pending_delivery_confirmations_v2(id, tuple_key, delivery, extra, created) VALUES(?,?,?,?,?)');
-        for (const r of legacyRows) {
-          let extra: Record<string, string> | undefined;
-          if (r.extra) { try { extra = JSON.parse(r.extra) as Record<string, string>; } catch { /* keep raw */ } }
-          insertPending.run(r.id, confirmationTupleKey(r.delivery, extra), r.delivery, r.extra, r.created);
+        const insertTuple = this.db.prepare(
+          'INSERT OR REPLACE INTO pending_delivery_confirmation_tuples(id, tuple_key, delivery, extra, created) VALUES(?,?,?,?,?)',
+        );
+        for (const r of tupleRows) {
+          insertTuple.run(r.id, r.tuple_key, r.delivery, r.extra, r.created);
         }
         this.db.exec(`
           DROP TABLE pending_delivery_confirmations;
-          ALTER TABLE pending_delivery_confirmations_v2 RENAME TO pending_delivery_confirmations;
+          CREATE TABLE pending_delivery_confirmations (
+            id TEXT PRIMARY KEY,
+            delivery TEXT NOT NULL CHECK(delivery IN ('appended','started')),
+            extra TEXT,
+            created INTEGER NOT NULL
+          );
         `);
       }
+      this.importLegacyPendingConfirmations();
       this.db.exec('COMMIT');
     } catch (error) {
       try { this.db.exec('ROLLBACK'); } catch { /* not in transaction */ }
@@ -310,6 +352,23 @@ export class ProposalStore {
     return typeof row?.expected_execution === 'string' ? row.expected_execution : null;
   }
 
+  private importLegacyPendingConfirmations(): void {
+    const legacyRows = this.db.prepare('SELECT id, delivery, extra, created FROM pending_delivery_confirmations').all() as Array<{
+      id: string; delivery: 'appended' | 'started'; extra: string | null; created: number;
+    }>;
+    if (legacyRows.length === 0) return;
+    const insertTuple = this.db.prepare(
+      'INSERT OR IGNORE INTO pending_delivery_confirmation_tuples(id, tuple_key, delivery, extra, created) VALUES(?,?,?,?,?)',
+    );
+    const deleteLegacy = this.db.prepare('DELETE FROM pending_delivery_confirmations WHERE id=?');
+    for (const r of legacyRows) {
+      let extra: Record<string, string> | undefined;
+      if (r.extra) { try { extra = JSON.parse(r.extra) as Record<string, string>; } catch { /* keep raw */ } }
+      insertTuple.run(r.id, confirmationTupleKey(r.delivery, extra), r.delivery, r.extra, r.created);
+      deleteLegacy.run(r.id);
+    }
+  }
+
   private matchesConfirmationTuple(
     proposalId: string,
     expectedRaw: string | null | undefined,
@@ -317,26 +376,7 @@ export class ProposalStore {
     delivery: 'appended' | 'started',
     extra?: Record<string, string>,
   ): boolean {
-    let expected: Record<string, string | number> | undefined;
-    if (expectedRaw) {
-      try { expected = JSON.parse(expectedRaw) as Record<string, string | number>; } catch { /* ignore */ }
-    }
-    const expectedHostTurnId = (typeof expected?.turnId === 'string' && expected.turnId)
-      || details.expectedHostTurnId
-      || (details.expectedExecutionKey ? details.expectedExecutionKey.split('#')[0] : undefined)
-      || (typeof expected?.executionKey === 'string' ? expected.executionKey.split('#')[0] : undefined);
-    const expectedSessionId = (typeof expected?.sessionId === 'string' && expected.sessionId)
-      || details.expectedSessionId
-      || (delivery === 'started' ? details.sessionId : undefined);
-    const expectedWorkerGen = expected?.workerGeneration !== undefined
-      ? String(expected.workerGeneration)
-      : details.expectedWorkerGeneration;
-    const expectedAttempt = expected?.dispatchAttempt !== undefined
-      ? String(expected.dispatchAttempt)
-      : (details.expectedDispatchAttempt !== undefined
-        ? String(details.expectedDispatchAttempt)
-        : (details.expectedExecutionKey?.includes('#') ? details.expectedExecutionKey.split('#')[1] : undefined)
-          || (typeof expected?.executionKey === 'string' && expected.executionKey.includes('#') ? expected.executionKey.split('#')[1] : undefined));
+    const scopes = parseExpectedScopes(expectedRaw);
     const actualHostTurnId = typeof extra?.hostTurnId === 'string' && extra.hostTurnId ? extra.hostTurnId : undefined;
     const actualSessionId = typeof extra?.sessionId === 'string' && extra.sessionId ? extra.sessionId : undefined;
     const actualWorkerGen = extra?.workerGeneration !== undefined && extra.workerGeneration !== ''
@@ -347,6 +387,22 @@ export class ProposalStore {
       : undefined;
 
     if (delivery === 'appended') {
+      const host = scopes.host;
+      const expectedHostTurnId = (typeof host?.turnId === 'string' && host.turnId)
+        || details.expectedHostTurnId
+        || (details.expectedExecutionKey ? details.expectedExecutionKey.split('#')[0] : undefined)
+        || (typeof host?.executionKey === 'string' ? host.executionKey.split('#')[0] : undefined);
+      const expectedSessionId = (typeof host?.sessionId === 'string' && host.sessionId)
+        || details.expectedSessionId;
+      const expectedWorkerGen = host?.workerGeneration !== undefined
+        ? String(host.workerGeneration)
+        : details.expectedWorkerGeneration;
+      const expectedAttempt = host?.dispatchAttempt !== undefined
+        ? String(host.dispatchAttempt)
+        : (details.expectedDispatchAttempt !== undefined
+          ? String(details.expectedDispatchAttempt)
+          : (details.expectedExecutionKey?.includes('#') ? details.expectedExecutionKey.split('#')[1] : undefined)
+            || (typeof host?.executionKey === 'string' && host.executionKey.includes('#') ? host.executionKey.split('#')[1] : undefined));
       if (!expectedHostTurnId && !expectedSessionId && expectedWorkerGen === undefined && expectedAttempt === undefined) {
         return false;
       }
@@ -357,18 +413,23 @@ export class ProposalStore {
       return true;
     }
 
-    // Independent start verifies the proposal's own dispatch identity.
-    const ownTurnId = (typeof details.turnId === 'string' && details.turnId) ? details.turnId : proposalTurnId(proposalId);
+    // Independent start verifies strictly the proposal's own dispatch identity
+    // (`scopes.self`), never falling back to the append host's generation or attempt.
+    const self = scopes.self;
+    const ownTurnId = (typeof self?.turnId === 'string' && self.turnId)
+      || (typeof details.turnId === 'string' && details.turnId ? details.turnId : proposalTurnId(proposalId));
     if (actualHostTurnId !== ownTurnId) return false;
-    if (expectedSessionId !== undefined && actualSessionId !== expectedSessionId) return false;
-    const startedExpectedGen = expected?.workerGeneration !== undefined
-      ? String(expected.workerGeneration)
+    const selfSessionId = (typeof self?.sessionId === 'string' && self.sessionId)
+      || (typeof details.sessionId === 'string' && details.sessionId ? details.sessionId : undefined);
+    const selfWorkerGen = self?.workerGeneration !== undefined
+      ? String(self.workerGeneration)
       : (details.workerGeneration !== undefined ? String(details.workerGeneration) : undefined);
-    const startedExpectedAttempt = expected?.dispatchAttempt !== undefined
-      ? String(expected.dispatchAttempt)
+    const selfAttempt = self?.dispatchAttempt !== undefined
+      ? String(self.dispatchAttempt)
       : (details.dispatchAttempt !== undefined ? String(details.dispatchAttempt) : undefined);
-    if (startedExpectedGen !== undefined && actualWorkerGen !== startedExpectedGen) return false;
-    if (startedExpectedAttempt !== undefined && actualAttempt !== startedExpectedAttempt) return false;
+    if (selfSessionId !== undefined && actualSessionId !== selfSessionId) return false;
+    if (selfWorkerGen !== undefined && actualWorkerGen !== selfWorkerGen) return false;
+    if (actualAttempt !== selfAttempt) return false;
     return true;
   }
 
@@ -382,9 +443,11 @@ export class ProposalStore {
       const recordedSource = this.db.prepare('SELECT message,chat,revision FROM effect_native_sources WHERE id=?')
         .get(id) as { message: string; chat: string; revision: number } | undefined;
       const effectiveSource: EffectSource | undefined = source ?? recordedSource;
+      this.importLegacyPendingConfirmations();
       this.db.prepare('DELETE FROM effect_expected_executions WHERE id=?').run(id);
       this.db.prepare('DELETE FROM effect_native_sources WHERE id=?').run(id);
       this.db.prepare('DELETE FROM pending_delivery_confirmations WHERE id=?').run(id);
+      this.db.prepare('DELETE FROM pending_delivery_confirmation_tuples WHERE id=?').run(id);
       if (effectiveSource && 'message' in effectiveSource && this.isSourceRevoked(id, effectiveSource)) {
         this.db.prepare("UPDATE effects SET state='denied',details=? WHERE id=?")
           .run(JSON.stringify({ reason: 'message_recalled' }), id);
@@ -404,16 +467,35 @@ export class ProposalStore {
     });
   }
 
-  recordExpectedExecution(id: string, expected: Record<string, string | number | undefined>): void {
-    const cleaned = Object.fromEntries(Object.entries(expected).filter(([, v]) => v !== undefined));
-    if (Object.keys(cleaned).length === 0) return;
+  recordExpectedExecution(
+    id: string,
+    expected:
+      | Record<string, string | number | undefined>
+      | { host?: Record<string, string | number | undefined>; self?: Record<string, string | number | undefined> },
+  ): void {
+    const isScoped = ('host' in expected && (expected.host === undefined || typeof expected.host === 'object'))
+      || ('self' in expected && (expected.self === undefined || typeof expected.self === 'object'));
+    const nextHost = cleanIdentityFields(
+      isScoped
+        ? (expected as { host?: Record<string, string | number | undefined> }).host
+        : expected as Record<string, string | number | undefined>,
+    );
+    const nextSelf = isScoped
+      ? cleanIdentityFields((expected as { self?: Record<string, string | number | undefined> }).self)
+      : undefined;
+    if (!nextHost && !nextSelf) return;
     this.transaction(() => {
       const row = this.db.prepare("SELECT state FROM effects WHERE id=? AND state IN ('queued','running','accepted')").get(id);
       if (!row) return;
+      const existing = parseExpectedScopes(this.getExpectedExecutionRaw(id));
+      const merged: StoredExpectedExecution = {
+        ...((nextHost ?? existing.host) ? { host: nextHost ?? existing.host } : {}),
+        ...((nextSelf ?? existing.self) ? { self: nextSelf ?? existing.self } : {}),
+      };
       this.db.prepare(`
         INSERT INTO effect_expected_executions(id,expected_execution) VALUES(?,?)
         ON CONFLICT(id) DO UPDATE SET expected_execution=excluded.expected_execution
-      `).run(id, JSON.stringify(cleaned));
+      `).run(id, JSON.stringify(merged));
     });
   }
 
@@ -422,28 +504,43 @@ export class ProposalStore {
       const row = this.db.prepare("SELECT state FROM effects WHERE id=? AND state IN ('queued','running')")
         .get(id) as { state: ProposalState } | undefined;
       if (!row) return;
+      this.importLegacyPendingConfirmations();
       this.db.prepare('DELETE FROM effect_native_sources WHERE id=?').run(id);
       let expectedRaw = this.getExpectedExecutionRaw(id);
       let merged: Record<string, string> | undefined = details ? { ...details } : undefined;
       if (state === 'accepted') {
         const base = merged ?? {};
-        if (!expectedRaw) {
-          const derived: Record<string, string | number> = {};
-          if (base.expectedSessionId) derived.sessionId = base.expectedSessionId;
-          if (base.expectedWorkerGeneration !== undefined) derived.workerGeneration = base.expectedWorkerGeneration;
-          if (base.expectedHostTurnId) derived.turnId = base.expectedHostTurnId;
-          if (base.expectedDispatchAttempt !== undefined) derived.dispatchAttempt = base.expectedDispatchAttempt;
-          if (base.expectedExecutionKey) derived.executionKey = base.expectedExecutionKey;
-          if (Object.keys(derived).length > 0) {
-            expectedRaw = JSON.stringify(derived);
-            this.db.prepare(`
-              INSERT INTO effect_expected_executions(id,expected_execution) VALUES(?,?)
-              ON CONFLICT(id) DO UPDATE SET expected_execution=excluded.expected_execution
-            `).run(id, expectedRaw);
-          }
+        const scopes = parseExpectedScopes(expectedRaw);
+        const derivedHost: ExpectedIdentityFields = {};
+        if (!scopes.host) {
+          if (base.expectedSessionId) derivedHost.sessionId = base.expectedSessionId;
+          if (base.expectedWorkerGeneration !== undefined) derivedHost.workerGeneration = base.expectedWorkerGeneration;
+          if (base.expectedHostTurnId) derivedHost.turnId = base.expectedHostTurnId;
+          if (base.expectedDispatchAttempt !== undefined) derivedHost.dispatchAttempt = base.expectedDispatchAttempt;
+          if (base.expectedExecutionKey) derivedHost.executionKey = base.expectedExecutionKey;
+        }
+        const derivedSelf: ExpectedIdentityFields = {};
+        if (!scopes.self && (base.sessionId || base.turnId || base.workerGeneration !== undefined || base.dispatchAttempt !== undefined)) {
+          if (base.sessionId) derivedSelf.sessionId = base.sessionId;
+          if (base.turnId) derivedSelf.turnId = base.turnId;
+          if (base.workerGeneration !== undefined) derivedSelf.workerGeneration = base.workerGeneration;
+          if (base.dispatchAttempt !== undefined) derivedSelf.dispatchAttempt = base.dispatchAttempt;
+        }
+        if (Object.keys(derivedHost).length > 0 || Object.keys(derivedSelf).length > 0) {
+          const nextScopes: StoredExpectedExecution = {
+            ...((scopes.host ?? (Object.keys(derivedHost).length > 0 ? derivedHost : undefined))
+              ? { host: scopes.host ?? derivedHost } : {}),
+            ...((scopes.self ?? (Object.keys(derivedSelf).length > 0 ? derivedSelf : undefined))
+              ? { self: scopes.self ?? derivedSelf } : {}),
+          };
+          expectedRaw = JSON.stringify(nextScopes);
+          this.db.prepare(`
+            INSERT INTO effect_expected_executions(id,expected_execution) VALUES(?,?)
+            ON CONFLICT(id) DO UPDATE SET expected_execution=excluded.expected_execution
+          `).run(id, expectedRaw);
         }
         const pendingRows = this.db.prepare(
-          'SELECT delivery,extra FROM pending_delivery_confirmations WHERE id=? ORDER BY created ASC, tuple_key ASC',
+          'SELECT delivery,extra FROM pending_delivery_confirmation_tuples WHERE id=? ORDER BY created ASC, tuple_key ASC',
         ).all(id) as Array<{ delivery: 'appended' | 'started'; extra: string | null }>;
         if (!base.delivery) {
           for (const pending of pendingRows) {
@@ -454,8 +551,10 @@ export class ProposalStore {
             }
           }
         }
+        this.db.prepare('DELETE FROM pending_delivery_confirmation_tuples WHERE id=?').run(id);
         this.db.prepare('DELETE FROM pending_delivery_confirmations WHERE id=?').run(id);
       } else {
+        this.db.prepare('DELETE FROM pending_delivery_confirmation_tuples WHERE id=?').run(id);
         this.db.prepare('DELETE FROM pending_delivery_confirmations WHERE id=?').run(id);
         this.db.prepare('DELETE FROM effect_expected_executions WHERE id=?').run(id);
       }
@@ -474,11 +573,13 @@ export class ProposalStore {
       if (!row) return;
       const expectedRaw = this.getExpectedExecutionRaw(id);
       if (row.state === 'queued' || row.state === 'running') {
-        if ((expectedRaw || delivery === 'started')
-          && !this.matchesConfirmationTuple(id, expectedRaw, {}, delivery, extra)) return;
+        const scopes = parseExpectedScopes(expectedRaw);
+        if ((delivery === 'appended' && scopes.host) || delivery === 'started') {
+          if (!this.matchesConfirmationTuple(id, expectedRaw, {}, delivery, extra)) return;
+        }
         const tupleKey = confirmationTupleKey(delivery, extra);
         this.db.prepare(`
-          INSERT INTO pending_delivery_confirmations(id,tuple_key,delivery,extra,created) VALUES(?,?,?,?,?)
+          INSERT INTO pending_delivery_confirmation_tuples(id,tuple_key,delivery,extra,created) VALUES(?,?,?,?,?)
           ON CONFLICT(id,tuple_key) DO UPDATE SET extra=excluded.extra,created=excluded.created
         `).run(id, tupleKey, delivery, extra ? JSON.stringify(extra) : null, Date.now());
         return;
@@ -495,6 +596,7 @@ export class ProposalStore {
 
   recover(): void {
     this.transaction(() => {
+      this.importLegacyPendingConfirmations();
       // Reconcile any running effects that already persisted their expected
       // execution tuple and received a matching native confirmation before crash.
       const runningRows = this.db.prepare(`
@@ -505,15 +607,18 @@ export class ProposalStore {
       `).all() as Array<{ id: string; expected_execution: string | null }>;
       for (const row of runningRows) {
         if (!row.expected_execution) continue;
+        const scopes = parseExpectedScopes(row.expected_execution);
         const pendingRows = this.db.prepare(
-          'SELECT delivery,extra FROM pending_delivery_confirmations WHERE id=? ORDER BY created ASC, tuple_key ASC',
+          'SELECT delivery,extra FROM pending_delivery_confirmation_tuples WHERE id=? ORDER BY created ASC, tuple_key ASC',
         ).all(row.id) as Array<{ delivery: 'appended' | 'started'; extra: string | null }>;
         for (const pending of pendingRows) {
+          if (pending.delivery === 'started' && !scopes.self?.sessionId) continue;
           const extra = pending.extra ? JSON.parse(pending.extra) as Record<string, string> : undefined;
           if (this.matchesConfirmationTuple(row.id, row.expected_execution, {}, pending.delivery, extra)) {
             const details = { ...(extra ?? {}), delivery: pending.delivery };
             this.db.prepare("UPDATE effects SET state='accepted',details=? WHERE id=? AND state='running'")
               .run(JSON.stringify(details), row.id);
+            this.db.prepare('DELETE FROM pending_delivery_confirmation_tuples WHERE id=?').run(row.id);
             this.db.prepare('DELETE FROM pending_delivery_confirmations WHERE id=?').run(row.id);
             this.db.prepare('DELETE FROM effect_native_sources WHERE id=?').run(row.id);
             break;
@@ -537,5 +642,6 @@ export class ProposalStore {
     this.db.prepare('DELETE FROM native_recalls WHERE recalled_at<?').run(now - RETENTION);
     this.db.prepare('DELETE FROM reaction_starts WHERE created<?').run(now - RETENTION);
     this.db.prepare('DELETE FROM pending_delivery_confirmations WHERE created<?').run(now - RETENTION);
+    this.db.prepare('DELETE FROM pending_delivery_confirmation_tuples WHERE created<?').run(now - RETENTION);
   }
 }

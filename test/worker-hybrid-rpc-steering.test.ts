@@ -78,9 +78,7 @@ describe('hybrid RPC active-turn steering at the actual worker write edge', () =
     ['scheduled', { queueAfterActiveTurn: true, trustedCaller: { ...owner, source: 'schedule_creator', taskId: 'task' } }],
     ['explicit serial', { queueAfterActiveTurn: true }],
     ['another principal', { trustedCaller: { ...owner, requestUserOpenId: 'ou_other' } }],
-    ['bot', { trustedCaller: { ...owner, senderType: 'bot' } }],
-    ['unattributed', { trustedCaller: undefined }],
-    ['control', { turnId: 'control-turn' }],
+    ['mismatched expected host', { expectedHostExecution: { turnId: 'om_other_host' } }],
     ['at-most-once continuation', { noReplay: true }],
   ])('retains the exact %s head behind the active native turn', async (_label, patch) => {
     const h = harness();
@@ -90,6 +88,15 @@ describe('hybrid RPC active-turn steering at the actual worker write edge', () =
     expect(h.scope.codexRpcEngine.steerTurn).not.toHaveBeenCalled();
     expect(h.scope.codexRpcEngine.sendTurn).not.toHaveBeenCalled();
     expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
+  });
+
+  it('steers a non-prefix control turnId without explicit serial fence', async () => {
+    const h = harness();
+    Object.assign(h.scope.pendingMessages[0], { turnId: 'control-turn' });
+    await h.flush();
+    expect(h.scope.codexRpcEngine.steerTurn).toHaveBeenCalledTimes(1);
+    expect(h.scope.codexRpcEngine.sendTurn).not.toHaveBeenCalled();
+    expect(h.scope.pendingMessages).toHaveLength(0);
   });
 
   it.each(['rpcTurnsAwaitingActivation', 'settlingRpcTerminalOwners', 'rpcTerminalHydrationOwners', 'rpcLifecycleFailClosedOwners'])
@@ -201,7 +208,7 @@ describe('hybrid RPC steering identity with cross-principal isolation disabled',
     ['bot', { ...owner, senderType: 'bot' }],
     ['unknown sender type', { requestUserOpenId: 'ou_unknown', requestLarkAppId: 'cli_app' }],
     ['unattributed', undefined],
-  ])('retains %s input at the default-off write edge', async (_label, caller) => {
+  ])('steers ordinary %s input identically when isolation is off, unless explicitly queued or host-mismatched', async (_label, caller) => {
     const h = harness();
     h.scope.isCrossPrincipalInterruptionEnabled = () => false;
     h.scope.crossPrincipalIsolationOn = loadWorkerFunction('crossPrincipalIsolationOn', h.scope);
@@ -209,10 +216,19 @@ describe('hybrid RPC steering identity with cross-principal isolation disabled',
     const head = h.scope.pendingMessages[0];
     head.trustedCaller = caller;
     await h.flush();
-    expect(h.scope.pendingMessages[0]).toBe(head);
-    expect(h.scope.codexRpcEngine.steerTurn).not.toHaveBeenCalled();
+    expect(h.scope.pendingMessages).toHaveLength(0);
+    expect(h.scope.codexRpcEngine.steerTurn).toHaveBeenCalledTimes(1);
     expect(h.scope.codexRpcEngine.sendTurn).not.toHaveBeenCalled();
     expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
+
+    const serial = harness();
+    serial.scope.isCrossPrincipalInterruptionEnabled = () => false;
+    serial.scope.crossPrincipalIsolationOn = loadWorkerFunction('crossPrincipalIsolationOn', serial.scope);
+    serial.scope.activeTurnBlocks = loadWorkerFunction('activeTurnBlocks', serial.scope);
+    const serialHead = Object.assign(serial.scope.pendingMessages[0], { trustedCaller: caller, queueAfterActiveTurn: true });
+    await serial.flush();
+    expect(serial.scope.pendingMessages[0]).toBe(serialHead);
+    expect(serial.scope.codexRpcEngine.steerTurn).not.toHaveBeenCalled();
   });
 });
 
