@@ -1795,6 +1795,7 @@ export function prepareDirectSandbox(opts: {
   }
   args.push('--unsetenv', 'BOTS_CONFIG');
   args.push('--unsetenv', 'BOTMUX_HOST_RELAY_AUTHORIZED');
+  args.push('--unsetenv', 'BOTMUX_REMOTE_RUNNER_ORIGIN_CAPABILITY');
   args.push(...bwrapLarkCliDataDirArgs(opts.larkCliDataDir));
   for (const [k, v] of Object.entries(env)) args.push('--setenv', k, v);
   // Canonicalize the CLI binary before execvp: on a symlinked-$HOME host
@@ -2406,6 +2407,7 @@ export function buildRelayHostEnv(
   // as isolated. Durable origin still comes from authorize below; do not add
   // a cmdSend exemption based on child-mutable env or namespace-local PIDs.
   delete env.BOTMUX_ORIGIN_CHANNEL_ID;
+  delete env.BOTMUX_REMOTE_RUNNER_ORIGIN_CAPABILITY;
   delete env.BOTMUX_CARD_PREPARED_CONTENT_FILE;
   delete env.BOTMUX_HOST_RELAY_REQUIRES_CODEX_APP_LEDGER;
   delete env.BOTMUX_REPLY_MESSAGE_ID;
@@ -2600,6 +2602,13 @@ export function startOutboxWatcher(
         ...(authorization.origin.dispatchAttempt !== undefined
           ? { dispatchAttempt: authorization.origin.dispatchAttempt }
           : {}),
+        originClaim: {
+          capability: claimedCapability,
+          turnId,
+          ...(authorization.origin.dispatchAttempt !== undefined
+            ? { dispatchAttempt: authorization.origin.dispatchAttempt }
+            : {}),
+        },
         env: { ...baseEnv, BOTMUX_ATTACHMENTS_ROOT: attachmentsRoot },
         ...(opts.cliPath ? { cliPath: opts.cliPath } : {}),
         maxAttachmentBytes: RELAY_SESSION_TOOL_ATTACHMENT_BYTES,

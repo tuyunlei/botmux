@@ -167,7 +167,7 @@ import { findV3EphemeralLarkIdentity } from '../workflows/v3/ephemeral-lark-iden
 import { REPORT_SESSION_RELAY_ROUTE } from './report-session-relay.js';
 import { WORKFLOW_NODE_REPORT_ROUTE } from './workflow-node-report.js';
 import { DISPATCH_USER_DELIVERY_ROUTE, DISPATCH_USER_MENTION_PREPARE_ROUTE, DISPATCH_USER_MENTION_BIND_ROUTE, SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_LIST_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE } from './dispatch-user-delegation.js';
-import { activeExecution } from './session-authority.js';
+import { activeExecution, sameLiveExecutionOrigin } from './session-authority.js';
 import { DISPATCH_REPORT_CONTINUE_ROUTE, DISPATCH_REPORT_REGISTER_ROUTE } from './dispatch-report-binding.js';
 import { listenWithProbe } from '../utils/listen-with-probe.js';
 import { dashboardSecretPath } from './dashboard-secret.js';
@@ -5955,13 +5955,49 @@ ipcRoute('POST', '/api/sessions/:sessionId/project-workstream', async (req, res,
   const ds = findActiveBySessionId(params.sessionId);
   const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
   if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
-  const currentTurnProof = authorizeSessionScopedIpc({
+  const hasExplicitOriginClaim = body?.originCapability !== undefined
+    || body?.originTurnId !== undefined
+    || body?.originDispatchAttempt !== undefined;
+  let currentTurnProof = authorizeSessionScopedIpc({
     trustedHost: false, sessionExists: !!ds, receiverSession: !!ds?.session.vcMeetingReceiver,
     allowReceiver: false, sessionId: params.sessionId, liveOrigin: ds?.managedTurnOrigin,
     claimedCapability: typeof body?.originCapability === 'string' ? body.originCapability : undefined,
     claimedTurnId: typeof body?.originTurnId === 'string' ? body.originTurnId : undefined,
     claimedDispatchAttempt: typeof body?.originDispatchAttempt === 'number' ? body.originDispatchAttempt : undefined,
   });
+  if (!currentTurnProof.ok && !hasExplicitOriginClaim && ds && !ds.session.vcMeetingReceiver) {
+    const frozenOrigin = ds.managedTurnOrigin ? { ...ds.managedTurnOrigin } : undefined;
+    if (frozenOrigin?.capability && frozenOrigin.turnId && !frozenOrigin.originChannelId) {
+      const frozenWorker = ds.worker;
+      const frozenWorkerGeneration = ds.workerGeneration;
+      const peer = await resolveLoopbackPeerProcesses({
+        remoteAddress: req.socket?.remoteAddress,
+        remotePort: req.socket?.remotePort,
+        localPort: req.socket?.localPort,
+      });
+      if (findActiveBySessionId(params.sessionId) !== ds
+        || ds.worker !== frozenWorker
+        || ds.workerGeneration !== frozenWorkerGeneration
+        || !sameLiveExecutionOrigin(ds.managedTurnOrigin, frozenOrigin)) {
+        return jsonRes(res, 409, { ok: false, error: 'session_execution_stale' });
+      }
+      const attested = peer.ok
+        ? attestCurrentExecutionLoopbackPeer({
+            sessionId: params.sessionId,
+            peer: peer.peer,
+            findSession: findActiveBySessionId,
+          })
+        : null;
+      if (attested
+        && attested.ds === ds
+        && attested.generation === frozenWorkerGeneration
+        && attested.capability === frozenOrigin.capability
+        && attested.turnId === frozenOrigin.turnId
+        && attested.dispatchAttempt === frozenOrigin.dispatchAttempt) {
+        currentTurnProof = { ok: true };
+      }
+    }
+  }
   if (!currentTurnProof.ok) return jsonRes(res, 403, { ok: false, error: currentTurnProof.error });
   if (!ds || ds.chatType !== 'group' || ds.session.vcMeetingReceiver || sessionTransportDisabled(ds)) {
     return workstreamErrorRes(403, 'project_coordinator_required');
