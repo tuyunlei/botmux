@@ -123,7 +123,15 @@ export function recordDeploymentContinuation(
     || context.currentTurnId !== receipt.turnId
     || (caller && caller.requestLarkAppId !== session.larkAppId)
     || (session.deploymentContinuation?.turnId === receipt.turnId
-      && session.deploymentContinuation.state === 'cancelled')) return false;
+      && session.deploymentContinuation.state === 'cancelled')
+    || (session.deploymentContinuation?.turnId === receipt.turnId
+      && session.deploymentContinuation.state === 'claimed'
+      && session.deploymentContinuation.caller !== undefined
+      && (!caller
+        || caller.requestLarkAppId !== session.deploymentContinuation.caller.requestLarkAppId
+        || caller.requestUserOpenId !== session.deploymentContinuation.caller.requestUserOpenId
+        || caller.senderType !== session.deploymentContinuation.caller.senderType
+        || caller.source !== session.deploymentContinuation.caller.source))) return false;
   setDeploymentContinuation(session, {
     turnId: receipt.turnId, nativeSessionId: receipt.nativeSessionId,
     ...(caller ? { caller: { ...caller } } : {}), workerGeneration: context.workerGeneration,

@@ -533,8 +533,13 @@ describe('#08 self-continue pre-write refund, unknown retention, and special ses
       sessionId: 's1', idempotencyKey: 'k1', freshTurnId: 'f2', now: 1_000,
       deliver: async () => { calls++; throw new SelfContinuePreWriteError('prewrite'); },
     });
-    await expect(p1).rejects.toThrow('prewrite');
-    await expect(p2).rejects.toThrow('prewrite');
+    const [r1, r2] = await Promise.allSettled([p1, p2]);
+    expect(r1.status).toBe('rejected');
+    expect(r2.status).toBe('rejected');
+    expect((r1 as PromiseRejectedResult).reason).toBeInstanceOf(SelfContinuePreWriteError);
+    expect((r2 as PromiseRejectedResult).reason).toBeInstanceOf(SelfContinuePreWriteError);
+    expect(((r1 as PromiseRejectedResult).reason as Error).message).toContain('prewrite');
+    expect(((r2 as PromiseRejectedResult).reason as Error).message).toContain('prewrite');
     expect(calls).toBe(1);
 
     // Two more confirmed pre-write failures at +1ms and +2ms still refund.
@@ -612,8 +617,8 @@ describe('#09 follow-active causal inheritance on self:job and receipt deduplica
     };
 
     // Dual admission hook with the exact same receipt bumps seq only ONCE.
-    expect(recordAcceptedSessionActivity(sessionA, resolveSessionCausalActivityKey(sessionA, APP, 'schedule:aaaa1111:r1'), '2026-12-20T00:01:00.000Z', 'sA\0schedule:aaaa1111:r1\01')).toBe(true);
-    expect(recordAcceptedSessionActivity(sessionA, resolveSessionCausalActivityKey(sessionA, APP, 'schedule:aaaa1111:r1'), '2026-12-20T00:02:00.000Z', 'sA\0schedule:aaaa1111:r1\01')).toBe(false);
+    expect(recordAcceptedSessionActivity(sessionA, resolveSessionCausalActivityKey(sessionA, APP, 'schedule:aaaa1111:r1'), '2026-12-20T00:01:00.000Z', 'sA\x00schedule:aaaa1111:r1\x001')).toBe(true);
+    expect(recordAcceptedSessionActivity(sessionA, resolveSessionCausalActivityKey(sessionA, APP, 'schedule:aaaa1111:r1'), '2026-12-20T00:02:00.000Z', 'sA\x00schedule:aaaa1111:r1\x001')).toBe(false);
     expect(sessionA.lastAcceptedActivitySeq).toBe(1);
 
     // B receives an independent input -> follow-active picks B.

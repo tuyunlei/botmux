@@ -1802,9 +1802,11 @@ describe('POST /api/session-origin/attest', () => {
         });
         expect(response.status).toBe(200);
         const proof = JSON.parse(readFileSync(fixture.proofPath(nonce), 'utf8'));
-        expect(proof.scheduleCreator).toEqual(revoked
+        expect(proof.scheduleCreator).toBeUndefined();
+        expect(proof.scheduleOperator).toBeUndefined();
+        expect(proof.inviteOperator).toEqual(revoked
           ? { ok: false, error: 'caller_not_allowed' }
-          : { ok: true, ownerUnionId: 'on_allowed' });
+          : { ok: true });
         expect(fixture.active.session.ownerOpenId).toBeUndefined();
       }
     } finally { fixture.cleanup(); }
@@ -1882,10 +1884,10 @@ describe('POST /api/session-origin/attest', () => {
         });
         expect(response.status).toBe(200);
         const proof = JSON.parse(readFileSync(fixture.proofPath(nonce), 'utf8'));
-        expect(proof.scheduleOperator).toEqual(revoked
+        expect(proof.inviteOperator).toEqual(revoked
           ? { ok: false, error: 'caller_not_allowed' } : { ok: true });
-        expect(proof.scheduleCreator).toEqual({ ok: false,
-          error: revoked ? 'caller_not_allowed' : 'caller_union_id_unresolved' });
+        expect(proof.scheduleOperator).toBeUndefined();
+        expect(proof.scheduleCreator).toBeUndefined();
         expect(proof.callerOpenId).toBe('ou_managed_origin_owner');
         expect(proof.larkAppId).toBe('app-managed-origin');
       }
@@ -1934,7 +1936,8 @@ describe('POST /api/session-origin/attest', () => {
 
       const allowed = await attest();
       expect(allowed).not.toHaveProperty('callerOpenId');
-      expect(allowed.scheduleOperator).toEqual({ ok: false, error: 'caller_not_allowed' });
+      expect(allowed.scheduleOperator).toBeUndefined();
+      expect(allowed.inviteOperator).toEqual({ ok: false, error: 'caller_not_allowed' });
       expect(allowed.botsInviteCrossChat).toEqual({
         callerOpenId: 'ou_cross_chat_owner', crossChatOrigin, operator: { ok: true },
       });
@@ -6590,6 +6593,8 @@ describe('model removal target honors daemon-only spawn overrides', () => {
     const ds = {
       larkAppId: 'cli_model_removal_test', chatId: 'oc_model_removal_test',
       session: { sessionId: 's-model-removal', creationSource: 'ordinary-feishu', status: 'active', cliId: 'codex' },
+      workerGeneration: 1,
+      activeExecutionState: { phase: 'running', turnId: 'turn-model-removal', workerGeneration: 1 },
       activeInteractiveTurn: { turnId: 'turn-model-removal', caller: { senderType: 'user' } },
       worker: { killed: false }, activeModel: 'removed-model', statuslineLaunchGen: 'launch-model-removal',
     } as any;

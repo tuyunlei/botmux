@@ -31417,6 +31417,7 @@ function durablePrimaryActiveTurnSteerCaller(
   const backendType = ds.initConfig?.backendType ?? ds.session.backendType;
   if (backendType !== 'remote-runner'
     || !caller
+    || (caller.requestLarkAppId !== undefined && caller.requestLarkAppId !== ds.larkAppId)
     || !ds.worker
     || ds.activeTurnControls?.worker !== ds.worker
     || !ds.activeTurnControls.steer

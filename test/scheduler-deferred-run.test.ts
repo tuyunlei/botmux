@@ -1003,11 +1003,14 @@ describe('deferred scheduled run lifecycle', () => {
       throw new Error('controlled projection failure');
     });
     try {
-      expect(() => scheduler.removeTask(task.id)).toThrow('controlled projection failure');
+      // Sidecar retry model: revocation commits and cancels the worker even when
+      // projection deletion fails; the failed projection delete stays pending for retry.
+      expect(scheduler.removeTask(task.id)).toBe(true);
       expect(cancel).toHaveBeenCalledWith(expect.objectContaining({ id: task.id }), runId);
       expect(close).toHaveBeenCalledTimes(1);
       expect(store.getRecord(APP, task.id)?.state).toBe('revoked');
       expect(scheduleStore.getTask(task.id, APP)).toBeDefined();
+      expect(store.listPendingSidecars(APP).some(s => s.taskId === task.id && s.kind === 'projection_remove')).toBe(true);
     } finally {
       scheduleStore.__setScheduleStoreBeforeRenameTestHook(undefined);
       if (previousNodeEnv === undefined) delete process.env.NODE_ENV;

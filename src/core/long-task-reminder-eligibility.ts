@@ -85,7 +85,8 @@ export function canSendLongTaskReminder(
   turnId: string,
   dispatchAttempt?: number,
 ): boolean {
-  return !session.chatId.startsWith('doc:')
+  return !turnId.startsWith('auto-compact:')
+    && !session.chatId.startsWith('doc:')
     && !managedAuxUiSuppressedFor(session, turnId, dispatchAttempt)
     // Chat-scope substitute (分身) turns hide their streaming card per turn;
     // an operational reminder must not become that turn's only group output.
