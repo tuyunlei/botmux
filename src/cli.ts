@@ -11040,13 +11040,34 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     process.exit(1);
   }
   const scheduleSession = frozenRelaySession ?? resolvedSchedule?.session ?? null;
+  const readRemoteRunnerOriginClaim = (sid: string): ManagedOriginCapabilityClaim | null => {
+    const capability = process.env.BOTMUX_REMOTE_RUNNER_ORIGIN_CAPABILITY;
+    const turnId = process.env.BOTMUX_TURN_ID;
+    if (!capability || !/^[a-f0-9]{32,128}$/i.test(capability)) return null;
+    if (!turnId || turnId.length > 256) return null;
+    const rawAttempt = process.env.BOTMUX_DISPATCH_ATTEMPT;
+    let dispatchAttempt: number | undefined;
+    if (rawAttempt !== undefined && rawAttempt !== '') {
+      const parsedAttempt = Number(rawAttempt);
+      if (!Number.isSafeInteger(parsedAttempt) || parsedAttempt <= 0 || String(parsedAttempt) !== rawAttempt) {
+        return null;
+      }
+      dispatchAttempt = parsedAttempt;
+    }
+    return {
+      sessionId: sid,
+      capability,
+      turnId,
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+    };
+  };
   const scheduleOriginClaim: ManagedOriginCapabilityClaim | null = frozenRelaySession
     ? (readManagedOriginCapability(
         resolveDataDir(),
         frozenRelaySession.sessionId,
         process.env.BOTMUX_SEND_RELAY,
         process.env.BOTMUX_ORIGIN_CHANNEL_ID,
-      ) ?? null)
+      ) ?? readRemoteRunnerOriginClaim(frozenRelaySession.sessionId))
     : (resolvedSchedule?.originClaim ?? null);
 
   const scheduler = await import('./core/scheduler.js');

@@ -9,6 +9,7 @@ import {
   isHostOnlyMode,
   projectSessionScope,
   requireSessionAuthority,
+  sameLiveExecutionOrigin,
   SessionAuthorityError,
 } from '../src/core/session-authority.js';
 import {
@@ -67,6 +68,8 @@ function harness(opts: {
   session?: Record<string, unknown>;
   trustedHost?: boolean;
   records?: any[];
+  resolveLoopbackPeerProcesses?: (...args: any[]) => Promise<any>;
+  attestCurrentExecutionLoopbackPeer?: (...args: any[]) => any;
 } = {}) {
   const turnId = opts.turnId ?? 'trg_any_turn';
   const ds: any = {
@@ -139,7 +142,10 @@ function harness(opts: {
     isHostOnlyMode,
     projectSessionScope,
     requireSessionAuthority,
+    sameLiveExecutionOrigin,
     SessionAuthorityError,
+    resolveLoopbackPeerProcesses: opts.resolveLoopbackPeerProcesses ?? (async () => ({ ok: false, reason: 'socket_unavailable' })),
+    attestCurrentExecutionLoopbackPeer: opts.attestCurrentExecutionLoopbackPeer ?? (() => null),
     assertCreateScope,
     assertTaskScope,
     assertUpdateScope,
@@ -181,6 +187,35 @@ function harness(opts: {
 }
 
 describe('single-model schedule managed mutation route', () => {
+  it.each(['update', 'pause', 'resume', 'remove', 'run', 'done'])(
+    'allows %s from a non-isolated live scheduled turn via verified peer lineage without originClaim', async action => {
+      const turnId = 'schedule:a1b2c3d4:850846d2-0f3d-4895-99e4-7f90aa9b2416';
+      const h = harness({
+        action,
+        id: action === 'done' ? 'self' : 'a1b2c3d4',
+        turnId,
+        session: {
+          scheduledRuns: { [turnId]: { taskId: 'a1b2c3d4', runId: 'r1', turnId, trigger: 'scheduler', silent: true } },
+          scheduledRunOutstanding: { [turnId]: true },
+        },
+        body: {
+          originCapability: undefined,
+          originTurnId: undefined,
+          originDispatchAttempt: undefined,
+          ...(action === 'update' ? { prompt: 'updated' } : {}),
+        },
+        resolveLoopbackPeerProcesses: async () => ({ ok: true, peer: { pid: 5555, procStart: 'birth-5555' } }),
+        attestCurrentExecutionLoopbackPeer: () => ({
+          ds: h.ds, turnId, generation: 7, dispatchAttempt: 1, capability: CAP,
+          workerPid: 4242, workerProcStart: 'birth-4242', processIdentities: ['111:birth-111'],
+        }),
+      });
+      const res = await h.run();
+      expect(res.status).toBe(200);
+      expect(res.value.ok).toBe(true);
+    },
+  );
+
   it.each(['update', 'pause', 'resume', 'remove', 'run', 'done'])(
     'allows %s from a non-human/callerless turn within the same scope', async action => {
       const h = harness({

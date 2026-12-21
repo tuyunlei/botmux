@@ -20988,6 +20988,19 @@ async function deliverRemoteRunnerSessionTool(
     ...(currentBotmuxDispatchAttempt !== undefined
       ? { dispatchAttempt: currentBotmuxDispatchAttempt }
       : {}),
+    ...(sandboxRelayCapability?.token
+      && sandboxRelayCapability.turnId === operation.turnId
+      && sandboxRelayCapability.dispatchAttempt === currentBotmuxDispatchAttempt
+      ? {
+          originClaim: {
+            capability: sandboxRelayCapability.token,
+            turnId: operation.turnId,
+            ...(currentBotmuxDispatchAttempt !== undefined
+              ? { dispatchAttempt: currentBotmuxDispatchAttempt }
+              : {}),
+          },
+        }
+      : {}),
     ...(attachmentTransfer ? { attachmentTransfer } : {}),
     env,
   });

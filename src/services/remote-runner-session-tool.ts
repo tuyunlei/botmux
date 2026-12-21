@@ -49,12 +49,21 @@ export class QuotedAttachmentLimitError extends Error {
   }
 }
 
+export const REMOTE_RUNNER_ORIGIN_CAPABILITY_ENV = 'BOTMUX_REMOTE_RUNNER_ORIGIN_CAPABILITY';
+
+export interface RemoteRunnerSessionToolOriginClaim {
+  capability: string;
+  turnId: string;
+  dispatchAttempt?: number;
+}
+
 export interface RemoteRunnerSessionToolHostContext {
   sessionId: string;
   turnId: string;
   chatId: string;
   controllerOpenId?: string;
   dispatchAttempt?: number;
+  originClaim?: RemoteRunnerSessionToolOriginClaim;
   env?: NodeJS.ProcessEnv;
   cliPath?: string;
   timeoutMs?: number;
@@ -359,6 +368,13 @@ export async function runRemoteRunnerSessionTool(
     env.BOTMUX_DISPATCH_ATTEMPT = String(context.dispatchAttempt);
   } else {
     delete env.BOTMUX_DISPATCH_ATTEMPT;
+  }
+  delete env[REMOTE_RUNNER_ORIGIN_CAPABILITY_ENV];
+  if (context.originClaim
+    && /^[a-f0-9]{32,128}$/i.test(context.originClaim.capability)
+    && context.originClaim.turnId === context.turnId
+    && context.originClaim.dispatchAttempt === context.dispatchAttempt) {
+    env[REMOTE_RUNNER_ORIGIN_CAPABILITY_ENV] = context.originClaim.capability;
   }
 
   return new Promise<RemoteRunnerSessionToolResult>((resolve) => {

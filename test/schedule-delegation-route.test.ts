@@ -9,6 +9,7 @@ import {
   isHostOnlyMode,
   projectSessionScope,
   requireSessionAuthority,
+  sameLiveExecutionOrigin,
   SessionAuthorityError,
 } from '../src/core/session-authority.js';
 import {
@@ -85,6 +86,8 @@ function harness(opts: {
   trustedHost?: boolean;
   records?: unknown[];
   messageChatIds?: Record<string, string | null>;
+  resolveLoopbackPeerProcesses?: (...args: any[]) => Promise<any>;
+  attestCurrentExecutionLoopbackPeer?: (...args: any[]) => any;
 } = {}) {
   const turnId = String(opts.ds?.turnId ?? 'trg_any_source');
   const ds: any = {
@@ -137,7 +140,10 @@ function harness(opts: {
     isHostOnlyMode,
     projectSessionScope,
     requireSessionAuthority,
+    sameLiveExecutionOrigin,
     SessionAuthorityError,
+    resolveLoopbackPeerProcesses: opts.resolveLoopbackPeerProcesses ?? (async () => ({ ok: false, reason: 'socket_unavailable' })),
+    attestCurrentExecutionLoopbackPeer: opts.attestCurrentExecutionLoopbackPeer ?? (() => null),
     assertCreateScope,
     assertTaskScope,
     assertUpdateScope,
@@ -449,5 +455,77 @@ describe('single-model schedule add & list routes', () => {
       config.session.dataDir = prevData;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('allows non-isolated live scheduled turns without originClaim via verified loopback peer lineage and rejects unattested/stale/channel-bound requests', async () => {
+    const schedTurn = 'schedule:f94a0001:850846d2-0f3d-4895-99e4-7f90aa9b2416';
+    const makeLineageHarness = (overrides: {
+      originChannelId?: string;
+      body?: Record<string, unknown>;
+      resolvePeer?: (...args: any[]) => Promise<any>;
+      attest?: (...args: any[]) => any;
+    } = {}) => {
+      const h = harness({
+        ds: {
+          turnId: schedTurn,
+          managedTurnOrigin: {
+            capability: CAP,
+            turnId: schedTurn,
+            dispatchAttempt: 1,
+            ...(overrides.originChannelId ? { originChannelId: overrides.originChannelId } : {}),
+          },
+          activeInteractiveTurn: undefined,
+        },
+        body: {
+          originCapability: undefined,
+          originTurnId: undefined,
+          originDispatchAttempt: undefined,
+          ...(overrides.body ?? {}),
+        },
+        resolveLoopbackPeerProcesses: overrides.resolvePeer ?? (async () => ({
+          ok: true,
+          peer: { pid: 5555, procStart: 'birth-5555' },
+        })),
+        attestCurrentExecutionLoopbackPeer: overrides.attest ?? ((input: any) => ({
+          ds: h.ds,
+          turnId: schedTurn,
+          generation: 7,
+          dispatchAttempt: 1,
+          capability: CAP,
+          workerPid: 4242,
+          workerProcStart: 'birth-4242',
+          callerOpenId: undefined,
+          processIdentities: ['111:birth-111'],
+          ...(input.sessionId !== 'target-session' ? { ds: undefined } : {}),
+        })),
+      });
+      return h;
+    };
+
+    // Valid non-isolated scheduled turn succeeds for add and list.
+    const okH = makeLineageHarness();
+    expect((await okH.runAdd()).status).toBe(201);
+    expect((await okH.runList()).status).toBe(200);
+
+    // Spoofed/non-descendant caller is rejected with 403 origin_unproven.
+    const spoofH = makeLineageHarness({ attest: () => null });
+    expect((await spoofH.runAdd())).toMatchObject({ status: 403, value: { error: 'origin_unproven' } });
+
+    // Channel-bound (isolated) session never falls back to peer lineage.
+    const isolatedH = makeLineageHarness({ originChannelId: 'a'.repeat(64) });
+    expect((await isolatedH.runAdd())).toMatchObject({ status: 403, value: { error: 'origin_unproven' } });
+
+    // Explicit stale capability never falls back to peer lineage.
+    const staleClaimH = makeLineageHarness({ body: { originCapability: 'd'.repeat(64), originTurnId: schedTurn, originDispatchAttempt: 1 } });
+    expect((await staleClaimH.runAdd())).toMatchObject({ status: 409, value: { error: 'session_execution_stale' } });
+
+    // Turn rotation during async socket peer scan fails closed with 409.
+    const rotatedH = makeLineageHarness({
+      resolvePeer: async () => {
+        rotatedH.ds.managedTurnOrigin = { capability: 'e'.repeat(64), turnId: 'om_next', dispatchAttempt: 1 };
+        return { ok: true, peer: { pid: 5555, procStart: 'birth-5555' } };
+      },
+    });
+    expect((await rotatedH.runAdd())).toMatchObject({ status: 409, value: { error: 'session_execution_stale' } });
   });
 });
