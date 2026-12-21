@@ -1,3 +1,4 @@
+import { followActiveTaskCausalKey, recordAcceptedSessionActivity } from './schedule-follow-active.js';
 import { remoteRunnerForLaunch } from '../adapters/tmates/selection.js';
 import { recordInternalWorkerOutputException } from '../services/internal-task-output-policy.js';
 import { hasInternalTaskWorkerSession } from '../services/internal-task-transport.js';
@@ -4956,8 +4957,10 @@ function ordinaryTurnRecoveryEligible(
  *  else (durable replays, HTTP triggers, meeting deliveries, `bmx-recovery-*`
  *  continuations themselves) stays out. */
 function isOrdinaryRecoveryTurnId(turnId: string | undefined): turnId is string {
-  return !!turnId && (turnId.startsWith('om_') || parseScheduledTurnId(turnId) !== null
-    || isRecoveryRetryTurnId(turnId));
+  if (!turnId) return false;
+  if (turnId.startsWith('auto-compact:') || turnId.startsWith('local-')) return false;
+  if (turnId.startsWith('bmx-recovery-') && !isRecoveryRetryTurnId(turnId)) return false;
+  return true;
 }
 
 /** The identity a scheduled continuation runs as — the task creator, exactly as
@@ -6113,26 +6116,27 @@ export function ensureAutomaticTaskContinuationLease(
   botCfg = getBot(ds.larkAppId).config,
 ): boolean {
   if (!readonlyTaskContinuationEligible(ds, botCfg)) return false;
-  const authority = ds.activeInteractiveTurn;
-  if (!authority
-    || !authority.turnId.startsWith('om_')
-    || authority.caller.senderType !== 'user'
-    || authority.caller.requestLarkAppId !== ds.larkAppId
-    || (authority.controller
-      && authority.controller.requestLarkAppId !== ds.larkAppId)) return false;
-  // A lease must be born while the same RPC turn still exposes a live managed
-  // capability. After terminal/revocation, RPC proof alone is only a session
-  // capability and must never retroactively bless a completed turn.
+  // A lease must be born while a live managed capability owns this turn.
+  // After terminal/revocation, RPC proof alone is only a session capability
+  // and must never retroactively bless a completed turn. Personal caller
+  // fields are optional and never gate continuation eligibility.
   const origin = ds.managedTurnOrigin;
   if (!origin?.capability
-    || origin.turnId !== authority.turnId
+    || !origin.turnId
     || origin.dispatchAttempt !== undefined) return false;
+  const authority = ds.activeInteractiveTurn?.turnId === origin.turnId
+    ? ds.activeInteractiveTurn
+    : undefined;
+  if (authority?.caller?.requestLarkAppId !== undefined
+    && authority.caller.requestLarkAppId !== ds.larkAppId) return false;
+  if (authority?.controller?.requestLarkAppId !== undefined
+    && authority.controller.requestLarkAppId !== ds.larkAppId) return false;
 
   const existing = ds.session.readonlyTaskContinuation;
   // Preserve every explicit terminal/control decision for this turn. In
   // particular, a later duplicate RPC-status event must not undo `cancel` or
   // `await-user`.
-  if (existing?.logicalTurnId === authority.turnId) {
+  if (existing?.logicalTurnId === origin.turnId) {
     return OPEN_TASK_CONTINUATION_STATUSES.has(existing.status);
   }
   if (existing && OPEN_TASK_CONTINUATION_STATUSES.has(existing.status)) return false;
@@ -6147,16 +6151,16 @@ export function ensureAutomaticTaskContinuationLease(
 
   try {
     const state = startReadonlyTaskContinuation(ds.session, {
-      turnId: authority.turnId,
+      turnId: origin.turnId,
       workerGeneration: workerGeneration!,
       authorizationMode: 'inherited',
       startMode: 'automatic',
-      trustedCaller: authority.caller,
-      ...(authority.controller
+      ...(authority?.caller ? { trustedCaller: authority.caller } : {}),
+      ...(authority?.controller
         ? { trustedController: authority.controller }
         : {}),
     });
-    return state?.logicalTurnId === authority.turnId
+    return state?.logicalTurnId === origin.turnId
       && OPEN_TASK_CONTINUATION_STATUSES.has(state.status);
   } catch (err) {
     // The user turn is already admitted. A lease persistence failure must not
@@ -6164,7 +6168,7 @@ export function ensureAutomaticTaskContinuationLease(
     // effects); leave continuation fail-closed and keep the original turn live.
     logger.error(
       `[${tag(ds)}] Failed to arm automatic task continuation for `
-      + `${authority.turnId.substring(0, 16)}: `
+      + `${origin.turnId.substring(0, 16)}: `
       + `${err instanceof Error ? err.message : String(err)}`,
     );
     return false;
@@ -6404,8 +6408,7 @@ export function ensureReadonlyTaskContinuationAttached(
       if (!current || current.currentTurnId !== dispatch.turnId
         || current.currentDispatchAttempt !== dispatch.dispatchAttempt
         || current.authorizationMode !== 'inherited'
-        || !current.trustedCaller
-        || current.trustedCaller.requestLarkAppId !== ds.larkAppId
+        || (current.trustedCaller && current.trustedCaller.requestLarkAppId !== ds.larkAppId)
         || (current.trustedController
           && current.trustedController.requestLarkAppId !== ds.larkAppId)) return false;
       try {
@@ -6418,7 +6421,7 @@ export function ensureReadonlyTaskContinuationAttached(
           ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestLaunchCommandsForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
           ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
           ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
-          trustedCaller: current.trustedCaller,
+          ...(current.trustedCaller ? { trustedCaller: current.trustedCaller } : {}),
           ...(turnCallerOpenIdFor(ds, dispatch.turnId)
             ? { turnCallerOpenId: turnCallerOpenIdFor(ds, dispatch.turnId)! }
             : {}),
@@ -6439,13 +6442,15 @@ export function ensureReadonlyTaskContinuationAttached(
         if (ds.session.oncallTraceDir) {
           rememberOncallTraceDispatch(ds, dispatch.turnId, dispatch.prompt, dispatch.dispatchAttempt);
         }
-        ds.activeInteractiveTurn = {
-          turnId: dispatch.turnId,
-          caller: { ...current.trustedCaller },
-          ...(current.trustedController
-            ? { controller: { ...current.trustedController } }
-            : {}),
-        };
+        if (current.trustedCaller) {
+          ds.activeInteractiveTurn = {
+            turnId: dispatch.turnId,
+            caller: { ...current.trustedCaller },
+            ...(current.trustedController
+              ? { controller: { ...current.trustedController } }
+              : {}),
+          };
+        }
         recordAdmittedOrdinaryUserTurn(ds, dispatch.turnId, {
           beginRecovery: false,
           dispatchAttempt: dispatch.dispatchAttempt,
@@ -22280,11 +22285,17 @@ export function sendWorkerSessionInput(
     }
   };
   const admitted = () => {
-    if ((message.type === 'message' || message.type === 'raw_input') && message.turnId
-      && typeof publishTurnLifecycle === 'function') {
-      publishTurnLifecycle(ds, 'admitted', {
-        turnId: message.turnId, dispatchAttempt: message.type === 'message' ? message.dispatchAttempt : undefined,
-      });
+    if ((message.type === 'message' || message.type === 'raw_input') && message.turnId) {
+      const admittedTaskId = parseScheduledTurnId(message.turnId);
+      const activityKey = admittedTaskId
+        ? followActiveTaskCausalKey({ larkAppId: ds.larkAppId, id: admittedTaskId })
+        : '';
+      recordAcceptedSessionActivity(ds.session, activityKey);
+      if (typeof publishTurnLifecycle === 'function') {
+        publishTurnLifecycle(ds, 'admitted', {
+          turnId: message.turnId, dispatchAttempt: message.type === 'message' ? message.dispatchAttempt : undefined,
+        });
+      }
     }
   };
   if (bufferTransferInput(ds, annotated)) {
@@ -25757,6 +25768,9 @@ function recordAdmittedOrdinaryUserTurn(
   opts: { beginRecovery: boolean; dispatchAttempt?: number; input?: OrdinaryTurnRetryInput },
 ): void {
   publishTurnLifecycle(ds, 'admitted', { turnId, dispatchAttempt: opts.dispatchAttempt });
+  const admittedTaskId = parseScheduledTurnId(turnId);
+  const activityKey = admittedTaskId ? followActiveTaskCausalKey({ larkAppId: ds.larkAppId, id: admittedTaskId }) : '';
+  recordAcceptedSessionActivity(ds.session, activityKey);
   const priorRecoveryStatus = ds.session.ordinaryTurnRecovery?.status;
   const priorReadonlyStatus = ds.session.readonlyTaskContinuation?.status;
   if (ds.preparingInteractiveTurn && ds.preparingInteractiveTurn.turnId !== turnId) {
@@ -25766,12 +25780,9 @@ function recordAdmittedOrdinaryUserTurn(
   if (isOrdinaryRecoveryTurnId(turnId)) {
     try {
       if (opts.beginRecovery) {
-        // A scheduled fire takes over the slot of a failed turn still waiting
-        // for its continuation. Nobody took that turn over, and its notice
-        // promised a time: it gets its failure card instead of vanishing.
         const waiting = ds.session.ordinaryTurnRecovery;
         const supersededWait = waiting?.status === 'backoff' && waiting.logicalTurnId !== turnId
-          && parseScheduledTurnId(turnId) !== null && sessionCliId(ds, getBot(ds.larkAppId).config) === 'claude-code'
+          && sessionCliId(ds, getBot(ds.larkAppId).config) === 'claude-code'
           ? structuredClone(waiting) : undefined;
         // Freeze the fire's silent attribute onto the logical turn now: the
         // scheduler arms the runtime registry before dispatch, so it is readable
@@ -30041,8 +30052,8 @@ function forkWorkerPrepared(
   const continuationStillAllowed = (): boolean => {
     const claim = opts.deploymentContinuation;
     return !claim || (deploymentContinuationClaimCurrent(ds.session, claim)
-      && canTalk(ds.larkAppId, ds.chatId, claim.caller.requestUserOpenId, undefined,
-        claim.caller.requestUserUnionId, ds.chatType));
+      && (!claim.caller || canTalk(ds.larkAppId, ds.chatId, claim.caller.requestUserOpenId, undefined,
+        claim.caller.requestUserUnionId, ds.chatType)));
   };
   if (!continuationStillAllowed()) { reportAdmission('rejected'); return false; }
   const gatedPrompt = typeof promptInput === 'string' ? { content: promptInput } : promptInput;
@@ -34574,16 +34585,11 @@ function setupWorkerHandlers(
     const target = signal.kind === 'menu' ? signal.inputTurnId
       : signal.kind === 'stalled' ? signal.inputTurnId ?? turnId : turnId;
     const grant = signal.kind === 'menu' && next?.active?.claim?.id === signal.requestId;
-    // A silent scheduled run stays silent except for these blocking notices: it
-    // has nobody else to tell that the run is waiting on Claude's limit.
     const visible = !!target && !isSilentMessageListenerSession(ds.session)
       && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })
-      && (!managedAuxUiSuppressed(target, undefined)
-        || (isSilentScheduledTurn(ds, target) && !isDutyTurn(target) && !isDutyOwnerTurn(target)));
-    // With nothing queued and no turn to answer, the stall notice goes to the
-    // session's own thread.
-    const stalledVisible = visible || (!target && !isSilentMessageListenerSession(ds.session)
-      && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }));
+      && !managedAuxUiSuppressed(target, undefined)
+      && !isSilentScheduledTurn(ds, target);
+    const stalledVisible = visible;
     const stalled = signal.kind === 'stalled' && stalledVisible && !!next?.active?.stalledNotified
       && !previous?.active?.stalledNotified;
     const notify = visible && next?.active && !next.active.notified && !grant
