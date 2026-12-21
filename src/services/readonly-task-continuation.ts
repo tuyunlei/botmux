@@ -131,7 +131,7 @@ export interface StartReadonlyTaskContinuationInput {
   workerGeneration: number;
   authorizationMode: 'inherited';
   startMode?: 'automatic' | 'explicit';
-  trustedCaller: TrustedCaller;
+  trustedCaller?: TrustedCaller;
   trustedController?: TrustedCaller;
   ttlMs?: number;
   maxContinuations?: number;
@@ -166,15 +166,12 @@ function isOpenStatus(status: ReadonlyTaskContinuationStatus): boolean {
   return isLiveStatus(status) || status === 'awaiting_user';
 }
 
-function validInheritedUser(value: unknown): value is TrustedCaller {
+function validOptionalInheritedCaller(value: unknown): boolean {
+  if (value === undefined) return true;
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const caller = value as TrustedCaller;
-  if (typeof caller.requestLarkAppId !== 'string' || !caller.requestLarkAppId) return false;
-  if ((!caller.requestUserOpenId || typeof caller.requestUserOpenId !== 'string')
-    && (!caller.requestUserUnionId || typeof caller.requestUserUnionId !== 'string')) return false;
-  return caller.senderType === 'user'
-    && caller.source === undefined
-    && caller.taskId === undefined;
+  return caller.requestLarkAppId === undefined
+    || (typeof caller.requestLarkAppId === 'string' && caller.requestLarkAppId.length > 0);
 }
 
 function configuredTtlMs(state: ReadonlyTaskContinuationState): number {
@@ -286,9 +283,8 @@ export class ReadonlyTaskContinuationCoordinator<TTimer = unknown> {
       return;
     }
     if (isLiveStatus(this.state.status)
-      && (!validInheritedUser(this.state.trustedCaller)
-        || (this.state.trustedController !== undefined
-          && !validInheritedUser(this.state.trustedController)))) {
+      && (!validOptionalInheritedCaller(this.state.trustedCaller)
+        || !validOptionalInheritedCaller(this.state.trustedController))) {
       this.warnOnce({
         ...this.state,
         status: 'failed',
@@ -370,8 +366,8 @@ export class ReadonlyTaskContinuationCoordinator<TTimer = unknown> {
 
   start(input: StartReadonlyTaskContinuationInput): ReadonlyTaskContinuationState {
     if (!this.deps.enabled()) throw new Error('readonly_continuation_disabled');
-    if (!validInheritedUser(input.trustedCaller)
-      || (input.trustedController !== undefined && !validInheritedUser(input.trustedController))) {
+    if (!validOptionalInheritedCaller(input.trustedCaller)
+      || !validOptionalInheritedCaller(input.trustedController)) {
       throw new Error('continuation_authority_required');
     }
     const current = this.state;
@@ -423,7 +419,7 @@ export class ReadonlyTaskContinuationCoordinator<TTimer = unknown> {
       continuationsStarted: 0,
       authorizationMode: input.authorizationMode,
       startMode: input.startMode ?? 'explicit',
-      trustedCaller: { ...input.trustedCaller },
+      ...(input.trustedCaller ? { trustedCaller: { ...input.trustedCaller } } : {}),
       ...(input.trustedController
         ? { trustedController: { ...input.trustedController } }
         : {}),

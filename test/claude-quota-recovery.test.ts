@@ -16,18 +16,18 @@ describe('Claude quota recovery in the daemon session record', () => {
   it('accepts the daemon quota receipt while the same worker rebinds its runtime', () => {
     expect(admitSessionCommand('claude_quota_state', undefined)).toEqual({ allowed: true });
   });
-  it('chooses only a host-verified human for a recovery grant', () => {
-    const trusted = { turnId: 'om_human', trustedCaller: { senderType: 'user' } };
-    const pick = loadWorkerFunction<() => typeof trusted | undefined>('claudeQuotaHumanInput', {
+  it('picks the FIFO head input regardless of sender type (skips recalled)', () => {
+    const first = { turnId: 'om_unknown' };
+    const pick = loadWorkerFunction<() => typeof first | undefined>('claudeQuotaHeadInput', {
       pendingMessages: [
-        { turnId: 'om_unknown' },
+        { turnId: 'om_recalled' },
+        first,
         { turnId: 'om_bot', trustedCaller: { senderType: 'bot' } },
-        { turnId: 'om_recovery', trustedCaller: { senderType: 'user', source: 'failed_turn_recovery' } },
-        trusted,
+        { turnId: 'om_human', trustedCaller: { senderType: 'user' } },
       ],
-      isClaudeOrdinaryImPrompt: () => true,
+      claudeQuotaInputRecalled: (item: { turnId?: string }) => item.turnId === 'om_recalled',
     });
-    expect(pick()).toBe(trusted);
+    expect(pick()).toBe(first);
   });
 
   it('survives a restart and permits one named human attempt after the deadline', () => {

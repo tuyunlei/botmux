@@ -9,7 +9,6 @@
  */
 import type { DaemonSession } from './types.js';
 import { isHttpVirtualSession } from './types.js';
-import { isQuoteMessageId } from './absorbed-reply-route.js';
 import { parseReplyMessageTarget } from './reply-message.js';
 import { replyTargetKey } from './reply-target.js';
 import {
@@ -54,12 +53,18 @@ export function sameChatReplyDestination(
   hostTurnId: string,
   memberTurnId: string,
 ): boolean {
-  if (ds.scope === 'thread') return true;
+  const hostCtx = ds.session.turnReplyContexts?.[hostTurnId];
+  const memberCtx = ds.session.turnReplyContexts?.[memberTurnId];
+  const hostTarget = parseReplyMessageTarget(hostCtx?.target);
+  const memberTarget = parseReplyMessageTarget(memberCtx?.target);
+  if (hostCtx || memberCtx) {
+    if (!hostTarget || !memberTarget) return false;
+    if (hostCtx?.crossChatOrigin?.sourceChatId !== memberCtx?.crossChatOrigin?.sourceChatId) return false;
+    return replyTargetKey(hostTarget) === replyTargetKey(memberTarget);
+  }
   if (isHttpVirtualSession(ds.chatId ?? ds.session?.chatId)) return true;
-  const hostTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[hostTurnId]?.target);
-  const memberTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[memberTurnId]?.target);
-  if (!hostTarget || !memberTarget) return false;
-  return replyTargetKey(hostTarget) === replyTargetKey(memberTarget);
+  if (ds.scope === 'thread') return true;
+  return false;
 }
 
 /** Whether two turns in a private-reply session belong to the exact same human
@@ -127,15 +132,6 @@ export function resolveAbsorbedTurnCoverage(
 ): AbsorbedTurnCoverage | undefined {
   if (!input.hostTurnId || input.hostTurnId === input.turnId) return undefined;
   if (input.hasOwnFinal && input.ownFinalDelivered !== true) return undefined;
-  // Non-Lark / local / scheduled hosts have no Lark IM reply destination and may
-  // suppress output/failure terminals; never fold a real Lark turn into them.
-  // Loud IM-backed turns (native `om_` or delegated Router proposals with a
-  // daemon-verified `om_` `hostReplySourceMessageId`) are treated symmetrically.
-  const hostHasLarkReplyTarget = input.hostTurnId.startsWith('om_')
-    || (typeof input.hostReplySourceMessageId === 'string' && isQuoteMessageId(input.hostReplySourceMessageId));
-  if (input.hostIsLocal === true || !hostHasLarkReplyTarget) return undefined;
-  if (input.turnDispatchAttempt !== undefined || input.hostDispatchAttempt !== undefined) return undefined;
-  if (input.turnId.startsWith('schedule:') || input.turnId.startsWith('wf:')) return undefined;
   if (input.crossPrincipalMismatch) return undefined;
   // Positive own-final delivery settles the member, not the host's remaining
   // work. Keep all host/attempt/XPI guards above: this is not permission to
