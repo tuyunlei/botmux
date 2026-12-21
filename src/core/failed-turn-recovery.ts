@@ -643,9 +643,12 @@ function receipt(record: FailedTurnRecord): FailedTurnRecoveryResult {
 }
 
 function newerInput(ds: DaemonSession, record: FailedTurnRecord, allowRecoveryTurnId?: string): boolean {
-  const activeTurnId = ds.activeInteractiveTurn?.turnId;
+  const activeTurnId = ds.managedTurnOrigin?.turnId ?? ds.activeInteractiveTurn?.turnId;
   const activeIsForeign = Boolean(
-    activeTurnId && activeTurnId !== record.turnId && activeTurnId !== allowRecoveryTurnId,
+    (ds.activeInteractiveTurn?.turnId
+      && ds.activeInteractiveTurn.turnId !== record.turnId
+      && ds.activeInteractiveTurn.turnId !== allowRecoveryTurnId)
+    || (activeTurnId && activeTurnId !== record.turnId && activeTurnId !== allowRecoveryTurnId),
   );
   const lastInputIsForeign = Boolean(
     ds.lastCliInputTurnId
@@ -858,7 +861,11 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
           target.session.replyTargets = { ...target.session.replyTargets,
             [turnId]: { ...priorReply, rootMessageId, senderOpenId, participants, updatedAt } };
         }
-        target.activeInteractiveTurn = { turnId, caller: recoveredCaller, userPrompt: record.userPrompt };
+        if (caller) {
+          target.activeInteractiveTurn = { turnId, caller: recoveredCaller, userPrompt: record.userPrompt };
+        } else {
+          target.activeInteractiveTurn = undefined;
+        }
         // A group cursor is meaningful only for replies anchored to a message.
         target.currentReplyTarget = target.scope === 'chat' && rootMessageId
           ? { rootMessageId, turnId, updatedAt, quoteOnly } : undefined;

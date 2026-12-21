@@ -745,7 +745,9 @@ export function resolveReplyCardTargetMessageId(
 ): string | undefined {
   const target = frozenReplyContextForTurn(ds, turnId).target;
   if (target.mode === 'thread' || target.mode === 'quote') {
-    return target.rootMessageId.startsWith('om_') ? target.rootMessageId : undefined;
+    return typeof target.rootMessageId === 'string' && target.rootMessageId.startsWith('om_')
+      ? target.rootMessageId
+      : undefined;
   }
   return undefined;
 }

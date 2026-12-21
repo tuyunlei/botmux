@@ -521,7 +521,7 @@ describe('CodexBridgeQueue host-absorbs-member + emitReadyCodexTurns settlement'
         turnId: 'om_human',
         status: 'completed',
         outputDisposition: 'explicit_final_delivered',
-        mergedTurnMeta: { absorbedIntoTurnId: 'trg_host', absorbedIntoDispatchAttempt: 1, supersededFinalDelivered: true },
+        mergedTurnMeta: { absorbedIntoTurnId: 'trg_host', absorbedIntoDispatchAttempt: 1, absorbedCoverage: 'settled', supersededFinalDelivered: true },
       },
     ]);
   });
@@ -611,12 +611,13 @@ describe('CodexBridgeQueue host-absorbs-member + emitReadyCodexTurns settlement'
         status: 'completed',
         dispatchAttempt: 1,
         outputDisposition: 'nothing_to_send',
+        mergedTurnMeta: { absorbedTurnIds: ['om_recalled'] },
       },
       {
         turnId: 'om_recalled',
         status: 'completed',
         outputDisposition: 'nothing_to_send',
-        mergedTurnMeta: { absorbedIntoTurnId: 'trg_host', absorbedIntoDispatchAttempt: 1 },
+        mergedTurnMeta: { absorbedIntoTurnId: 'trg_host', absorbedIntoDispatchAttempt: 1, absorbedCoverage: 'host_execution' },
       },
     ]);
   });
@@ -1084,7 +1085,7 @@ describe('CodexBridgeQueue host-absorbs-member + emitReadyCodexTurns settlement'
       },
     ]);
 
-    // 3. Fail-closed checks: durable dispatchAttempt and non-IM trg_ host without replySourceMessageId stay undefined.
+    // 3. Single-turn model: coverage does not branch on host turn-id prefix or dispatchAttempt.
     expect(resolveAbsorbedTurnCoverage({
       turnId: 'om_native_member',
       hostTurnId: 'trg_proposal_host',
@@ -1099,7 +1100,7 @@ describe('CodexBridgeQueue host-absorbs-member + emitReadyCodexTurns settlement'
       hasOwnFinal: false,
       hostHasExplicitFinal: false,
       settledByHostFinal: false,
-    })).toBeUndefined();
+    })).toBe('host_execution');
     expect(resolveAbsorbedTurnCoverage({
       turnId: 'om_native_member',
       hostTurnId: 'trg_proposal_host',
@@ -1108,6 +1109,6 @@ describe('CodexBridgeQueue host-absorbs-member + emitReadyCodexTurns settlement'
       hasOwnFinal: false,
       hostHasExplicitFinal: false,
       settledByHostFinal: false,
-    })).toBeUndefined();
+    })).toBe('host_execution');
   });
 });

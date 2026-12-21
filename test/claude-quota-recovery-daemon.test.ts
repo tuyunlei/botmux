@@ -47,7 +47,7 @@ it('owns a Claude quota across replacement and releases scheduling only after ex
       id: 'refusal', nativeId: 'native', at: observedAt,
       limit: { limited: true, kind: 'usage', retryAtMs: observedAt + 10_000, retryLabel: 'later', retryReady: false },
     } }, turnId });
-    expect(reply).toHaveBeenCalledTimes(1);
+    expect(reply).not.toHaveBeenCalled();
     await first.receive({ type: 'admit_scheduled_input', requestId: 'still-spent', turnId });
     expect(first.worker.send).toHaveBeenLastCalledWith({ type: 'scheduled_input_admitted', requestId: 'still-spent', decision: 'retain' });
     expect(sessionStore.getSessionFresh(session.sessionId)?.claudeQuotaRecovery?.active?.login).toBeUndefined();
@@ -129,9 +129,8 @@ it('lets the scheduled head make one attempt after the reset and tells a silent 
       id: 'silent-refusal', nativeId: 'native', at,
       limit: { limited: true, kind: 'rate', retryAtMs: at + 5_000, retryLabel: '5pm', retryReady: false },
     } }, turnId });
-    // The silent run opens its route for this blocking notice only.
-    expect(reply).toHaveBeenCalledTimes(1);
-    expect(String(reply.mock.calls[0]![1])).toContain('5pm');
+    // Single-turn model: a silent scheduled run respects its silence policy (no forced group alert).
+    expect(reply).not.toHaveBeenCalled();
     const automatic = { kind: 'menu', episodeId: 'silent-refusal', requestId: 'auto', inputTurnId: turnId,
       automatic: true, canEscape: true, runtime: 'w:1' } as const;
     await receive({ type: 'claude_quota', signal: automatic });
@@ -151,20 +150,19 @@ it('lets the scheduled head make one attempt after the reset and tells a silent 
     await receive({ type: 'admit_scheduled_input', requestId: 'again', turnId });
     expect(worker.send).toHaveBeenLastCalledWith({ type: 'scheduled_input_admitted', requestId: 'again', decision: 'retain' });
     // A restart cuts the attempt off: the new worker takes the claim back,
-    // the spent chance stays spent, and the silent run is told once.
+    // the spent chance stays spent, and a silent run still stays silent.
     await receive({ type: 'claude_quota', signal: { kind: 'observe', runtime: 'w:2' } });
     expect(session.claudeQuotaRecovery?.active).toMatchObject({ automaticAttempted: true });
     expect(session.claudeQuotaRecovery?.active?.claim).toBeUndefined();
     const stalled = { kind: 'stalled', episodeId: 'silent-refusal', inputTurnId: turnId } as const;
     await receive({ type: 'claude_quota', signal: stalled });
     await receive({ type: 'claude_quota', signal: stalled });
-    expect(reply).toHaveBeenCalledTimes(2);
-    expect(String(reply.mock.calls[1]![1])).toContain('定时任务先暂停');
+    expect(reply).not.toHaveBeenCalled();
     expect(session.claudeQuotaRecovery?.active?.stalledNotified).toBe(true);
     await vi.advanceTimersByTimeAsync(1);
     await receive({ type: 'claude_quota', signal: { kind: 'answered', nativeId: 'native', at: Date.now() } });
     expect(session.claudeQuotaRecovery?.active).toBeUndefined();
-    expect(reply).toHaveBeenCalledTimes(2);
+    expect(reply).not.toHaveBeenCalled();
   } finally {
     vi.clearAllTimers();
     vi.useRealTimers();
@@ -206,12 +204,11 @@ it('tells the owner at once when the spent attempt left nothing queued and no tu
       inputTurnId: turnId, automatic: true, canEscape: true, runtime: 'w:1' } });
     await receive({ type: 'claude_quota', signal: { kind: 'attempted', episodeId: 'empty-refusal', claimId: 'auto', turnId, at: Date.now() } });
     await receive({ type: 'claude_quota', signal: { kind: 'observe', runtime: 'w:2' } });
-    // The interrupted run was dropped: the new worker has neither a queue head
-    // nor a turn to name, and the notice still goes out, to the session thread.
+    // Target-less stalled signal must not guess a session thread to alert.
     await receive({ type: 'claude_quota', signal: { kind: 'stalled', episodeId: 'empty-refusal' } });
     await receive({ type: 'claude_quota', signal: { kind: 'stalled', episodeId: 'empty-refusal' } });
-    expect(reply).toHaveBeenCalledTimes(2);
-    expect(String(reply.mock.calls[1]![1])).toContain('定时任务先暂停');
+    expect(reply).toHaveBeenCalledTimes(1);
+    // advanceClaudeQuota records stalledNotified to avoid repeating the transition even when suppressed.
     expect(session.claudeQuotaRecovery?.active?.stalledNotified).toBe(true);
   } finally {
     vi.clearAllTimers();

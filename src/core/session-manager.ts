@@ -5689,7 +5689,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
         const candidate = deploymentContinuationCandidate(ds.session);
         if (candidate && !recoverExactNonCodex) {
           const caller = candidate.caller;
-          if (!canTalk(ds.larkAppId, ds.chatId, caller.requestUserOpenId, undefined,
+          if (caller && !canTalk(ds.larkAppId, ds.chatId, caller.requestUserOpenId, undefined,
             caller.requestUserUnionId, ds.chatType)) return;
           const claimed = claimDeploymentContinuation(ds.session, candidate,
             previous => sessionStore.updateDeploymentContinuation(ds.session, previous));

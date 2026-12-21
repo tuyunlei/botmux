@@ -49,14 +49,13 @@ import {
   resolveSettledReplyCardProcess, settledReplyCardProcessAction, settledReplyCardProcessDelayFor, SETTLED_REPLY_CARD_PROCESS_CATCH_UP_MS,
   type SettledReplyCardProcessAction,
 } from '../services/settled-reply-card-process.js';
-import { isSubstituteTurn, resolveReplyCardTargetMessageId } from './reply-target.js';
+import { frozenReplyContextForTurn, isSubstituteTurn, resolveReplyCardTargetMessageId } from './reply-target.js';
 import { hasProgressBridgeReplyMarker } from '../services/bridge-reply-marker.js';
 import { finalBridgeSendMarkerCoversOwnThread } from '../services/bridge-fallback-gate.js';
 import { TurnSendLedger, type TurnSendLedgerRecord } from '../services/turn-send-ledger.js';
 import { turnInactivityStageLabel } from '../i18n/turn-inactivity.js';
 import { isSilentScheduledTurn } from './silent-schedule-turns.js';
 import { privateReplyEnabled } from './private-reply.js';
-import { isHumanReplyCardTriggerTurn } from './turn-origin.js';
 import { isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
 import { isWebhookCredentialTurn } from './workflow-event-turn.js';
 import { isTriggerFinalSuppressed } from './trigger-final-suppression.js';
@@ -95,37 +94,21 @@ export function replyCardSandboxBlocked(ds: DaemonSession): boolean {
     || sandboxEnabled();
 }
 
-function isRecoveryContinuationTurn(ds: DaemonSession, turnId: string): boolean {
-  const s = ds.session;
-  const ordinary = s.ordinaryTurnRecovery;
-  if (ordinary && ordinary.currentTurnId === turnId && ordinary.logicalTurnId !== turnId) return true;
-  if (s.failedTurnRecovery?.turnId === turnId) return true;
-  const readonly = s.readonlyTaskContinuation;
-  if (readonly && readonly.currentTurnId === turnId && readonly.logicalTurnId !== turnId) return true;
-  return false;
-}
-
-/** Whether a non-`om_` `trg_` turn is eligible for the unified dynamic reply card:
- *  - genuinely human-triggered (registered by `trigger-session` for a non-internal
- *    `ui` request, or already holding a persisted unified card record across restart);
- *  - not a duty, webhook-credential, internal-parent, HTTP wait/async, suppressed,
- *    handoff-live-card, message-listener, workflow-node, or recovery turn;
- *  - anchored to a real Feishu `om_…` reply target so every Lark reply/thread
- *    API call uses a real message_id and never passes `trg_…`. */
-export function isEligibleHumanTriggerReplyCardTurn(
+/** Whether a turn is eligible for the unified dynamic reply card based on
+ *  delivery capability and independent-publisher exclusion (never on turn-id
+ *  prefix, sender identity, or human UI registration). */
+export function isEligibleReplyCardTurn(
   ds: DaemonSession,
   turnId: string,
-  hasPersistedUnifiedRecord = false,
 ): boolean {
-  if (!turnId.startsWith('trg_')) return false;
   if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return false;
   if (turnId.startsWith('trg_runas_internal_') || isWebhookCredentialTurn(turnId)) return false;
   if (ds.pendingWaitPromises?.has(turnId) || ds.asyncTriggerResults?.has(turnId)) return false;
   if (isTriggerFinalSuppressed(ds, turnId) || ds.suppressedFinalOutputTurns?.has(turnId)) return false;
   if (hasPendingTriggerStreamingCard(ds, turnId) || ds.session.handoffLiveCard?.turnId === turnId) return false;
   if (ds.session.messageListenerRun || ds.session.workflowNode) return false;
-  if (isRecoveryContinuationTurn(ds, turnId)) return false;
-  if (!hasPersistedUnifiedRecord && !isHumanReplyCardTriggerTurn(turnId)) return false;
+  const target = frozenReplyContextForTurn(ds, turnId).target;
+  if (target.mode === 'plain') return ds.chatId.startsWith('oc_');
   return resolveReplyCardTargetMessageId(ds, turnId) !== undefined;
 }
 
@@ -142,8 +125,7 @@ export function replyCardModeFor(ds: DaemonSession, turnId = ds.currentTurnId): 
   const cli = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId;
   const existing = new TurnReplyCardStore(config.session.dataDir).read(replyCardKey(ds, turnId));
   let mode: TurnReplyCardMode = existing?.mode ?? normalizeReplyCardMode(cfg.replyCardMode);
-  const turnEligible = turnId.startsWith('om_')
-    || isEligibleHumanTriggerReplyCardTurn(ds, turnId, existing !== undefined);
+  const turnEligible = isEligibleReplyCardTurn(ds, turnId);
   if (!turnEligible || !ds.chatId.startsWith('oc_') || !supportsUnifiedReplyCardCli(cli)
     || !larkTransportEnabled({ chatId: ds.chatId, apiOnly: cfg.apiOnly })
     || isDocNativeSession(ds) || ds.session.vcMeetingReceiver || ds.session.deferredScheduleRun

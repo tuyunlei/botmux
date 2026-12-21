@@ -121,19 +121,20 @@ vi.mock('../src/core/cost-calculator.js', () => ({
 
 vi.mock('../src/services/group-context-runtime.js', () => ({
   observePublishedGroupMessage: vi.fn(),
+  prepareTurnGroupBackground: vi.fn(async () => undefined),
+  groupContextConversationForSession: vi.fn(() => undefined),
 }));
 
 import { triggerSessionTurn } from '../src/core/trigger-session.js';
 import {
   __testOnly_resetTriggerTurns,
-  isHumanReplyCardTriggerTurn,
 } from '../src/core/turn-origin.js';
 import {
   resolveReplyCardTargetMessageId,
   resolveSessionReplyTarget,
 } from '../src/core/reply-target.js';
 import {
-  isEligibleHumanTriggerReplyCardTurn,
+  isEligibleReplyCardTurn,
   replyCardModeFor,
   settleTurnReplyCardTerminal,
   sweepInterruptedReplyCards,
@@ -274,7 +275,6 @@ describe('human-triggered trg_ turns in unified reply card mode (#4830)', () => 
       expect(res.ok).toBe(true);
       const triggerId = res.triggerId!;
       expect(triggerId).toMatch(/^trg_/);
-      expect(isHumanReplyCardTriggerTurn(triggerId)).toBe(true);
 
       const ds = activeSessions.get(sessionKey(ROOT, APP))!;
       expect(ds).toBeDefined();
@@ -471,7 +471,7 @@ describe('human-triggered trg_ turns in unified reply card mode (#4830)', () => 
     });
   });
 
-  describe('fail-closed downgrades to legacy for non-human and ineligible trg_ turns', () => {
+  describe('delivery-capability eligibility for trg_ turns (single-turn model)', () => {
     it.each([
       { label: 'scheduled source', source: { type: 'schedule' as const, connectorId: 'sched-1' } },
       { label: 'ordinary webhook', source: { type: 'webhook' as const, connectorId: 'alerts' } },
@@ -482,7 +482,7 @@ describe('human-triggered trg_ turns in unified reply card mode (#4830)', () => 
       { label: 'project-import notice', source: { type: 'ui' as const, connectorId: 'project-import' } },
       { label: 'duty-sessions private guidance', source: { type: 'ui' as const, connectorId: 'duty-sessions' } },
       { label: 'message-listener-preview', source: { type: 'ui' as const, connectorId: 'message-listener-preview' } },
-    ])('downgrades $label trg_ turn to legacy', async ({ source }) => {
+    ])('uses unified reply card for $label trg_ turn when destination supports cards', async ({ source }) => {
       const ds = makeExistingDs({ scope: 'thread' });
       const activeSessions = new Map<string, DaemonSession>([[sessionKey(ROOT, APP), ds]]);
       const req: TriggerRequest = {
@@ -496,12 +496,10 @@ describe('human-triggered trg_ turns in unified reply card mode (#4830)', () => 
       expect(res.ok).toBe(true);
       const triggerId = res.triggerId!;
       expect(triggerId).toMatch(/^trg_/);
-      expect(isHumanReplyCardTriggerTurn(triggerId)).toBe(false);
-      expect(replyCardModeFor(ds, triggerId)).toBe('legacy');
-      expect(existsSync(new TurnReplyCardStore(dir).directory)).toBe(false);
+      expect(replyCardModeFor(ds, triggerId)).toBe('unified');
     });
 
-    it('downgrades verified-user webhook (runAs + verifiedUserWebhook) to legacy', async () => {
+    it('uses unified reply card for verified-user webhook when destination supports cards', async () => {
       const ds = makeExistingDs({ scope: 'thread' });
       const activeSessions = new Map<string, DaemonSession>([[sessionKey(ROOT, APP), ds]]);
       const req: TriggerRequest = {
@@ -518,31 +516,31 @@ describe('human-triggered trg_ turns in unified reply card mode (#4830)', () => 
         resolveRunAs: async () => ({ ok: true, openId: 'ou_alice', unionId: 'on_alice' }),
       });
       expect(res.ok).toBe(true);
-      expect(replyCardModeFor(ds, res.triggerId!)).toBe('legacy');
+      expect(replyCardModeFor(ds, res.triggerId!)).toBe('unified');
     });
 
     it('downgrades HTTP response-mode (asyncReturnSessionId), suppressFinalOutput, and liveCard=on-start UI triggers to legacy', async () => {
       for (const variant of [
-        { options: { asyncReturnSessionId: true } },
-        { options: { suppressFinalOutput: true } },
-        { presentation: { liveCard: 'on-start' as const } },
+        { scope: 'thread' as const, opts: { options: { asyncReturnSessionId: true } } },
+        { scope: 'thread' as const, opts: { options: { suppressFinalOutput: true } } },
+        { scope: 'chat' as const, opts: { presentation: { liveCard: 'on-start' as const } } },
       ]) {
-        const ds = makeExistingDs({ scope: 'thread' });
-        const activeSessions = new Map<string, DaemonSession>([[sessionKey(ROOT, APP), ds]]);
+        const ds = makeExistingDs({ scope: variant.scope });
+        const activeSessions = new Map<string, DaemonSession>([[sessionKey(variant.scope === 'chat' ? CHAT : ROOT, APP), ds]]);
         const req: TriggerRequest = {
           source: { type: 'ui', connectorId: 'ai-dispatch' },
           target: { kind: 'turn', botId: APP, sessionId: ds.session.sessionId },
           instruction: 'test',
           envelope: { format: 'text', sourceName: '/ai', trusted: false, rawText: 'test' },
-          ...variant,
+          ...variant.opts,
         };
         const res = await triggerSessionTurn(req, { larkAppId: APP, activeSessions, externalRequest: true });
         expect(res.ok).toBe(true);
-        expect(replyCardModeFor(ds, res.triggerId!)).toBe('legacy');
+        expect(replyCardModeFor(ds, res.triggerId!), JSON.stringify(variant)).toBe('legacy');
       }
     });
 
-    it('downgrades a human UI trg_ turn with NO valid om_ reply target (flat chat-scope without reply anchor) to legacy', async () => {
+    it('allows plain chat-scope oc_ dispatch when no om_ reply target exists (single-turn model)', async () => {
       mockGetChatMode.mockResolvedValue('group');
       const ds = makeExistingDs({ scope: 'chat' });
       const activeSessions = new Map<string, DaemonSession>([[sessionKey(CHAT, APP), ds]]);
@@ -557,12 +555,12 @@ describe('human-triggered trg_ turns in unified reply card mode (#4830)', () => 
       const res = await triggerSessionTurn(req, { larkAppId: APP, activeSessions, externalRequest: true });
       expect(res.ok).toBe(true);
       expect(resolveReplyCardTargetMessageId(ds, res.triggerId!)).toBeUndefined();
-      expect(replyCardModeFor(ds, res.triggerId!)).toBe('legacy');
+      expect(replyCardModeFor(ds, res.triggerId!)).toBe('unified');
     });
 
-    it('downgrades synthetic/unregistered trg_, duty trg_, internal-parent trg_, and recovery continuation trg_ turns to legacy', () => {
+    it('downgrades duty/internal-parent/webhook-credential turns while allowing unregistered and recovery turns with valid target', () => {
       const ds = makeExistingDs({ scope: 'thread' });
-      expect(replyCardModeFor(ds, 'trg_unregistered_synthetic')).toBe('legacy');
+      expect(replyCardModeFor(ds, 'trg_unregistered_synthetic')).toBe('unified');
       expect(replyCardModeFor(ds, 'trg_duty_1234')).toBe('legacy');
       expect(replyCardModeFor(ds, 'trg_owner_duty_1234')).toBe('legacy');
       expect(replyCardModeFor(ds, 'trg_runas_internal_deadbeef')).toBe('legacy');
@@ -574,15 +572,11 @@ describe('human-triggered trg_ turns in unified reply card mode (#4830)', () => 
           ordinaryTurnRecovery: { logicalTurnId: 'om_orig', currentTurnId: 'trg_recovery_clone' },
         } as any,
       });
-      expect(isEligibleHumanTriggerReplyCardTurn(recoveryDs, 'trg_recovery_clone', true)).toBe(false);
-      expect(replyCardModeFor(recoveryDs, 'trg_recovery_clone')).toBe('legacy');
+      expect(isEligibleReplyCardTurn(recoveryDs, 'trg_recovery_clone')).toBe(true);
+      expect(replyCardModeFor(recoveryDs, 'trg_recovery_clone')).toBe('unified');
     });
 
     it('rejects a frozen thread/quote target whose root is not a real om_ message id', () => {
-      // A caller-supplied rootMessageId is only shape-checked as a non-empty
-      // string at the trigger boundary, and the frozen target builder accepts
-      // any non-oc_ value. The om_ prefix is the last guard that keeps a
-      // synthetic trg_/arbitrary root out of the Lark reply API.
       for (const bogusRoot of ['trg_forged_root', 'oc_unexpected_chat', 'not-a-message-id']) {
         const ds = makeExistingDs({
           scope: 'thread',
@@ -593,9 +587,7 @@ describe('human-triggered trg_ turns in unified reply card mode (#4830)', () => 
           } as any,
         });
         expect(resolveReplyCardTargetMessageId(ds, 'trg_bogus_root')).toBeUndefined();
-        // Persisted-record bypass skips the in-memory marker; the target guard
-        // must still reject the turn.
-        expect(isEligibleHumanTriggerReplyCardTurn(ds, 'trg_bogus_root', true)).toBe(false);
+        expect(isEligibleReplyCardTurn(ds, 'trg_bogus_root')).toBe(false);
         expect(replyCardModeFor(ds, 'trg_bogus_root')).toBe('legacy');
       }
     });
@@ -642,6 +634,12 @@ describe('human-triggered trg_ turns in unified reply card mode (#4830)', () => 
       expect(res.ok).toBe(true);
       const triggerId = res.triggerId!;
       if (gate === 'doc-comment') ds.docCommentTurns = new Set([triggerId]);
+      if (gate === 'substitute') {
+        ds.session.replyTargets = {
+          ...(ds.session.replyTargets ?? {}),
+          [triggerId]: { rootMessageId: ROOT, substitute: true, updatedAt: '2026-06-01T00:00:00.000Z' },
+        };
+      }
       expect(replyCardModeFor(ds, triggerId)).toBe('legacy');
       expect(existsSync(new TurnReplyCardStore(dir).directory)).toBe(false);
     });
