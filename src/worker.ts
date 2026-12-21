@@ -17874,7 +17874,7 @@ function deliverRestartInterruptionNote(promptConfirmed = true): void {
   // A Claude quota episode whose automatic attempt is spent keeps automatic
   // inputs queued until a person writes: the CLI was not asked to continue.
   const quotaHeld = delivered && !!claudeLimitEvidenceAfterMs && !!claudeQuotaState?.active?.automaticAttempted
-    && claudeQuotaBlocksAutomatic() && !claudeQuotaHumanInput();
+    && claudeQuotaBlocksAutomatic();
   send({
     type: 'user_notify',
     kind: 'restart_interruption',
@@ -33249,7 +33249,7 @@ async function writeAdoptMessage(
   if (!adoptWriteFenceIsCurrent(executionFence)) return 'stale-before-write';
   if (turnId && parseScheduledTurnId(turnId)) {
     const item = scheduledItem;
-    if (automaticScheduledInputTask(item) && claudeQuotaBlocksAutomatic()) return 'stale-before-write';
+    if (claudeQuotaBlocksAutomatic()) return 'stale-before-write';
     const decision = await requestScheduledWriteAdmission(item);
     if (scheduledAdmissionWasStopped(item)) {
       cancelScheduledAdmissionRetry(item);
@@ -36279,13 +36279,6 @@ let ownerChooserMenuRequest: { id: string; episode: string; inputTurnId: string;
 let ownerChooserPermit: { id: string; turnId: string; generation: number; used: boolean; usedAt?: number } | undefined;
 let ownerChooserViewportChecks = 0;
 
-function isClaudeOrdinaryImPrompt(item: PendingCliInput | undefined): boolean {
-  const hasImSource = !!item?.turnId && (item.turnId.startsWith('om_')
-    || (typeof turnReplyRoute === 'function' && !!turnReplyRoute(item.turnId, item.dispatchAttempt)?.replySourceMessageId));
-  return hasImSource && item!.trustedCaller?.senderType !== 'bot'
-    && !item!.foreignBotInput && !item!.noReplay && !item!.content.trimStart().startsWith('/');
-}
-
 /** Whether a queued input is already recalled (or moved off this route) with no
  *  withdrawal placeholder owed, so it must never claim quota recovery or press Esc. */
 function claudeQuotaInputRecalled(item: PendingCliInput | undefined): boolean {
@@ -36316,29 +36309,14 @@ function claudeQuotaInputRecalled(item: PendingCliInput | undefined): boolean {
   }
 }
 
-/** The person who wrote last among those waiting. */
-function claudeQuotaNewestHumanTurnId(): string | undefined {
-  for (let i = pendingMessages.length - 1; i >= 0; i--) {
-    const item = pendingMessages[i]!;
-    if (isClaudeOrdinaryImPrompt(item) && item.trustedCaller?.senderType === 'user'
-      && item.trustedCaller.source === undefined
-      && !(typeof claudeQuotaInputRecalled === 'function' && claudeQuotaInputRecalled(item))) return item.turnId;
-  }
-  return undefined;
+function claudeQuotaHeadInput(): PendingCliInput | undefined {
+  return pendingMessages.find(item => !(typeof claudeQuotaInputRecalled === 'function' && claudeQuotaInputRecalled(item)));
 }
 
-function claudeQuotaHumanInput() {
-  return pendingMessages.find(item => isClaudeOrdinaryImPrompt(item)
-    && item.trustedCaller?.senderType === 'user' && item.trustedCaller.source === undefined
-    && !(typeof claudeQuotaInputRecalled === 'function' && claudeQuotaInputRecalled(item)));
-}
-
-/** A waiting named person comes first. After the reset, the queue head gets
- * the single automatic attempt that reset allows. */
+/** Single-turn model: strict FIFO recovery on the queue head after quota reset
+ *  (no human line-jumping ahead of earlier queued items). */
 function claudeQuotaRecoveryInput(episode: ClaudeQuotaEpisode, now: number): { input: PendingCliInput; automatic: boolean } | undefined {
-  const human = claudeQuotaHumanInput();
-  if (human?.turnId) return { input: human, automatic: false };
-  const head = pendingMessages.find(item => !(typeof claudeQuotaInputRecalled === 'function' && claudeQuotaInputRecalled(item)));
+  const head = claudeQuotaHeadInput();
   if (!head?.turnId || episode.automaticAttempted || !claudeQuotaRetryReady(episode, now)) return undefined;
   return { input: head, automatic: true };
 }
@@ -36540,7 +36518,7 @@ function requestClaudeQuotaRecovery(screen: ReturnType<typeof parseClaudeOwnerSc
     // A person wrote while `claude auth status` is still running for an
     // earlier reason: it may never answer, so they are told now rather than
     // after it. An answer that does arrive still lets the switch through.
-    if (ownerChooserProbeChild?.exitCode === null && claudeQuotaNewestHumanTurnId() !== ownerChooserProbeIntent) unverified();
+    if (ownerChooserProbeChild?.exitCode === null && claudeQuotaHeadInput()?.turnId !== ownerChooserProbeIntent) unverified();
     return;
   }
   if (probed?.key === key) return;
@@ -36556,7 +36534,7 @@ function requestClaudeQuotaRecovery(screen: ReturnType<typeof parseClaudeOwnerSc
     return;
   }
   ownerChooserProbe = { episode: episode.id, at: now, key };
-  refreshOwnerChooserLogin(login => { if (login) ask(login); else unverified(); }, claudeQuotaNewestHumanTurnId());
+  refreshOwnerChooserLogin(login => { if (login) ask(login); else unverified(); }, claudeQuotaHeadInput()?.turnId);
 }
 
 /** Ordinary writes use the local renderer hint; a blocked session and all
@@ -36591,10 +36569,10 @@ function claudeOwnerChooserHoldsInput(source: string): boolean {
   }
   if (screen?.kind === 'rate_limit_menu') {
     if (!ownerChooserHoldLogged) log(`${source}: Claude quota menu holds input`);
-    const human = claudeQuotaHumanInput();
-    if (human && !episode && !claudeQuotaRefusalPending && !nativeInputBlockLogged) {
+    const head = claudeQuotaHeadInput();
+    if (head && !episode && !claudeQuotaRefusalPending && !nativeInputBlockLogged) {
       nativeInputBlockLogged = true;
-      send({ type: 'user_notify', turnId: human.turnId, dispatchAttempt: human.dispatchAttempt,
+      send({ type: 'user_notify', turnId: head.turnId, dispatchAttempt: head.dispatchAttempt,
         message: t('worker.native_input_surface_held', { cliName: cliName() }) });
     }
     ownerChooserHoldLogged = true;
@@ -45957,7 +45935,7 @@ async function flushPending(): Promise<void> {
         && admitTraexCatalogModelBeforeInput(catalogAdmissionHead.turnId, catalogAdmissionHead.dispatchAttempt)) break;
       const scheduledHead = pendingMessages[0]!;
       if (scheduledHead.turnId && parseScheduledTurnId(scheduledHead.turnId)) {
-        if (automaticScheduledInputTask(scheduledHead) && automaticInputHeldByQuota(scheduledHead)) {
+        if (automaticInputHeldByQuota(scheduledHead)) {
           keepPromptReadyAfterHold();
           break;
         }
@@ -66951,7 +66929,6 @@ function acknowledgeNativeInputConsumed(
     type: 'native_input_consumed', turnId, proofKind,
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     ...(lastWrittenCliInput?.turnId === turnId && isUnsentInputReplayable(lastWrittenCliInput)
-      && lastWrittenCliInput.trustedCaller?.senderType === 'user'
       ? { ordinaryInteractive: true as const } : {}),
     ...(nativeSessionId ? { nativeSessionId } : {}),
     ...(nativeTurnId ? { nativeTurnId } : {}),

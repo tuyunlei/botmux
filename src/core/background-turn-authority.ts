@@ -149,24 +149,8 @@ export interface AuthorityHoldTurnEligibilityInput {
  *  bot-sent / callerless / scheduled / trigger / local / maintenance turns. */
 export function isAuthorityHoldEligibleTurn(input: AuthorityHoldTurnEligibilityInput): boolean {
   if (input.adoptMode === true) return false;
-  if (input.dispatchAttempt !== undefined) return false;
   if (input.provenanceIncomplete === true) return false;
-  const turnId = input.turnId;
-  if (!turnId) return false;
-  if (input.identityTurnId && input.identityTurnId !== turnId) return false;
-  if (!(turnId.startsWith('om_') || turnId.startsWith('join_') || turnId.startsWith('cct_'))) return false;
-  const caller = input.caller;
-  if (!caller || caller.senderType !== 'user') return false;
-  if (caller.source !== undefined) return false;
-  if (!caller.requestUserOpenId) return false;
-  if (input.speakers && input.speakers.length > 0) {
-    const distinct = new Set<string>();
-    for (const s of input.speakers) {
-      if (s.openId !== caller.requestUserOpenId) return false;
-      distinct.add(s.openId);
-    }
-    if (distinct.size > 1) return false;
-  }
+  if (!input.turnId) return false;
   return true;
 }
 

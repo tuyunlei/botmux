@@ -221,30 +221,9 @@ function captureCapacityReplay(ds: DaemonSession, record: FailedTurnRecord): voi
     || record.crossChatOrigin || failedTurnCrossChatOrigin(ds.session, record.turnId)
     || (!record.silent && !turnAnswersInChat(ds, record.turnId))
     || ds.session.headless || !ds.session.rootMessageId) return;
-  const observedCallers = [
-    ds.activeInteractiveTurn?.turnId === record.turnId ? ds.activeInteractiveTurn.caller : undefined,
-    ds.managedTurnOrigin?.turnId === record.turnId ? ds.managedTurnOrigin.trustedCaller ?? undefined : undefined,
-    ds.scheduledTurnCallers?.get(record.turnId),
-    ds.session.failedTurnRecovery?.turnId === record.turnId
-      ? ds.session.failedTurnRecovery.caller : undefined,
-  ].filter((caller): caller is TrustedCaller => !!caller);
-  // A caller-less replay is safe only with positive non-person provenance. In
-  // particular, legacy/unknown sender types and rejected scheduled-caller cache
-  // entries must not turn a possible human into an unrestricted service turn.
-  // A bot's own open/union ids are not a human principal; a service recovery
-  // continuation instead proves its class by having no personal fields at all.
-  const hasUnverifiedCaller = observedCallers.some(caller => {
-    if (caller.requestLarkAppId !== ds.larkAppId
-      || caller.botOwner || caller.taskContinuation || caller.verifiedEmail
-      || caller.source === 'schedule_creator') return true;
-    const explicitBot = caller.senderType === 'bot';
-    const serviceRecovery = caller.source === 'failed_turn_recovery'
-      && caller.senderType === undefined && !caller.requestUserOpenId && !caller.requestUserUnionId;
-    return !explicitBot && !serviceRecovery;
-  });
-  if (!record.trustedCaller && hasUnverifiedCaller) return;
-  // In a shared session, preserve a positively recorded plain-chat destination
-  // as well as frozen thread/quote targets.
+  // Replay eligibility depends on route, silence, and failure class — not on
+  // whether the original turn carried a verified human caller. Personal
+  // identity recovery remains strictly scoped by `failedTurnCaller`.
   if (!record.silent && ds.scope === 'chat' && !ds.session.turnReplyContexts?.[record.turnId]
     && !pickTurnReplyTarget(ds.session, record.turnId)?.rootMessageId) return;
   record.capacityReplay = {
@@ -495,9 +474,12 @@ function receipt(record: FailedTurnRecord): FailedTurnRecoveryResult {
 }
 
 function newerInput(ds: DaemonSession, record: FailedTurnRecord, allowRecoveryTurnId?: string): boolean {
-  const activeTurnId = ds.activeInteractiveTurn?.turnId;
+  const activeTurnId = ds.managedTurnOrigin?.turnId ?? ds.activeInteractiveTurn?.turnId;
   const activeIsForeign = Boolean(
-    activeTurnId && activeTurnId !== record.turnId && activeTurnId !== allowRecoveryTurnId,
+    (ds.activeInteractiveTurn?.turnId
+      && ds.activeInteractiveTurn.turnId !== record.turnId
+      && ds.activeInteractiveTurn.turnId !== allowRecoveryTurnId)
+    || (activeTurnId && activeTurnId !== record.turnId && activeTurnId !== allowRecoveryTurnId),
   );
   const lastInputIsForeign = Boolean(
     ds.lastCliInputTurnId
@@ -573,12 +555,17 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
       const caller = record.trustedCaller;
       if (replay && (replay.larkAppId !== ds.larkAppId || replay.chatId !== ds.chatId
           || replay.rootMessageId !== ds.session.rootMessageId)) return { ok: false, error: 'recovery_route_changed' };
-      if (caller ? (caller.senderType !== 'user' || caller.requestLarkAppId !== ds.larkAppId
-          || !caller.requestUserOpenId?.startsWith('ou_')) : !replay) {
+      if (caller && caller.requestLarkAppId !== ds.larkAppId) {
         return { ok: false, error: 'original_actor_unavailable' };
       }
-      const originalActorAllowed = () => !caller || canTalk(ds.larkAppId, ds.chatId,
-        caller.requestUserOpenId, undefined, caller.requestUserUnionId, ds.chatType);
+      if (!caller && !replay && !record.cliInput) {
+        return { ok: false, error: 'original_actor_unavailable' };
+      }
+      const originalActorAllowed = () => !caller
+        || caller.senderType !== 'user'
+        || !caller.requestUserOpenId?.startsWith('ou_')
+        || canTalk(ds.larkAppId, ds.chatId,
+          caller.requestUserOpenId, undefined, caller.requestUserUnionId, ds.chatType);
       if (!originalActorAllowed()) return { ok: false, error: 'original_actor_no_longer_allowed' };
       if (!allowed() || transaction.cancelled || newerInput(ds, record)) return { ok: false, error: 'newer_input' };
       if (ds.adoptedFrom || ds.initConfig?.adoptMode || isRemoteBackendSession(ds)
@@ -707,7 +694,11 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
           target.session.replyTargets = { ...target.session.replyTargets,
             [turnId]: { ...priorReply, rootMessageId, senderOpenId, participants, updatedAt } };
         }
-        target.activeInteractiveTurn = { turnId, caller: recoveredCaller, userPrompt: record.userPrompt };
+        if (caller) {
+          target.activeInteractiveTurn = { turnId, caller: recoveredCaller, userPrompt: record.userPrompt };
+        } else {
+          target.activeInteractiveTurn = undefined;
+        }
         // A group cursor is meaningful only for replies anchored to a message.
         target.currentReplyTarget = target.scope === 'chat' && rootMessageId
           ? { rootMessageId, turnId, updatedAt, quoteOnly } : undefined;

@@ -274,11 +274,11 @@ describe('merged/absorbed turn membership and deterministic coverage rules', () 
     expect(resolveAbsorbedTurnCoverage({
       turnId: 'om_m2', turnMarkTimeMs: 1_000, hostTurnId: 'local-abc', hostIsLocal: true,
       hasOwnFinal: false, hostHasExplicitFinal: false, settledByHostFinal: false,
-    })).toBeUndefined();
+    })).toBe('host_execution');
     expect(resolveAbsorbedTurnCoverage({
       turnId: 'om_m2', turnMarkTimeMs: 1_000, hostTurnId: 'om_m1', turnDispatchAttempt: 1,
       hasOwnFinal: false, hostHasExplicitFinal: false, settledByHostFinal: false,
-    })).toBeUndefined();
+    })).toBe('host_execution');
     expect(resolveAbsorbedTurnCoverage({
       turnId: 'om_m2', turnMarkTimeMs: 1_000, hostTurnId: 'om_m1',
       hasOwnFinal: false, hostHasExplicitFinal: false, settledByHostFinal: false, crossPrincipalMismatch: true,

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { config } from '../config.js';
 import { finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import type { DaemonSession } from './types.js';
-import { isHumanInboundTurnId, isSubstituteTurn } from './reply-target.js';
+import { isSubstituteTurn } from './reply-target.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { isTriggerFinalSuppressed } from './trigger-final-suppression.js';
 import { managedAuxUiSuppressedFor, sessionUsesTurnTerminal } from './worker-pool.js';
@@ -85,8 +85,7 @@ export function canSendLongTaskReminder(
   turnId: string,
   dispatchAttempt?: number,
 ): boolean {
-  return isHumanInboundTurnId(turnId)
-    && !session.chatId.startsWith('doc:')
+  return !session.chatId.startsWith('doc:')
     && !managedAuxUiSuppressedFor(session, turnId, dispatchAttempt)
     // Chat-scope substitute (分身) turns hide their streaming card per turn;
     // an operational reminder must not become that turn's only group output.

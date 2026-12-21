@@ -20,9 +20,7 @@ import { armTriggerStreamingCard, discardTriggerStreamingCard } from './trigger-
 import { messageListenerTaskAnchor } from './message-listener-silence.js';
 import { rememberMessageListenerExecution } from '../services/message-listener-identity.js';
 import {
-  isHumanReplyCardTriggerRequest,
   rememberExternalTriggerTurn,
-  rememberHumanReplyCardTriggerTurn,
   rememberTriggerTurn,
 } from './turn-origin.js';
 import { zeroPromptInjectionForBot, sessionPromptInjection } from './prompt-injection.js';
@@ -1470,13 +1468,6 @@ async function dispatchSessionTurn(
   const triggerId = webhookCredential?.id ?? (stableTurnId || `trg_${ownerActor ? 'owner_' : runAs !== undefined ? 'runas_' : ''}${randomUUID()}`);
   rememberTriggerTurn(triggerId, req.source.type);
   if (deps.externalRequest === true) rememberExternalTriggerTurn(triggerId);
-  if (isHumanReplyCardTriggerRequest(req, triggerId, {
-    verifiedUserWebhook: deps.verifiedUserWebhook,
-    suppressFinalOutput: internal?.suppressFinalOutput,
-    hasMessageListener: Boolean(internal?.messageListenerRun || internal?.messageListenerExecution),
-  })) {
-    rememberHumanReplyCardTriggerTurn(triggerId);
-  }
   // HTTP opt-in for codex-app native in-flight steer (turn/steer). The flag is
   // pure AUTHORIZATION forwarded to the worker — the live runner decides whether
   // it can actually merge into an active turn (canSteer); when it cannot, the

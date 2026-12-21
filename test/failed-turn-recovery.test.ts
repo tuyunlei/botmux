@@ -175,7 +175,8 @@ describe('controlled failed-turn recovery', () => {
               ...(turnId.startsWith('om_') ? { failedTurnOrigin: { messageId: turnId, chatId: 'oc_chat' } } : {}),
             } }));
         expect(permissions.canTalk).not.toHaveBeenCalled();
-        expect(failedTurnCaller(ds, ds.activeInteractiveTurn.turnId)).toBeUndefined();
+        expect(ds.activeInteractiveTurn).toBeUndefined();
+        expect(failedTurnCaller(ds, turnId)).toBeUndefined();
       });
 
     it('preserves an exact top-level destination for a flat chat', async () => {
@@ -203,31 +204,45 @@ describe('controlled failed-turn recovery', () => {
       ['caller from another app', { requestLarkAppId: 'cli_other' }],
       ['caller whose sender type is unknown', { requestUserOpenId: 'ou_unknown', requestLarkAppId: 'cli_app' }],
       ['unknown sender without a principal snapshot', { requestLarkAppId: 'cli_app' }],
-    ])('does not downgrade a known %s to a service replay', async (_kind, activeCaller) => {
+    ])('captures capacityReplay without inheriting personal caller for a known %s', async (_kind, activeCaller) => {
       const turnId = 'om_known_caller';
       ds.activeInteractiveTurn = { turnId, caller: activeCaller };
       recordUnbound(turnId);
       expect(ds.session.lastFailedTurn.trustedCaller).toBeUndefined();
-      expect(ds.session.lastFailedTurn.capacityReplay).toBeUndefined();
+      expect(ds.session.lastFailedTurn.capacityReplay).toMatchObject({
+        larkAppId: 'cli_app', chatId: 'oc_chat', rootMessageId: 'om_root',
+      });
     });
 
-    it('does not let an unknown sender bypass revoked original-user access', async () => {
+    it('replays callerless execution without borrowing identity, while refusing a revoked explicit human caller', async () => {
       const turnId = 'om_unknown_revoked';
       ds.activeInteractiveTurn = {
         turnId, caller: { requestUserOpenId: 'ou_revoked', requestLarkAppId: 'cli_app' },
       };
       const retry = recordUnbound(turnId);
       vi.mocked(permissions.canTalk).mockReturnValue(false);
-      expect(await recoverFailedTurn('old', retry)).toEqual({ ok: false, error: 'original_actor_unavailable' });
-      expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+      // Callerless execution replays without deriving a personal principal.
+      expect(await recoverFailedTurn('old', retry)).toMatchObject({ ok: true, state: 'accepted' });
+      expect(permissions.canTalk).not.toHaveBeenCalled();
+      expect(ds.activeInteractiveTurn).toBeUndefined();
+
+      // When a human user caller IS explicitly recorded, revoked access still fails closed.
+      const humanRetry = recordUnbound('om_human_revoked');
+      ds.session.lastFailedTurn.trustedCaller = {
+        senderType: 'user', requestUserOpenId: 'ou_revoked', requestLarkAppId: 'cli_app',
+      };
+      expect(await recoverFailedTurn('old', humanRetry)).toEqual({ ok: false, error: 'original_actor_no_longer_allowed' });
+      expect(pool.sendWorkerInput).toHaveBeenCalledTimes(1);
     });
 
-    it('does not downgrade a rejected scheduled-caller cache entry to a service replay', () => {
+    it('captures capacityReplay for a rejected scheduled-caller cache entry without storing personal caller', () => {
       const turnId = 'schedule:direct01:33333333-1234-1234-1234-123456789abc';
       ds.scheduledTurnCallers = new Map([[turnId, { requestUserOpenId: 'ou_unknown', requestLarkAppId: 'cli_app' }]]);
       recordUnbound(turnId);
       expect(ds.session.lastFailedTurn.trustedCaller).toBeUndefined();
-      expect(ds.session.lastFailedTurn.capacityReplay).toBeUndefined();
+      expect(ds.session.lastFailedTurn.capacityReplay).toMatchObject({
+        larkAppId: 'cli_app', chatId: 'oc_chat', rootMessageId: 'om_root',
+      });
     });
 
     it.each([
@@ -1074,10 +1089,13 @@ describe('controlled failed-turn recovery', () => {
     expect(pool.forkWorker).not.toHaveBeenCalled();
     expect(ds.session.failedTurnRecovery).toBeUndefined();
   });
-  it('never substitutes an owner for a failure without a principal snapshot', async () => {
+  it('replays a recorded input without a principal snapshot and never substitutes ownerOpenId', async () => {
     delete ds.session.lastFailedTurn.trustedCaller;
-    expect(await recoverFailedTurn('old', request)).toEqual({ ok: false, error: 'original_actor_unavailable' });
-    expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+    expect(await recoverFailedTurn('old', request)).toMatchObject({ ok: true, state: 'accepted' });
+    expect(pool.sendWorkerInput).toHaveBeenCalledTimes(1);
+    const callOpts = vi.mocked(pool.sendWorkerInput).mock.calls[0]?.[3] as { trustedCaller?: { requestUserOpenId?: string } };
+    expect(callOpts?.trustedCaller?.requestUserOpenId).toBeUndefined();
+    expect(ds.activeInteractiveTurn).toBeUndefined();
   });
   it('fails closed before dispatch when the claim cannot be persisted', async () => {
     vi.mocked(store.updateSession).mockImplementation(() => { throw new Error('disk unavailable'); });
