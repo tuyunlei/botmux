@@ -26,6 +26,9 @@ export interface ClaudeQuotaEpisode extends ClaudeQuotaRefusal {
   notified?: true;
   /** The one automatic attempt this reset allows has been written. */
   automaticAttempted?: true;
+  /** Timestamp of the latest written automatic recovery attempt; non-automatic
+   *  login-change attempts never postpone the independent 5-hour automatic window. */
+  lastAutomaticAttemptAt?: number;
   /** Login keys that already spent a recovery attempt during this episode. */
   usedLogins?: string[];
   /** Latest written recovery attempt; a refusal after it is a new episode. */
@@ -76,7 +79,7 @@ export function claudeQuotaRetryReady(episode: ClaudeQuotaEpisode, now: number):
  *  reset window warrants one fresh automatic attempt for the queue head. */
 export function claudeQuotaAutomaticWindowReady(episode: ClaudeQuotaEpisode, now: number): boolean {
   if (!episode.automaticAttempted) return false;
-  const anchorMs = Math.max(episode.limit.retryAtMs, episode.lastAttemptAt ?? episode.at);
+  const anchorMs = Math.max(episode.limit.retryAtMs, episode.lastAutomaticAttemptAt ?? episode.at);
   return now - anchorMs >= CLAUDE_QUOTA_AUTOMATIC_RETRY_WINDOW_MS;
 }
 
@@ -93,7 +96,10 @@ export function advanceClaudeQuota(
   const claim = active?.claim;
   const release = (requeued = false): ClaudeQuotaRecovery => {
     const { claim: _released, ...episode } = active!;
-    if (requeued && claim?.automatic) delete episode.automaticAttempted;
+    if (requeued && claim?.automatic) {
+      delete episode.automaticAttempted;
+      delete episode.lastAutomaticAttemptAt;
+    }
     return { active: episode };
   };
   switch (signal.kind) {
@@ -103,7 +109,7 @@ export function advanceClaudeQuota(
       if (claim && ((signal.runtime && claim.runtime !== signal.runtime)
         || (!claim.attemptedAt && claim.at < active!.limit.retryAtMs && claudeQuotaRetryReady(active!, now)))) return release();
       if (active && !claim && claudeQuotaAutomaticWindowReady(active, now)) {
-        const { automaticAttempted: _oldAttempt, stalledNotified: _oldStalled, ...episode } = active;
+        const { automaticAttempted: _oldAttempt, lastAutomaticAttemptAt: _oldAutoAt, stalledNotified: _oldStalled, ...episode } = active;
         return { active: { ...episode, limit: { ...episode.limit, retryAtMs: now, retryReady: true } } };
       }
       return current;
@@ -138,7 +144,7 @@ export function advanceClaudeQuota(
       if (!signal.automatic && !changed) return current;
       const baseEpisode = newWindow
         ? (() => {
-            const { automaticAttempted: _a, stalledNotified: _s, ...rest } = active;
+            const { automaticAttempted: _a, lastAutomaticAttemptAt: _aa, stalledNotified: _s, ...rest } = active;
             return { ...rest, limit: { ...rest.limit, retryAtMs: now, retryReady: true } };
           })()
         : active;
@@ -157,7 +163,7 @@ export function advanceClaudeQuota(
       const nextUsedLogins = claim.changedLogin
         ? [...new Set([...(active.usedLogins ?? []), ...(active.login ? [active.login] : []), claim.changedLogin])]
         : active.usedLogins;
-      return { active: { ...active, ...(claim.automatic ? { automaticAttempted: true } : {}),
+      return { active: { ...active, ...(claim.automatic ? { automaticAttempted: true, lastAutomaticAttemptAt: signal.at } : {}),
         ...(nextUsedLogins ? { usedLogins: nextUsedLogins } : {}),
         lastAttemptAt: signal.at, claim: { ...claim, attemptedAt: signal.at } } };
     }

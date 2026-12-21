@@ -251,13 +251,33 @@ describe('single-model schedule managed mutation route', () => {
     expect((await privateUser.run()).value.error).toBe('private_recipient_forbidden');
   });
 
-  it('resolves remove self from scheduled turnId or unique active run anchor, returning 200 replay when revoked in-scope', async () => {
+  it('resolves remove self strictly from active registered run binding, returning 200 replay when revoked in-scope', async () => {
+    const unboundScheduled = harness({
+      action: 'remove',
+      id: 'self',
+      turnId: 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc',
+      record: { state: 'revoked' },
+    });
+    const unboundRes = await unboundScheduled.run();
+    expect(unboundRes.status).toBe(400);
+    expect(unboundRes.value.error).toBe('schedule_self_ambiguous');
+
     const scheduled = harness({
       action: 'remove',
       id: 'self',
       turnId: 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc',
       record: { state: 'revoked' },
     });
+    scheduled.ds.session.scheduledRuns = {
+      'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc': {
+        taskId: 'a1b2c3d4',
+        runId: 'run-1',
+        turnId: 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc',
+      },
+    };
+    scheduled.ds.session.scheduledRunOutstanding = {
+      'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc': true,
+    };
     const res = await scheduled.run();
     expect(res.status).toBe(200);
     expect(res.value).toEqual({ ok: true, replay: true });

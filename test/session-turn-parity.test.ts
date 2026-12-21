@@ -14,6 +14,11 @@ import { canPropose, delegableFor, drainProposals, submitProposals } from '../sr
 import { createEventObserverRuntime } from '../src/core/plugins/events/runtime.js';
 import { EventJournal } from '../src/core/plugins/events/journal.js';
 import { proposalTtl } from '../src/core/plugins/events/policy.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { advanceClaudeQuota, claudeQuotaAutomaticWindowReady } from '../src/services/claude-quota-recovery.js';
+import * as sessionStore from '../src/services/session-store.js';
+import { resolveFollowActiveRoot } from '../src/core/schedule-follow-active.js';
+import { createHash } from 'node:crypto';
 import { sweep } from './helpers/plugin-events.js';
 import { mkdirSync, renameSync } from 'node:fs';
 import { scheduleRunLogPath } from '../src/services/schedule-run-log-store.js';
@@ -1052,5 +1057,267 @@ describe('security, outer-gate, stale, personal-auth, and follow-active negative
     expect(isTopicHumanHeld('oc_group_a', 'om_self', all, ownKey)).toBe(false);
     expect(isTopicHumanHeld('oc_group_a', 'om_other', all, ownKey)).toBe(true);
     expect(pickMostRecentHumanTopic('oc_group_a', all, ownKey)).toBe('om_other');
+  });
+});
+
+describe('round-3 adversarial regression suite', () => {
+  it('#05-A/B/C: keeps 7-col effects for rollback, migrates 8-col effects, terminates recalled pending writes, enforces strict 4-tuple confirmation, and reconciles on recover', async () => {
+    const dir = makeTempDir('bmx-r3-router-');
+    const appId = 'cli_r3_router';
+    const dbPath = join(dir, 'plugin-proposals', `${createHash('sha256').update(appId).digest('hex')}.sqlite`);
+    const store1 = new ProposalStore(dir, appId);
+    const now = 1_795_555_000_000;
+    const chat = 'oc_r3';
+    const grant = [{
+      events: ['im.message.receive_v1'],
+      scope: { chats: [chat] },
+      capabilities: ['observe' as const, 'turn.start' as const, 'turn.append' as const, 'turn.start.cross_thread' as const],
+    }];
+    const observer = {
+      pluginId: 'plug',
+      types: new Set(['im.message.receive_v1']),
+      proposeTypes: new Set(['im.message.receive_v1']),
+      grant,
+    };
+    const mkEv = (ch: string, msg: string) => ({
+      schemaVersion: 1 as const, id: ch.repeat(64), seq: 1,
+      source: { kind: 'feishu' as const, appId }, scope: { kind: 'chat' as const, id: chat },
+      providerType: 'im.message.receive_v1', kind: 'message.received' as const, partition: chat,
+      receivedAt: now, provenance: 'live' as const,
+      actor: { kind: 'app' as const, appId: 'cli_peer' }, subject: { kind: 'message' as const, id: msg },
+      nativeDisposition: 'eligible' as const, nativeRevision: 0, data: { messageId: msg },
+    });
+    store1.close();
+
+    // Inject intermediate 8-column effects schema, verify lossless migration back to 7 columns + baseline positional insert.
+    const raw = openDatabaseSyncOrThrow(dbPath);
+    raw.exec('ALTER TABLE effects ADD COLUMN expected_execution TEXT;');
+    raw.prepare("INSERT INTO effects VALUES('legacy8','plug','{}','{}','running',NULL,?,?)")
+      .run(now, JSON.stringify({ sessionId: 'sess_m', workerGeneration: 2, turnId: 'host_m', dispatchAttempt: 4 }));
+    raw.prepare('INSERT INTO pending_delivery_confirmations(id,tuple_key,delivery,extra,created) VALUES(?,?,?,?,?)')
+      .run('legacy8', '["appended","sess_m","2","host_m","4"]', 'appended',
+        JSON.stringify({ sessionId: 'sess_m', workerGeneration: '2', hostTurnId: 'host_m', dispatchAttempt: '4' }), now);
+    raw.close();
+
+    const store = new ProposalStore(dir, appId);
+    try {
+      const checkDb = openDatabaseSyncOrThrow(dbPath);
+      try {
+        const cols = (checkDb.prepare('PRAGMA table_info(effects)').all() as Array<{ name: string }>).map(c => c.name);
+        expect(cols).toEqual(['id', 'plugin', 'submission', 'event', 'state', 'details', 'created']);
+        // Exact baseline 1b3edc6ac positional 7-value insert succeeds.
+        expect(() => checkDb.prepare("INSERT INTO effects VALUES('b7','plug','{}','{}','queued',NULL,?)").run(now)).not.toThrow();
+        checkDb.prepare("DELETE FROM effects WHERE id='b7'").run();
+      } finally {
+        checkDb.close();
+      }
+
+      // Restart recovery reconciles migrated running row with matching expected tuple + early confirmation.
+      store.recover();
+      expect(store.pending(10)).toEqual([]);
+      const verifyMig = openDatabaseSyncOrThrow(dbPath);
+      try {
+        const migRow = verifyMig.prepare("SELECT state, details FROM effects WHERE id='legacy8'").get() as { state: string; details: string };
+        expect(migRow.state).toBe('accepted');
+        expect(JSON.parse(migRow.details)).toMatchObject({ delivery: 'appended', hostTurnId: 'host_m', dispatchAttempt: '4' });
+      } finally {
+        verifyMig.close();
+      }
+
+      // Recall during async start terminates proposal instead of requeuing and re-sending on next drain.
+      const evRecall = mkEv('a', 'om_recall');
+      store.beginNative('om_recall', chat, now);
+      store.settleNative('om_recall', 'eligible', now, 0, now);
+      store.permit('plug', evRecall, now);
+      const rec = submitProposals(store, 'plug', [{
+        eventId: evRecall.id,
+        proposal: { kind: 'start', key: 'rec', target: { sessionId: 'sess_r' }, input: 'msg', delivery: 'append' },
+      }], now)[0]!;
+      let sent = 0;
+      await drainProposals(store, {
+        ready: () => true,
+        canStart: () => true,
+        action: async () => undefined,
+        start: async (_intent, _ev, _id, _plugin, _opts, authorized) => {
+          store.recall('om_recall', chat, now + 1);
+          expect(store.native('om_recall')?.state).toBe('recalled');
+          expect(authorized()).toBe(false);
+          throw new Error('event_proposal_execution_changed');
+        },
+      }, () => [observer], () => now);
+      expect(store.requeue(rec.id)).toBe(false);
+      await drainProposals(store, {
+        ready: () => true, canStart: () => true, action: async () => undefined,
+        start: async () => { sent++; return { turnId: 'trg_x' }; },
+      }, () => [observer], () => now);
+      expect(sent).toBe(0);
+      expect(submitProposals(store, 'plug', [{
+        eventId: evRecall.id,
+        proposal: { kind: 'start', key: 'rec', target: { sessionId: 'sess_r' }, input: 'msg', delivery: 'append' },
+      }], now)[0]?.state).toBe('denied');
+
+      // Missing dispatchAttempt is rejected; valid early confirmation survives a subsequent wrong-host early confirmation.
+      const evOv = mkEv('b', 'om_ov');
+      store.beginNative('om_ov', chat, now);
+      store.settleNative('om_ov', 'eligible', now, 0, now);
+      store.permit('plug', evOv, now);
+      const ov = submitProposals(store, 'plug', [{
+        eventId: evOv.id,
+        proposal: { kind: 'start', key: 'ov', target: { sessionId: 'sess_r' }, input: 'msg', delivery: 'append' },
+      }], now)[0]!;
+      expect(store.beginEffect(ov.id)).toBe(true);
+      const full = { sessionId: 'sess_r', workerGeneration: '2', hostTurnId: 'old', dispatchAttempt: '4' };
+      store.confirmDelivery(ov.id, 'appended', { sessionId: 'sess_r', workerGeneration: '2', hostTurnId: 'old' });
+      store.confirmDelivery(ov.id, 'appended', full);
+      store.confirmDelivery(ov.id, 'appended', { ...full, hostTurnId: 'wrong' });
+      store.finish(ov.id, 'accepted', {
+        turnId: `trg_proposal_${ov.id}`,
+        sessionId: 'sess_r',
+        expectedSessionId: 'sess_r',
+        expectedWorkerGeneration: '2',
+        expectedHostTurnId: 'old',
+        expectedDispatchAttempt: '4',
+      });
+      expect(submitProposals(store, 'plug', [{
+        eventId: evOv.id,
+        proposal: { kind: 'start', key: 'ov', target: { sessionId: 'sess_r' }, input: 'msg', delivery: 'append' },
+      }], now)[0]?.details).toMatchObject({ delivery: 'appended', hostTurnId: 'old', dispatchAttempt: '4' });
+    } finally {
+      store.close();
+    }
+  });
+
+  it('#01/#02/#04/#12: freezes v1 trigger snapshot, guards task root writes atomically, stabilizes observer idempotency keys across retries/legacy splits, and rejects bare zh trailing text', async () => {
+    const dir = makeTempDir('bmx-r3-sched-');
+    const prevDataDir = config.session.dataDir;
+    config.session.dataDir = dir;
+    const appId = 'cli_r3_sched';
+    const store = ScheduleAuthorityStore.open(dir);
+    try {
+      store.initializeApp(appId, []);
+      scheduler.setScheduleAuthorityStore(store);
+      scheduler.setOwnerFilter(appId, true);
+      scheduleStore.setScheduleScope(appId);
+
+      // #12: bare Chinese relative duration with trailing text is rejected consistently on first parse.
+      expect(() => scheduler.parseScheduleWithKind('30分钟后 提醒我')).toThrow(/unexpected trailing text/i);
+      expect(() => scheduler.parseScheduleWithKind('2小时后提醒')).toThrow(/unexpected trailing text/i);
+
+      // #01: simulated legitimate v1 write followed by raw tampering before v2 read MUST fail closed.
+      const task1 = makeTask({ id: 'a1000001', larkAppId: appId, chatId: 'oc_g', messageTrigger: { chatId: 'oc_g', senderIds: ['ou_a'] } });
+      store.createDirect(task1);
+      const db = openDatabaseSyncOrThrow(join(dir, 'schedule-authority.sqlite'));
+      try {
+        // Trigger fires on updated_at update (simulating baseline v1 updateTask updating lastStatus).
+        db.prepare('UPDATE schedule_authority_tasks SET updated_at = ? WHERE app_id = ? AND task_id = ?')
+          .run('2026-12-21T01:00:00.000Z', appId, task1.id);
+        // Tamper task_json without touching updated_at.
+        db.prepare('UPDATE schedule_authority_tasks SET task_json = replace(task_json, ?, ?) WHERE app_id = ? AND task_id = ?')
+          .run('ou_a', 'ou_tampered', appId, task1.id);
+      } finally {
+        db.close();
+      }
+      expect(() => store.getRecord(appId, task1.id)).toThrow('schedule_authority_canonical_mismatch');
+
+      // #02: atomic activeRunGuard prevents late run1 from mutating task.rootMessageId when run2 owns the anchor.
+      const task2 = makeTask({ id: 'a1000002', larkAppId: appId, chatId: 'oc_g', executionPosition: 'task', rootMessageId: undefined });
+      store.createDirect(task2);
+      expect(scheduler.bindActiveTaskRunAnchor({
+        appId, taskId: task2.id, chatId: 'oc_g', rootMessageId: null, runId: 'run2', sessionId: 's2', workerGeneration: 2,
+      })).toBe(true);
+      expect(scheduler.bindRuntimeTaskRootMessageId(task2.id, 'om_stale_root', appId, 'task-materialize', {
+        activeRunGuard: {
+          appId, chatId: 'oc_g', runId: 'run1', sessionId: 's1', workerGeneration: 1,
+          expectedRunId: 'run1', expectedSessionId: 's1', expectedGeneration: 1,
+        },
+      })).toBe(false);
+      expect(store.getRecord(appId, task2.id)?.task.rootMessageId).toBeUndefined();
+      expect(store.getScopeBinding(appId, task2.id)?.activeRunId).toBe('run2');
+
+      // #04: stable idempotencyKey survives failures; remote-accepted-before-local-commit resends same key; async void stays pending.
+      const task3 = makeTask({ id: 'a1000003', larkAppId: appId, chatId: 'oc_g' });
+      store.createDirect(task3);
+      const seenKeys: string[] = [];
+      let remoteAccepted = false;
+      scheduler.setScheduleRemovedObserver(async (_task, meta) => {
+        seenKeys.push(meta?.idempotencyKey ?? '');
+        if (seenKeys.length === 1) {
+          remoteAccepted = true;
+          throw new Error('response_lost_after_remote_accept');
+        }
+        return true;
+      });
+      scheduler.removeTask(task3.id);
+      await new Promise(r => setImmediate(r));
+      expect(remoteAccepted).toBe(true);
+      scheduler.flushPendingSidecars(appId, task3.id);
+      await new Promise(r => setImmediate(r));
+      expect(seenKeys).toHaveLength(2);
+      expect(seenKeys[0]).toBeTruthy();
+      expect(seenKeys[1]).toBe(seenKeys[0]);
+      expect(store.listPendingSidecars(appId, task3.id)).toEqual([]);
+
+      const task4 = makeTask({ id: 'a1000004', larkAppId: appId, chatId: 'oc_g' });
+      store.createDirect(task4);
+      scheduler.setScheduleRemovedObserver(async () => {});
+      scheduler.removeTask(task4.id);
+      await new Promise(r => setImmediate(r));
+      expect(store.listPendingSidecars(appId, task4.id).map(s => s.kind)).toEqual(['removed_observer']);
+    } finally {
+      scheduler.setScheduleRemovedObserver(undefined);
+      scheduler.setScheduleAuthorityStore(null);
+      store.close();
+      config.session.dataDir = prevDataDir;
+    }
+  });
+
+  it('#07/#09: isolates 5h automatic quota window from login-change attempts and retains replayable receipts across 65 ordinary inputs and 1,025 unsettled tasks', () => {
+    // #07: non-automatic login change at +299m does NOT push back automatic window at +300m.
+    const refusal = { id: 'ep_r3', at: 1000, login: 'A', limit: { retryAtMs: 100_000, retryReady: false, kind: 'usage' as const } };
+    let q = advanceClaudeQuota(undefined, { kind: 'refused', refusal }, 1000);
+    q = advanceClaudeQuota(q, { kind: 'menu', episodeId: 'ep_r3', requestId: 'r1', inputTurnId: 'a', automatic: true, login: 'A', canEscape: true }, 100_000);
+    q = advanceClaudeQuota(q, { kind: 'attempted', episodeId: 'ep_r3', claimId: 'r1', turnId: 'a', at: 100_010 }, 100_010);
+    q = advanceClaudeQuota(q, { kind: 'released', episodeId: 'ep_r3', claimId: 'r1' }, 100_011);
+    const t299 = 100_010 + 299 * 60_000;
+    q = advanceClaudeQuota(q, { kind: 'menu', episodeId: 'ep_r3', requestId: 'r2', inputTurnId: 'b', login: 'B', canEscape: true }, t299);
+    q = advanceClaudeQuota(q, { kind: 'attempted', episodeId: 'ep_r3', claimId: 'r2', turnId: 'b', at: t299 + 1 }, t299 + 1);
+    q = advanceClaudeQuota(q, { kind: 'released', episodeId: 'ep_r3', claimId: 'r2' }, t299 + 2);
+    expect(claudeQuotaAutomaticWindowReady(q!.active!, 100_010 + 300 * 60_000)).toBe(true);
+
+    // #09: 65 distinct ordinary inputs survive restart and block replay; 1,025 unsettled tasks block replay.
+    const dir = makeTempDir('bmx-r3-follow-');
+    const prevDataDir = config.session.dataDir;
+    config.session.dataDir = dir;
+    try {
+      const appId = 'cli_r3_follow';
+      const chatId = 'oc_r3_follow';
+      sessionStore.init(appId);
+      const y = sessionStore.createSession(chatId, 'om_b', 'om_b', 'group', 'thread');
+      y.larkAppId = appId;
+      recordAcceptedSessionActivity(y, '', new Date(300).toISOString(), `${y.sessionId}\0b\0`);
+      sessionStore.updateSession(y);
+      let z = sessionStore.createSession(chatId, 'om_c', 'om_c', 'group', 'thread');
+      z.larkAppId = appId;
+      for (let i = 0; i < 65; i++) {
+        recordAcceptedSessionActivity(z, '', new Date(i + 10).toISOString(), `${z.sessionId}\0ind${i}\0`);
+      }
+      sessionStore.updateSession(z);
+      sessionStore.init(appId);
+      z = sessionStore.getSession(z.sessionId)!;
+      const reloadedY = sessionStore.getSession(y.sessionId)!;
+      const task = { id: 'ab000000', larkAppId: appId, chatId, rootMessageId: 'om_missing' };
+      expect(resolveFollowActiveRoot(task, () => [z, reloadedY])).toMatchObject({ rootMessageId: 'om_b' });
+      expect(recordAcceptedSessionActivity(z, '', new Date(500).toISOString(), `${z.sessionId}\0ind0\0`)).toBe(false);
+      expect(resolveFollowActiveRoot(task, () => [z, reloadedY])).toMatchObject({ rootMessageId: 'om_b' });
+
+      const w: any = { sessionId: 'w', scheduledRunOutstanding: {} };
+      for (let i = 0; i < 1025; i++) {
+        w.scheduledRunOutstanding[`t${i}`] = true;
+        recordAcceptedSessionActivity(w, `${appId}:k${i}`, new Date(i + 1).toISOString(), `w\0t${i}\0`);
+      }
+      expect(recordAcceptedSessionActivity(w, `${appId}:k0`, new Date(2000).toISOString(), 'w\0t0\0')).toBe(false);
+    } finally {
+      config.session.dataDir = prevDataDir;
+    }
   });
 });
