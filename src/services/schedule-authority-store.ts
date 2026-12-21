@@ -21,16 +21,54 @@ import { isManualScheduledTurn } from '../core/scheduled-turn-provenance.js';
 import { cleanupBackgroundJobHome } from './bytedcli-home.js';
 import { isAutoCompletedSchedule } from './schedule-until-done.js';
 import { scheduledTaskRunAs } from '../core/schedule-run-as.js';
-import { isTalkerScheduledTask } from '../core/schedule-talker.js';
 import { isSchedulePersonalRunAuthorizationRevision, schedulePersonalRunAuthorizationTaskKey, type SchedulePersonalRunAuthorizationSnapshot,
   type SchedulePersonalRunAuthorizationUpdate, type SchedulePersonalRunActor } from '../core/schedule-personal-run-authorization.js';
 import { reserveManagedDirectories } from './managed-directory-retention.js';
 import { assertScheduleTaskGeneration } from '../core/schedule-task-generation.js';
+import type { SessionScopeKind } from '../core/session-authority.js';
 
 export type ScheduleAuthorityKind = 'legacy' | 'direct' | 'delegated';
 export type ScheduleAuthorityState = 'active' | 'paused' | 'completed' | 'revoked';
 export type ScheduleRuntimeRootRepairProvenance = 'authority' | 'json-import';
 export type ScheduleRuntimeRootTransitionReason = 'task-materialize' | 'follow-active';
+
+export interface ScheduleTaskScopeBinding {
+  installationKey: string;
+  tenantKey: string;
+  spaceKey: string;
+  managementScope: SessionScopeKind;
+  fixedRootMessageId?: string | null;
+  activeRunChatId?: string | null;
+  activeRunRootMessageId?: string | null;
+  activeRunId?: string | null;
+  activeRunVersion: number;
+}
+
+export interface ScheduleMutationAuditEntry {
+  sessionId?: string;
+  turnId?: string;
+  dispatchAttempt?: number;
+  workerGeneration?: number;
+  action?: string;
+}
+
+export interface ScheduleDirectCreateAudit {
+  turnId?: string;
+  dispatchAttempt?: number;
+  sourceMessageId?: string;
+  sourceSessionId?: string;
+  targetGeneration?: number;
+  installationKey?: string;
+  tenantKey?: string;
+  spaceKey?: string;
+  managementScope?: SessionScopeKind;
+  fixedRootMessageId?: string | null;
+}
+
+export interface ScheduleDirectCreateResult {
+  task: ScheduledTask;
+  replay: boolean;
+}
 
 export interface ScheduleRuntimeRootTransition {
   reason: ScheduleRuntimeRootTransitionReason;
@@ -84,6 +122,10 @@ export interface ScheduleAuthorityRecord {
    * fixtures; real SQLite reads always populate it. JSON imports must never
    * acquire the legacy-authoritative root-repair privilege on a later boot. */
   runtimeRootRepairProvenance?: ScheduleRuntimeRootRepairProvenance;
+  /** Companion scope metadata persisted atomically with the authority row. */
+  scopeBinding?: ScheduleTaskScopeBinding;
+  /** True when a subsequent definition edit invalidated any legacy delegated grant. */
+  delegationInvalidated?: boolean;
 }
 
 /** Why a scheduled run found no usable identity (claim card wording). */
@@ -109,10 +151,6 @@ export interface ScheduleClaimCardRecord {
 }
 
 const CLAIM_CARD_REASONS: readonly ScheduleIdentityGapReason[] = ['no_creator', 'creator_revoked', 'claimant_revoked', 'hosted_unregistered'];
-
-export type CommitDelegatedScheduleResult =
-  | { ok: true; task: ScheduledTask; replay: boolean }
-  | { ok: false; error: 'grant_conflict' | 'grant_task_limit' | 'task_id_conflict' };
 
 export const scheduleAuthorityDbPath = (dataDir: string): string =>
   join(dataDir, 'schedule-authority.sqlite');
@@ -358,6 +396,42 @@ export class ScheduleAuthorityStore {
           updated_at TEXT NOT NULL,
           PRIMARY KEY (app_id, task_id)
         );
+        CREATE TABLE IF NOT EXISTS schedule_task_scopes (
+          app_id TEXT NOT NULL,
+          task_id TEXT NOT NULL,
+          installation_key TEXT NOT NULL,
+          tenant_key TEXT NOT NULL,
+          space_key TEXT NOT NULL,
+          management_scope TEXT NOT NULL,
+          fixed_root_message_id TEXT,
+          active_run_chat_id TEXT,
+          active_run_root_message_id TEXT,
+          active_run_id TEXT,
+          active_run_version INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (app_id, task_id)
+        );
+        CREATE TABLE IF NOT EXISTS schedule_revoked_delegation_versions (
+          app_id TEXT NOT NULL,
+          task_id TEXT NOT NULL,
+          revoked_version INTEGER NOT NULL,
+          revoked_at TEXT NOT NULL,
+          PRIMARY KEY (app_id, task_id)
+        );
+        CREATE TABLE IF NOT EXISTS schedule_mutation_audit (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          app_id TEXT NOT NULL,
+          task_id TEXT NOT NULL,
+          session_id TEXT,
+          execution_turn_id TEXT,
+          execution_attempt INTEGER,
+          worker_generation INTEGER,
+          action TEXT NOT NULL,
+          before_hash TEXT,
+          after_hash TEXT,
+          outcome TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
       `);
       db.exec('COMMIT;');
       return new ScheduleAuthorityStore(db);
@@ -461,6 +535,8 @@ export class ScheduleAuthorityStore {
     if (String(row.canonical_hash) !== taskHash(task)) {
       throw new Error('schedule_authority_canonical_mismatch');
     }
+    const scopeBinding = this.getScopeBinding(appId, taskId);
+    const delegationInvalidated = this.isDelegationInvalidated(appId, taskId);
     const record: ScheduleAuthorityRecord = {
       kind: row.kind as ScheduleAuthorityKind,
       state: row.state as ScheduleAuthorityState,
@@ -471,6 +547,8 @@ export class ScheduleAuthorityStore {
       runScopes: runScopes as TriggerUserAuthTool[],
       selfManage: row.self_manage === 1,
       runtimeRootRepairProvenance: row.root_repair_provenance,
+      ...(scopeBinding ? { scopeBinding } : {}),
+      ...(delegationInvalidated ? { delegationInvalidated: true } : {}),
       ...(typeof row.grant_id === 'string' ? { grantId: row.grant_id } : {}),
       ...(typeof row.request_hash === 'string' ? { requestHash: row.request_hash } : {}),
       ...(typeof row.source_message_id === 'string' ? { sourceMessageId: row.source_message_id } : {}),
@@ -478,6 +556,14 @@ export class ScheduleAuthorityStore {
       ...(typeof row.target_turn_id === 'string' ? { targetTurnId: row.target_turn_id } : {}),
       ...(typeof row.target_generation === 'number' ? { targetGeneration: row.target_generation } : {}),
     };
+    if (record.kind === 'delegated' && delegationInvalidated) {
+      // Once an edit changes a legacy delegated task's definition, its old
+      // delegated credentials and self-manage grant stay unbound forever — even
+      // if a later edit restores the previous prompt text.
+      record.runScopes = [];
+      delete record.credentialOpenId;
+      record.selfManage = false;
+    }
     if (record.kind !== 'delegated') {
       const grant = this.readPersonalRunAuthorization(appId, taskId);
       // Direct/legacy authority cannot be manufactured through the JSON
@@ -488,7 +574,7 @@ export class ScheduleAuthorityStore {
         record.personalRunAuthorizationRevision = grant.revision;
         record.personalRunAuthorizationStoredEnabled = grant.enabled;
         const runAs = scheduledTaskRunAs(task, appId);
-        if (grant.enabled && record.state !== 'revoked' && !isTalkerScheduledTask(task)
+        if (grant.enabled && record.state !== 'revoked'
           && grant.taskKey === schedulePersonalRunAuthorizationTaskKey(task)
           && runAs?.larkAppId === appId && runAs.unionId === grant.unionId
           && runAs.openId === grant.openId) {
@@ -498,6 +584,120 @@ export class ScheduleAuthorityStore {
       }
     }
     return record;
+  }
+
+  getScopeBinding(appId: string, taskId: string): ScheduleTaskScopeBinding | undefined {
+    const row = this.db.prepare(`
+      SELECT installation_key, tenant_key, space_key, management_scope, fixed_root_message_id,
+             active_run_chat_id, active_run_root_message_id, active_run_id, active_run_version
+      FROM schedule_task_scopes WHERE app_id = ? AND task_id = ?
+    `).get(appId, taskId) as Record<string, unknown> | undefined;
+    if (!row) return;
+    return {
+      installationKey: String(row.installation_key),
+      tenantKey: String(row.tenant_key),
+      spaceKey: String(row.space_key),
+      managementScope: String(row.management_scope) as SessionScopeKind,
+      fixedRootMessageId: typeof row.fixed_root_message_id === 'string' ? row.fixed_root_message_id : null,
+      activeRunChatId: typeof row.active_run_chat_id === 'string' ? row.active_run_chat_id : null,
+      activeRunRootMessageId: typeof row.active_run_root_message_id === 'string' ? row.active_run_root_message_id : null,
+      activeRunId: typeof row.active_run_id === 'string' ? row.active_run_id : null,
+      activeRunVersion: Number(row.active_run_version ?? 0),
+    };
+  }
+
+  isDelegationInvalidated(appId: string, taskId: string): boolean {
+    const row = this.db.prepare(
+      'SELECT revoked_version FROM schedule_revoked_delegation_versions WHERE app_id = ? AND task_id = ?',
+    ).get(appId, taskId) as { revoked_version?: number } | undefined;
+    return Boolean(row && Number(row.revoked_version ?? 0) > 0);
+  }
+
+  private writeMutationAudit(
+    appId: string,
+    taskId: string,
+    action: string,
+    beforeHash: string | null,
+    afterHash: string | null,
+    outcome: string,
+    audit?: ScheduleMutationAuditEntry,
+  ): void {
+    this.db.prepare(`
+      INSERT INTO schedule_mutation_audit
+        (app_id, task_id, session_id, execution_turn_id, execution_attempt, worker_generation,
+         action, before_hash, after_hash, outcome, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      appId,
+      taskId,
+      audit?.sessionId ?? null,
+      audit?.turnId ?? null,
+      audit?.dispatchAttempt ?? null,
+      audit?.workerGeneration ?? null,
+      action,
+      beforeHash,
+      afterHash,
+      outcome,
+      new Date().toISOString(),
+    );
+  }
+
+  listMutationAudit(appId: string, taskId?: string): Array<Record<string, unknown>> {
+    const rows = taskId
+      ? this.db.prepare('SELECT * FROM schedule_mutation_audit WHERE app_id = ? AND task_id = ? ORDER BY id ASC').all(appId, taskId)
+      : this.db.prepare('SELECT * FROM schedule_mutation_audit WHERE app_id = ? ORDER BY id ASC').all(appId);
+    return rows as Array<Record<string, unknown>>;
+  }
+
+  bindActiveRunAnchor(input: {
+    appId: string;
+    taskId: string;
+    chatId: string;
+    rootMessageId: string | null;
+    runId: string;
+    expectedVersion?: number;
+  }): boolean {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const existing = this.getScopeBinding(input.appId, input.taskId);
+      if (!existing) {
+        this.db.exec('COMMIT;');
+        return false;
+      }
+      if (input.expectedVersion !== undefined && existing.activeRunVersion !== input.expectedVersion) {
+        this.db.exec('ROLLBACK;');
+        return false;
+      }
+      this.db.prepare(`
+        UPDATE schedule_task_scopes
+        SET active_run_chat_id = ?, active_run_root_message_id = ?, active_run_id = ?,
+            active_run_version = active_run_version + 1, updated_at = ?
+        WHERE app_id = ? AND task_id = ?
+      `).run(input.chatId, input.rootMessageId, input.runId, new Date().toISOString(), input.appId, input.taskId);
+      this.db.exec('COMMIT;');
+      return true;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK;'); } catch { /* no-op */ }
+      throw error;
+    }
+  }
+
+  clearActiveRunAnchor(appId: string, taskId: string, runId?: string): void {
+    if (runId !== undefined) {
+      this.db.prepare(`
+        UPDATE schedule_task_scopes
+        SET active_run_chat_id = NULL, active_run_root_message_id = NULL, active_run_id = NULL,
+            active_run_version = active_run_version + 1, updated_at = ?
+        WHERE app_id = ? AND task_id = ? AND active_run_id = ?
+      `).run(new Date().toISOString(), appId, taskId, runId);
+      return;
+    }
+    this.db.prepare(`
+      UPDATE schedule_task_scopes
+      SET active_run_chat_id = NULL, active_run_root_message_id = NULL, active_run_id = NULL,
+          active_run_version = active_run_version + 1, updated_at = ?
+      WHERE app_id = ? AND task_id = ?
+    `).run(new Date().toISOString(), appId, taskId);
   }
 
   private readPersonalRunAuthorization(appId: string, taskId: string): {
@@ -542,7 +742,6 @@ export class ScheduleAuthorityStore {
       }
       const actor = input.actor;
       if (input.enabled) {
-        if (isTalkerScheduledTask(record.task)) throw new Error('schedule_personal_auth_talker');
         const runAs = scheduledTaskRunAs(record.task, appId);
         if (!actor || actor.larkAppId !== appId || !/^ou_[A-Za-z0-9_-]+$/.test(actor.openId)
           || !/^on_[A-Za-z0-9_-]+$/.test(actor.unionId) || runAs?.larkAppId !== appId
@@ -616,21 +815,29 @@ export class ScheduleAuthorityStore {
     }
   }
 
-  createDirect(task: ScheduledTask, turn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number; sourceMessageId?: string; sourceSessionId?: string },
-    personalRunActor?: SchedulePersonalRunActor): ScheduledTask {
+  createDirect(
+    task: ScheduledTask,
+    turn?: ScheduleDirectCreateAudit,
+    personalRunActor?: SchedulePersonalRunActor,
+  ): ScheduledTask {
+    return this.createDirectWithReplay(task, turn, personalRunActor).task;
+  }
+
+  createDirectWithReplay(
+    task: ScheduledTask,
+    turn?: ScheduleDirectCreateAudit,
+    personalRunActor?: SchedulePersonalRunActor,
+  ): ScheduleDirectCreateResult {
     const appId = task.larkAppId;
     if (typeof appId !== 'string' || !appId) {
       throw new Error('schedule_authority_app_required');
     }
-    if (turn && (typeof turn.turnId !== 'string' || !turn.turnId
-      || !Number.isSafeInteger(turn.maxTasksPerTurn) || turn.maxTasksPerTurn < 1)) {
-      throw new Error('schedule_authority_invalid_task_limit');
+    if (turn?.turnId !== undefined && (typeof turn.turnId !== 'string' || !turn.turnId)) {
+      throw new Error('schedule_authority_invalid_turn_id');
     }
-    const maxLiveTasksPerOwner = turn?.maxLiveTasksPerOwner;
-    if (maxLiveTasksPerOwner !== undefined
-      && (!Number.isSafeInteger(maxLiveTasksPerOwner) || maxLiveTasksPerOwner < 1
-        || task.ownerAccess !== 'talk' || !task.ownerOpenId)) {
-      throw new Error('schedule_authority_invalid_task_limit');
+    if (turn?.targetGeneration !== undefined
+      && (!Number.isSafeInteger(turn.targetGeneration) || turn.targetGeneration < 0)) {
+      throw new Error('schedule_authority_invalid_generation');
     }
     const now = new Date().toISOString();
     // Register before the transaction opens: the SQLite COMMIT is the first
@@ -645,46 +852,37 @@ export class ScheduleAuthorityStore {
         if (existing.state === 'revoked') throw new Error('schedule_task_id_conflict');
         if (taskHash(existing.task) !== taskHash(task)) throw new Error('schedule_task_id_conflict');
         this.db.exec('COMMIT;');
-        return existing.task;
+        return { task: existing.task, replay: true };
       }
       normalizeScheduleResultDelivery(task.resultDelivery);
-      if (maxLiveTasksPerOwner !== undefined) {
-        // Identical replay returned above before this count. BEGIN IMMEDIATE
-        // serializes competing creators, so two turns cannot both pass the
-        // per-owner limit against the same pre-insert snapshot.
-        const committedForOwner = this.db.prepare(`
-          SELECT COUNT(*) AS count FROM schedule_authority_tasks
-          WHERE app_id = ? AND kind = 'direct' AND control_open_id = ?
-            AND state IN ('active', 'paused')
-            AND json_extract(task_json, '$.ownerAccess') = 'talk'
-        `).get(appId, task.ownerOpenId!) as { count?: number | bigint } | undefined;
-        if (Number(committedForOwner?.count ?? 0) >= maxLiveTasksPerOwner) {
-          throw new Error('schedule_talker_task_limit');
-        }
-      }
-      if (turn) {
-        // Same shape as commitDelegated's per-grant count. Revoked rows still
-        // count, so remove-then-recreate cannot refill the turn's quota; legacy
-        // rows (NULL target_turn_id) never match.
-        const committedForTurn = this.db.prepare(`
-          SELECT COUNT(*) AS count FROM schedule_authority_tasks
-          WHERE app_id = ? AND kind = 'direct' AND target_turn_id = ?
-        `).get(appId, turn.turnId) as { count?: number | bigint } | undefined;
-        if (Number(committedForTurn?.count ?? 0) >= turn.maxTasksPerTurn) {
-          throw new Error('schedule_direct_task_limit');
-        }
-      }
+      const hash = taskHash(task);
       this.db.prepare(`
         INSERT INTO schedule_authority_tasks
           (schema_version, app_id, task_id, kind, state, task_json, canonical_hash,
-           control_open_id, control_union_id, run_scopes_json, target_turn_id, source_message_id, source_session_id, created_at, updated_at)
-        VALUES (1, ?, ?, 'direct', ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?)
+           control_open_id, control_union_id, run_scopes_json, target_turn_id, target_generation,
+           source_message_id, source_session_id, created_at, updated_at)
+        VALUES (1, ?, ?, 'direct', ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?)
       `).run(
-        appId, task.id, stateFor(task), JSON.stringify(task), taskHash(task),
-        task.ownerOpenId ?? null, task.ownerUnionId ?? null, turn?.turnId ?? null, turn?.sourceMessageId ?? null, turn?.sourceSessionId ?? null, now, now,
+        appId, task.id, stateFor(task), JSON.stringify(task), hash,
+        task.ownerOpenId ?? null, task.ownerUnionId ?? null,
+        turn?.turnId ?? null, turn?.targetGeneration ?? null,
+        turn?.sourceMessageId ?? null, turn?.sourceSessionId ?? null,
+        now, now,
       );
+      const installationKey = turn?.installationKey ?? appId;
+      const tenantKey = turn?.tenantKey ?? installationKey;
+      const spaceKey = turn?.spaceKey ?? `default:${installationKey}:${appId}:${task.chatId}`;
+      const managementScope: SessionScopeKind = turn?.managementScope
+        ?? (task.chatType === 'p2p' ? 'p2p' : task.executionPosition === 'topic' ? 'thread' : 'chat');
+      const fixedRoot = turn?.fixedRootMessageId !== undefined
+        ? turn.fixedRootMessageId
+        : (task.executionPosition === 'topic' ? (task.rootMessageId ?? null) : null);
+      this.db.prepare(`
+        INSERT INTO schedule_task_scopes
+          (app_id, task_id, installation_key, tenant_key, space_key, management_scope, fixed_root_message_id, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(appId, task.id, installationKey, tenantKey, spaceKey, managementScope, fixedRoot, now);
       if (personalRunActor) {
-        if (isTalkerScheduledTask(task)) throw new Error('schedule_personal_auth_talker');
         const actor = personalRunActor, runAs = scheduledTaskRunAs(task, appId);
         if (actor.larkAppId !== appId || !/^ou_[A-Za-z0-9_-]+$/.test(actor.openId)
           || !/^on_[A-Za-z0-9_-]+$/.test(actor.unionId) || runAs?.larkAppId !== appId
@@ -701,88 +899,20 @@ export class ScheduleAuthorityStore {
           (revision, app_id, task_id, action, operator_union_id, task_key, created_at)
           VALUES (?, ?, ?, 'grant', ?, ?, ?)`).run(revision, appId, task.id, actor.unionId, taskKey, now);
       }
+      this.writeMutationAudit(appId, task.id, 'create', null, hash, 'created', {
+        sessionId: turn?.sourceSessionId,
+        turnId: turn?.turnId,
+        dispatchAttempt: turn?.dispatchAttempt,
+        workerGeneration: turn?.targetGeneration,
+      });
+      beforeCommitTestHook?.();
       this.db.exec('COMMIT;');
-      return task;
+      return { task, replay: false };
     } catch (error) {
       try { this.db.exec('ROLLBACK;'); } catch { /* no-op */ }
       throw error;
     } finally {
       release();
-    }
-  }
-
-  commitDelegated(input: {
-    appId: string;
-    grantId: string;
-    requestHash: string;
-    task: ScheduledTask;
-    control: DelegatedScheduleControl;
-    sourceMessageId: string;
-    sourceSessionId: string;
-    targetTurnId: string;
-    targetGeneration: number;
-    maxTasksPerTurn: number;
-  }): CommitDelegatedScheduleResult {
-    if (!Number.isSafeInteger(input.maxTasksPerTurn) || input.maxTasksPerTurn < 1) {
-      throw new Error('schedule_authority_invalid_task_limit');
-    }
-    const now = new Date().toISOString();
-    // Delegated tasks are published straight into the authority DB; register
-    // the references for the whole transaction like createDirect.
-    const releaseDelegated = reserveManagedDirectories(input.task);
-    try {
-      this.db.exec('BEGIN IMMEDIATE;');
-      const prior = this.db.prepare(`
-        SELECT app_id, task_id, request_hash, task_json FROM schedule_authority_tasks
-        WHERE grant_id = ? AND request_hash = ?
-      `).get(input.grantId, input.requestHash) as Record<string, unknown> | undefined;
-      if (prior) {
-        if (prior.app_id !== input.appId || prior.request_hash !== input.requestHash) {
-          this.db.exec('ROLLBACK;');
-          return { ok: false, error: 'grant_conflict' };
-        }
-        const task = parseTask(prior.task_json);
-        this.db.exec('COMMIT;');
-        return { ok: true, task, replay: true };
-      }
-      const committedForGrant = this.db.prepare(`
-        SELECT COUNT(*) AS count FROM schedule_authority_tasks WHERE grant_id = ?
-      `).get(input.grantId) as { count?: number | bigint } | undefined;
-      if (Number(committedForGrant?.count ?? 0) >= input.maxTasksPerTurn) {
-        this.db.exec('ROLLBACK;');
-        return { ok: false, error: 'grant_task_limit' };
-      }
-      const occupied = this.db.prepare(
-        'SELECT 1 AS present FROM schedule_authority_tasks WHERE app_id = ? AND task_id = ?',
-      ).get(input.appId, input.task.id);
-      if (occupied) {
-        this.db.exec('ROLLBACK;');
-        return { ok: false, error: 'task_id_conflict' };
-      }
-      this.db.prepare(`
-        INSERT INTO schedule_authority_tasks
-          (schema_version, app_id, task_id, kind, state, task_json, canonical_hash,
-           control_open_id, control_union_id, credential_open_id, run_scopes_json, self_manage, grant_id,
-           request_hash, source_message_id, source_session_id, target_turn_id,
-           target_generation, created_at, updated_at)
-        VALUES (1, ?, ?, 'delegated', 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        input.appId, input.task.id, JSON.stringify(input.task), taskHash(input.task),
-        input.control.openId, input.control.unionId,
-        input.control.credentialOpenId ?? input.control.openId,
-        JSON.stringify(input.control.runScopes ?? []), input.control.selfManage === true ? 1 : 0,
-        input.grantId, input.requestHash,
-        input.sourceMessageId, input.sourceSessionId, input.targetTurnId,
-        input.targetGeneration, now, now,
-      );
-      beforeCommitTestHook?.();
-      this.db.exec('COMMIT;');
-      return { ok: true, task: input.task, replay: false };
-    } catch (error) {
-      try { this.db.exec('ROLLBACK;'); } catch { /* no-op */ }
-      throw error;
-    } finally {
-      releaseDelegated();
     }
   }
 
@@ -792,6 +922,7 @@ export class ScheduleAuthorityStore {
     mutate: (task: ScheduledTask) => ScheduledTask | undefined,
     runtimeRootTransition?: { reason: ScheduleRuntimeRootTransitionReason; afterRoot: string; awaitSession?: boolean },
     expectedFingerprint?: string,
+    audit?: ScheduleMutationAuditEntry,
   ): ScheduledTask | undefined {
     this.db.exec('BEGIN IMMEDIATE;');
     let retired: string[] = [];
@@ -870,15 +1001,44 @@ export class ScheduleAuthorityStore {
         retired = this.backgroundJobIds(appId, taskId);
       }
       const now = new Date().toISOString();
+      const definitionChanged = beforeHash !== afterHash
+        || preconditionRefChanged
+        || JSON.stringify(next.messageTrigger ?? null) !== JSON.stringify(record.task.messageTrigger ?? null);
       if (record.kind !== 'delegated'
-        && schedulePersonalRunAuthorizationTaskKey(next) !== schedulePersonalRunAuthorizationTaskKey(record.task)) {
+        && (definitionChanged || schedulePersonalRunAuthorizationTaskKey(next) !== schedulePersonalRunAuthorizationTaskKey(record.task))) {
         this.invalidatePersonalRunAuthorization(appId, taskId);
+      }
+      if (record.kind === 'delegated' && definitionChanged) {
+        // Tombstone the legacy delegated grant in the companion table so editing
+        // a delegated task unbinds old personal credentials permanently, even if
+        // a later edit reverts the prompt text back.
+        this.db.prepare(`
+          INSERT INTO schedule_revoked_delegation_versions (app_id, task_id, revoked_version, revoked_at)
+          VALUES (?, ?, 1, ?)
+          ON CONFLICT(app_id, task_id) DO UPDATE SET
+            revoked_version = schedule_revoked_delegation_versions.revoked_version + 1,
+            revoked_at = excluded.revoked_at
+        `).run(appId, taskId, now);
+        this.db.prepare('UPDATE schedule_background_executions SET revoked = 1 WHERE app_id = ? AND task_id = ?')
+          .run(appId, taskId);
+        retired = this.backgroundJobIds(appId, taskId);
       }
       this.db.prepare(`
         UPDATE schedule_authority_tasks
         SET state = ?, task_json = ?, canonical_hash = ?, updated_at = ?
         WHERE app_id = ? AND task_id = ?
       `).run(state, JSON.stringify(next), afterHash, now, appId, taskId);
+      if (next.chatId !== record.task.chatId) {
+        this.db.prepare(`
+          UPDATE schedule_task_scopes
+          SET active_run_chat_id = NULL, active_run_root_message_id = NULL, active_run_id = NULL,
+              active_run_version = active_run_version + 1, updated_at = ?
+          WHERE app_id = ? AND task_id = ?
+        `).run(now, appId, taskId);
+      }
+      if (audit) {
+        this.writeMutationAudit(appId, taskId, audit.action ?? 'update', beforeHash, afterHash, 'updated', audit);
+      }
       // For a non-delegated task the control columns ARE its creator (captured
       // from the task at creation). Keep them in step when an edit records a
       // new creator. A delegated task's control is the delegation and is never
@@ -1016,22 +1176,33 @@ export class ScheduleAuthorityStore {
     if (Number(result.changes) !== 1) throw new Error('schedule_runtime_root_session_completion_conflict');
   }
 
-  revoke(appId: string, taskId: string, expectedFingerprint?: string): boolean {
+  revoke(appId: string, taskId: string, expectedFingerprint?: string, audit?: ScheduleMutationAuditEntry): boolean {
     // Job reads join the authority row, so this atomic tombstone also retires jobs.
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      if (expectedFingerprint !== undefined) {
-        const current = this.getRecord(appId, taskId);
-        if (current) assertScheduleTaskGeneration(current.task, expectedFingerprint);
+      const current = this.getRecord(appId, taskId);
+      if (expectedFingerprint !== undefined && current) {
+        assertScheduleTaskGeneration(current.task, expectedFingerprint);
       }
+      const now = new Date().toISOString();
       const result = this.db.prepare(`
         UPDATE schedule_authority_tasks SET state = 'revoked', updated_at = ?
         WHERE app_id = ? AND task_id = ? AND state != 'revoked'
-      `).run(new Date().toISOString(), appId, taskId);
+      `).run(now, appId, taskId);
       if (Number(result.changes) > 0) {
         this.invalidatePersonalRunAuthorization(appId, taskId);
         this.db.prepare('DELETE FROM schedule_runtime_root_transitions WHERE app_id = ? AND task_id = ?')
           .run(appId, taskId);
+        this.db.prepare(`
+          UPDATE schedule_task_scopes
+          SET active_run_chat_id = NULL, active_run_root_message_id = NULL, active_run_id = NULL,
+              active_run_version = active_run_version + 1, updated_at = ?
+          WHERE app_id = ? AND task_id = ?
+        `).run(now, appId, taskId);
+        if (audit) {
+          this.writeMutationAudit(appId, taskId, audit.action ?? 'remove',
+            current ? taskHash(current.task) : null, null, 'revoked', audit);
+        }
       }
       this.db.exec('COMMIT;');
       if (Number(result.changes) > 0) this.backgroundJobIds(appId, taskId).forEach(cleanupBackgroundJobHome);
@@ -1167,6 +1338,9 @@ export class ScheduleAuthorityStore {
       `).run(appId, taskId);
       if (Number(result.changes) > 0) {
         this.db.prepare('DELETE FROM schedule_personal_run_authorizations WHERE app_id=? AND task_id=?').run(appId, taskId);
+        this.db.prepare('DELETE FROM schedule_task_scopes WHERE app_id=? AND task_id=?').run(appId, taskId);
+        this.db.prepare('DELETE FROM schedule_revoked_delegation_versions WHERE app_id=? AND task_id=?').run(appId, taskId);
+        this.db.prepare('DELETE FROM schedule_mutation_audit WHERE app_id=? AND task_id=?').run(appId, taskId);
         this.db.prepare('UPDATE schedule_background_executions SET revoked=1 WHERE app_id=? AND task_id=?').run(appId, taskId);
         retired = this.backgroundJobIds(appId, taskId);
       }

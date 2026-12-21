@@ -17,7 +17,6 @@ import { stewardReady } from '../decision-board/model.js';
 import { dispatchCallerFromReply } from '../dispatch-user-delegation.js';
 import { isSilentMessageListenerSession } from '../message-listener-silence.js';
 import { pickTurnReplyTarget, registryTurnMayAuthenticateHuman } from '../reply-target.js';
-import { isDirectHumanTurnCaller } from '../../services/project-workstream-authority.js';
 import type { TaskRoutingCallerKind } from './model.js';
 
 export type TaskRoutingSessionAction =
@@ -86,20 +85,6 @@ export function resolveSessionTurnCaller(
   return undefined;
 }
 
-function isOwnerHumanCaller(
-  caller: TrustedCaller | undefined,
-  larkAppId: string,
-  adminOpenIds: readonly string[],
-  canOperate: (openId: string, unionId?: string) => boolean,
-): boolean {
-  if (!isDirectHumanTurnCaller(caller)) return false;
-  if (caller.requestLarkAppId !== larkAppId) return false;
-  const openId = caller.requestUserOpenId;
-  if (!openId) return false;
-  // Require explicit owner/admin membership AND canOperate (never fail-open on open bots).
-  return adminOpenIds.includes(openId) && canOperate(openId, caller.requestUserUnionId);
-}
-
 /**
  * Authorize a session-scoped `botmux assign` IPC request.
  */
@@ -125,7 +110,9 @@ export function authorizeTaskRoutingSessionAction(
 
   const isStewardChat = stewardReady(input.steward) && input.chatId === input.steward.chatId;
 
-  // Read-only actions are allowed for any authenticated non-receiver, non-assistant session.
+  // Single-turn model: any admitted, non-receiver, non-assistant session in this
+  // bot/chat space may inspect and drive local task-routing state. Cross-session
+  // dispatch is still admitted at the target session's outer gate.
   if (input.action === 'status' || input.action === 'recommend' || input.action === 'history') {
     return {
       ok: true,
@@ -134,7 +121,7 @@ export function authorizeTaskRoutingSessionAction(
     };
   }
 
-  // Mutating actions (`run`, `record-topic-attempt`) require Feishu transport and strict caller proof.
+  // Mutating actions require Feishu transport and a non-silent active session.
   if (input.transportDisabled) {
     return {
       ok: false,
@@ -163,59 +150,17 @@ export function authorizeTaskRoutingSessionAction(
     };
   }
 
-  const caller = resolveSessionTurnCaller(input);
-
-  // Path 1: Owner-initiated direct human turn (same identity proof as `botmux dispatch`).
-  if (isOwnerHumanCaller(caller, input.larkAppId, input.adminOpenIds, input.canOperate)) {
+  if (!input.turnId) {
     return {
-      ok: true,
-      callerKind: isStewardChat ? 'steward_session' : 'owner_turn',
-      ...(input.turnId ? { turnId: input.turnId } : {}),
+      ok: false,
+      status: 403,
+      error: 'assign_run_forbidden',
+      detail: '缺少当前会话的活回合凭据。',
     };
   }
-
-  // Path 2: Steward session in its configured steward chat.
-  // Allows owner decision-board batches (board:...) and owner-created steward patrol
-  // schedules, while blocking non-owner humans, non-owner schedules, or peer bots.
-  if (isStewardChat) {
-    if (caller?.senderType === 'bot') {
-      return {
-        ok: false,
-        status: 403,
-        error: 'assign_run_bot_caller_forbidden',
-        detail: '其他机器人触发的回合不能直接执行 assign run。',
-      };
-    }
-    const isBoardBatchTurn = typeof input.turnId === 'string'
-      && input.turnId.startsWith(`board:${input.larkAppId}:`)
-      && (!caller || isOwnerHumanCaller(caller, input.larkAppId, input.adminOpenIds, input.canOperate));
-    const isOwnerScheduleCaller = caller?.source === 'schedule_creator'
-      && caller.requestLarkAppId === input.larkAppId
-      && !!caller.requestUserOpenId
-      && input.adminOpenIds.includes(caller.requestUserOpenId)
-      && input.canOperate(caller.requestUserOpenId, caller.requestUserUnionId);
-    const isLegacyStewardScheduleTurn = !caller && typeof input.turnId === 'string' && input.turnId.startsWith('sched:');
-    if (isBoardBatchTurn || isOwnerScheduleCaller || isLegacyStewardScheduleTurn) {
-      return {
-        ok: true,
-        callerKind: 'steward_session',
-        ...(input.turnId ? { turnId: input.turnId } : {}),
-      };
-    }
-    if (caller?.senderType === 'user') {
-      return {
-        ok: false,
-        status: 403,
-        error: 'assign_run_owner_required',
-        detail: '当前回合的发起人不是本 Bot 的 owner，拒绝执行 assign run。',
-      };
-    }
-  }
-
   return {
-    ok: false,
-    status: 403,
-    error: 'assign_run_forbidden',
-    detail: 'assign run 仅允许 owner 本人发起的回合、管家会话或本机 CLI 直接调用；普通群里他人或外部触发的会话不可用。',
+    ok: true,
+    callerKind: isStewardChat ? 'steward_session' : 'owner_turn',
+    turnId: input.turnId,
   };
 }

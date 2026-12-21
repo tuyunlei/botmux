@@ -91,7 +91,7 @@ import { resolveCliRuntime, runtimeInstallationKey } from '../adapters/cli/runti
 import { cliSelectionSnapshot, sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { resolveSessionCliConfigDir } from './cli-config-dir.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
-import { addReaction, deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, listChatMemberOpenIds, resolveUserUnionId, getChatModeStrict, getMessageThreadId, getMessageDetail, uploadImage, UserTokenMissingError, forwardMessage, getChatName } from '../im/lark/client.js';
+import { addReaction, deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, resolveUserUnionId, getChatModeStrict, getMessageThreadId, getMessageDetail, uploadImage, UserTokenMissingError, forwardMessage, getChatName } from '../im/lark/client.js';
 import type { OutboundMessageOptions } from '../im/lark/client.js';
 import { RECEIVED_REACTION_EMOJI_TYPE } from './pending-response.js';
 import { assertSendTopicsAvailable, TopicSendError } from '../cli/topic-send-guard.js';
@@ -107,14 +107,17 @@ import { updateReplyCardNativeThinking, replyCardModeFor, updateTurnReplyCard } 
 import { supportsUnifiedReplyCardCli } from '../services/turn-reply-card.js';
 import { publicReplyCardActivity, publicReplyCardTools } from '../im/lark/turn-reply-card.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
-import { authorizeScheduleTaskManagement } from './schedule-management-authority.js';
-import type { ScheduleOperateContext } from './schedule-management-authority.js';
 import {
   ScheduleTaskGenerationConflictError,
-  scheduleTaskAuthorizationFingerprint,
+  scheduleTaskRevisionFingerprint,
 } from './schedule-task-generation.js';
-import { effectiveTalkerSchedulePolicy, talkerSchedulePolicy } from './schedule-talker.js';
-import { isAssistantOwnerOfChat } from './assistant-spawn.js';
+import {
+  assertTaskScope,
+  type SessionScope,
+  type TaskScope,
+} from './schedule-session-scope.js';
+import { isSchedulePrivateDelivery } from './schedule-result-targets.js';
+import type { ScheduleOperateContext } from './schedule-management-authority.js';
 import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, updateQoderMode, updateOnlyLoopsEffort, updateOnlyLoopsRuntimeConfig, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, sessionEffectiveEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
 import {
   expandHome,
@@ -159,7 +162,6 @@ import { deliverUserAuthorizationCard, registerUserAuthorizationCardRecoveryHand
 import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.js';
 import { revokeAllTriggerUserAuth, revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
 import { platformUnionIdFor } from './platform-credential-source.js';
-import { bytecloudBrokerEnabled } from './identity-policy.js';
 import { DocSubscriptionPermissionError, fetchDocTitle, listDocComments, resolveDocFile, subscribeDocFile, unsubscribeDocFile } from '../im/lark/doc-comment.js';
 import { parseDocWatchCommand } from './doc-watch-command.js';
 import { parseVcMeetingPrepareCommand } from './vc-meeting-prepare-command.js';
@@ -1553,106 +1555,86 @@ async function handleScheduleCommand(
   deps: CommandHandlerDeps,
   larkAppId?: string,
   senderOpenId?: string,
-  senderUnionId?: string,
-  managementBot?: { openId?: string; unionId?: string; appId?: string },
-  operateContext?: ScheduleOperateContext,
+  _senderUnionId?: string,
+  _managementBot?: { openId?: string; unionId?: string; appId?: string },
+  _operateContext?: unknown,
 ): Promise<void> {
   const { activeSessions } = deps;
   const sessionReply = (rid: string, content: string, msgType?: string) =>
     deps.sessionReply(rid, content, msgType, larkAppId);
   const trimmed = args.trim();
   const loc = localeForBot(larkAppId);
-  // Format dates using a locale that matches the user's UI choice. Both
-  // forms include the wall-clock components the user cares about; the
-  // difference is just punctuation and digit order.
   const timeLocale = loc === 'en' ? 'en-US' : 'zh-CN';
   const timeZone = scheduleTimeZone();
-  // Fingerprint of the exact task generation the gate finally authorized.
-  // Passed to the synchronous scheduler mutator for compare-and-set so a
-  // generation change in any async/microtask gap aborts the write.
+  const buildSlashScope = (): SessionScope | undefined => {
+    if (!larkAppId) return undefined;
+    const ds = activeSessions.get(sessionKey(rootId, larkAppId));
+    const isAssistant = Boolean(ds?.session.assistantOwnerOpenId);
+    const scopeKind: SessionScope['scopeKind'] = ds?.session.vcMeetingReceiver
+      ? 'receiver'
+      : isAssistant
+        ? 'assistant'
+        : ds?.session.principalLane
+          ? 'private_lane'
+          : ds?.chatType === 'p2p'
+            ? 'p2p'
+            : ds?.scope === 'chat'
+              ? 'chat'
+              : 'thread';
+    const spaceKey = isAssistant
+      ? `assistant:${larkAppId}:${larkAppId}:${ds!.session.assistantOwnerOpenId}`
+      : ds?.session.principalLane
+        ? `lane:${larkAppId}:${larkAppId}:${JSON.stringify([ds.session.principalLane.laneId, ds.session.principalLane.sourceSessionId, ds.session.principalLane.routingAnchor])}`
+        : `default:${larkAppId}:${larkAppId}:${chatId}`;
+    return {
+      installationKey: larkAppId,
+      tenantKey: larkAppId,
+      appId: larkAppId,
+      sessionId: ds?.session.sessionId ?? `slash:${chatId}:${rootId}`,
+      scopeKind,
+      chatId,
+      rootMessageId: scopeKind === 'chat' || scopeKind === 'p2p' ? null : rootId,
+      spaceKey,
+      isAssistant,
+    };
+  };
+  const projectSlashTaskScope = (scope: SessionScope, task: import('../types.js').ScheduledTask, action: 'list' | 'read' | 'update' | 'pause' | 'resume' | 'remove' | 'run' | 'done'): TaskScope => {
+    const pos = task.executionPosition ?? (task.scope === 'thread' && task.rootMessageId ? 'topic' : 'top-level');
+    const spaceKey = isSchedulePrivateDelivery(task.resultDelivery) || task.chatId.startsWith('schedule-private:')
+      ? `private-virtual:${scope.installationKey}:${scope.appId}:schedule-private:${task.id}`
+      : `default:${scope.installationKey}:${scope.appId}:${task.chatId}`;
+    return {
+      taskId: task.id,
+      installationKey: scope.installationKey,
+      tenantKey: scope.tenantKey,
+      appId: task.larkAppId ?? '',
+      spaceKey,
+      targetChatId: task.chatId,
+      executionPosition: pos,
+      targetRootMessageId: pos === 'topic' ? (task.rootMessageId ?? null) : null,
+      threadRootOwnership: scope.scopeKind === 'chat' && pos === 'topic' ? 'owned' : undefined,
+      ...(task.resultDelivery ? { resultDelivery: task.resultDelivery } : {}),
+      ...(task.messageTrigger ? { triggerChatIds: [task.messageTrigger.chatId] } : {}),
+      workingDirCheck: existsSync(task.workingDir) ? 'allowed'
+        : (action === 'pause' || action === 'remove' || action === 'done' || action === 'list' || action === 'read' ? 'missing_safe' : 'denied'),
+      ...(task.creatorLarkAppId ? { creatorAppId: task.creatorLarkAppId } : {}),
+      ...(task.creatorChatId ? { creatorChatId: task.creatorChatId } : {}),
+      ...(task.creatorRootMessageId ? { creatorRootMessageId: task.creatorRootMessageId } : {}),
+    };
+  };
   let authorizedFingerprint: string | undefined;
   const ensureScheduleManagementAllowed = async (
     id: string,
+    action: 'remove' | 'resume' | 'pause' | 'run',
   ): Promise<'allowed' | 'not_found' | 'forbidden'> => {
     authorizedFingerprint = undefined;
-    // No Lark app context (non-Lark host / legacy caller): the outer command
-    // gate is the only boundary here, matching the pre-gate behavior. No CAS
-    // fingerprint is attached in that path.
-    if (!larkAppId) return 'allowed';
+    const scope = buildSlashScope();
+    if (!scope || !larkAppId) return 'forbidden';
     const task = scheduler.getRuntimeTask(id, larkAppId);
     if (!task) return 'not_found';
-    let authorizedTask = task;
-
-    const decision = await authorizeScheduleTaskManagement({
-      appId: larkAppId,
-      task,
-      senderOpenId,
-      senderUnionId,
-      // A thread cross-ref peer can have an unknown/missing senderType. Use the
-      // identity already narrowed by that entry for management instead of
-      // re-deriving actorlessness from senderType. This is scoped to the gate:
-      // the NL creation arguments above remain human-only, so no bot owner is
-      // stamped. Stamped app/bot evidence keeps its existing explicit branch.
-      botSender: managementBot ?? (operateContext?.botSender
-        ? {
-            openId: operateContext.openId,
-            unionId: operateContext.trustUnionId,
-            appId: operateContext.trustAppId,
-          }
-        : undefined),
-      deps: {
-        // Mirror the exact operate credential the ingress entry's outer gate
-        // narrowed. The thread entry treats an isForeignBot cross-ref peer as a
-        // bot (and supplies its union), while the new-topic entry does not;
-        // re-deriving from senderType here cannot reproduce both. When no
-        // entry context is supplied (direct/legacy call), fall back to the
-        // narrowed non-stamped human leg (undefined bot-locked union).
-        canOperate: (appId, chatId, openId) => {
-          if (operateContext?.botSender) {
-            return canOperateBotSender(
-              appId, chatId, openId, operateContext.trustUnionId, operateContext.trustAppId,
-            );
-          }
-          return canOperate(appId, chatId, openId, operateContext ? operateContext.trustUnionId : undefined);
-        },
-        canOperateBotSender: (appId, chatId, openId, unionId, senderAppId) =>
-          canOperateBotSender(appId, chatId, openId, unionId, senderAppId),
-        canTalk: (chatId, openId, unionId, chatType) =>
-          canTalk(larkAppId, chatId, openId, undefined, unionId, chatType),
-        listChatMemberOpenIds: chatId => listChatMemberOpenIds(larkAppId, chatId),
-        // Re-read the live policy on the post-membership revalidation so a
-        // switch during the member wait is observed (mirrors
-        // authorizeTalkerScheduleRun's second policy read).
-        talkerPolicyEnabled: (liveTask) => {
-          try {
-            const chatType = liveTask.chatType === 'p2p' ? 'p2p' as const : 'group' as const;
-            return effectiveTalkerSchedulePolicy(
-              talkerSchedulePolicy(getBot(larkAppId).config),
-              isAssistantOwnerOfChat(larkAppId, liveTask.chatId, chatType, senderOpenId),
-            ).enabled;
-          } catch {
-            return false;
-          }
-        },
-        // Close the read-after-wait TOCTOU at the decision layer: the authority
-        // re-reads the task generation after the membership await and re-runs
-        // the decision. The captured generation is later CAS-checked by the
-        // synchronous mutator.
-        reloadTask: taskId => {
-          const fresh = scheduler.getRuntimeTask(taskId, larkAppId);
-          if (fresh) authorizedTask = fresh;
-          return fresh;
-        },
-      },
-    });
-    if (!decision.allowed) return decision.reason === 'task_not_found' ? 'not_found' : 'forbidden';
-    // CAS binds ownership-based authorization (creator/claimant/talker). A
-    // role/bot operator is authorized by standing operate trust, which an
-    // ownership move does not revoke, so do not gate their write on the
-    // ownership generation.
-    authorizedFingerprint = decision.reason === 'operator'
-      ? undefined
-      : scheduleTaskAuthorizationFingerprint(authorizedTask);
+    const decision = assertTaskScope(scope, projectSlashTaskScope(scope, task, action), action);
+    if (!decision.ok) return decision.status === 404 ? 'not_found' : 'forbidden';
+    authorizedFingerprint = scheduleTaskRevisionFingerprint(task);
     return 'allowed';
   };
   const replyScheduleManagementDenied = async (
@@ -1685,7 +1667,14 @@ async function handleScheduleCommand(
 
   // /schedule list | /schedule 列表
   if (!trimmed || trimmed === 'list' || trimmed === '列表') {
-    const tasks = scheduleStore.listTasks();
+    const scope = buildSlashScope();
+    if (!scope) {
+      await sessionReply(rootId, t('schedule.empty_with_examples', undefined, loc));
+      return;
+    }
+    const tasks = scheduleStore.listTasks().filter(task =>
+      assertTaskScope(scope, projectSlashTaskScope(scope, task, 'list'), 'list').ok,
+    );
     if (tasks.length === 0) {
       await sessionReply(rootId, t('schedule.empty_with_examples', undefined, loc));
       return;
@@ -1716,7 +1705,7 @@ async function handleScheduleCommand(
   const removeMatch = trimmed.match(/^(?:remove|删除)\s+(\S+)/);
   if (removeMatch) {
     const id = removeMatch[1];
-    const access = await ensureScheduleManagementAllowed(id);
+    const access = await ensureScheduleManagementAllowed(id, 'remove');
     if (access !== 'allowed') {
       await replyScheduleManagementDenied(id, access);
       return;
@@ -1736,7 +1725,7 @@ async function handleScheduleCommand(
   const enableMatch = trimmed.match(/^(?:enable|启用)\s+(\S+)/);
   if (enableMatch) {
     const id = enableMatch[1];
-    const access = await ensureScheduleManagementAllowed(id);
+    const access = await ensureScheduleManagementAllowed(id, 'resume');
     if (access !== 'allowed') {
       await replyScheduleManagementDenied(id, access);
       return;
@@ -1756,7 +1745,7 @@ async function handleScheduleCommand(
   const disableMatch = trimmed.match(/^(?:disable|禁用)\s+(\S+)/);
   if (disableMatch) {
     const id = disableMatch[1];
-    const access = await ensureScheduleManagementAllowed(id);
+    const access = await ensureScheduleManagementAllowed(id, 'pause');
     if (access !== 'allowed') {
       await replyScheduleManagementDenied(id, access);
       return;
@@ -1776,7 +1765,7 @@ async function handleScheduleCommand(
   const runMatch = trimmed.match(/^(?:run|执行)\s+(\S+)/);
   if (runMatch) {
     const id = runMatch[1];
-    const access = await ensureScheduleManagementAllowed(id);
+    const access = await ensureScheduleManagementAllowed(id, 'run');
     if (access !== 'allowed') {
       await replyScheduleManagementDenied(id, access);
       return;
@@ -1805,19 +1794,11 @@ async function handleScheduleCommand(
     // extractScheduleModifiers 只有 top-level/new-topic/task（独立话题/专属
     // 话题）关键词，没有 topic 修饰符；topic 执行只能经 CLI --topic 或
     // Dashboard 表单显式指定。
-    const executionPosition = (requestedPosition ?? 'top-level') as ScheduleExecutionPosition;
+    const executionPosition = (requestedPosition ?? (capturedScope === 'thread' ? 'topic' : 'top-level')) as ScheduleExecutionPosition;
     const taskScope: 'thread' | 'chat' = executionPosition === 'topic' || executionPosition === 'task' ? 'thread' : 'chat';
     const schedName = schedPrompt !== parsed.prompt
       ? (schedPrompt.length > 20 ? schedPrompt.slice(0, 20) + '...' : schedPrompt)
       : parsed.name;
-    let personalRunAuthorizationActor: import('./schedule-personal-run-authorization.js').SchedulePersonalRunActor | undefined;
-    if (larkAppId && senderOpenId && senderUnionId && canOperate(larkAppId, chatId, senderOpenId, senderUnionId)) {
-      try {
-        if (bytecloudBrokerEnabled(getBot(larkAppId).config.triggerUserAuth)) {
-          personalRunAuthorizationActor = { larkAppId, openId: senderOpenId, unionId: senderUnionId };
-        }
-      } catch { /* An unregistered bot has no personal execution policy. */ }
-    }
     const taskParams: Parameters<typeof scheduler.addTask>[0] = {
       name: schedName,
       schedule: trimmed,
@@ -1825,30 +1806,16 @@ async function handleScheduleCommand(
       prompt: schedPrompt,
       workingDir,
       chatId,
-      // Only a topic-executing task keeps the captured root. At top-level the
-      // root is dropped so a later delivery toggle can never silently pull
-      // execution back into the originating (e.g. adopted) topic.
       rootMessageId: executionPosition === 'topic' ? capturedRootMessageId : undefined,
       scope: taskScope,
       executionPosition,
       chatType: ds?.chatType === 'p2p' ? 'p2p' : 'topic_group',
       larkAppId,
-      // Stamp the creator so the task's scheduled turns can authenticate
-      // workflow commands as them (scheduled-turn-provenance). On the
-      // sandboxed relay path the daemon re-checks the creator is still
-      // allowed at every run mutation; the default non-sandbox route does
-      // not re-check membership. union_id is the tenant-stable half of the
-      // same identity; it is what a scheduled turn presents to per-user
-      // backends. Only stamped for human creators (see the call site) — a
-      // task created by a bot deliberately keeps no user identity.
-      owner: senderOpenId
-        ? { kind: 'human', openId: senderOpenId, unionId: senderUnionId }
-        : { kind: 'ownerless' },
+      owner: { kind: 'ownerless' },
       deliver: 'origin',
       silent,
     };
-    const task = personalRunAuthorizationActor
-      ? scheduler.addTask(taskParams, { personalRunAuthorizationActor }) : scheduler.addTask(taskParams);
+    const task = scheduler.addTask(taskParams);
     const next = scheduler.getNextRun(task.id);
     const nextStr = next ? next.toLocaleString(timeLocale, { timeZone }) : 'N/A';
     const dir = expandHome(workingDir);
