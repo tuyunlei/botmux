@@ -32,7 +32,6 @@
 import { effectiveScheduleChatIds } from '../services/schedule-store.js';
 import { isUntilDoneClosed } from '../services/schedule-until-done.js';
 import type { ScheduledTask, ScheduleMessageTrigger } from '../types.js';
-import { trustedCallerForScheduledTask } from './scheduled-turn-provenance.js';
 import {
   messageTriggerContentMatches,
   messageTriggerLifecycleConflict,
@@ -63,14 +62,10 @@ export type MessageTriggerTargetError =
  */
 export function resolveMessageTriggerForTask(
   task: ScheduledTask,
-  authorityKind: string | undefined,
-  larkAppId: string,
+  _authorityKind: string | undefined,
+  _larkAppId: string,
   input: MessageTriggerInput,
 ): { ok: true; trigger: ScheduleMessageTrigger } | { ok: false; error: MessageTriggerTargetError } {
-  if (authorityKind === 'delegated') return { ok: false, error: 'schedule_message_trigger_delegated_unsupported' };
-  if (!trustedCallerForScheduledTask(task, larkAppId)) {
-    return { ok: false, error: 'schedule_message_trigger_identity_required' };
-  }
   if (task.chatType === 'p2p') return { ok: false, error: 'schedule_message_trigger_group_only' };
   if (messageTriggerLifecycleConflict(task)) return { ok: false, error: 'schedule_message_trigger_lifecycle_unsupported' };
   const chatId = input.chatId ?? task.chatId;
@@ -203,12 +198,11 @@ export function matchMessageTriggerTasks(
  *  `senderId`, the sender must still be on the current list. */
 export function messageTriggerIneligibleReason(
   record: MessageTriggerAuthorityView | undefined,
-  larkAppId: string,
+  _larkAppId: string,
   chatId: string,
   senderId?: string,
 ): string | undefined {
   if (!record || (record.state !== 'active' && record.state !== 'paused')) return 'task_not_runnable';
-  if (record.kind === 'delegated') return 'delegated_task';
   const task = record.task;
   if (!task.messageTrigger || task.messageTrigger.chatId !== chatId) return 'trigger_removed';
   if (senderId !== undefined && !task.messageTrigger.senderIds.includes(senderId)) return 'sender_removed';
@@ -217,9 +211,6 @@ export function messageTriggerIneligibleReason(
   let chats: string[];
   try { chats = effectiveScheduleChatIds(task); } catch { return 'chat_mismatch'; }
   if (!chats.includes(chatId)) return 'chat_mismatch';
-  // Re-read the identity at every message: a task whose creator identity was
-  // lost (or never existed) fails closed here instead of running as the bot.
-  if (!trustedCallerForScheduledTask(task, larkAppId)) return 'identity_missing';
   return undefined;
 }
 

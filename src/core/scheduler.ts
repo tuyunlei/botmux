@@ -61,7 +61,7 @@ import type {
   ScheduleAuthorityStore,
   ScheduleRuntimeRootTransitionReason,
 } from '../services/schedule-authority-store.js';
-import type { CommitDelegatedScheduleResult, DelegatedScheduleControl } from '../services/schedule-authority-store.js';
+import type { ScheduleDirectCreateAudit, ScheduleMutationAuditEntry } from '../services/schedule-authority-store.js';
 import { assertScheduleTopicTitleTemplateValid } from './schedule-topic-title.js';
 import { isManualScheduleRun, parseScheduledTurnId } from './scheduled-turn-provenance.js';
 import {
@@ -742,6 +742,7 @@ function mutateRuntimeTask(
   mutate: (task: ScheduledTask) => ScheduledTask | undefined,
   appId?: string,
   expectedFingerprint?: string,
+  audit?: ScheduleMutationAuditEntry,
 ): ScheduledTask | undefined {
   if (!authorityStore) {
     const before = scheduleStore.getTask(id, appId);
@@ -759,9 +760,9 @@ function mutateRuntimeTask(
   }
   const effectiveAppId = authorityAppId(appId);
   if (effectiveAppId && authorityStore?.isInitialized(effectiveAppId)) {
-    const task = expectedFingerprint === undefined
+    const task = expectedFingerprint === undefined && audit === undefined
       ? authorityStore.updateTask(effectiveAppId, id, mutate)
-      : authorityStore.updateTask(effectiveAppId, id, mutate, undefined, expectedFingerprint);
+      : authorityStore.updateTask(effectiveAppId, id, mutate, undefined, expectedFingerprint, audit);
     return task ? project(task) : undefined;
   }
   return undefined;
@@ -3285,18 +3286,25 @@ export function addTask(params: {
   untilDone?: UntilDoneConfigInput;
   /** Opt-in owner notifications. */
   notify?: ScheduleNotifyEvent[];
+  /** Optional message trigger committed atomically with task creation. */
+  messageTrigger?: ScheduleMessageTrigger;
 }, audit?: {
   /** Gateway-only group authorization, derived from trusted connection state. */
   nativeGroupRevision?: string;
-  /** Server-authoritative live turn that created this direct task (never from a
-   *  request body). Recorded in the authority row's target_turn_id column only —
-   *  not in the task JSON — and counted against maxTasksPerTurn. */
-  directTurn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number; sourceMessageId?: string; sourceSessionId?: string };
+  /** Server-authoritative live turn/scope audit for this direct task (never from a request body). */
+  directTurn?: ScheduleDirectCreateAudit;
   /** Internal consent supplied by a verified human creation entry, never by a task body. */
   personalRunAuthorizationActor?: import('./schedule-personal-run-authorization.js').SchedulePersonalRunActor;
   /** The live turn whose agent creates this task; the creation observer reads what that turn published. */
   creatingTurn?: ScheduleCreatingTurn;
 }): ScheduledTask {
+  return addTaskWithReplay(params, audit).task;
+}
+
+export function addTaskWithReplay(
+  params: Parameters<typeof addTask>[0],
+  audit?: Parameters<typeof addTask>[1],
+): { task: ScheduledTask; replay: boolean } {
   assertScheduleAuthorityAvailable();
   if ((audit?.directTurn || audit?.personalRunAuthorizationActor)
     && !(params.larkAppId && authorityStore?.isInitialized(params.larkAppId))) {
@@ -3365,6 +3373,14 @@ export function addTask(params: {
   // is thread-scoped like an explicit topic — but the root only exists after
   // the first fire.
   const scope: 'thread' | 'chat' = executionPosition === 'topic' || executionPosition === 'task' ? 'thread' : 'chat';
+  let committedReplay = false;
+  const authoritativeCommit = params.larkAppId && authorityStore?.isInitialized(params.larkAppId)
+    ? (candidate: ScheduledTask) => {
+        const result = authorityStore!.createDirectWithReplay(candidate, audit?.directTurn, audit?.personalRunAuthorizationActor);
+        committedReplay = result.replay;
+        return project(result.task);
+      }
+    : undefined;
   const task = scheduleStore.createTask({
     id: params.id,
     nativeGroupRevision: audit?.nativeGroupRevision,
@@ -3403,14 +3419,17 @@ export function addTask(params: {
     model: params.model?.trim() || undefined,
     reasoningEffort: params.reasoningEffort,
     ...untilDoneConfig,
-  }, authoritativeCreateFor(params.larkAppId, audit?.directTurn, audit?.personalRunAuthorizationActor));
-  logger.info(`[scheduler] Added task "${task.name}" (${task.id}) — ${task.parsed.display}, next: ${task.nextRunAt ?? 'N/A'}`);
-  try {
-    createdObserver?.(task, audit?.creatingTurn);
-  } catch (error) {
-    logger.warn(`[scheduler] creation observer failed for task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+    ...(params.messageTrigger ? { messageTrigger: params.messageTrigger } : {}),
+  }, authoritativeCommit);
+  if (!committedReplay) {
+    logger.info(`[scheduler] Added task "${task.name}" (${task.id}) — ${task.parsed.display}, next: ${task.nextRunAt ?? 'N/A'}`);
+    try {
+      createdObserver?.(task, audit?.creatingTurn);
+    } catch (error) {
+      logger.warn(`[scheduler] creation observer failed for task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
-  return task;
+  return { task, replay: committedReplay };
 }
 
 /** The `authoritativeCreate` argument of scheduleStore.createTask: commits the
@@ -3419,111 +3438,13 @@ export function addTask(params: {
  * path. */
 export function authoritativeCreateFor(
   appId: string | undefined,
-  directTurn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number; sourceMessageId?: string; sourceSessionId?: string },
+  directTurn?: ScheduleDirectCreateAudit,
   personalRunActor?: import('./schedule-personal-run-authorization.js').SchedulePersonalRunActor,
 ): ((task: ScheduledTask) => ScheduledTask) | undefined {
   assertScheduleAuthorityAvailable();
   return appId && authorityStore?.isInitialized(appId)
     ? candidate => project(authorityStore!.createDirect(candidate, directTurn, personalRunActor))
     : undefined;
-}
-
-/** Host-daemon only creation path for a one-shot delegated grant. It validates
- * the same routing invariants as addTask, but commits authority before exposing
- * the JSON projection. */
-export function commitDelegatedTask(input: {
-  params: Omit<Parameters<typeof addTask>[0], 'owner'> & { id: string; larkAppId: string };
-  grantId: string;
-  requestHash: string;
-  control: DelegatedScheduleControl;
-  sourceMessageId: string;
-  sourceSessionId: string;
-  targetTurnId: string;
-  targetGeneration: number;
-  maxTasksPerTurn: number;
-  /** Narrow same-topic child exception: admit the already verified controller
-   * as an exact-turn tool actor while keeping the task itself ownerless. */
-  controllerBoundToolIdentity?: boolean;
-}): CommitDelegatedScheduleResult {
-  assertScheduleAuthorityAvailable();
-  if (!authorityStore?.isInitialized(input.params.larkAppId)) {
-    throw new Error('schedule_authority_store_unavailable');
-  }
-  const params = input.params;
-  const parsed = params.parsed ?? parseSchedule(params.schedule);
-  const targets = scheduleStore.normalizeScheduleChatTargets({
-    chatId: params.chatId,
-    chatIds: params.chatIds,
-  });
-  if ((targets.chatIds ?? [targets.chatId]).length !== 1) throw new Error('delegated_schedule_single_chat_only');
-  const position = params.executionPosition ?? (params.rootMessageId ? 'topic' : 'top-level');
-  if (position !== 'top-level' && position !== 'topic') throw new Error('delegated_schedule_position_denied');
-  if (position === 'topic' && !params.rootMessageId?.trim()) throw new Error('topic_root_required');
-  if (params.followActive || params.deliver === 'new-topic') throw new Error('delegated_schedule_position_denied');
-  if (params.resultDelivery !== undefined) throw new Error('delegated_schedule_result_delivery_denied');
-  const controllerBoundToolIdentity = input.controllerBoundToolIdentity === true;
-  const scheduleChildGrant = input.grantId.startsWith('schedule-child:');
-  if (controllerBoundToolIdentity !== scheduleChildGrant
-    || (controllerBoundToolIdentity && (
-    !input.control.openId || !input.control.unionId
-    || input.control.credentialOpenId !== input.control.openId
-    || (input.control.runScopes ?? []).length !== 0
-    || input.control.selfManage !== false
-  ))) throw new Error('delegated_schedule_controller_binding_invalid');
-  const plan = computeRunPlan(parsed);
-  if (parsed.kind !== 'once' && plan.nextRunAt === undefined) {
-    throw new Error(`invalid_schedule: cannot compute next run for '${params.schedule}'`);
-  }
-  const createdAt = new Date().toISOString();
-  const task: ScheduledTask = {
-    id: params.id,
-    name: params.name,
-    schedule: params.schedule,
-    parsed,
-    prompt: params.prompt,
-    workingDir: params.workingDir,
-    chatId: targets.chatId,
-    rootMessageId: position === 'topic' ? params.rootMessageId : undefined,
-    scope: position === 'topic' ? 'thread' : 'chat',
-    executionPosition: position,
-    topicTitle: normalizeTopicTitle(params.topicTitle, {
-      executionPosition: position,
-      rootMessageId: position === 'topic' ? params.rootMessageId : undefined,
-      silent: params.silent,
-    }),
-    chatType: params.chatType,
-    larkAppId: params.larkAppId,
-    creatorChatId: params.creatorChatId,
-    creatorRootMessageId: params.creatorRootMessageId,
-    creatorLarkAppId: params.creatorLarkAppId,
-    // Every delegated task stays ownerless. A bounded same-topic child may use
-    // its controller only as an exact-turn tool actor after a live host check;
-    // persisting it here would also grant workflow/schedule mutation authority.
-    ownerOpenId: undefined,
-    ownerUnionId: undefined,
-    enabled: true,
-    createdAt,
-    ...plan,
-    repeat: params.repeat,
-    deliver: 'origin',
-    silent: params.silent === true ? true : undefined,
-    model: params.model?.trim() || undefined,
-    reasoningEffort: params.reasoningEffort,
-  };
-  const result = authorityStore.commitDelegated({
-    appId: params.larkAppId,
-    grantId: input.grantId,
-    requestHash: input.requestHash,
-    task,
-    control: input.control,
-    sourceMessageId: input.sourceMessageId,
-    sourceSessionId: input.sourceSessionId,
-    targetTurnId: input.targetTurnId,
-    targetGeneration: input.targetGeneration,
-    maxTasksPerTurn: input.maxTasksPerTurn,
-  });
-  if (result.ok) project(result.task);
-  return result;
 }
 
 export function normalizeTopicTitle(
@@ -3558,16 +3479,16 @@ export function resolveTaskExecutionPosition(
   return task.rootMessageId ? 'topic' : 'top-level';
 }
 
-export function removeTask(id: string, expectedFingerprint?: string): boolean {
+export function removeTask(id: string, expectedFingerprint?: string, audit?: ScheduleMutationAuditEntry): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
   assertScheduleTaskGeneration(task, expectedFingerprint);
   const appId = authorityAppId(task.larkAppId);
   const useAuthority = !!(appId && authorityStore?.isInitialized(appId));
   const removed = useAuthority
-    ? (expectedFingerprint === undefined
+    ? (expectedFingerprint === undefined && audit === undefined
         ? authorityStore!.revoke(appId!, id)
-        : authorityStore!.revoke(appId!, id, expectedFingerprint))
+        : authorityStore!.revoke(appId!, id, expectedFingerprint, audit))
     : (expectedFingerprint === undefined
         ? scheduleStore.removeTask(id)
         : scheduleStore.removeTask(id, undefined, expectedFingerprint));
@@ -3594,7 +3515,7 @@ function resumePlan(task: ScheduledTask) {
   return closing ? { nextRunAt: closing } : computeRunPlan(task.parsed);
 }
 
-export function enableTask(id: string, expectedFingerprint?: string): boolean {
+export function enableTask(id: string, expectedFingerprint?: string, audit?: ScheduleMutationAuditEntry): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
   assertScheduleTaskGeneration(task, expectedFingerprint);
@@ -3609,7 +3530,7 @@ export function enableTask(id: string, expectedFingerprint?: string): boolean {
     if (expectedFingerprint === undefined) return true;
     const appId = authorityAppId(task.larkAppId);
     if (appId && authorityStore?.isInitialized(appId)) {
-      return authorityStore.updateTask(appId, id, () => undefined, undefined, expectedFingerprint) !== undefined;
+      return authorityStore.updateTask(appId, id, () => undefined, undefined, expectedFingerprint, audit) !== undefined;
     }
     return scheduleStore.updateTask(id, {}, undefined, expectedFingerprint);
   }
@@ -3624,11 +3545,11 @@ export function enableTask(id: string, expectedFingerprint?: string): boolean {
   }
   mutateRuntimeTask(id, current => ({ ...current,
     enabled: true, disabledReason: undefined, ...plan,
-    manualRunRequested: undefined }), undefined, expectedFingerprint);
+    manualRunRequested: undefined }), undefined, expectedFingerprint, audit);
   return true;
 }
 
-export function disableTask(id: string, expectedFingerprint?: string): boolean {
+export function disableTask(id: string, expectedFingerprint?: string, audit?: ScheduleMutationAuditEntry): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
   assertScheduleTaskGeneration(task, expectedFingerprint);
@@ -3640,12 +3561,12 @@ export function disableTask(id: string, expectedFingerprint?: string): boolean {
     return true;
   }
   mutateRuntimeTask(id, current => ({ ...current,
-    enabled: false, disabledReason: 'manual', manualRunRequested: undefined, manualRunAuthorization: undefined }), undefined, expectedFingerprint);
+    enabled: false, disabledReason: 'manual', manualRunRequested: undefined, manualRunAuthorization: undefined }), undefined, expectedFingerprint, audit);
   if (task.deferredRun) cancelParkedRunForOperator(task, task.deferredRun.runId);
   return true;
 }
 
-export function runTaskNow(id: string, expectedFingerprint?: string): boolean {
+export function runTaskNow(id: string, expectedFingerprint?: string, audit?: ScheduleMutationAuditEntry): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
   assertScheduleTaskGeneration(task, expectedFingerprint);
@@ -3663,7 +3584,7 @@ export function runTaskNow(id: string, expectedFingerprint?: string): boolean {
       : scheduleStore.requestRunNow(id, undefined, undefined, expectedFingerprint);
     if (!requested.ok) return false;
   } else if (!mutateRuntimeTask(id, current => current.lastStatus === 'running'
-    ? undefined : { ...current, nextRunAt: new Date().toISOString(), manualRunRequested: true }, undefined, expectedFingerprint)) return false;
+    ? undefined : { ...current, nextRunAt: new Date().toISOString(), manualRunRequested: true }, undefined, expectedFingerprint, audit)) return false;
   logger.info(`[scheduler] Marked "${task.name}" (${task.id}) for immediate run`);
   return true;
 }
@@ -3752,7 +3673,7 @@ export function recordTaskOwnerUnionId(
  * `botmux schedule done`: close an until-done task. Idempotent — completing a
  * task that is already done is a replay. Only until-done tasks qualify.
  */
-export function completeTask(id: string, note?: string): {
+export function completeTask(id: string, note?: string, expectedFingerprint?: string, audit?: ScheduleMutationAuditEntry): {
   ok: boolean;
   replay?: boolean;
   error?: string;
@@ -3764,7 +3685,7 @@ export function completeTask(id: string, note?: string): {
   mutateRuntimeTask(id, current => {
     outcome = completeUntilDone(current, note, Date.now());
     return outcome.ok && !outcome.replay ? outcome.task : undefined;
-  });
+  }, undefined, expectedFingerprint, audit);
   if (!outcome) return { ok: false, error: 'not_found' };
   if (!outcome.ok) return { ok: false, error: outcome.error };
   if (!outcome.replay) {
@@ -4174,13 +4095,20 @@ export function updateTask(
     /** `''` / `null` clears the per-task model and falls back to the bot's. */
     model?: string | null;
     reasoningEffort?: ScheduleReasoningEffort | null;
+    /** Atomic messageTrigger update committed in the same transaction as definition changes. */
+    messageTrigger?: ScheduleMessageTrigger | null;
     /** The person who made this edit, already verified and checked against the
      *  bot's access by the caller (Dashboard Feishu login). They become the
      *  task's creator, and any claim from the claim card is dropped: the
      *  claimant agreed to run the task as it was, not as edited. */
     creator?: { openId: string; unionId: string };
   },
-  options: { deferEvent?: boolean; nativeGroupRevision?: string } = {},
+  options: {
+    deferEvent?: boolean;
+    nativeGroupRevision?: string;
+    expectedFingerprint?: string;
+    audit?: ScheduleMutationAuditEntry;
+  } = {},
 ): {
   ok: boolean;
   error?: string;
@@ -4452,10 +4380,22 @@ export function updateTask(
       previousRunAs = { ownerOpenId: current.ownerOpenId, ownerUnionId: current.ownerUnionId,
         runAsClaim: current.runAsClaim, ownerAccess: current.ownerAccess };
     }
-    return { ...current, ...patch, ...creatorPatch,
+    let triggerPatch: Partial<ScheduledTask> = {};
+    if (updates.messageTrigger === null) {
+      triggerPatch = { messageTrigger: undefined, messageTriggerState: undefined };
+    } else if (updates.messageTrigger !== undefined) {
+      const nextTrigger = updates.messageTrigger;
+      const state = current.messageTriggerState;
+      const sameTrigger = JSON.stringify(current.messageTrigger ?? null) === JSON.stringify(nextTrigger);
+      const kept = state && !sameTrigger && state.pending
+        ? (state.fires?.length ? { fires: state.fires } : undefined)
+        : state;
+      triggerPatch = { messageTrigger: nextTrigger, messageTriggerState: kept };
+    }
+    return { ...current, ...patch, ...triggerPatch, ...creatorPatch,
       ...(options.nativeGroupRevision
         ? { nativeGroupRevision: options.nativeGroupRevision, nativeControlRevision: randomUUID() } : {}) };
-  })) {
+  }, undefined, options.expectedFingerprint, options.audit)) {
     return { ok: false, error: 'not_found' };
   }
   const publishedPatch = { ...patch, ...eventPatch };

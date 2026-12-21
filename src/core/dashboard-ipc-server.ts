@@ -147,7 +147,7 @@ import { createProductionDraftClarifier, registerWorkflowDraftIpcRoutes, workflo
 import type { DraftClarifier, WorkflowDraftProjects } from '../workflows/v3/draft-service.js';
 import { scanMultipleProjects } from '../services/project-scanner.js';
 import { parseHandoffCardEvent } from './handoff-card-lifecycle.js';
-import { authorizeOwnerlessScheduleCreator, authorizeScheduleOperator } from './schedule-creator-authorization.js';
+import { authorizeScheduleOperator } from './schedule-creator-authorization.js';
 import { readAllowedUsersResolveCache } from '../utils/allowed-users-cache.js';
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -168,7 +168,8 @@ import { V3_SESSION_RUN_MUTATION_ROUTE_PREFIX } from '../workflows/v3/session-re
 import { findV3EphemeralLarkIdentity } from '../workflows/v3/ephemeral-lark-identity.js';
 import { REPORT_SESSION_RELAY_ROUTE } from './report-session-relay.js';
 import { WORKFLOW_NODE_REPORT_ROUTE } from './workflow-node-report.js';
-import { DISPATCH_USER_DELIVERY_ROUTE, DISPATCH_USER_MENTION_PREPARE_ROUTE, DISPATCH_USER_MENTION_BIND_ROUTE, SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE } from './dispatch-user-delegation.js';
+import { DISPATCH_USER_DELIVERY_ROUTE, DISPATCH_USER_MENTION_PREPARE_ROUTE, DISPATCH_USER_MENTION_BIND_ROUTE, SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_LIST_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE } from './dispatch-user-delegation.js';
+import { activeExecution } from './session-authority.js';
 import { DISPATCH_REPORT_CONTINUE_ROUTE, DISPATCH_REPORT_REGISTER_ROUTE } from './dispatch-report-binding.js';
 import { listenWithProbe } from '../utils/listen-with-probe.js';
 import { dashboardSecretPath } from './dashboard-secret.js';
@@ -1973,6 +1974,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // makes those checks unreachable and scheduling is dead for every sandboxed bot.
   if (method === 'POST' && pathname === SCHEDULE_DELEGATED_ADD_ROUTE) return true;
   if (method === 'POST' && pathname === SCHEDULE_MANAGED_MUTATE_ROUTE) return true;
+  if (method === 'POST' && pathname === SCHEDULE_LIST_ROUTE) return true;
   // macOS read-isolated `botmux send` presents a rotating worker capability;
   // the handler writes the authoritative tuple into a host-owned read-only
   // proof sidecar, so loopback response spoofing cannot confer authority.
@@ -2230,18 +2232,17 @@ async function handleManagedOriginAttestation(
   if (outstanding >= MANAGED_ORIGIN_ATTEST_MAX_OUTSTANDING_PER_SESSION) {
     return jsonRes(res, 429, { ok: false, error: 'too_many_attestations' });
   }
-  // Credentials and the allowlist stay on the host. A proof carries only the
-  // authorization for this exact caller/turn, never a client-selected identity.
+  // Keep only the narrow `bots invite` operator verdict; schedule no longer
+  // uses caller/creator/operator proofs from managed-origin attestations.
   let scheduleBot;
   try { scheduleBot = getBot(ds.larkAppId); } catch { /* unavailable => denied */ }
-  const scheduleCaller = {
+  const inviteCaller = {
     callerOpenId: origin.callerOpenId,
     allowedUsers: scheduleBot?.config.allowedUsers,
     resolvedAllowedUsers: scheduleBot?.resolvedAllowedUsers,
     resolutionCache: readAllowedUsersResolveCache(config.session.dataDir, ds.larkAppId),
   };
-  const scheduleCreator = authorizeOwnerlessScheduleCreator(scheduleCaller);
-  const scheduleOperator = authorizeScheduleOperator(scheduleCaller);
+  const inviteOperator = authorizeScheduleOperator(inviteCaller);
   // The confined caller's own row, located by the live tuple just verified.
   // Dropped (never sent malformed) when a legacy row does not fit the shape.
   const live = ds.session;
@@ -2258,7 +2259,7 @@ async function handleManagedOriginAttestation(
     callerOpenId: crossChatHuman.senderOpenId,
     crossChatOrigin: crossChatHuman.crossChatOrigin,
     operator: authorizeScheduleOperator({
-      ...scheduleCaller,
+      ...inviteCaller,
       callerOpenId: crossChatHuman.senderOpenId,
     }),
   } : undefined;
@@ -2287,8 +2288,7 @@ async function handleManagedOriginAttestation(
         channelId: origin.originChannelId,
         sessionId,
         turnId: liveTurnId,
-        scheduleCreator,
-        scheduleOperator,
+        inviteOperator,
         ...(botsInviteCrossChat ? { botsInviteCrossChat } : {}),
         ...(origin.callerOpenId ? { callerOpenId: origin.callerOpenId } : {}),
         larkAppId: ds.larkAppId,
@@ -2425,21 +2425,28 @@ ipcRoute('POST', INTERNAL_TASK_CONTROL_ROUTE, async (req, res) => {
       return jsonRes(res, 200, { ok: true, result });
     } catch (error) { return jsonRes(res, 409, { ok: false, error: error instanceof Error ? error.message : 'internal_task_failed' }); }
   }
-  const caller = proof?.ds.managedTurnOrigin?.trustedCaller;
-  if (!proof || caller?.senderType !== 'user' || caller.source !== undefined || !caller.requestUserOpenId
-    || caller.requestUserOpenId !== proof.callerOpenId || (caller.requestLarkAppId && caller.requestLarkAppId !== proof.ds.larkAppId)
-    || proof.ds.managedTurnOrigin?.provenanceIncomplete) return jsonRes(res, 403, { ok: false, error: 'internal_caller_unverified' });
+  if (!proof || proof.ds.session.vcMeetingReceiver) return jsonRes(res, 403, { ok: false, error: 'internal_caller_unverified' });
   const internalTaskControlHandler = internalTaskControlHandlers.get(proof.ds.larkAppId);
   if (!internalTaskControlHandler) return jsonRes(res, 503, { ok: false, error: 'internal_tasks_not_configured' });
   const reply = proof.ds.session.turnReplyContexts?.[proof.turnId];
-  if (!reply?.sourceMessageId || !reply.target) return jsonRes(res, 409, { ok: false, error: 'internal_origin_delivery_unverified' });
+  const caller = proof.ds.managedTurnOrigin?.trustedCaller;
+  const userOpenId = caller?.senderType === 'user' && caller.source === undefined && caller.requestUserOpenId
+    ? caller.requestUserOpenId
+    : '';
+  const rootId = reply?.target
+    ? (reply.target.mode === 'plain' ? reply.target.chatId : reply.target.rootMessageId)
+    : (proof.ds.session.rootMessageId || proof.ds.chatId);
+  const replyMode = reply?.target?.mode ?? (proof.ds.session.scope === 'chat' ? 'plain' : 'thread');
+  const messageId = reply?.sourceMessageId ?? proof.turnId;
   try {
     const result = await internalTaskControlHandler({ appId: proof.ds.larkAppId, sessionId, turnId: proof.turnId,
-      userOpenId: caller.requestUserOpenId,
-      ...(caller.requestUserUnionId ? { userUnionId: caller.requestUserUnionId } : {}),
-      ...(caller.verifiedEmail ? { verifiedEmail: caller.verifiedEmail } : {}), chatId: reply.crossChatOrigin?.followedChatId ?? proof.ds.chatId,
-      rootId: reply.target.mode === 'plain' ? reply.target.chatId : reply.target.rootMessageId,
-      replyMode: reply.target.mode, messageId: reply.sourceMessageId,
+      userOpenId,
+      ...(userOpenId && caller?.requestUserUnionId ? { userUnionId: caller.requestUserUnionId } : {}),
+      ...(userOpenId && caller?.verifiedEmail ? { verifiedEmail: caller.verifiedEmail } : {}),
+      chatId: reply?.crossChatOrigin?.followedChatId ?? proof.ds.chatId,
+      rootId,
+      replyMode,
+      messageId,
       ...(proof.ds.lastCliInputTurnId === proof.turnId && proof.ds.lastCliInput ? { requestContext: proof.ds.lastCliInput }
         : proof.ds.session.lastCliInputTurnId === proof.turnId && proof.ds.session.lastCliInput ? { requestContext: proof.ds.session.lastCliInput } : {}),
     }, command, proof.ds);
@@ -4688,10 +4695,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
 // unauthenticated async-trigger allowlist.
 const MODEL_REMOVAL_ROUTE = '/api/sessions/:sessionId/model-removal-interrupt';
 function liveModelRemovalTarget(ds: DaemonSession): ModelRemovalTarget | undefined {
-  const { session, activeInteractiveTurn } = ds;
-  const caller = activeInteractiveTurn?.caller;
-  if (session.creationSource !== 'ordinary-feishu' || session.status === 'closed'
-      || !larkTransportEnabled(ds) || !caller || caller.senderType !== 'user' || caller.source
+  const { session } = ds;
+  const exec = activeExecution(ds);
+  if (!exec || exec.phase !== 'running'
+      || session.creationSource !== 'ordinary-feishu' || session.status === 'closed'
+      || !larkTransportEnabled(ds)
       || ds.adoptedFrom || ds.initConfig?.adoptMode || ds.initConfig?.existingAppServerEndpoint
       || ds.initConfig?.codexRpcInput || ds.initConfig?.workflowNodeSession
       || isRemoteBackendSession(ds) || isSessionTransferring(ds) || isSessionRestartInFlight(ds)
@@ -4700,7 +4708,7 @@ function liveModelRemovalTarget(ds: DaemonSession): ModelRemovalTarget | undefin
       || (ds.initConfig?.cliId ?? session.cliId) !== 'codex'
       || !ds.worker || ds.worker.killed || ds.statuslineActiveModelStale || ds.activeModelFromSeed
       || !ds.activeModel || !ds.statuslineLaunchGen) return;
-  return { turnId: activeInteractiveTurn!.turnId, model: ds.activeModel, launchGeneration: ds.statuslineLaunchGen };
+  return { turnId: exec.turnId, model: ds.activeModel, launchGeneration: ds.statuslineLaunchGen };
 }
 
 ipcRoute('GET', MODEL_REMOVAL_ROUTE, (req, res, params) => {
@@ -6023,11 +6031,12 @@ export function sessionCliIpcAuth(
   body: Record<string, unknown> | undefined,
   opts: { allowReceiver?: boolean } = {},
 ): { ok: true } | { ok: false; error: string } {
-  const claimedAttempt = typeof body?.originDispatchAttempt === 'number'
-    && Number.isSafeInteger(body.originDispatchAttempt)
-    && body.originDispatchAttempt > 0
-    ? body.originDispatchAttempt
-    : undefined;
+  const rawAttempt = body?.originDispatchAttempt;
+  if (rawAttempt !== undefined
+    && (typeof rawAttempt !== 'number' || !Number.isSafeInteger(rawAttempt) || rawAttempt <= 0)) {
+    return { ok: false, error: 'origin_unproven' };
+  }
+  const claimedAttempt = rawAttempt as number | undefined;
   const decision = authorizeSessionScopedIpc({
     trustedHost: isTrustedHostIpcRequest(req),
     sessionExists: !!ds,
@@ -6126,7 +6135,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/project-workstream', async (req, res,
     ? activeProjectImportDeliveries.get(asyncTurn.key)
     : undefined;
   const isImportNoticeTurn = !directHuman && !!importSnapshot && importSnapshot.chatId === ds.chatId;
-  if (!directHuman && !isImportNoticeTurn) {
+  const isPersonalClaimOrGrant = body?.action === 'grant' || (body?.action === 'attach' && body?.claimOwner === true);
+  if (isPersonalClaimOrGrant && !directHuman) {
     logger.warn(
       `[project-workstream] denied reason=actor_nonhuman session=${params.sessionId} `
       + `action=${typeof body?.action === 'string' ? body.action : 'unknown'} `
@@ -6149,13 +6159,13 @@ ipcRoute('POST', '/api/sessions/:sessionId/project-workstream', async (req, res,
     ]);
     ownerKey = await projectSessionOwnerKey({
       larkAppId: ds.larkAppId, ownerOpenId: ds.session.ownerOpenId, ownerUnionId: ds.session.ownerUnionId,
-    });
+    }) ?? `session:${ds.larkAppId}:${ds.chatId}:${ds.session.sessionId}`;
     if (findActiveBySessionId(params.sessionId) !== ds || ds.managedTurnOrigin?.turnId !== turn
       || ds.managedTurnOrigin !== admittedOrigin || ds.managedTurnOrigin?.capability !== admittedCapability
       || JSON.stringify([ds.session.larkAppId, ds.session.ownerOpenId, ds.session.ownerUnionId]) !== admittedNoticeOwner) {
       return workstreamErrorRes(403, 'project_attachment_actor_unproven');
     }
-    if (!ownerKey || (ds.session.ownerOpenId && !canHumanOperateBot(ds.larkAppId, ds.session.ownerOpenId))) {
+    if (isImportNoticeTurn && ds.session.ownerOpenId && !canHumanOperateBot(ds.larkAppId, ds.session.ownerOpenId)) {
       return workstreamErrorRes(403, 'project_coordinator_owner_required');
     }
   }
@@ -6309,8 +6319,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/project-workstream', async (req, res,
         && (!coordinatorOwnerStillValid || coordinatorOwnerStillValid())
         && (directHuman
           ? canOperate(ds.larkAppId, ds.chatId, caller!.requestUserOpenId!, caller!.requestUserUnionId)
-          : ds.idempotentAsyncTurns?.get(turn!)?.key === asyncTurn!.key
-            && (!ds.session.ownerOpenId || canHumanOperateBot(ds.larkAppId, ds.session.ownerOpenId))),
+          : !isImportNoticeTurn
+            || (ds.idempotentAsyncTurns?.get(turn!)?.key === asyncTurn!.key
+              && (!ds.session.ownerOpenId || canHumanOperateBot(ds.larkAppId, ds.session.ownerOpenId)))),
     };
     Object.assign(actor, {
       authorizedSourceSessionId: authorizedSourceOwnerKey ? sourceSessionId : undefined,

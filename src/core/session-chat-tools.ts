@@ -129,26 +129,38 @@ async function decide(raw: unknown, ctx: SessionChatContext | undefined, deps: S
   if (!body || typeof body !== 'object' || !ctx.turnId || body.turnId !== ctx.turnId || !ctx.isCurrent()) {
     return fail(409, 'turn_changed');
   }
-  // Never let a copied owner/env identity authorize a bot-opened or callerless turn.
+  // Reading members of the bound conversation uses the session scope itself;
+  // creating a new group / inviting new subjects changes the outer gate and
+  // still requires explicit human operator authorization.
+  if (body.action === 'members') {
+    if (body.chatId !== undefined && typeof body.chatId !== 'string') return fail(400, 'bad_chat_id');
+    const targetChatId = typeof body.chatId === 'string' ? body.chatId : ctx.chatId;
+    if (targetChatId !== ctx.chatId) {
+      const caller = ctx.callerOpenId;
+      if (!ctx.humanCaller || !caller || !OPEN_ID.test(caller)) return fail(403, 'human_caller_required');
+      trail.principal = caller;
+      const decision = await authorizeSandboxSendRoute({
+        sessionChatId: ctx.chatId, chatId: targetChatId, turnCallerOpenId: caller,
+      }, deps.route);
+      trail.target = decision.chatId;
+      if (!decision.ok) return fail(403, decision.error);
+      if (!ctx.isCurrent()) return fail(409, 'turn_changed');
+      const canRead = () => deps.route.canTalk(ctx.chatId, caller) && deps.route.canTalk(decision.chatId, caller);
+      if (!canRead()) return fail(403, 'principal_not_authorized');
+      const members = await deps.listMembers(decision.chatId);
+      if (!ctx.isCurrent()) return fail(409, 'turn_changed');
+      if (!canRead()) return fail(403, 'principal_not_authorized');
+      return { status: 200, body: { ok: true, larkAppId: ctx.larkAppId, chatId: decision.chatId, members } };
+    }
+    trail.target = ctx.chatId;
+    const members = await deps.listMembers(ctx.chatId);
+    if (!ctx.isCurrent()) return fail(409, 'turn_changed');
+    return { status: 200, body: { ok: true, larkAppId: ctx.larkAppId, chatId: ctx.chatId, members } };
+  }
   const caller = ctx.callerOpenId;
   if (!ctx.humanCaller || !caller || !OPEN_ID.test(caller)) return fail(403, 'human_caller_required');
   trail.principal = caller;
   if (!deps.route.canTalk(ctx.chatId, caller)) return fail(403, 'principal_not_authorized');
-  if (body.action === 'members') {
-    if (body.chatId !== undefined && typeof body.chatId !== 'string') return fail(400, 'bad_chat_id');
-    const decision = await authorizeSandboxSendRoute({
-      sessionChatId: ctx.chatId, chatId: body.chatId as string | undefined, turnCallerOpenId: caller,
-    }, deps.route);
-    trail.target = decision.chatId;
-    if (!decision.ok) return fail(403, decision.error);
-    if (!ctx.isCurrent()) return fail(409, 'turn_changed');
-    const canRead = () => deps.route.canTalk(ctx.chatId, caller) && deps.route.canTalk(decision.chatId, caller);
-    if (!canRead()) return fail(403, 'principal_not_authorized');
-    const members = await deps.listMembers(decision.chatId);
-    if (!ctx.isCurrent()) return fail(409, 'turn_changed');
-    if (!canRead()) return fail(403, 'principal_not_authorized');
-    return { status: 200, body: { ok: true, larkAppId: ctx.larkAppId, chatId: decision.chatId, members } };
-  }
   if (body.action !== 'create') return fail(400, 'chat_subcommand_unsupported');
   // Creating a group as the bot and inviting people from the directory is the
   // human `/group` command's act, so it needs that command's authority, not

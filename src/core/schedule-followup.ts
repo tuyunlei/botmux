@@ -8,8 +8,8 @@ export function scheduleCreatePlacement(input: {
   if (input.topLevel) return { position: 'top-level', inferredFollowup: false };
   if (input.topic || input.followActive) return { position: 'topic', inferredFollowup: false };
   const currentTopic = input.chatId === input.currentChatId && input.currentScope === 'thread'
-    && typeof input.rootMessageId === 'string' && /^om_/.test(input.rootMessageId);
-  if (input.untilDone && currentTopic) return { position: 'topic', inferredFollowup: true };
+    && typeof input.rootMessageId === 'string' && input.rootMessageId.trim().length > 0;
+  if (currentTopic) return { position: 'topic', inferredFollowup: Boolean(input.untilDone) };
   if (input.currentChatType === 'p2p' && input.currentScope !== 'chat' && input.rootMessageId) {
     return { position: 'topic', inferredFollowup: false };
   }
