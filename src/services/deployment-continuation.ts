@@ -5,7 +5,7 @@ import type { Session, TrustedCaller, WorkerToDaemon } from '../types.js';
 export interface DeploymentContinuation {
   turnId: string;
   nativeSessionId: string;
-  caller: TrustedCaller;
+  caller?: TrustedCaller;
   workerGeneration: number;
   consumedAt: number;
   /** Only retained when the history match arrived before activation ACK. */
@@ -121,13 +121,13 @@ export function deploymentContinuationTemplate(
 ): PendingCliInput | undefined {
   if (!value || value.state !== 'claimed' || !context.resumed || context.reattached
     || value.nativeSessionId !== context.nativeSessionId
-    || value.caller.requestLarkAppId !== context.appId
-    || value.caller.senderType !== 'user' || value.caller.source !== undefined
-    || !value.caller.requestUserOpenId?.startsWith('ou_')
-    || !value.turnId.startsWith('om_')) return;
-  return { content: '', turnId: value.turnId,
-    turnCallerOpenId: value.caller.requestUserOpenId,
-    trustedCaller: { ...value.caller, source: 'failed_turn_recovery' } };
+    || (value.caller && value.caller.requestLarkAppId !== context.appId)) return;
+  return {
+    content: '',
+    turnId: value.turnId,
+    ...(value.caller?.requestUserOpenId ? { turnCallerOpenId: value.caller.requestUserOpenId } : {}),
+    ...(value.caller ? { trustedCaller: { ...value.caller, source: 'failed_turn_recovery' } } : {}),
+  };
 }
 
 export function recordDeploymentContinuation(
@@ -137,23 +137,21 @@ export function recordDeploymentContinuation(
   persist: (previous: DeploymentContinuationRecord | undefined) => void,
 ): boolean {
   const caller = context.caller;
-  if (receipt.ordinaryInteractive !== true || receipt.proofKind !== 'codex_history_match' || !receipt.nativeSessionId
+  if (receipt.proofKind !== 'codex_history_match' || !receipt.nativeSessionId
     || !checkpointEligible(session, receipt.turnId, receipt.queuedActivationToken) || context.rpc
     || receipt.dispatchAttempt !== undefined || session.cancelledActivationTurnIds?.includes(receipt.turnId)
     || session.workerGeneration !== context.workerGeneration
     || (session.cliSessionId !== undefined && receipt.nativeSessionId !== session.cliSessionId)
     || session.durablePrimaryInputCommits?.some(commit => commit.turnId === receipt.turnId)
-    || context.currentTurnId !== receipt.turnId || !receipt.turnId.startsWith('om_')
-    || caller?.senderType !== 'user' || caller.source !== undefined
-    || caller.requestLarkAppId !== session.larkAppId
-    || !caller.requestUserOpenId?.startsWith('ou_')
+    || context.currentTurnId !== receipt.turnId
+    || (caller && caller.requestLarkAppId !== session.larkAppId)
     || (session.deploymentContinuation?.turnId === receipt.turnId
       && (session.deploymentContinuation.state === 'cancelled'
         || (session.deploymentContinuation.state === 'claimed'
           && session.deploymentContinuation.workerGeneration >= context.workerGeneration)))) return false;
   setDeploymentContinuation(session, {
     turnId: receipt.turnId, nativeSessionId: receipt.nativeSessionId,
-    caller: { ...caller }, workerGeneration: context.workerGeneration,
+    ...(caller ? { caller: { ...caller } } : {}), workerGeneration: context.workerGeneration,
     ...(session.queuedActivationPending ? { queuedActivationToken: receipt.queuedActivationToken } : {}),
     consumedAt: Date.now(), state: 'running',
   }, persist);

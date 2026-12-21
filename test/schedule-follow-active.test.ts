@@ -72,6 +72,8 @@ const {
   applyFollowActive,
   followActiveOpenedFreshTopic,
   recordFollowActiveFreshTopic,
+  followActiveTaskCausalKey,
+  recordAcceptedSessionActivity,
 } = await import('../src/core/schedule-follow-active.js');
 const { markSessionActivity, stampHumanActivity } = await import('../src/core/session-activity.js');
 
@@ -111,7 +113,19 @@ function task(overrides: Partial<ScheduledTask> = {}): ScheduledTask {
 // The origin topic still has an active session (bot-only is enough: "open" is
 // about the session existing, not about who spoke last).
 const originOpen = () => session({ rootMessageId: 'om_origin', lastMessageAt: '2026-01-01T05:00:00.000Z' });
-const liveHuman = (root = 'om_live', at = '2026-01-01T12:00:00.000Z') => session({ rootMessageId: root, lastHumanMessageAt: at });
+const liveActivity = (
+  root = 'om_live',
+  at = '2026-01-01T12:00:00.000Z',
+  key = '',
+  seq = 1,
+  larkAppId = 'cli_app_1',
+) => session({
+  rootMessageId: root,
+  larkAppId,
+  recentActivities: [{ key, at, seq }],
+});
+const selfTaskKey = followActiveTaskCausalKey({ larkAppId: 'cli_app_1', id: 'task-1' });
+const otherTaskKey = followActiveTaskCausalKey({ larkAppId: 'cli_app_1', id: 'task-2' });
 
 beforeEach(() => {
   findActiveThreadSessionsByChat.mockReset();
@@ -124,12 +138,12 @@ beforeEach(() => {
 describe('isTopicOpen', () => {
   it('is true when an active thread session exists under the root, regardless of who spoke', () => {
     expect(isTopicOpen(CHAT, 'om_origin', [originOpen()])).toBe(true);
-    expect(isTopicOpen(CHAT, 'om_origin', [liveHuman('om_origin')])).toBe(true);
+    expect(isTopicOpen(CHAT, 'om_origin', [liveActivity('om_origin')])).toBe(true);
   });
 
   it('is false when no active session holds the root — closed, or never engaged', () => {
     expect(isTopicOpen(CHAT, 'om_origin', [])).toBe(false);
-    expect(isTopicOpen(CHAT, 'om_origin', [liveHuman('om_other')])).toBe(false);
+    expect(isTopicOpen(CHAT, 'om_origin', [liveActivity('om_other')])).toBe(false);
     expect(isTopicOpen(CHAT, undefined, [originOpen()])).toBe(false);
   });
 
@@ -140,77 +154,99 @@ describe('isTopicOpen', () => {
   });
 });
 
-describe('pickMostRecentHumanTopic', () => {
-  it('picks the root with the newest human activity', () => {
+describe('pickMostRecentHumanTopic (external accepted activity)', () => {
+  it('picks the root with the newest accepted activity excluding the task itself', () => {
     const root = pickMostRecentHumanTopic(CHAT, [
-      session({ rootMessageId: 'om_old', lastHumanMessageAt: '2026-01-01T10:00:00.000Z' }),
-      session({ rootMessageId: 'om_new', lastHumanMessageAt: '2026-01-01T12:00:00.000Z' }),
-      session({ rootMessageId: 'om_mid', lastHumanMessageAt: '2026-01-01T11:00:00.000Z' }),
-    ]);
+      liveActivity('om_self_only', '2026-01-01T23:59:00.000Z', selfTaskKey),
+      liveActivity('om_old', '2026-01-01T10:00:00.000Z', otherTaskKey),
+      liveActivity('om_new', '2026-01-01T12:00:00.000Z', ''),
+      liveActivity('om_mid', '2026-01-01T11:00:00.000Z', otherTaskKey),
+    ], selfTaskKey);
     expect(root).toBe('om_new');
   });
 
-  it('ignores bot-only activity: lastMessageAt alone never qualifies a topic', () => {
-    // The sentinel's own topic was just written by the bot (lastMessageAt is
-    // the newest of all) but no human has spoken there.
+  it('breaks ties by seq then lexicographical rootMessageId and lets other tasks qualify', () => {
     const root = pickMostRecentHumanTopic(CHAT, [
+      liveActivity('om_z', '2026-01-01T12:00:00.000Z', otherTaskKey, 2),
+      liveActivity('om_a', '2026-01-01T12:00:00.000Z', otherTaskKey, 2),
+      liveActivity('om_low_seq', '2026-01-01T12:00:00.000Z', '', 1),
+    ], selfTaskKey);
+    expect(root).toBe('om_a');
+  });
+
+  it('ignores legacy lastHumanMessageAt-only rows and lastMessageAt alone', () => {
+    const root = pickMostRecentHumanTopic(CHAT, [
+      session({ rootMessageId: 'om_legacy_human', lastHumanMessageAt: '2026-01-01T23:00:00.000Z' }),
       session({ rootMessageId: 'om_bot_only', lastMessageAt: '2026-01-01T23:00:00.000Z' }),
-      session({ rootMessageId: 'om_human', lastMessageAt: '2026-01-01T09:00:00.000Z', lastHumanMessageAt: '2026-01-01T09:00:00.000Z' }),
-    ]);
-    expect(root).toBe('om_human');
+      liveActivity('om_other_task', '2026-01-01T09:00:00.000Z', otherTaskKey),
+    ], selfTaskKey);
+    expect(root).toBe('om_other_task');
   });
 
   it('ignores chat-scope rows, other chats, missing roots and roots equal to the chat id', () => {
     const root = pickMostRecentHumanTopic(CHAT, [
-      session({ rootMessageId: 'om_chat_scope', scope: 'chat', lastHumanMessageAt: '2026-01-01T23:00:00.000Z' }),
-      session({ chatId: OTHER_CHAT, rootMessageId: 'om_elsewhere', lastHumanMessageAt: '2026-01-01T22:00:00.000Z' }),
-      session({ rootMessageId: CHAT, lastHumanMessageAt: '2026-01-01T21:00:00.000Z' }),
-      session({ rootMessageId: undefined, lastHumanMessageAt: '2026-01-01T20:00:00.000Z' }),
-      session({ rootMessageId: 'om_bad_ts', lastHumanMessageAt: 'not-a-date' }),
-      session({ rootMessageId: 'om_ok', lastHumanMessageAt: '2026-01-01T01:00:00.000Z' }),
-    ]);
+      session({ rootMessageId: 'om_chat_scope', scope: 'chat', recentActivities: [{ key: '', at: '2026-01-01T23:00:00.000Z', seq: 1 }] }),
+      session({ chatId: OTHER_CHAT, rootMessageId: 'om_elsewhere', recentActivities: [{ key: '', at: '2026-01-01T22:00:00.000Z', seq: 1 }] }),
+      session({ rootMessageId: CHAT, recentActivities: [{ key: '', at: '2026-01-01T21:00:00.000Z', seq: 1 }] }),
+      session({ rootMessageId: undefined, recentActivities: [{ key: '', at: '2026-01-01T20:00:00.000Z', seq: 1 }] }),
+      session({ rootMessageId: 'om_bad_ts', recentActivities: [{ key: '', at: 'not-a-date', seq: 1 }] }),
+      liveActivity('om_ok', '2026-01-01T01:00:00.000Z', ''),
+    ], selfTaskKey);
     expect(root).toBe('om_ok');
   });
 
-  it('returns undefined when no candidate has human activity', () => {
+  it('returns undefined when no candidate has external accepted activity', () => {
     expect(pickMostRecentHumanTopic(CHAT, [])).toBeUndefined();
     expect(pickMostRecentHumanTopic(CHAT, [session({ rootMessageId: 'om_x' })])).toBeUndefined();
+  });
+
+  it('recordAcceptedSessionActivity keeps the two newest distinct causal keys', () => {
+    const s = session({ rootMessageId: 'om_x' });
+    recordAcceptedSessionActivity(s, selfTaskKey, '2026-01-01T01:00:00.000Z');
+    recordAcceptedSessionActivity(s, '', '2026-01-01T02:00:00.000Z');
+    recordAcceptedSessionActivity(s, selfTaskKey, '2026-01-01T03:00:00.000Z');
+    expect(s.recentActivities).toHaveLength(2);
+    expect(s.recentActivities?.[0]?.key).toBe(selfTaskKey);
+    expect(s.recentActivities?.[1]?.key).toBe('');
+    expect(isTopicHumanHeld(CHAT, 'om_x', [s], selfTaskKey)).toBe(true);
   });
 });
 
 describe('isTopicHumanHeld', () => {
-  it('needs an open session under the root that has seen a human message', () => {
-    expect(isTopicHumanHeld(CHAT, 'om_origin', [liveHuman('om_origin')])).toBe(true);
-    expect(isTopicHumanHeld(CHAT, 'om_origin', [originOpen()])).toBe(false);
-    expect(isTopicHumanHeld(CHAT, 'om_origin', [liveHuman('om_other')])).toBe(false);
-    expect(isTopicHumanHeld(CHAT, 'om_origin', [session({ rootMessageId: 'om_origin', lastHumanMessageAt: 'not-a-date' })])).toBe(false);
-    expect(isTopicHumanHeld(CHAT, undefined, [liveHuman('om_origin')])).toBe(false);
+  it('needs an open session under the root with accepted activity outside the task itself', () => {
+    expect(isTopicHumanHeld(CHAT, 'om_origin', [liveActivity('om_origin', '2026-01-01T12:00:00.000Z', '')], selfTaskKey)).toBe(true);
+    expect(isTopicHumanHeld(CHAT, 'om_origin', [liveActivity('om_origin', '2026-01-01T12:00:00.000Z', selfTaskKey)], selfTaskKey)).toBe(false);
+    expect(isTopicHumanHeld(CHAT, 'om_origin', [liveActivity('om_origin', '2026-01-01T12:00:00.000Z', otherTaskKey)], selfTaskKey)).toBe(true);
+    expect(isTopicHumanHeld(CHAT, 'om_origin', [originOpen()], selfTaskKey)).toBe(false);
+    expect(isTopicHumanHeld(CHAT, 'om_origin', [liveActivity('om_other')], selfTaskKey)).toBe(false);
+    expect(isTopicHumanHeld(CHAT, 'om_origin', [session({ rootMessageId: 'om_origin', recentActivities: [{ key: '', at: 'not-a-date', seq: 1 }] })], selfTaskKey)).toBe(false);
+    expect(isTopicHumanHeld(CHAT, undefined, [liveActivity('om_origin')], selfTaskKey)).toBe(false);
   });
 });
 
 describe('resolveFollowActiveRoot — four steps', () => {
-  it('step 1: the landing point is open AND human-held → stay, even if a human spoke elsewhere more recently', () => {
-    const r = resolveFollowActiveRoot({ chatId: CHAT, rootMessageId: 'om_origin' }, () => [
-      liveHuman('om_origin', '2026-01-01T08:00:00.000Z'),
-      liveHuman('om_live', '2026-01-01T12:00:00.000Z'),
+  it('step 1: the landing point is open AND externally held → stay, even if another topic is newer', () => {
+    const r = resolveFollowActiveRoot({ id: 'task-1', larkAppId: 'cli_app_1', chatId: CHAT, rootMessageId: 'om_origin' }, () => [
+      liveActivity('om_origin', '2026-01-01T08:00:00.000Z', otherTaskKey),
+      liveActivity('om_live', '2026-01-01T12:00:00.000Z', ''),
     ]);
     expect(r).toEqual({ rootMessageId: 'om_origin', source: 'retained' });
   });
 
-  it('step 2: the landing point was closed → the most recently human-active open topic', () => {
-    const r = resolveFollowActiveRoot({ chatId: CHAT, rootMessageId: 'om_origin' }, () => [
-      liveHuman('om_older', '2026-01-01T10:00:00.000Z'),
-      liveHuman('om_live', '2026-01-01T12:00:00.000Z'),
+  it('step 2: the landing point was closed → most recently active open topic (excluding cross-app)', () => {
+    const r = resolveFollowActiveRoot({ id: 'task-1', larkAppId: 'cli_app_1', chatId: CHAT, rootMessageId: 'om_origin' }, () => [
+      liveActivity('om_foreign_app', '2026-01-01T23:00:00.000Z', '', 9, 'cli_other_app'),
+      liveActivity('om_older', '2026-01-01T10:00:00.000Z', otherTaskKey),
+      liveActivity('om_live', '2026-01-01T12:00:00.000Z', ''),
     ]);
     expect(r).toEqual({ rootMessageId: 'om_live', source: 'active' });
   });
 
-  it('step 2 also applies to a landing point that is open but bot-only: the task does not pin itself', () => {
-    // The task opened om_origin itself (step 4 on an earlier fire) and is the
-    // only writer there; a person is active in om_live. Before the reorder,
-    // the bot-only session counted as "open" under step 1 and the task never
-    // left its own topic.
-    const r = resolveFollowActiveRoot({ chatId: CHAT, rootMessageId: 'om_origin' }, () => [originOpen(), liveHuman()]);
+  it('step 2 also applies when the landing point has only the task itself: it does not pin itself', () => {
+    const r = resolveFollowActiveRoot({ id: 'task-1', larkAppId: 'cli_app_1', chatId: CHAT, rootMessageId: 'om_origin' }, () => [
+      liveActivity('om_origin', '2026-01-01T23:00:00.000Z', selfTaskKey),
+      liveActivity('om_live', '2026-01-01T12:00:00.000Z', otherTaskKey),
+    ]);
     expect(r).toEqual({ rootMessageId: 'om_live', source: 'active' });
   });
 
@@ -243,13 +279,13 @@ describe('applyFollowActive', () => {
   it('returns the task untouched when followActive is not set', () => {
     const persist = vi.fn();
     const t = task({ followActive: undefined });
-    expect(applyFollowActive(t, { listCandidates: () => [liveHuman()], persist })).toBe(t);
+    expect(applyFollowActive(t, { listCandidates: () => [liveActivity()], persist })).toBe(t);
     expect(persist).not.toHaveBeenCalled();
   });
 
   it('leaves tasks parked at top-level / new-topic alone even if the flag is still set', () => {
     const persist = vi.fn();
-    const list = () => [liveHuman()];
+    const list = () => [liveActivity()];
     for (const executionPosition of ['top-level', 'new-topic'] as const) {
       const t = task({ executionPosition, scope: 'chat', rootMessageId: undefined });
       expect(applyFollowActive(t, { listCandidates: list, persist })).toBe(t);
@@ -257,14 +293,14 @@ describe('applyFollowActive', () => {
     expect(persist).not.toHaveBeenCalled();
   });
 
-  it('step 1: a human-held landing point is kept as-is and nothing is persisted', () => {
+  it('step 1: an externally held landing point is kept as-is and nothing is persisted', () => {
     const persist = vi.fn();
     const t = task();
-    expect(applyFollowActive(t, { listCandidates: () => [liveHuman('om_origin', '2026-01-01T08:00:00.000Z'), liveHuman()], persist })).toBe(t);
+    expect(applyFollowActive(t, { listCandidates: () => [liveActivity('om_origin', '2026-01-01T08:00:00.000Z'), liveActivity()], persist })).toBe(t);
     expect(persist).not.toHaveBeenCalled();
   });
 
-  it('step 3: a bot-only landing point with no human topic anywhere is kept as-is, nothing persisted', () => {
+  it('step 3: a landing point with no external activity anywhere is kept as-is, nothing persisted', () => {
     const persist = vi.fn();
     const t = task();
     expect(applyFollowActive(t, { listCandidates: () => [originOpen()], persist })).toBe(t);
@@ -272,10 +308,10 @@ describe('applyFollowActive', () => {
     expect(followActiveOpenedFreshTopic(t, t)).toBe(false);
   });
 
-  it('step 2: re-targets to the human-active topic and persists the new landing point (with the task appId)', () => {
+  it('step 2: re-targets to the externally active topic and persists the new landing point (with the task appId)', () => {
     const persist = vi.fn();
     const out = applyFollowActive(task(), {
-      listCandidates: () => [liveHuman('om_live', '2026-01-01T12:00:00.000Z'), liveHuman('om_older', '2026-01-01T08:00:00.000Z')],
+      listCandidates: () => [liveActivity('om_live', '2026-01-01T12:00:00.000Z'), liveActivity('om_older', '2026-01-01T08:00:00.000Z')],
       persist,
     });
     expect(out.rootMessageId).toBe('om_live');
@@ -287,7 +323,7 @@ describe('applyFollowActive', () => {
 
   it('step 2: still fires into the resolved topic when persisting fails', () => {
     const out = applyFollowActive(task(), {
-      listCandidates: () => [liveHuman()],
+      listCandidates: () => [liveActivity()],
       persist: () => { throw new Error('disk full'); },
     });
     expect(out.rootMessageId).toBe('om_live');
@@ -295,7 +331,7 @@ describe('applyFollowActive', () => {
 
   it('step 2: the scheduled execution path can require persistence and fail closed', () => {
     expect(() => applyFollowActive(task(), {
-      listCandidates: () => [liveHuman()],
+      listCandidates: () => [liveActivity()],
       persist: () => { throw new Error('sidecar corrupt'); },
       persistRequired: true,
     })).toThrow('sidecar corrupt');
@@ -323,7 +359,7 @@ describe('applyFollowActive', () => {
   });
 
   it('by default reads candidates across bots via session-store and persists via schedule-store', () => {
-    findActiveThreadSessionsByChat.mockImplementation(() => [liveHuman('om_other_bot_topic')]);
+    findActiveThreadSessionsByChat.mockImplementation(() => [liveActivity('om_other_bot_topic')]);
     const out = applyFollowActive(task());
     expect(findActiveThreadSessionsByChat).toHaveBeenCalledWith(CHAT);
     expect(out.rootMessageId).toBe('om_other_bot_topic');
@@ -375,7 +411,7 @@ describe('step 4 completion', () => {
     const out = applyFollowActive(next, {
       listCandidates: () => [
         session({ rootMessageId: 'om_fresh', lastMessageAt: '2026-01-02T00:00:00.000Z' }),
-        liveHuman('om_live', '2026-01-01T23:00:00.000Z'),
+        liveActivity('om_live', '2026-01-01T23:00:00.000Z'),
       ],
       persist,
     });
