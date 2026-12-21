@@ -33,7 +33,7 @@ export function failedTurnCaller(
       && caller.requestLarkAppId === ds.larkAppId
       && caller.requestUserOpenId?.startsWith('ou_')
     ) {
-      return { ...caller, senderType: 'user' };
+      return { ...caller };
     }
     // An explicit foreign/bot caller cannot be replaced by reply metadata.
     return;

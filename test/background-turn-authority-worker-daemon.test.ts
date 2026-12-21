@@ -2497,7 +2497,7 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
     expect(h.authority.snapshot()?.turnId).toBe('om_turn_a');
 
     // Back to busy (isPromptReady=false): owner (User A) arrives via IPC behind queued schedule ->
-    // promotes past schedule, supersedes idle hold, writes immediately, and leaves schedule queued!
+    // strict FIFO: schedule stays at head and owner waits behind it without promoting past schedule!
     h.env.isPromptReady = false;
     const execOwner = h.controller.admitInput('om_owner_followup');
     h.scope.noteAdmission({ ref: execOwner, phase: 'queued' });
@@ -2506,30 +2506,20 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
     await Promise.resolve();
     await h.drainIpc();
 
-    expect(written).toEqual(['owner question']);
-    expect(h.hold.isIdleWaiting()).toBe(false);
-    expect(h.authority.snapshot()?.turnId).toBe('om_owner_followup');
-    expect(h.env.pendingMessages.map((m: any) => m.turnId)).toEqual([scheduleMsg.turnId]);
+    expect(written).toEqual([]);
+    expect(h.hold.isIdleWaiting()).toBe(true);
+    expect(h.env.pendingMessages.map((m: any) => m.turnId)).toEqual([scheduleMsg.turnId, 'om_owner_followup']);
     expect(h.env.armInputDeliveryQuarantine).not.toHaveBeenCalled();
 
-    // 3B-allow: once owner turn enters HELD_WAITING_BG and CLI becomes idle (isPromptReady=true),
-    // scheduled admission returning 'allow' supersedes the idle hold and drains the schedule.
-    h.scope.run(h.runtimeBinding, () => {
-      h.env.observeClaudeBackgroundTasks([
-        { type: 'user', uuid: 'u2', timestamp: evIso(t0 + 400), toolUseResult: { backgroundTaskId: 'bg_sched_allow' }, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't2', content: 'bg' }] } },
-        { type: 'system', subtype: 'turn_duration', uuid: 'd2', timestamp: evIso(t0 + 500) },
-      ]);
-      h.env.emitTurnTerminal('om_owner_followup', 'completed');
-    }, execOwner);
-    await h.drainIpc();
-    expect(h.hold.isIdleWaiting()).toBe(true);
+    // 3B-allow: once CLI becomes idle (isPromptReady=true), scheduled admission returning 'allow'
+    // supersedes the idle hold and drains the queue in FIFO order (schedule first, then owner).
     h.env.isPromptReady = true;
     h.env.requestScheduledWriteAdmission = vi.fn(async () => 'allow');
     const execSched = h.controller.admitInput(scheduleMsg.turnId);
     h.scope.noteAdmission({ ref: execSched, phase: 'queued' });
     await h.scope.run(h.runtimeBinding, () => realFlushPending(), execSched);
     await h.drainIpc();
-    expect(written).toEqual(['owner question', 'scheduled patrol']);
+    expect(written).toEqual(['scheduled patrol', 'owner question']);
     expect(h.hold.isIdleWaiting()).toBe(false);
     expect(h.env.pendingMessages).toEqual([]);
   });
@@ -2691,7 +2681,8 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
     flushSpy.mockClear();
 
     // Clear activeTurnAuthority so releaseActiveTurnAuthority returns false ->
-    // proves the !released fallback in applyBackgroundAuthorityTransition re-kicks flushPending exactly once!
+    // proves the !released fallback in applyBackgroundAuthorityTransition re-kicks flushPending exactly once.
+    // Under strict FIFO, the queued schedule stays ahead of om_after_wake (no human jumping).
     h.authority.clear();
     h.scope.run(h.runtimeBinding, () => {
       h.env.observeClaudeBackgroundTasks([
@@ -2703,11 +2694,15 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
     await h.drainIpc();
 
     expect(flushSpy).toHaveBeenCalledTimes(1);
+    expect(h.env.pendingMessages).toEqual([schedule, human]);
+    expect(h.env.armInputDeliveryQuarantine).not.toHaveBeenCalled();
+
+    // Advance queue by removing the schedule head so om_after_wake starts cleanly.
+    h.env.pendingMessages.shift();
+    await h.env.flushPending();
     expect(h.hold.phase()).toBe('FOREGROUND');
     expect(h.hold.owner()).toEqual({ turnId: 'om_after_wake' });
     expect(written).toEqual(['after wake']);
-    expect(h.env.pendingMessages).toEqual([schedule]);
-    expect(h.env.armInputDeliveryQuarantine).not.toHaveBeenCalled();
 
     // Also verify normal released===true revoke schedules flushPending once (no double-kick).
     h.scope.run(h.runtimeBinding, () => {

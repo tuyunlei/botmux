@@ -366,7 +366,8 @@ describe('controlled failed-turn recovery', () => {
               ...(turnId.startsWith('om_') ? { failedTurnOrigin: { messageId: turnId, chatId: 'oc_chat' } } : {}),
             } }));
         expect(permissions.canTalk).not.toHaveBeenCalled();
-        expect(failedTurnCaller(ds, ds.activeInteractiveTurn.turnId)).toBeUndefined();
+        expect(ds.activeInteractiveTurn).toBeUndefined();
+        expect(failedTurnCaller(ds, turnId)).toBeUndefined();
       });
 
     it('preserves an exact top-level destination for a flat chat', async () => {

@@ -59,13 +59,13 @@ export function currentNextStepTurnId(ds: DaemonSession): string | undefined {
   const routes = [ds.currentReplyTarget?.turnId, ds.session.currentReplyTarget?.turnId];
   const lineage = [...inputs, ...routes];
   const terminalKnown = ds.lastTurnTerminalTurnId !== undefined || ds.lastTurnTerminalStatus !== undefined;
-  const humanActivity = Math.max(ds.lastHumanMessageAt ?? 0, ds.lastDirectTerminalInputAt ?? 0);
+  const directActivity = ds.lastDirectTerminalInputAt ?? 0;
   const held = ds.session.silentScheduleNextStep;
   if (held && inputs.includes(held.scheduledTurnId)) {
     if (ds.session.nextStepRevocations?.replyIds.includes(held.replyTurnId)) return;
     // A schedule can overwrite both replay and routing. Never infer a previous
-    // owner from silence alone: a newer ordinary input may have intervened.
-    if (ds.lastMessageAt !== held.at || humanActivity > held.at || !isSilentScheduledTurn(ds, held.scheduledTurnId)
+    // owner from silence alone: a newer accepted input may have intervened.
+    if (ds.lastMessageAt !== held.at || directActivity > held.at || !isSilentScheduledTurn(ds, held.scheduledTurnId)
       || isTurnBlocked(ds, held.replyTurnId) || isTurnBlocked(ds, held.scheduledTurnId)
       || (current !== undefined && current !== held.replyTurnId)
       || lineage.some(id => id !== undefined && id !== held.scheduledTurnId && id !== held.replyTurnId)) return;
@@ -79,8 +79,10 @@ export function currentNextStepTurnId(ds: DaemonSession): string | undefined {
   const turnId = current ?? last?.turnId;
   if (!turnId || ds.session.nextStepRevocations?.replyIds.includes(turnId) || isTurnDisplacedByInput(ds, turnId)
     || isTurnBlocked(ds, turnId) || lineage.some(id => id !== undefined && id !== turnId)) return;
-  // A human input can be admitted before its attachments and CLI payload are ready.
-  if (last?.turnId === turnId && humanActivity > last.at) return;
+  // Any accepted input or direct terminal intervention supersedes the old turn;
+  // exact input/routing lineage wins over the turn's own slightly later stamp.
+  if (last?.turnId === turnId && (directActivity > last.at
+    || (!lineage.includes(turnId) && ds.lastMessageAt > last.at))) return;
   // Exact input/routing lineage wins over the turn's own slightly later activity stamp.
   if (last?.turnId === turnId && last.startedAt !== undefined && !lineage.includes(turnId)
     && ds.lastMessageAt > Math.max(last.startedAt, last.heldThrough ?? 0)) return;
