@@ -573,10 +573,10 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     ]);
     expect(restoreRemoteActiveTurnOwner(ds, 'om_recovered')).toBe(true);
     expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, caller)).toBe(caller);
-    // Preserve the existing same-app interactive collaboration rule.
-    expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, {
-      ...caller, requestUserOpenId: 'ou_collaborator',
-    })).toEqual(caller);
+    // Single-turn model: another authenticated same-app caller steers as itself
+    // instead of borrowing the active turn owner's identity.
+    const collaborator = { ...caller, requestUserOpenId: 'ou_collaborator' };
+    expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, collaborator)).toEqual(collaborator);
     expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, {
       ...caller, requestLarkAppId: 'cli_foreign',
     })).toBeUndefined();

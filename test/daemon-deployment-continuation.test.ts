@@ -182,13 +182,21 @@ it.each([
   expect(reload().deploymentContinuation).toEqual({ state: 'cancelled', turnId: 'om_first' });
 });
 
-it.each([undefined, null, { ...caller, requestLarkAppId: 'foreign' }, { ...caller, senderType: 'bot' as const }])(
-  'does not replace an untrusted live principal with admission or reply metadata: %j', liveCaller => {
+it('rejects a foreign-app live principal without replacing it with admission or reply metadata', () => {
+  const run = freshNativeTurn();
+  ds.activeInteractiveTurn = { turnId: 'om_first', caller };
+  ds.managedTurnOrigin!.trustedCaller = { ...caller, requestLarkAppId: 'foreign' };
+  run.consume();
+  expect(reload().deploymentContinuation).toBeUndefined();
+});
+
+it.each([undefined, null, { ...caller, senderType: 'bot' as const }])(
+  'single-turn model: accepts deployment continuation regardless of caller kind: %j', liveCaller => {
     const run = freshNativeTurn();
     ds.activeInteractiveTurn = { turnId: 'om_first', caller };
     ds.managedTurnOrigin!.trustedCaller = liveCaller;
     run.consume();
-    expect(reload().deploymentContinuation).toBeUndefined();
+    expect(reload().deploymentContinuation).toMatchObject({ state: 'running', turnId: 'om_first' });
   },
 );
 

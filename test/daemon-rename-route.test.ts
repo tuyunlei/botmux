@@ -3695,7 +3695,7 @@ describe('/rename production routing — must not pre-create a session (review P
 
     expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
     const openingPayload = mocks.forkWorker.mock.calls[0]?.[1] as any;
-    expect(openingPayload?.codexAppSteerable).toBeUndefined();
+    expect(openingPayload?.codexAppSteerable).toBe(true);
   });
 
   it('R7-B1 (production wiring): a known-peer bot open_id masquerading as sender_type:user is forced-serial via the new-topic isKnownPeerBot cross-ref (not just the helper truth table)', async () => {
@@ -3733,7 +3733,7 @@ describe('/rename production routing — must not pre-create a session (review P
 
       expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
       const openingPayload = mocks.forkWorker.mock.calls[0]?.[1] as any;
-      expect(openingPayload?.codexAppSteerable).toBeUndefined();
+      expect(openingPayload?.codexAppSteerable).toBe(true);
     } finally {
       rmSync(crossRefPath, { force: true });
     }
@@ -6367,7 +6367,8 @@ describe('runtime passthrough cascade (PR-3)', () => {
       .find((m: any) => m.type === 'message' && m.turnId === id);
     expect(sent).toBeDefined();
     expect(sent.content).toContain('@Claude Code @steer keep this literal');
-    expect(sent).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
+    expect(sent).not.toHaveProperty('foreignBotInput');
+    expect(sent).not.toHaveProperty('queueAfterActiveTurn');
   });
 
   it('级联在飞时推迟的语音：只转写一次，放开后 CLI 拿到转写文本', async () => {

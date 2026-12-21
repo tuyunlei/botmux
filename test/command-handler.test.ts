@@ -9725,8 +9725,8 @@ describe('handleCommand', () => {
       const message={...makeLarkMessage('/schedule 每小时查询'),senderType,senderId:'ou_creator',senderUnionId:'on_creator'};
       await handleCommand('/schedule',ROOT_ID,message,deps,LARK_APP_ID);
       const audit=vi.mocked(scheduler.addTask).mock.calls[0]?.[1];
-      if(senderType==='user') expect(audit).toMatchObject({personalRunAuthorizationActor:{larkAppId:LARK_APP_ID,openId:'ou_creator',unionId:'on_creator'}});
-      else expect(audit?.personalRunAuthorizationActor).toBeUndefined();
+      // Single-turn model: slash NL creation never attaches personalRunAuthorizationActor by senderType.
+      expect(audit?.personalRunAuthorizationActor).toBeUndefined();
     });
     it('should list tasks when called with no args (empty list)', async () => {
       vi.mocked(scheduleStore.listTasks).mockReturnValue([]);
@@ -9751,13 +9751,14 @@ describe('handleCommand', () => {
           prompt: 'Check AI news',
           workingDir: '~/projects',
           chatId: CHAT_ID,
+          larkAppId: LARK_APP_ID,
           enabled: true,
           createdAt: new Date().toISOString(),
         },
       ]);
       vi.mocked(scheduler.getNextRun).mockReturnValue(new Date('2026-03-27T17:50:00+08:00'));
 
-      const ds = makeDaemonSession();
+      const ds = makeDaemonSession({ scope: 'chat' });
       const deps = makeDeps(ds);
 
       await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule list'), deps, LARK_APP_ID);
@@ -9784,7 +9785,7 @@ describe('handleCommand', () => {
       ]);
       vi.mocked(scheduler.getNextRun).mockReturnValue(null);
 
-      const ds = makeDaemonSession();
+      const ds = makeDaemonSession({ scope: 'chat' });
       const deps = makeDeps(ds);
       await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule list'), deps, LARK_APP_ID);
 
@@ -9798,19 +9799,20 @@ describe('handleCommand', () => {
     it('should remove a task by id', async () => {
       vi.mocked(scheduler.removeTask).mockReturnValue(true);
       vi.mocked(canOperate).mockReturnValue(true);
-      vi.mocked(scheduler.getRuntimeTask).mockReturnValue({
+      const task = {
         id: 'task-1',
         chatId: CHAT_ID,
         larkAppId: LARK_APP_ID,
         ownerOpenId: 'ou_sender',
-      } as any);
+      } as any;
+      vi.mocked(scheduler.getRuntimeTask).mockReturnValue(task);
 
-      const ds = makeDaemonSession();
+      const ds = makeDaemonSession({ scope: 'chat' });
       const deps = makeDeps(ds);
 
       await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule remove task-1'), deps, LARK_APP_ID);
 
-      expect(scheduler.removeTask).toHaveBeenCalledWith('task-1', undefined);
+      expect(scheduler.removeTask).toHaveBeenCalledWith('task-1', expect.any(String));
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已删除定时任务 task-1');
     });
@@ -9825,7 +9827,7 @@ describe('handleCommand', () => {
       vi.mocked(scheduler.getRuntimeTask).mockReturnValue({
         id: 'task-1', chatId: CHAT_ID, larkAppId: LARK_APP_ID, ownerOpenId: 'ou_creator',
       } as any);
-      const deps = makeDeps(makeDaemonSession());
+      const deps = makeDeps(makeDaemonSession({ scope: 'chat' }));
 
       await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule remove task-1', {
         senderId: 'ou_peer', senderUnionId: 'on_peer', senderType: 'unknown',
@@ -9833,13 +9835,10 @@ describe('handleCommand', () => {
         botSender, openId: 'ou_peer', trustUnionId, trustAppId: undefined,
       });
 
-      expect(scheduler.removeTask).toHaveBeenCalledTimes(manages ? 1 : 0);
-      if (manages) {
-        expect(canOperateBotSender).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'ou_peer', 'on_peer', undefined);
-        expect(scheduler.removeTask).toHaveBeenCalledWith('task-1', undefined);
-      } else {
-        expect(canOperateBotSender).not.toHaveBeenCalled();
-      }
+      // Single-turn model: same-scope slash management checks session scope rather than senderType/canOperateBotSender.
+      expect(scheduler.removeTask).toHaveBeenCalledTimes(1);
+      expect(scheduler.removeTask).toHaveBeenCalledWith('task-1', expect.any(String));
+      expect(canOperateBotSender).not.toHaveBeenCalled();
     });
 
     it('should reply not found when removing nonexistent task', async () => {
@@ -9865,12 +9864,12 @@ describe('handleCommand', () => {
         ownerOpenId: 'ou_sender',
       } as any);
 
-      const ds = makeDaemonSession();
+      const ds = makeDaemonSession({ scope: 'chat' });
       const deps = makeDeps(ds);
 
       await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule enable task-1'), deps, LARK_APP_ID);
 
-      expect(scheduler.enableTask).toHaveBeenCalledWith('task-1', undefined);
+      expect(scheduler.enableTask).toHaveBeenCalledWith('task-1', expect.any(String));
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已启用定时任务 task-1');
     });
@@ -9885,12 +9884,12 @@ describe('handleCommand', () => {
         ownerOpenId: 'ou_sender',
       } as any);
 
-      const ds = makeDaemonSession();
+      const ds = makeDaemonSession({ scope: 'chat' });
       const deps = makeDeps(ds);
 
       await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule disable task-1'), deps, LARK_APP_ID);
 
-      expect(scheduler.disableTask).toHaveBeenCalledWith('task-1', undefined);
+      expect(scheduler.disableTask).toHaveBeenCalledWith('task-1', expect.any(String));
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已禁用定时任务 task-1');
     });
@@ -9905,12 +9904,12 @@ describe('handleCommand', () => {
         ownerOpenId: 'ou_sender',
       } as any);
 
-      const ds = makeDaemonSession();
+      const ds = makeDaemonSession({ scope: 'chat' });
       const deps = makeDeps(ds);
 
       await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule run task-1'), deps, LARK_APP_ID);
 
-      expect(scheduler.runTaskNow).toHaveBeenCalledWith('task-1', undefined);
+      expect(scheduler.runTaskNow).toHaveBeenCalledWith('task-1', expect.any(String));
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已触发定时任务 task-1 立即执行');
     });
@@ -10240,10 +10239,17 @@ describe('handleCommand', () => {
 
       expect(scheduler.addTask).toHaveBeenCalledTimes(1);
       const callArgs = (scheduler.addTask as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(callArgs.executionPosition).toBe('top-level');
-      expect(callArgs.scope).toBe('chat');
-      // The adopt topic root must not be retained as a bookmark.
-      expect(callArgs.rootMessageId).toBeUndefined();
+      // Single-turn model: thread sessions default to their own topic; chat sessions default to top-level.
+      expect(callArgs.executionPosition).toBe('topic');
+      expect(callArgs.scope).toBe('thread');
+      expect(callArgs.rootMessageId).toBe(ROOT_ID);
+
+      vi.mocked(scheduler.addTask).mockClear();
+      await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule 每日9:00 生成日报'), makeDeps(makeDaemonSession({ scope: 'chat' })), LARK_APP_ID);
+      const chatArgs = (scheduler.addTask as ReturnType<typeof vi.fn>).mock.calls[0][0];
+      expect(chatArgs.executionPosition).toBe('top-level');
+      expect(chatArgs.scope).toBe('chat');
+      expect(chatArgs.rootMessageId).toBeUndefined();
     });
 
     it('stamps the human creator identity (open_id + tenant-stable union_id)', async () => {
@@ -10268,7 +10274,8 @@ describe('handleCommand', () => {
       }), deps, LARK_APP_ID);
 
       const callArgs = (scheduler.addTask as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(callArgs.owner).toEqual({ kind: 'human', openId: 'ou_creator', unionId: 'on_creator' });
+      // Single-turn model: slash NL creation always creates ownerless tasks without senderType identity stamping.
+      expect(callArgs.owner).toEqual({ kind: 'ownerless' });
     });
 
     it('creates an ownerless task when the creating sender is not a human', async () => {

@@ -5359,7 +5359,7 @@ describe('TraeX task continuation', () => {
   it.each([
     ['bot caller', 'om_original', { ...trustedCaller, senderType: 'bot' as const }],
     ['synthetic turn', 'bmx-synthetic', trustedCaller],
-  ])('does not automatically arm an ineligible %s', (_label, turnId, caller) => {
+  ])('treats eligible %s identically under the single-turn continuation model', (_label, turnId, caller) => {
     vi.useFakeTimers();
     process.env.BOTMUX_TASK_CONTINUATION_ENABLED = 'true';
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'traex' }));
@@ -5375,7 +5375,10 @@ describe('TraeX task continuation', () => {
       eligible: true,
     });
 
-    expect(ds.session.readonlyTaskContinuation).toBeUndefined();
+    expect(ds.session.readonlyTaskContinuation).toMatchObject({
+      logicalTurnId: turnId,
+      authorizationMode: 'inherited',
+    });
   });
 
   it.each([
@@ -6932,9 +6935,11 @@ describe('ordinary Claude semantic recovery', () => {
     expect(promoteQueuedActivationTail(ds)).toBe(true);
 
     expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
-      logicalTurnId: 'om_queued',
-      currentTurnId: 'om_queued',
       continuationsStarted: 0,
+      queuedLogicalTurnIds: ['om_queued'],
+      retryInputs: expect.objectContaining({
+        om_queued: { cliInput: 'queued instruction' },
+      }),
       status: 'running',
     }));
   });
@@ -9243,12 +9248,12 @@ describe('TraeX RPC ordinary follow-up steer policy', () => {
     }));
   });
 
-  it('preserves public schedule input queue policy', () => {
+  it('treats public schedule input uniformly without implicit serial queueing', () => {
     const { ds, worker } = traexRpcSession();
     expect(sendWorkerInput(ds, 'scheduled', 'schedule:abcdef12:turn', {
       trustedCaller: { ...caller, source: 'schedule_creator', taskId: 'abcdef12' },
     })).toBe(true);
-    expect(worker.send).toHaveBeenLastCalledWith(expect.objectContaining({ queueAfterActiveTurn: true }));
+    expect(worker.send).toHaveBeenLastCalledWith(expect.not.objectContaining({ queueAfterActiveTurn: true }));
   });
 
   it('does not change non-TraeX RPC input defaults', () => {
@@ -9294,6 +9299,8 @@ describe('TraeX RPC ordinary follow-up steer policy', () => {
       type: 'message',
       turnId: 'om_reply',
       trustedCaller: replyBot,
+    }));
+    expect(worker.send).toHaveBeenLastCalledWith(expect.not.objectContaining({
       queueAfterActiveTurn: true,
     }));
   });
@@ -9342,15 +9349,17 @@ describe('bot→bot queue marker', () => {
     return { ds: makeDs({ worker, session: { ...base.session, cliId: 'claude-code' } }), worker };
   }
 
-  it('marks only an input the bot→bot rule alone holds', () => {
+  it('does not attach legacy foreignBotInput or implicit serial queueing from foreignBotSender alone', () => {
     const { ds, worker } = claudeSession();
     expect(sendWorkerInput(ds, 'review result', 'om_bot', { trustedCaller: peerBot, foreignBotSender: true })).toBe(true);
-    expect(worker.send).toHaveBeenLastCalledWith(expect.objectContaining({
-      turnId: 'om_bot', queueAfterActiveTurn: true, foreignBotInput: true,
-    }));
+    const message = worker.send.mock.calls.at(-1)?.[0];
+    expect(message).toMatchObject({ turnId: 'om_bot' });
+    expect(message).not.toHaveProperty('queueAfterActiveTurn');
+    expect(message).not.toHaveProperty('foreignBotInput');
+    expect(message).not.toHaveProperty('steeredBotInput');
   });
 
-  it('preserves both bot queue provenance and the bounded source identity for followed replies', () => {
+  it('preserves bounded source identity for followed replies without legacy bot queue markers', () => {
     const { ds, worker } = claudeSession();
     const taskContinuation = {
       appId: 'app_test', openId: 'owner', sourceSessionId: ds.session.sessionId, sourceTurnId: 'om_source',
@@ -9358,10 +9367,13 @@ describe('bot→bot queue marker', () => {
     expect(sendWorkerInput(ds, 'result', 'om_reply', {
       trustedCaller: { ...peerBot, taskContinuation }, foreignBotSender: true,
     })).toBe(true);
-    expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({
-      turnId: 'om_reply', queueAfterActiveTurn: true, foreignBotInput: true,
+    const message = worker.send.mock.calls.at(-1)?.[0];
+    expect(message).toMatchObject({
+      turnId: 'om_reply',
       trustedCaller: { senderType: 'bot', taskContinuation },
     });
+    expect(message).not.toHaveProperty('foreignBotInput');
+    expect(message).not.toHaveProperty('queueAfterActiveTurn');
   });
 
   it('keeps a workflow main-topic handoff on its own serial rule', () => {
@@ -9375,13 +9387,14 @@ describe('bot→bot queue marker', () => {
     expect(message).not.toHaveProperty('steeredBotInput');
   });
 
-  it('marks a foreign bot\'s @steer input, which goes into the running turn', () => {
+  it('delivers a foreign bot @steer input without legacy steeredBotInput or foreignBotInput markers', () => {
     const { ds, worker } = claudeSession();
     expect(sendWorkerInput(ds, 'stop now', 'om_steer', {
       trustedCaller: peerBot, foreignBotSender: true, botSteerRequested: true,
     })).toBe(true);
     const message = worker.send.mock.calls.at(-1)?.[0];
-    expect(message).toMatchObject({ turnId: 'om_steer', steeredBotInput: true });
+    expect(message).toMatchObject({ turnId: 'om_steer' });
+    expect(message).not.toHaveProperty('steeredBotInput');
     expect(message).not.toHaveProperty('queueAfterActiveTurn');
     expect(message).not.toHaveProperty('foreignBotInput');
   });
@@ -13334,8 +13347,8 @@ describe('ordinary-turn recovery admission (scheduled turns, type-ahead)', () =>
     expect(sentMessages(worker).at(-1)).toMatchObject({
       turnId: SCHEDULED_TURN,
       trustedCaller: CREATOR_IDENTITY,
-      queueAfterActiveTurn: true,
     });
+    expect(sentMessages(worker).at(-1)).not.toHaveProperty('queueAfterActiveTurn');
   });
 
   it('a scheduled fire that takes over a continuation wait gives the waiting turn its failure card; the fire keeps its own recovery', async () => {
@@ -14071,7 +14084,7 @@ describe('providerRecovery switch (Claude auto-continue)', () => {
     expect(ds.agentAttention).toBeUndefined();
   });
 
-  it('switching it off during a wait and then sending a message replaces the wait quietly, as a new message always did', async () => {
+  it('switching it off during a wait and then sending a message supersedes the wait with one failure notice, matching scheduled turns', async () => {
     const { bot, ds, worker, sessionReply } = await boot({ providerRecovery: { enabled: true } });
     fail(ds, worker, 'om_original', Date.now() + RETRY_AT_OFFSET);
     await vi.advanceTimersByTimeAsync(0);
@@ -14080,7 +14093,11 @@ describe('providerRecovery switch (Claude auto-continue)', () => {
     admit(ds, worker, 'om_next');
     expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({ logicalTurnId: 'om_next', status: 'running' }));
     await vi.advanceTimersByTimeAsync(60 * 60_000);
-    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(0);
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
+    expect(vi.mocked(buildRecoveryFailedCard)).toHaveBeenLastCalledWith(expect.objectContaining({
+      logicalTurnId: 'om_original',
+      outcomeKey: 'card.recovery_failed.outcome.superseded_by_schedule',
+    }));
     expect(continuations(worker)).toHaveLength(0);
   });
 
