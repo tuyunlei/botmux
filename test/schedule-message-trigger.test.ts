@@ -215,30 +215,30 @@ describe('setting a message trigger', () => {
     expect(scheduleStore.getTask('a1b2c3d4', APP)?.messageTrigger).toEqual({ chatId: CHAT, senderIds: [MAIL_BOT], maxPerHour: 3 });
   });
 
-  it('refuses a task without a creator identity and leaves the other fields untouched', () => {
+  it('allows setting a message trigger on an ownerless task without a creator identity', () => {
     addTask({ owner: { kind: 'ownerless' } });
     const result = applyManagedScheduleUpdate('a1b2c3d4', APP, {
       prompt: '改过的提示词',
       messageTrigger: { senderIds: [MAIL_BOT] },
     });
-    expect(result).toEqual({ ok: false, error: 'schedule_message_trigger_identity_required' });
+    expect(result).toMatchObject({ ok: true, task: { messageTrigger: { chatId: CHAT, senderIds: [MAIL_BOT] } } });
     const task = store.getRecord(APP, 'a1b2c3d4')!.task;
-    expect(task.messageTrigger).toBeUndefined();
-    expect(task.prompt).toBe('按附件取数');
+    expect(task.messageTrigger).toEqual({ chatId: CHAT, senderIds: [MAIL_BOT] });
+    expect(task.prompt).toBe('改过的提示词');
   });
 
-  it('refuses a creator known only by open_id (no union_id to run as)', () => {
+  it('allows setting a message trigger when creator only has an open_id', () => {
     addTask({ owner: { kind: 'human', openId: 'ou_creator' } });
     expect(applyManagedScheduleUpdate('a1b2c3d4', APP, { messageTrigger: { senderIds: [MAIL_BOT] } }))
-      .toEqual({ ok: false, error: 'schedule_message_trigger_identity_required' });
+      .toMatchObject({ ok: true, task: { messageTrigger: { chatId: CHAT, senderIds: [MAIL_BOT] } } });
   });
 
-  it('refuses a chat the task does not post into, and delegated tasks', () => {
+  it('refuses a chat the task does not post into, while allowing legacy delegated kind in the same chat', () => {
     const task = addTask();
     expect(applyManagedScheduleUpdate('a1b2c3d4', APP, { messageTrigger: { senderIds: [MAIL_BOT], chatId: 'oc_elsewhere' } }))
       .toEqual({ ok: false, error: 'schedule_message_trigger_chat_mismatch' });
     expect(resolveMessageTriggerForTask(task, 'delegated', APP, { senderIds: [MAIL_BOT] }))
-      .toEqual({ ok: false, error: 'schedule_message_trigger_delegated_unsupported' });
+      .toMatchObject({ ok: true, trigger: { chatId: CHAT, senderIds: [MAIL_BOT] } });
   });
 
   it('parses set / clear on the managed update wire and clears queued state with the trigger', () => {
@@ -419,15 +419,14 @@ describe('inbound handling', () => {
     expect(replies).toEqual([]);
   });
 
-  it('never fires (and never falls back to the bot) when the stored task lost its creator identity', async () => {
+  it('still fires a same-chat task whose stored creator union_id is absent (ownerless single-turn model)', async () => {
     addTask();
     setTrigger();
-    // Simulate a row whose identity is gone (legacy rewrite / hand edit).
+    captureFires();
     scheduler.updateRuntimeTaskState('a1b2c3d4', { ownerUnionId: undefined }, APP);
-    const { d, replies, fire } = deps(() => scheduler.getRuntimeTasks());
+    const { d, fire } = deps(() => scheduler.getRuntimeTasks());
     expect(await handleScheduleMessageTrigger(inbound(), d)).toBe(true);
-    expect(fire).not.toHaveBeenCalled();
-    expect(replies).toEqual(['schedule.message_trigger.refused:a1b2c3d4']);
+    expect(fire).toHaveBeenCalledTimes(1);
   });
 
   it('leaves a message that fails the content filter to ordinary routing', async () => {
@@ -615,13 +614,12 @@ describe('queued message drain re-checks eligibility', () => {
     return warn;
   }
 
-  it('drops the queued message when the creator identity is gone', async () => {
+  it('still drains the queued message when the creator union_id is absent', async () => {
     const fires = await queueBehindRunningFire();
     scheduler.updateRuntimeTaskState('a1b2c3d4', { ownerUnionId: undefined }, APP);
-    const warn = await settleAndTick(fires);
-    expect(fires).toHaveLength(1);
+    await settleAndTick(fires);
+    expect(fires).toHaveLength(2);
     expect(store.getRecord(APP, 'a1b2c3d4')!.task.messageTriggerState?.pending).toBeUndefined();
-    expect(warn.mock.calls.some(c => String(c[0]).includes('om_2') && String(c[0]).includes('identity_missing'))).toBe(true);
   });
 
   it('drops the queued message when the trigger is replaced', async () => {

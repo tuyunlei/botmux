@@ -82,10 +82,12 @@ export interface ManagedOriginAttestation {
   callerOpenId?: string;
   /** Daemon owning the live session; never taken from the child request body. */
   larkAppId?: string;
-  /** Optional for old daemons; only the protected proof can authorize a creator. */
+  /** Optional legacy wire fields; never produced or trusted for schedule authorization. */
   scheduleCreator?: ScheduleCreatorAuthorization;
-  /** App-scoped admission for existing-task operations; no union-id lookup. */
+  /** Optional legacy wire field kept readable for old proofs; never trusted for schedule. */
   scheduleOperator?: ScheduleOperatorAuthorization;
+  /** App-scoped admission for `bots invite` only; never consumed by schedule. */
+  inviteOperator?: ScheduleOperatorAuthorization;
   /** Narrow `bots invite` authority for a callerless cross-chat human turn.
    *  Never a generic current-caller claim: other consumers must ignore it. */
   botsInviteCrossChat?: ManagedOriginBotsInviteCrossChat;
@@ -257,6 +259,7 @@ function validateProof(input: {
         || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(proof.larkAppId)))
     || (proof.scheduleCreator !== undefined && !isScheduleCreatorAuthorization(proof.scheduleCreator))
     || (proof.scheduleOperator !== undefined && !isScheduleOperatorAuthorization(proof.scheduleOperator))
+    || (proof.inviteOperator !== undefined && !isScheduleOperatorAuthorization(proof.inviteOperator))
     || (proof.botsInviteCrossChat !== undefined && !botsInviteCrossChat)
     || (proof.linkRefMode !== undefined
       && proof.linkRefMode !== 'observe'
@@ -286,6 +289,7 @@ function validateProof(input: {
     ...(typeof proof.larkAppId === 'string' ? { larkAppId: proof.larkAppId } : {}),
     ...(isScheduleCreatorAuthorization(proof.scheduleCreator) ? { scheduleCreator: proof.scheduleCreator } : {}),
     ...(isScheduleOperatorAuthorization(proof.scheduleOperator) ? { scheduleOperator: proof.scheduleOperator } : {}),
+    ...(isScheduleOperatorAuthorization(proof.inviteOperator) ? { inviteOperator: proof.inviteOperator } : {}),
     ...(botsInviteCrossChat ? { botsInviteCrossChat } : {}),
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     ...(proof.linkRefMode === 'observe' || proof.linkRefMode === 'enabled'

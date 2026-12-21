@@ -1526,30 +1526,6 @@ export function SettingsBody(props: {
             disabled={dis || savingKey === 'crossPrincipalInterruption'}
             onChange={value => saveBoolean('crossPrincipalInterruption', value)}
           />
-          <ToggleRow
-            title={tr('settings.scheduleChildOneShot')}
-            dataAction="toggle-schedule-child-one-shot"
-            help={tr('settings.scheduleChildOneShotHelp')}
-            checked={settings.scheduleBotGrants.childOneShotEnabled}
-            disabled={dis || savingKey === 'scheduleBotGrants'}
-            onChange={value => { void saveScheduleBotGrants({ childOneShotEnabled: value }); }}
-          />
-          <ToggleRow
-            title={tr('settings.scheduleDelegationCreate')}
-            dataAction="toggle-schedule-delegation-create"
-            help={tr('settings.scheduleDelegationCreateHelp')}
-            checked={settings.scheduleBotGrants.createEnabled}
-            disabled={dis || savingKey === 'scheduleBotGrants'}
-            onChange={value => { void saveScheduleBotGrants({ createEnabled: value }); }}
-          />
-          <ToggleRow
-            title={tr('settings.scheduleDelegationSelfManage')}
-            dataAction="toggle-schedule-delegation-self-manage"
-            help={tr('settings.scheduleDelegationSelfManageHelp')}
-            checked={settings.scheduleBotGrants.selfManageEnabled}
-            disabled={dis || savingKey === 'scheduleBotGrants'}
-            onChange={value => { void saveScheduleBotGrants({ selfManageEnabled: value }); }}
-          />
           <ScheduleBotGrantsEditor
             grants={settings.scheduleBotGrants.grants}
             ignoredCount={settings.scheduleBotGrants.ignoredCount}

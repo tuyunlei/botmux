@@ -914,10 +914,14 @@ export async function applySettingsWrite(
     }
     const incoming = raw as Record<string, unknown>;
     const next: Parameters<typeof writeScheduleBotGrantConfig>[0] = {};
-    for (const key of ['createEnabled', 'selfManageEnabled', 'childOneShotEnabled'] as const) {
-      if (!(key in incoming)) continue;
-      if (typeof incoming[key] !== 'boolean') return { ok: false, error: `invalid_scheduleBotGrants_${key}` };
-      next[key] = incoming[key] as boolean;
+    for (const key of ['selfManageEnabled', 'childOneShotEnabled'] as const) {
+      if (key in incoming) {
+        return { ok: false, error: `deprecated_setting_scheduleBotGrants_${key}` };
+      }
+    }
+    if ('createEnabled' in incoming) {
+      if (typeof incoming.createEnabled !== 'boolean') return { ok: false, error: 'invalid_scheduleBotGrants_createEnabled' };
+      next.createEnabled = incoming.createEnabled;
     }
     if ('grants' in incoming) {
       // Unlike the config reader, which drops a bad entry and keeps the rest,

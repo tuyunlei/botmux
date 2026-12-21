@@ -1455,14 +1455,14 @@ describe('applySettingsWrite — scheduleBotGrants', () => {
   const grant = { id: 'team', sourceAppId: 'cli_source', targetAppIds: ['cli_a', 'cli_b'],
     chatIds: ['oc_team'], controllerUnionId: 'on_admin' };
 
-  it('writes the switches and the whole grant list through the bot-grant writer', async () => {
+  it('writes createEnabled and the whole grant list while rejecting deprecated switches', async () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ scheduleBotGrants: {
-      createEnabled: true, selfManageEnabled: false, childOneShotEnabled: true,
+      createEnabled: true,
       grants: [grant], baseGrants: [] } }, deps);
     expect(r.ok).toBe(true);
     expect(deps.writeScheduleBotGrantConfig).toHaveBeenCalledWith({
-      createEnabled: true, selfManageEnabled: false, childOneShotEnabled: true,
+      createEnabled: true,
       botGrants: [grant] });
     expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
   });
@@ -1475,8 +1475,8 @@ describe('applySettingsWrite — scheduleBotGrants', () => {
 
   it.each([
     [{ createEnabled: 'yes' }, 'invalid_scheduleBotGrants_createEnabled'],
-    [{ selfManageEnabled: 1 }, 'invalid_scheduleBotGrants_selfManageEnabled'],
-    [{ childOneShotEnabled: 'yes' }, 'invalid_scheduleBotGrants_childOneShotEnabled'],
+    [{ selfManageEnabled: 1 }, 'deprecated_setting_scheduleBotGrants_selfManageEnabled'],
+    [{ childOneShotEnabled: 'yes' }, 'deprecated_setting_scheduleBotGrants_childOneShotEnabled'],
     [{}, 'invalid_scheduleBotGrants'],
     [{ grants: 'team' }, 'invalid_scheduleBotGrants_grant'],
     // An app-scoped open_id is never a cross-app controller identity.
