@@ -183,14 +183,16 @@ export async function drainProposals(
           quiet: eventAllows(grant.grant, 'turn.start.quiet', event),
           trusted: eventAllows(grant.grant, 'turn.start.trusted', event),
         };
-        const result = await host.start(proposal, event, id, plugin, options, () => {
+        const authorized = () => {
           const current = findGrant();
           return host.ready() && !!current && startFlags(current) === flags
             && (!appending || eventAllows(current.grant, 'turn.append', event))
             && event.scope.kind === 'chat' && isExclusive(event.scope.id)
             && currentReaction()
+            && (!activeSource || !store.isSourceRevoked(id, activeSource))
             && host.canStart(event, { untrusted }) && event.receivedAt + proposalTtl() > now();
-        });
+        };
+        const result = await host.start(proposal, event, id, plugin, options, authorized);
         store.finish(id, result ? 'accepted' : 'denied', result);
       } else {
         // Execute sequentially across this bot's write targets. Recheck the
@@ -208,8 +210,14 @@ export async function drainProposals(
       if (confirmedPreWriteSwitch) {
         // Execution switched before any input reached the worker: keep the
         // proposal queued and release native delegation so the next drain
-        // recomputes against the fresh active execution.
+        // recomputes against the fresh active execution. Recalled sources are
+        // terminated inside requeue instead of returning to the queue.
         store.requeue(id, activeSource);
+        continue;
+      }
+      if (error instanceof Error && error.message === 'event_proposal_grant_revoked'
+        && activeSource && store.isSourceRevoked(id, activeSource)) {
+        store.finish(id, 'denied', { reason: 'message_recalled' });
         continue;
       }
       // Any exception after execution began may indicate a lost provider ACK.

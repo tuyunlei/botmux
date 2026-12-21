@@ -68,6 +68,7 @@ export interface SchedulePendingSidecar {
   task?: ScheduledTask;
   attempts: number;
   lastError?: string;
+  idempotencyKey?: string;
   updatedAt: string;
 }
 
@@ -371,10 +372,36 @@ function createPendingSidecarsTableSql(tableName: string, ifNotExists = false): 
       payload_json TEXT,
       attempts INTEGER NOT NULL DEFAULT 0,
       last_error TEXT,
+      idempotency_key TEXT,
       updated_at TEXT NOT NULL,
       PRIMARY KEY (app_id, task_id, kind)
     );
   `;
+}
+
+function splitLegacyRevokeCleanupRows(db: DatabaseSyncLike, appId?: string, taskId?: string): number {
+  const where = appId && taskId
+    ? `WHERE kind = 'revoke_cleanup' AND app_id = ? AND task_id = ?`
+    : appId
+      ? `WHERE kind = 'revoke_cleanup' AND app_id = ?`
+      : `WHERE kind = 'revoke_cleanup'`;
+  const params = appId && taskId ? [appId, taskId] : appId ? [appId] : [];
+  const legacy = db.prepare(`SELECT COUNT(*) AS n FROM schedule_pending_sidecars ${where}`).get(...params) as { n?: number } | undefined;
+  if (!legacy || Number(legacy.n ?? 0) === 0) return 0;
+  for (const step of ['precondition_cleanup', 'log_cleanup', 'removed_observer'] as const) {
+    const idempExpr = step === 'removed_observer'
+      ? `COALESCE(idempotency_key, app_id || ':' || task_id || ':revoked:' || updated_at)`
+      : `NULL`;
+    db.prepare(`
+      INSERT OR IGNORE INTO schedule_pending_sidecars
+        (app_id, task_id, kind, payload_json, attempts, last_error, idempotency_key, updated_at)
+      SELECT app_id, task_id, '${step}', payload_json, attempts, last_error, ${idempExpr}, updated_at
+      FROM schedule_pending_sidecars
+      ${where}
+    `).run(...params);
+  }
+  db.prepare(`DELETE FROM schedule_pending_sidecars ${where}`).run(...params);
+  return Number(legacy.n ?? 0);
 }
 
 function migratePendingSidecars(db: DatabaseSyncLike): void {
@@ -385,29 +412,49 @@ function migratePendingSidecars(db: DatabaseSyncLike): void {
     db.exec(createPendingSidecarsTableSql('schedule_pending_sidecars', true));
     return;
   }
-  if (typeof row.sql === 'string' && row.sql.includes("'removed_observer'")) return;
-  const replacement = 'schedule_pending_sidecars_v2';
-  const occupied = db.prepare(`
-    SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?
-  `).get(replacement);
-  if (occupied) throw new Error('schedule_pending_sidecars_migration_conflict');
-  db.exec(createPendingSidecarsTableSql(replacement));
-  db.exec(`
-    INSERT OR IGNORE INTO ${replacement} (app_id, task_id, kind, payload_json, attempts, last_error, updated_at)
-    SELECT app_id, task_id, kind, payload_json, attempts, last_error, updated_at
-    FROM schedule_pending_sidecars
-    WHERE kind != 'revoke_cleanup';
-  `);
-  for (const step of ['precondition_cleanup', 'log_cleanup', 'removed_observer'] as const) {
+  if (!(typeof row.sql === 'string' && row.sql.includes("'removed_observer'"))) {
+    const replacement = 'schedule_pending_sidecars_v2';
+    const occupied = db.prepare(`
+      SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?
+    `).get(replacement);
+    if (occupied) throw new Error('schedule_pending_sidecars_migration_conflict');
+    const oldCols = new Set((db.prepare('PRAGMA table_info(schedule_pending_sidecars)').all() as Array<{ name?: unknown }>)
+      .flatMap(c => typeof c.name === 'string' ? [c.name] : []));
+    const idempCol = oldCols.has('idempotency_key') ? 'idempotency_key' : 'NULL';
+    db.exec(createPendingSidecarsTableSql(replacement));
     db.exec(`
-      INSERT OR IGNORE INTO ${replacement} (app_id, task_id, kind, payload_json, attempts, last_error, updated_at)
-      SELECT app_id, task_id, '${step}', payload_json, attempts, last_error, updated_at
+      INSERT OR IGNORE INTO ${replacement} (app_id, task_id, kind, payload_json, attempts, last_error, idempotency_key, updated_at)
+      SELECT app_id, task_id, kind, payload_json, attempts, last_error, ${idempCol}, updated_at
       FROM schedule_pending_sidecars
-      WHERE kind = 'revoke_cleanup';
+      WHERE kind != 'revoke_cleanup';
     `);
+    for (const step of ['precondition_cleanup', 'log_cleanup', 'removed_observer'] as const) {
+      const idempExpr = step === 'removed_observer'
+        ? `COALESCE(${idempCol}, app_id || ':' || task_id || ':revoked:' || updated_at)`
+        : 'NULL';
+      db.exec(`
+        INSERT OR IGNORE INTO ${replacement} (app_id, task_id, kind, payload_json, attempts, last_error, idempotency_key, updated_at)
+        SELECT app_id, task_id, '${step}', payload_json, attempts, last_error, ${idempExpr}, updated_at
+        FROM schedule_pending_sidecars
+        WHERE kind = 'revoke_cleanup';
+      `);
+    }
+    db.exec('DROP TABLE schedule_pending_sidecars;');
+    db.exec(`ALTER TABLE ${replacement} RENAME TO schedule_pending_sidecars;`);
   }
-  db.exec('DROP TABLE schedule_pending_sidecars;');
-  db.exec(`ALTER TABLE ${replacement} RENAME TO schedule_pending_sidecars;`);
+  const cols = new Set((db.prepare('PRAGMA table_info(schedule_pending_sidecars)').all() as Array<{ name?: unknown }>)
+    .flatMap(c => typeof c.name === 'string' ? [c.name] : []));
+  if (!cols.has('idempotency_key')) {
+    db.exec('ALTER TABLE schedule_pending_sidecars ADD COLUMN idempotency_key TEXT;');
+  }
+  // Always split any legacy revoke_cleanup rows even when the schema was already upgraded
+  // (e.g. after rolling back through an intermediate build that inserted revoke_cleanup).
+  splitLegacyRevokeCleanupRows(db);
+  db.exec(`
+    UPDATE schedule_pending_sidecars
+    SET idempotency_key = app_id || ':' || task_id || ':revoked:' || updated_at
+    WHERE kind = 'removed_observer' AND idempotency_key IS NULL;
+  `);
 }
 
 export class ScheduleAuthorityStore {
@@ -514,6 +561,9 @@ export class ScheduleAuthorityStore {
           base_v1_updated_at TEXT,
           canonical_hash TEXT NOT NULL,
           v1_pending_upgrade INTEGER NOT NULL DEFAULT 0 CHECK(v1_pending_upgrade IN (0,1)),
+          pending_v1_task_json TEXT,
+          pending_v1_hash TEXT,
+          pending_v1_updated_at TEXT,
           updated_at TEXT NOT NULL,
           PRIMARY KEY (app_id, task_id)
         );
@@ -580,16 +630,30 @@ export class ScheduleAuthorityStore {
       if (!defHashColumns.has('v1_pending_upgrade')) {
         db.exec('ALTER TABLE schedule_task_definition_hashes ADD COLUMN v1_pending_upgrade INTEGER NOT NULL DEFAULT 0;');
       }
+      if (!defHashColumns.has('pending_v1_task_json')) {
+        db.exec('ALTER TABLE schedule_task_definition_hashes ADD COLUMN pending_v1_task_json TEXT;');
+      }
+      if (!defHashColumns.has('pending_v1_hash')) {
+        db.exec('ALTER TABLE schedule_task_definition_hashes ADD COLUMN pending_v1_hash TEXT;');
+      }
+      if (!defHashColumns.has('pending_v1_updated_at')) {
+        db.exec('ALTER TABLE schedule_task_definition_hashes ADD COLUMN pending_v1_updated_at TEXT;');
+      }
       // Compatibility rollback fence: v1 updateTask always sets updated_at in its
       // UPDATE statement (including messageTrigger-only edits), whereas raw
-      // task_json tampering does not. v2 writers clear v1_pending_upgrade inside
-      // the same transaction via upsertDefinitionHashV2.
+      // task_json tampering does not. Freeze NEW.task_json / NEW.canonical_hash /
+      // NEW.updated_at inside the trigger so v2 only trusts the exact row written
+      // by that v1 transaction, never a later out-of-band edit.
       db.exec(`
-        CREATE TRIGGER IF NOT EXISTS schedule_authority_tasks_v1_write_marker
+        DROP TRIGGER IF EXISTS schedule_authority_tasks_v1_write_marker;
+        CREATE TRIGGER schedule_authority_tasks_v1_write_marker
         AFTER UPDATE OF updated_at ON schedule_authority_tasks
         BEGIN
           UPDATE schedule_task_definition_hashes
-          SET v1_pending_upgrade = 1
+          SET v1_pending_upgrade = 1,
+              pending_v1_task_json = NEW.task_json,
+              pending_v1_hash = NEW.canonical_hash,
+              pending_v1_updated_at = NEW.updated_at
           WHERE app_id = NEW.app_id AND task_id = NEW.task_id;
         END;
       `);
@@ -719,7 +783,8 @@ export class ScheduleAuthorityStore {
       throw new Error('schedule_authority_canonical_mismatch');
     }
     const v2HashRow = this.db.prepare(`
-      SELECT canonical_version, base_v1_hash, base_v1_updated_at, canonical_hash, v1_pending_upgrade, updated_at
+      SELECT canonical_version, base_v1_hash, base_v1_updated_at, canonical_hash,
+             v1_pending_upgrade, pending_v1_task_json, pending_v1_hash, pending_v1_updated_at, updated_at
       FROM schedule_task_definition_hashes
       WHERE app_id = ? AND task_id = ?
     `).get(appId, taskId) as {
@@ -728,10 +793,14 @@ export class ScheduleAuthorityStore {
       base_v1_updated_at?: unknown;
       canonical_hash?: unknown;
       v1_pending_upgrade?: unknown;
+      pending_v1_task_json?: unknown;
+      pending_v1_hash?: unknown;
+      pending_v1_updated_at?: unknown;
       updated_at?: unknown;
     } | undefined;
     const rowUpdatedAt = typeof row.updated_at === 'string' ? row.updated_at : new Date().toISOString();
     const rowV1Hash = String(row.canonical_hash);
+    const rowTaskJson = String(row.task_json);
     const currentHashV2 = taskHashV2(task);
     if (!v2HashRow) {
       // Legacy v1 row verified against canonical_hash: backfill its v2 baseline
@@ -739,25 +808,58 @@ export class ScheduleAuthorityStore {
       if (row.state !== 'revoked') {
         this.upsertDefinitionHashV2(appId, taskId, rowV1Hash, currentHashV2, rowUpdatedAt, new Date().toISOString());
       }
-    } else {
-      const v1WriteMarked = v2HashRow.v1_pending_upgrade === 1;
-      const v1HashChanged = typeof v2HashRow.base_v1_hash === 'string'
-        && rowV1Hash !== v2HashRow.base_v1_hash;
-      const v1UpdatedChanged = typeof v2HashRow.base_v1_updated_at === 'string'
-        ? v2HashRow.base_v1_updated_at !== rowUpdatedAt
-        : (typeof v2HashRow.updated_at === 'string' && v2HashRow.updated_at !== rowUpdatedAt);
-      if (v1WriteMarked || v1HashChanged || v1UpdatedChanged) {
-        // Controlled rollback write validated against v1 canonical_hash:
-        // re-baseline v2 digest atomically instead of rejecting or skipping
-        // future integrity checks.
-        if (row.state !== 'revoked') {
-          this.upsertDefinitionHashV2(appId, taskId, rowV1Hash, currentHashV2, rowUpdatedAt, new Date().toISOString());
-        }
-      } else if (v2HashRow.canonical_version !== 2 || String(v2HashRow.canonical_hash) !== currentHashV2) {
+    } else if (v2HashRow.v1_pending_upgrade === 1) {
+      // Controlled rollback write: accept ONLY when the row still matches the
+      // exact snapshot frozen by the AFTER UPDATE OF updated_at trigger.
+      const pendingJson = typeof v2HashRow.pending_v1_task_json === 'string' ? v2HashRow.pending_v1_task_json : undefined;
+      const pendingHash = typeof v2HashRow.pending_v1_hash === 'string' ? v2HashRow.pending_v1_hash : undefined;
+      const pendingUpdated = typeof v2HashRow.pending_v1_updated_at === 'string' ? v2HashRow.pending_v1_updated_at : undefined;
+      if (!pendingJson || !pendingHash || rowTaskJson !== pendingJson || rowV1Hash !== pendingHash
+        || (pendingUpdated !== undefined && rowUpdatedAt !== pendingUpdated)) {
         throw new Error('schedule_authority_canonical_mismatch');
-      } else if (v2HashRow.base_v1_updated_at === null && row.state !== 'revoked') {
-        this.upsertDefinitionHashV2(appId, taskId, rowV1Hash, currentHashV2, rowUpdatedAt, new Date().toISOString());
       }
+      if (row.state !== 'revoked') {
+        const upgradeNow = new Date().toISOString();
+        const result = this.db.prepare(`
+          UPDATE schedule_task_definition_hashes
+          SET canonical_version = 2,
+              base_v1_hash = ?,
+              base_v1_updated_at = ?,
+              canonical_hash = ?,
+              v1_pending_upgrade = 0,
+              pending_v1_task_json = NULL,
+              pending_v1_hash = NULL,
+              pending_v1_updated_at = NULL,
+              updated_at = ?
+          WHERE app_id = ? AND task_id = ?
+            AND v1_pending_upgrade = 1
+            AND pending_v1_task_json = ?
+            AND pending_v1_hash = ?
+            AND EXISTS (
+              SELECT 1 FROM schedule_authority_tasks
+              WHERE app_id = ? AND task_id = ?
+                AND task_json = ? AND canonical_hash = ? AND updated_at = ?
+            )
+        `).run(
+          rowV1Hash, rowUpdatedAt, currentHashV2, upgradeNow,
+          appId, taskId, pendingJson, pendingHash,
+          appId, taskId, rowTaskJson, rowV1Hash, rowUpdatedAt,
+        );
+        if (Number(result.changes) !== 1) {
+          const check = this.db.prepare(`
+            SELECT canonical_version, canonical_hash, v1_pending_upgrade
+            FROM schedule_task_definition_hashes WHERE app_id = ? AND task_id = ?
+          `).get(appId, taskId) as { canonical_version?: unknown; canonical_hash?: unknown; v1_pending_upgrade?: unknown } | undefined;
+          if (!check || check.v1_pending_upgrade !== 0 || check.canonical_version !== 2
+            || String(check.canonical_hash) !== currentHashV2) {
+            throw new Error('schedule_authority_canonical_mismatch');
+          }
+        }
+      }
+    } else if (v2HashRow.canonical_version !== 2 || String(v2HashRow.canonical_hash) !== currentHashV2) {
+      throw new Error('schedule_authority_canonical_mismatch');
+    } else if (v2HashRow.base_v1_updated_at === null && row.state !== 'revoked') {
+      this.upsertDefinitionHashV2(appId, taskId, rowV1Hash, currentHashV2, rowUpdatedAt, new Date().toISOString());
     }
     const scopeBinding = this.getScopeBinding(appId, taskId);
     const delegationInvalidated = this.isDelegationInvalidated(appId, taskId);
@@ -850,14 +952,18 @@ export class ScheduleAuthorityStore {
   ): void {
     this.db.prepare(`
       INSERT INTO schedule_task_definition_hashes
-        (app_id, task_id, canonical_version, base_v1_hash, base_v1_updated_at, canonical_hash, v1_pending_upgrade, updated_at)
-      VALUES (?, ?, 2, ?, ?, ?, 0, ?)
+        (app_id, task_id, canonical_version, base_v1_hash, base_v1_updated_at, canonical_hash,
+         v1_pending_upgrade, pending_v1_task_json, pending_v1_hash, pending_v1_updated_at, updated_at)
+      VALUES (?, ?, 2, ?, ?, ?, 0, NULL, NULL, NULL, ?)
       ON CONFLICT(app_id, task_id) DO UPDATE SET
         canonical_version = 2,
         base_v1_hash = excluded.base_v1_hash,
         base_v1_updated_at = excluded.base_v1_updated_at,
         canonical_hash = excluded.canonical_hash,
         v1_pending_upgrade = 0,
+        pending_v1_task_json = NULL,
+        pending_v1_hash = NULL,
+        pending_v1_updated_at = NULL,
         updated_at = excluded.updated_at
     `).run(appId, taskId, baseV1Hash, baseV1UpdatedAt, hashV2, now);
   }
@@ -869,15 +975,29 @@ export class ScheduleAuthorityStore {
     task: ScheduledTask | undefined,
     now: string,
     lastError?: string,
+    idempotencyKey?: string,
   ): void {
     this.db.prepare(`
-      INSERT INTO schedule_pending_sidecars (app_id, task_id, kind, payload_json, attempts, last_error, updated_at)
-      VALUES (?, ?, ?, ?, 0, ?, ?)
+      INSERT INTO schedule_pending_sidecars (app_id, task_id, kind, payload_json, attempts, last_error, idempotency_key, updated_at)
+      VALUES (?, ?, ?, ?, 0, ?, ?, ?)
       ON CONFLICT(app_id, task_id, kind) DO UPDATE SET
         payload_json = COALESCE(excluded.payload_json, schedule_pending_sidecars.payload_json),
         last_error = COALESCE(excluded.last_error, schedule_pending_sidecars.last_error),
+        idempotency_key = COALESCE(schedule_pending_sidecars.idempotency_key, excluded.idempotency_key),
         updated_at = excluded.updated_at
-    `).run(appId, taskId, kind, task ? JSON.stringify(task) : null, lastError ?? null, now);
+    `).run(appId, taskId, kind, task ? JSON.stringify(task) : null, lastError ?? null, idempotencyKey ?? null, now);
+  }
+
+  splitLegacyRevokeCleanup(appId: string, taskId?: string): number {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const count = splitLegacyRevokeCleanupRows(this.db, appId, taskId);
+      this.db.exec('COMMIT;');
+      return count;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK;'); } catch { /* no-op */ }
+      throw error;
+    }
   }
 
   enqueuePendingSidecar(
@@ -909,12 +1029,12 @@ export class ScheduleAuthorityStore {
   listPendingSidecars(appId: string, taskId?: string): SchedulePendingSidecar[] {
     const rows = (taskId
       ? this.db.prepare(`
-          SELECT app_id, task_id, kind, payload_json, attempts, last_error, updated_at
+          SELECT app_id, task_id, kind, payload_json, attempts, last_error, idempotency_key, updated_at
           FROM schedule_pending_sidecars WHERE app_id = ? AND task_id = ?
           ORDER BY updated_at ASC, kind ASC
         `).all(appId, taskId)
       : this.db.prepare(`
-          SELECT app_id, task_id, kind, payload_json, attempts, last_error, updated_at
+          SELECT app_id, task_id, kind, payload_json, attempts, last_error, idempotency_key, updated_at
           FROM schedule_pending_sidecars WHERE app_id = ?
           ORDER BY updated_at ASC, kind ASC
         `).all(appId)) as Array<Record<string, unknown>>;
@@ -930,6 +1050,7 @@ export class ScheduleAuthorityStore {
         ...(task ? { task } : {}),
         attempts: Number(row.attempts ?? 0),
         ...(typeof row.last_error === 'string' ? { lastError: row.last_error } : {}),
+        ...(typeof row.idempotency_key === 'string' ? { idempotencyKey: row.idempotency_key } : {}),
         updatedAt: String(row.updated_at),
       };
     });
@@ -1367,7 +1488,23 @@ export class ScheduleAuthorityStore {
     appId: string,
     taskId: string,
     mutate: (task: ScheduledTask) => ScheduledTask | undefined,
-    runtimeRootTransition?: { reason: ScheduleRuntimeRootTransitionReason; afterRoot: string; awaitSession?: boolean },
+    runtimeRootTransition?: {
+      reason: ScheduleRuntimeRootTransitionReason;
+      afterRoot: string;
+      awaitSession?: boolean;
+      activeRunGuard?: {
+        appId: string;
+        chatId: string;
+        runId: string;
+        sessionId: string;
+        workerGeneration: number;
+        expectedRunId: string;
+        expectedSessionId: string;
+        expectedGeneration: number;
+        expectedVersion?: number;
+        allowPausedManual?: boolean;
+      };
+    },
     expectedFingerprint?: string,
     audit?: ScheduleMutationAuditEntry,
   ): ScheduledTask | undefined {
@@ -1379,6 +1516,23 @@ export class ScheduleAuthorityStore {
       if (!record || record.state === 'revoked') {
         this.db.exec('COMMIT;');
         return;
+      }
+      const guard = runtimeRootTransition?.activeRunGuard;
+      if (guard) {
+        if (record.state === 'paused'
+          && !(guard.allowPausedManual && record.task.manualRunAuthorization?.runId === guard.runId)) {
+          this.db.exec('ROLLBACK;');
+          return;
+        }
+        const scope = record.scopeBinding;
+        if (!scope
+          || (guard.expectedVersion !== undefined && scope.activeRunVersion !== guard.expectedVersion)
+          || scope.activeRunId !== guard.expectedRunId
+          || (scope.activeRunSessionId ?? null) !== guard.expectedSessionId
+          || (scope.activeRunGeneration ?? null) !== guard.expectedGeneration) {
+          this.db.exec('ROLLBACK;');
+          return;
+        }
       }
       // The early scheduler check is only an optimization. This comparison is
       // authoritative because BEGIN IMMEDIATE pins the row across connections.
@@ -1477,7 +1631,19 @@ export class ScheduleAuthorityStore {
         WHERE app_id = ? AND task_id = ?
       `).run(state, JSON.stringify(next), afterHash, now, appId, taskId);
       this.upsertDefinitionHashV2(appId, taskId, afterHash, afterHashV2, now, now);
-      if (next.chatId !== record.task.chatId) {
+      if (guard && runtimeRootTransition) {
+        this.db.prepare(`
+          UPDATE schedule_task_scopes
+          SET active_run_chat_id = ?, active_run_root_message_id = ?, active_run_id = ?,
+              active_run_session_id = ?, active_run_generation = ?,
+              active_run_version = active_run_version + 1, updated_at = ?
+          WHERE app_id = ? AND task_id = ?
+        `).run(
+          guard.chatId, runtimeRootTransition.afterRoot.trim(), guard.runId,
+          guard.sessionId, guard.workerGeneration,
+          now, appId, taskId,
+        );
+      } else if (next.chatId !== record.task.chatId) {
         this.db.prepare(`
           UPDATE schedule_task_scopes
           SET active_run_chat_id = NULL, active_run_root_message_id = NULL, active_run_id = NULL,
@@ -1640,6 +1806,14 @@ export class ScheduleAuthorityStore {
         WHERE app_id = ? AND task_id = ? AND state != 'revoked'
       `).run(now, appId, taskId);
       if (Number(result.changes) > 0) {
+        this.db.prepare(`
+          UPDATE schedule_task_definition_hashes
+          SET v1_pending_upgrade = 0,
+              pending_v1_task_json = NULL,
+              pending_v1_hash = NULL,
+              pending_v1_updated_at = NULL
+          WHERE app_id = ? AND task_id = ?
+        `).run(appId, taskId);
         this.invalidatePersonalRunAuthorization(appId, taskId);
         this.db.prepare('DELETE FROM schedule_runtime_root_transitions WHERE app_id = ? AND task_id = ?')
           .run(appId, taskId);
@@ -1658,7 +1832,7 @@ export class ScheduleAuthorityStore {
         this.enqueuePendingSidecarInTx(appId, taskId, 'projection_remove', current?.task, now);
         this.enqueuePendingSidecarInTx(appId, taskId, 'precondition_cleanup', current?.task, now);
         this.enqueuePendingSidecarInTx(appId, taskId, 'log_cleanup', current?.task, now);
-        this.enqueuePendingSidecarInTx(appId, taskId, 'removed_observer', current?.task, now);
+        this.enqueuePendingSidecarInTx(appId, taskId, 'removed_observer', current?.task, now, undefined, `${appId}:${taskId}:revoked:${now}`);
         if (audit) {
           this.writeMutationAudit(appId, taskId, audit.action ?? 'remove',
             current ? taskHashV2(current.task) : null, null, 'revoked', audit);

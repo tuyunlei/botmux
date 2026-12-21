@@ -44,7 +44,7 @@ export type FollowActiveCandidate = Pick<Session, 'chatId' | 'rootMessageId' | '
 };
 
 const MAX_ACCEPTED_ACTIVITY_RECEIPTS = 64;
-const MAX_TOTAL_ACTIVITY_RECEIPTS = 1024;
+const RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60_000;
 const MAX_TURN_CAUSAL_KEYS = 32;
 
 export function followActiveTaskCausalKey(task: Pick<ScheduledTask, 'larkAppId' | 'id'>): string {
@@ -153,50 +153,33 @@ export function recordAcceptedSessionActivity(
         if (entry?.receiptKey) protectedReceipts.add(entry.receiptKey);
       }
       const outstanding = session.scheduledRunOutstanding ?? {};
-      const countsByKey = new Map<string, number>();
-      for (const r of nextReceipts) {
-        const rk = nextMeta[r]?.key ?? '';
-        countsByKey.set(rk, (countsByKey.get(rk) ?? 0) + 1);
-      }
       const isOutstandingReceipt = (r: string): boolean => {
         const parts = r.split('\0');
         return parts.length >= 2 && outstanding[parts[1]!] === true;
       };
-      // First trim only flooding keys (more than MAX_ACCEPTED_ACTIVITY_RECEIPTS
-      // entries for the same causal key), skipping protected entries.
-      for (let i = 0; i < nextReceipts.length && (countsByKey.get(nextMeta[nextReceipts[i]!]?.key ?? '') ?? 0) > MAX_ACCEPTED_ACTIVITY_RECEIPTS;) {
+      // Measure expiry against the session's newest observed receipt timestamp
+      // (never raw wall clock vs synthetic test clocks) so replayable receipts
+      // remain deduplicated throughout their real retention window and while
+      // any corresponding scheduled run is still unsettled.
+      let refMs = Date.parse(atIso);
+      if (!Number.isFinite(refMs)) refMs = 0;
+      for (const r of nextReceipts) {
+        const ts = Date.parse(nextMeta[r]?.at ?? '');
+        if (Number.isFinite(ts) && ts > refMs) refMs = ts;
+      }
+      for (let i = 0; i < nextReceipts.length;) {
         const r = nextReceipts[i]!;
-        const rk = nextMeta[r]?.key ?? '';
         if (protectedReceipts.has(r) || isOutstandingReceipt(r)) {
+          i++;
+          continue;
+        }
+        const ts = Date.parse(nextMeta[r]?.at ?? '');
+        if (!Number.isFinite(ts) || refMs - ts <= RECEIPT_RETENTION_MS) {
           i++;
           continue;
         }
         nextReceipts.splice(i, 1);
         delete nextMeta[r];
-        countsByKey.set(rk, (countsByKey.get(rk) ?? 1) - 1);
-      }
-      // Enforce the overall safety cap if multiple keys together exceed it.
-      while (nextReceipts.length > MAX_TOTAL_ACTIVITY_RECEIPTS) {
-        const dropIdx = nextReceipts.findIndex(r => !protectedReceipts.has(r) && !isOutstandingReceipt(r));
-        const idx = dropIdx >= 0 ? dropIdx : 0;
-        const [dropped] = nextReceipts.splice(idx, 1);
-        if (dropped) delete nextMeta[dropped];
-      }
-      // Trim the same flooding key across the whole list if it stayed over cap
-      // after index 0 had protected receipts.
-      for (const [k, count] of countsByKey.entries()) {
-        let remaining = count;
-        if (remaining <= MAX_ACCEPTED_ACTIVITY_RECEIPTS) continue;
-        for (let i = 0; i < nextReceipts.length && remaining > MAX_ACCEPTED_ACTIVITY_RECEIPTS;) {
-          const r = nextReceipts[i]!;
-          if ((nextMeta[r]?.key ?? '') !== k || protectedReceipts.has(r) || isOutstandingReceipt(r)) {
-            i++;
-            continue;
-          }
-          nextReceipts.splice(i, 1);
-          delete nextMeta[r];
-          remaining--;
-        }
       }
     }
     session.acceptedActivityReceipts = nextReceipts;

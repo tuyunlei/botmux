@@ -113,7 +113,7 @@ describe('Claude quota recovery in the daemon session record', () => {
     const attempted = advanceClaudeQuota(claimed, { kind: 'attempted', episodeId: a.id, claimId: 'permit-a', turnId: 'human', at: 5_010 }, 5_010);
     expect(advanceClaudeQuota(attempted, { kind: 'observe' }, 9_000)).toBe(attempted);
     const back = advanceClaudeQuota(attempted, { kind: 'released', episodeId: a.id, claimId: 'permit-a' }, 5_020);
-    expect(back).toEqual({ active: { ...a, automaticAttempted: true, lastAttemptAt: 5_010 } });
+    expect(back).toEqual({ active: { ...a, automaticAttempted: true, lastAttemptAt: 5_010, lastAutomaticAttemptAt: 5_010 } });
     expect(advanceClaudeQuota(back, { kind: 'refused', refusal: { ...a, id: 'late', at: 5_005 } }, 5_030)).toBe(back);
     const renewed = { ...a, id: 'after-attempt', at: 5_040 };
     expect(advanceClaudeQuota(back, { kind: 'refused', refusal: renewed }, 5_040)).toEqual({ active: renewed });
