@@ -10,7 +10,6 @@ import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition
 import {
   pendingInputAllowsTypeAhead,
   pendingInputMayFlush,
-  promoteInteractiveInputPastSchedules,
   shouldStopPendingBatch,
   terminalReleasesDurableTurn,
 } from '../src/utils/pending-input-queue.js';
@@ -532,7 +531,6 @@ describe('OnlyLoops turn identity reconciliation and idle-prompt recovery', () =
       hookReviewHoldsQueuedWrite: () => false,
       pendingInputMayFlush,
       pendingInputAllowsTypeAhead,
-      promoteInteractiveInputPastSchedules,
       programStatusBlockHoldsTypeAhead,
       shouldStopPendingBatch,
       rpcLifecycleFailClosedOwners: new Set(),
