@@ -1,6 +1,7 @@
 import { isTMatesSelection, remoteRunnerForLaunch, sessionWrapperCli } from '../adapters/tmates/selection.js';
 import { isDutyTurn } from '../utils/duty-turn.js';
 import { BoundedMap } from '../utils/bounded-map.js';
+import { SelfContinuePreWriteError } from './self-continue-budget.js';
 import { cancelTerminalWakeHoldForFork } from './terminal-viewer-presence.js';
 import { sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
@@ -7418,6 +7419,9 @@ export async function executeScheduledTask(
             runId: runtime.runId,
             sessionId: existing.session.sessionId,
             workerGeneration: existing.workerGeneration ?? 0,
+            ...(authority?.scopeBinding ? { expectedVersion: authority.scopeBinding.activeRunVersion } : {}),
+            replaceExistingRun: true,
+            allowPausedManual: true,
           });
         }
         ensureSessionWhiteboard(existing);
@@ -7643,6 +7647,7 @@ export async function executeScheduledTask(
       );
     }
     if (runtime?.runId) {
+      const authority = getScheduleAuthorityRecord(task.id, larkAppId);
       bindActiveTaskRunAnchor({
         appId: larkAppId,
         taskId: task.id,
@@ -7651,6 +7656,9 @@ export async function executeScheduledTask(
         runId: runtime.runId,
         sessionId: session.sessionId,
         workerGeneration: ds.workerGeneration ?? 0,
+        ...(authority?.scopeBinding ? { expectedVersion: authority.scopeBinding.activeRunVersion } : {}),
+        replaceExistingRun: true,
+        allowPausedManual: true,
       });
     }
     // Build synchronously after every await and registration so live bot config
@@ -7954,27 +7962,41 @@ export async function deliverOwnerBatchTurn(
         };
         if (input.silent) armSilentScheduledTurn(existing, turnId);
         if (existing.worker && !existing.worker.killed) {
+          let injected: boolean;
           try {
-            if (sendWorkerInput(existing, payload, turnId, {
+            injected = sendWorkerInput(existing, payload, turnId, {
               ...(trustedCaller ? { trustedCaller } : {}),
               ...(input.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
-            })) {
-              noteAcceptedSelfContinue();
-              noteSuperAgentTurnAccepted(existing, turnId);
-              logger.info(`[decision-board] Batch turn ${turnId} injected into steward session ${existing.session.sessionId}`);
-              return { sessionId: existing.session.sessionId, created: false };
-            }
+            });
           } catch (err: any) {
-            logger.warn(`[decision-board] Live injection threw (${err.message}); cold-resuming steward session`);
+            // Live send threw: outcome is unknown (input may already have been
+            // written). Never blind cold-resume or disarm silent state here.
+            logger.error(`[decision-board] Live injection threw (${err?.message ?? err}); refusing blind cold-resume to avoid duplicate turn`);
+            throw err;
+          }
+          if (injected) {
+            noteAcceptedSelfContinue();
+            noteSuperAgentTurnAccepted(existing, turnId);
+            logger.info(`[decision-board] Batch turn ${turnId} injected into steward session ${existing.session.sessionId}`);
+            return { sessionId: existing.session.sessionId, created: false };
           }
         }
         // The live send can fail after the two admission checks above. Reuse the
         // exact same synchronous fence before a cold fork too, so a caller or
         // signed binding that changed during recovery cannot acquire a new turn.
-        runtime?.assertTurnAdmission?.(existing);
+        try {
+          runtime?.assertTurnAdmission?.(existing);
+        } catch (err) {
+          if (input.silent) disarmSilentScheduledTurn(existing, turnId);
+          if (input.expectedSessionId) {
+            throw new SelfContinuePreWriteError(err instanceof Error ? err.message : String(err));
+          }
+          throw err;
+        }
         if (activeSessions.get(key) !== existing || existing.session.status !== 'active') {
           if (input.silent) disarmSilentScheduledTurn(existing, turnId);
-          throw new Error(`steward session ${existing.session.sessionId} is no longer active`);
+          const msg = `steward session ${existing.session.sessionId} is no longer active`;
+          throw input.expectedSessionId ? new SelfContinuePreWriteError(msg) : new Error(msg);
         }
         try {
           const accepted = forkWorker(existing, payload, {
@@ -7982,9 +8004,14 @@ export async function deliverOwnerBatchTurn(
             turnId,
             ...(input.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
           });
-          if (input.expectedSessionId && !accepted) throw new Error('self_continue_delivery_refused');
+          if (input.expectedSessionId && !accepted) {
+            if (input.silent) disarmSilentScheduledTurn(existing, turnId);
+            throw new SelfContinuePreWriteError('self_continue_delivery_refused');
+          }
         } catch (err) {
-          if (input.silent) disarmSilentScheduledTurn(existing, turnId);
+          if (err instanceof SelfContinuePreWriteError) throw err;
+          // forkWorker throwing may be post-spawn; do not disarm silent state
+          // or mark as confirmed pre-write.
           throw err;
         }
         noteAcceptedSelfContinue();

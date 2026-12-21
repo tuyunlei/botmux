@@ -1070,13 +1070,16 @@ export interface Session {
   /** Up to two most recent accepted activities with distinct causal chain keys
    *  (`<appId>:<taskId>` for scheduled runs, `''` for non-task inputs), used by
    *  `schedule add --follow-active` to exclude a task's own feedback chain. */
-  recentActivities?: Array<{ key: string; at: string; seq?: number }>;
+  recentActivities?: Array<{ key: string; at: string; seq?: number; receiptKey?: string }>;
   /** Monotonic sequence counter for accepted inputs on this session. */
   lastAcceptedActivitySeq?: number;
   /** Bounded ring of recent `(sessionId, turnId, dispatchAttempt)` acceptance
    *  receipts so re-delivering/replaying the same accepted input does not
    *  refresh activity timestamps or bump `lastAcceptedActivitySeq`. */
   acceptedActivityReceipts?: string[];
+  /** Per-receipt causal key / timestamp metadata used to protect non-flooding
+   *  keys and unsettled turns during bounded receipt pruning. */
+  acceptedActivityReceiptMeta?: Record<string, { key: string; at: string }>;
   /** Bounded map from derived turn ID (e.g. `self:<key>`) to the inherited
    *  causal chain key (`<appId>:<taskId>` or `''`) from its origin execution. */
   turnCausalKeys?: Record<string, string>;

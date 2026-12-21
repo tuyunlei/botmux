@@ -201,8 +201,8 @@ describe('inputForcesSerialTurn', () => {
     expect(inputForcesSerialTurn({ queueAfterActiveTurn: true })).toBe(true);
   });
 
-  it('forces a serial boundary from the continuation principal even without the flag', () => {
-    expect(inputForcesSerialTurn({ trustedCaller: continuationCaller })).toBe(true);
+  it('does not infer a serial boundary from continuation metadata without the explicit flag', () => {
+    expect(inputForcesSerialTurn({ trustedCaller: continuationCaller })).toBe(false);
     expect(inputForcesSerialTurn({
       queueAfterActiveTurn: true,
       trustedCaller: continuationCaller,
@@ -219,11 +219,11 @@ describe('inputForcesSerialTurn', () => {
     })).toBe(false);
   });
 
-  it('serializes callerless input while a continuation owns the active turn', () => {
-    expect(inputForcesSerialTurn({}, continuationCaller)).toBe(true);
+  it('does not serialize callerless input solely because a continuation owns the active turn', () => {
+    expect(inputForcesSerialTurn({}, continuationCaller)).toBe(false);
     expect(inputForcesSerialTurn({
       trustedCaller: { requestUserOpenId: 'ou_other', requestLarkAppId: 'app', senderType: 'user' as const },
-    }, continuationCaller)).toBe(true);
+    }, continuationCaller)).toBe(false);
     expect(inputForcesSerialTurn({}, {
       requestUserOpenId: 'ou_human', requestLarkAppId: 'app', senderType: 'user' as const,
     })).toBe(false);
@@ -231,7 +231,7 @@ describe('inputForcesSerialTurn', () => {
 });
 
 describe('sendToPty serial admission', () => {
-  it('tags callerless input as serial at the real non-adopt write boundary', () => {
+  it('honors explicit queueAfterActiveTurn without inferring serial from active continuation metadata', () => {
     const activeTurnAuthority = new ActiveTurnAuthority();
     const activeCaller = {
       requestUserOpenId: 'ou_reply_bot', requestLarkAppId: 'app', senderType: 'bot' as const,
@@ -258,14 +258,16 @@ describe('sendToPty serial admission', () => {
 
     expect(sendToPty('unverified follow-up', 'om_followup_b')).toBe(true);
     expect(pendingMessages).toHaveLength(1);
-    expect(pendingMessages[0]).toMatchObject({
-      turnId: 'om_followup_b', queueAfterActiveTurn: true,
+    expect(pendingMessages[0].queueAfterActiveTurn).toBeUndefined();
+    expect(sendToPty('explicit serial follow-up', 'om_followup_c', { queueAfterActiveTurn: true })).toBe(true);
+    expect(pendingMessages[1]).toMatchObject({
+      turnId: 'om_followup_c', queueAfterActiveTurn: true,
     });
   });
 });
 
 describe('daemon-message serial admission', () => {
-  it('normalizes a promoted continuation before the IPC authority precheck', async () => {
+  it('preserves explicit queueAfterActiveTurn on promoted continuation without inferring from taskContinuation', async () => {
     const activeTurnAuthority = new ActiveTurnAuthority();
     const activeCaller = {
       requestUserOpenId: 'ou_other', requestLarkAppId: 'app', senderType: 'user' as const,
@@ -298,6 +300,7 @@ describe('daemon-message serial admission', () => {
 
     await receive({
       type: 'message', content: 'promoted tail', turnId: 'om_promoted',
+      queueAfterActiveTurn: true,
       trustedCaller: {
         requestUserOpenId: 'ou_receipt_bot', requestLarkAppId: 'app', senderType: 'bot',
         taskContinuation: {
@@ -646,7 +649,7 @@ describe('automatic schedule enqueue coalescing', () => {
     traexAutoModelRuntimeEligible: () => false, log: () => {}, ...scope,
   });
 
-  it.each(['materializing', 'restarting', 'busy'])('keeps only the newest whole envelope while %s', stage => {
+  it.each(['materializing', 'restarting', 'busy'])('preserves distinct scheduled runs in FIFO order and deduplicates exact duplicate copies while %s', stage => {
     const pendingMessages: any[] = [];
     const rejected: any[] = [];
     const scope = { pendingMessages, send: (msg: any) => rejected.push(msg),
@@ -661,13 +664,14 @@ describe('automatic schedule enqueue coalescing', () => {
       mergeQueuedCliInput, preemptActiveTurnForNewMessage: () => false,
     };
     const sendToPty = sender(scope);
-    const old = item(1); const latest = item(2);
+    const old = item(1); const latest = item(2); const dupOld = { ...old, content: 'duplicate copy' };
     sendToPty(old.content, old.turnId, old);
     sendToPty(latest.content, latest.turnId, latest);
-    expect(pendingMessages).toHaveLength(1);
-    expect(pendingMessages[0]).toMatchObject(latest);
-    expect(pendingMessages[0].content).toBe(latest.content);
-    expect(rejected).toEqual([expect.objectContaining({ type: 'turn_input_rejected', turnId: old.turnId })]);
+    sendToPty(dupOld.content, dupOld.turnId, dupOld);
+    expect(pendingMessages.map(x => x.turnId)).toEqual([old.turnId, latest.turnId]);
+    expect(pendingMessages[0].content).toBe(old.content);
+    expect(pendingMessages[1].content).toBe(latest.content);
+    expect(rejected).toEqual([]);
   });
 
   it('logs a flush request, not a PTY write, while the new input is still queued behind a schedule', () => {
@@ -698,7 +702,7 @@ describe('automatic schedule enqueue coalescing', () => {
     expect(logs.some(line => line.startsWith('Writing to PTY:'))).toBe(false);
   });
 
-  it('preserves ordinary messages, dashboard/manual turns, other tasks and recovery continuations', () => {
+  it('preserves ordinary messages, distinct scheduled runs, dashboard/manual turns, other tasks and recovery continuations in FIFO order', () => {
     const pendingMessages: any[] = [];
     const sendToPty = sender({ pendingMessages, initPromptMaterialized: false, send: vi.fn() });
     const old = item(1); const manual = item(2, 'dashboard'); const other = item(3, 'scheduler', 'bbbbbbbb');
@@ -707,8 +711,8 @@ describe('automatic schedule enqueue coalescing', () => {
     sendToPty('human message', 'om_human');
     const unknownManual = { ...item(6), scheduledRun: { ...item(6).scheduledRun, trigger: undefined } };
     for (const next of [manual, other, recovery, unknownManual, item(5)]) sendToPty(next.content, next.turnId, next);
-    expect(pendingMessages.map(x => x.turnId)).toEqual(['om_human', manual.turnId, other.turnId, recovery.turnId, unknownManual.turnId, item(5).turnId]);
-    expect(pendingMessages.map(x => x.content)).toEqual(['human message', manual.content, other.content, recovery.content, unknownManual.content, item(5).content]);
+    expect(pendingMessages.map(x => x.turnId)).toEqual([old.turnId, 'om_human', manual.turnId, other.turnId, recovery.turnId, unknownManual.turnId, item(5).turnId]);
+    expect(pendingMessages.map(x => x.content)).toEqual([old.content, 'human message', manual.content, other.content, recovery.content, unknownManual.content, item(5).content]);
   });
 
   it('keeps host-marked ordinary recovery out of automatic tick coalescing and quota classification', () => {
