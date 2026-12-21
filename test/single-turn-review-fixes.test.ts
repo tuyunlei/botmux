@@ -537,11 +537,11 @@ describe('#08 self-continue pre-write refund, unknown retention, and special ses
     await expect(p2).rejects.toThrow('prewrite');
     expect(calls).toBe(1);
 
-    // Two more pre-write failures at +1ms and +2ms still refund.
+    // Two more confirmed pre-write failures at +1ms and +2ms still refund.
     for (const ts of [1_001, 1_002]) {
       await expect(controller.admit({
         sessionId: 's1', idempotencyKey: 'k1', freshTurnId: 'f3', now: ts,
-        deliver: async () => { calls++; throw new Error('pre_write_fail'); },
+        deliver: async () => { calls++; throw new SelfContinuePreWriteError('pre_write_fail'); },
       })).rejects.toThrow('pre_write_fail');
     }
     expect(calls).toBe(3);
@@ -554,7 +554,18 @@ describe('#08 self-continue pre-write refund, unknown retention, and special ses
     expect(ok).toMatchObject({ ok: true, replayed: false });
     expect(calls).toBe(4);
 
-    // Unknown outcome retains reservation and blocks duplicate write on retry.
+    // Ordinary / unknown error retains reservation and blocks duplicate write on retry.
+    await expect(controller.admit({
+      sessionId: 's1', idempotencyKey: 'k-plain', freshTurnId: 'f4b', now: 1_003,
+      deliver: async () => { calls++; throw new Error('post_send_error'); },
+    })).rejects.toThrow('post_send_error');
+    await expect(controller.admit({
+      sessionId: 's1', idempotencyKey: 'k-plain', freshTurnId: 'f4c', now: 1_004,
+      deliver: async () => { calls++; return { sessionId: 's1', created: false }; },
+    })).rejects.toThrow('self_continue_outcome_unknown');
+    expect(calls).toBe(5);
+
+    // Explicit unknown outcome also retains reservation and blocks duplicate write on retry.
     await expect(controller.admit({
       sessionId: 's1', idempotencyKey: 'k-unk', freshTurnId: 'f5', now: 1_004,
       deliver: async () => { calls++; throw new SelfContinueOutcomeUnknownError('lost_ack'); },
@@ -563,7 +574,7 @@ describe('#08 self-continue pre-write refund, unknown retention, and special ses
       sessionId: 's1', idempotencyKey: 'k-unk', freshTurnId: 'f6', now: 1_005,
       deliver: async () => { calls++; return { sessionId: 's1', created: false }; },
     })).rejects.toThrow('self_continue_outcome_unknown');
-    expect(calls).toBe(5);
+    expect(calls).toBe(6);
   });
 
   it('routes special registered sessions to direct_worker when writable and fails 409 without worker', () => {
@@ -650,5 +661,3 @@ describe('#12 relative-time create idempotent retry vs genuine conflict', () => 
     }
   });
 });
-
-

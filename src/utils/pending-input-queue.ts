@@ -590,36 +590,20 @@ export function terminalReleasesDurableTurn(
 }
 
 /** Compatibility predicate for persisted `foreignBotInput` journal entries.
- *  Single-turn model: normalized purely on generic serial/ownership markers —
- *  never branches on `senderType`. */
-export function isHeldBotInput(item: PendingCliInput): boolean {
-  return item.foreignBotInput === true
-    && item.queueAfterActiveTurn === true
-    && !item.trustedCaller?.taskContinuation
-    && !item.taskContinuation
-    && item.dispatchAttempt === undefined
-    && !item.durablePrimaryInbox
-    && !item.queuedActivationToken
-    && !item.vcMeetingImTurnOrigin
-    && !item.codexAppDispatchId
-    && !(item.turnId && parseScheduledTurnId(item.turnId) !== null);
+ *  Single-turn model: legacy `foreignBotInput` markers never bypass explicit
+ *  serial (`queueAfterActiveTurn`) rules or create a separate queue lane. */
+export function isHeldBotInput(_item: PendingCliInput): boolean {
+  return false;
 }
 
-/** A held bot input waits for the CLI's VISIBLE turn, not for the CLI to go
- *  fully idle: once the main turn has closed and only background work keeps
- *  the CLI busy (Claude Code reports OSC 7501 `working` while a background
- *  Bash / Agent / Monitor runs), a write starts a turn of its own — exactly
- *  what an ordinary message gets. The other type-ahead gates still apply. */
+/** Single-turn model: retained as a false-returning compatibility export so
+ *  legacy `foreignBotInput` markers can never alter type-ahead or queuing. */
 export function heldBotInputAllowsTypeAhead(
-  adapterSupportsTypeAhead: boolean,
-  durableTurnInFlight: boolean,
-  next: PendingCliInput | undefined,
-  directRpcTurnInFlight: boolean,
-  visibleTurnClosed: boolean,
+  _adapterSupportsTypeAhead: boolean,
+  _durableTurnInFlight: boolean,
+  _next: PendingCliInput | undefined,
+  _directRpcTurnInFlight: boolean,
+  _visibleTurnClosed: boolean,
 ): boolean {
-  return visibleTurnClosed
-    && adapterSupportsTypeAhead
-    && !durableTurnInFlight
-    && !directRpcTurnInFlight
-    && !!next && isHeldBotInput(next);
+  return false;
 }
