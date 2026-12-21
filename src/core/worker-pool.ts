@@ -245,7 +245,7 @@ import { MarginalAdmissionRescue } from './admission-reclaim.js';
 import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER, type WorkerStderrRing } from './worker-stderr-ring.js';
 import * as sessionStore from '../services/session-store.js';
-import { clearActiveTaskRunAnchor } from './scheduler.js';
+import { bindActiveTaskRunAnchor, clearActiveTaskRunAnchor } from './scheduler.js';
 import { proposalIdFromTurnId } from './plugins/events/proposal-contract.js';
 import { hasProposalStore, ProposalStore } from './plugins/events/proposal-store.js';
 import { recordInternalNativeClose } from './internal-task-native-close.js';
@@ -30490,6 +30490,23 @@ function forkWorkerPrepared(
     ? { secret: randomBytes(32).toString('hex'), workerGeneration }
     : undefined;
   bindPreparedGroupContextWorker(ds, initAttributionTurnId, workerGeneration);
+  const deferredRun = ds.session.deferredScheduleRun;
+  if (deferredRun?.runId && workerGeneration > 0) {
+    try {
+      bindActiveTaskRunAnchor({
+        appId: ds.larkAppId,
+        taskId: deferredRun.taskId,
+        chatId: ds.chatId,
+        rootMessageId: ds.scope === 'thread' ? (ds.session.rootMessageId ?? null) : null,
+        runId: deferredRun.runId,
+        sessionId: ds.session.sessionId,
+        workerGeneration,
+        expectedRunId: deferredRun.runId,
+        expectedSessionId: ds.session.sessionId,
+        expectedGeneration: workerGeneration - 1,
+      });
+    } catch { /* non-fatal; materialization checks exact anchor generation again */ }
+  }
   onWorkerGenerationReserved?.(workerGeneration);
   if (initAttributionTurnId?.startsWith('om_')) {
     ensurePrincipalLaneInboundTurnBinding(ds, initAttributionTurnId, workerGeneration);
@@ -41306,6 +41323,7 @@ function setupWorkerHandlers(
                 hostTurnId: msg.appTurnId,
                 sessionId: ds.session.sessionId,
                 workerGeneration: String(workerGeneration),
+                ...(msg.appDispatchAttempt !== undefined ? { dispatchAttempt: String(msg.appDispatchAttempt) } : {}),
               });
             } catch (error) {
               logger.warn(`[${t}] Failed to confirm proposal steer receipt for ${proposalId}: ${String(error)}`);

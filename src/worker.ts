@@ -19626,9 +19626,13 @@ function coalescePendingScheduledInputs(pending: PendingCliInput[] = pendingMess
       .flatMap(item => item.unsentInputRecovery?.ids ?? [])
       .filter(id => !retainedRecoveryIds.has(id)),
   );
-  if (path && recoveryIds.size > 0) removeTakenUnsentInputs(path, recoveryIds);
+  if (path && recoveryIds.size > 0) {
+    try { removeTakenUnsentInputs(path, recoveryIds); }
+    catch (err) { log(`Failed to prune .taken unsent journal after coalescing: ${err instanceof Error ? err.message : String(err)}`); }
+  }
   if (path && typeof coalesceTakenUnsentInputs === 'function') {
-    coalesceTakenUnsentInputs(path, pending);
+    try { coalesceTakenUnsentInputs(path, pending); }
+    catch (err) { log(`Failed to compact .taken unsent journal after coalescing (keeping in-memory batch): ${err instanceof Error ? err.message : String(err)}`); }
   }
   for (const item of dropped) {
     const taskId = automaticScheduledInputTask(item);
@@ -38516,6 +38520,8 @@ async function handleTrustedCodexAppMarker(
       type: 'steer_accepted',
       appTurnId: hostTurnId,
       turnId: steeredTurnId,
+      ...(resolvedHostAttempt !== undefined ? { appDispatchAttempt: resolvedHostAttempt } : {}),
+      ...(resolvedSteeredAttempt !== undefined ? { dispatchAttempt: resolvedSteeredAttempt } : {}),
     });
     return true;
   }
@@ -38635,10 +38641,14 @@ async function handleTrustedCodexAppMarker(
       || acknowledgedCodexAppSteers.has(steerKey)) return true;
     pendingCodexAppSteerAckIds.delete(event.replyTurnId);
     rememberBounded(acknowledgedCodexAppSteers, steerKey);
+    const steeredCodexAttempt = codexAppTurnDispatchQueue.findByTurnId(event.replyTurnId)?.dispatchAttempt;
+    const hostCodexAttempt = codexAppTurnDispatchQueue.findByTurnId(event.appTurnId)?.dispatchAttempt;
     send({
       type: 'steer_accepted',
       appTurnId: event.appTurnId,
       turnId: event.replyTurnId,
+      ...(hostCodexAttempt !== undefined ? { appDispatchAttempt: hostCodexAttempt } : {}),
+      ...(steeredCodexAttempt !== undefined ? { dispatchAttempt: steeredCodexAttempt } : {}),
     });
     return true;
   }

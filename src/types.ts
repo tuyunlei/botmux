@@ -4015,7 +4015,7 @@ export type WorkerToDaemonBase =
   /** A normal success acknowledgement for one app-server accepted steer.
    * `appTurnId` is diagnostic/protocol identity; `turnId` is the immutable
    * botmux/Lark reply route. This must never enter the attention path. */
-  | { type: 'steer_accepted'; appTurnId: string; turnId: string }
+  | { type: 'steer_accepted'; appTurnId: string; turnId: string; appDispatchAttempt?: number; dispatchAttempt?: number }
   /** Claude Code `/btw` side answer, read from its overlay (never in the
    *  transcript). `turnId` is the `/btw` passthrough's turn. */
   | {

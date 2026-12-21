@@ -367,7 +367,10 @@ export function scanSourceProject(options: ScanOptions): {
     return cur;
   };
 
-  const resolveCalleeFunction = (expr: ts.Expression): ts.FunctionLikeDeclaration | undefined => {
+  const resolveCalleeFunction = (
+    expr: ts.Expression,
+    seen = new Set<ts.Symbol>(),
+  ): ts.FunctionLikeDeclaration | undefined => {
     const target = unwrapExpr(expr);
     if (ts.isArrowFunction(target) || ts.isFunctionExpression(target)) return target;
     let sym = checker.getSymbolAtLocation(target);
@@ -375,13 +378,15 @@ export function scanSourceProject(options: ScanOptions): {
     if (sym.flags & ts.SymbolFlags.Alias) {
       sym = checker.getAliasedSymbol(sym);
     }
+    if (seen.has(sym)) return undefined;
+    seen.add(sym);
     for (const decl of sym.declarations ?? []) {
       if (ts.isFunctionDeclaration(decl) || ts.isMethodDeclaration(decl) || ts.isFunctionExpression(decl) || ts.isArrowFunction(decl)) {
         return decl;
       }
       if (ts.isVariableDeclaration(decl) && decl.initializer) {
-        const init = unwrapExpr(decl.initializer);
-        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return init;
+        const hit = resolveCalleeFunction(decl.initializer, seen);
+        if (hit) return hit;
       }
     }
     return undefined;
@@ -562,16 +567,67 @@ export function scanSourceProject(options: ScanOptions): {
 
     const localSourceAliases = new Set<string>();
     const localDeliveryAliases = new Set<string>();
-    const localFilterCounts = new Map<string, string>();
+    const symbolAssignments = new Map<ts.Symbol, ts.Expression[]>();
+    const resolveSymbol = (expr: ts.Expression): ts.Symbol | undefined => {
+      let sym = checker.getSymbolAtLocation(expr);
+      if (sym && (sym.flags & ts.SymbolFlags.Alias)) {
+        sym = checker.getAliasedSymbol(sym);
+      }
+      return sym;
+    };
+    if (isQuotaStore) {
+      const collectAssignments = (n: ts.Node) => {
+        if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(n.left)) {
+          const sym = resolveSymbol(n.left);
+          if (sym) {
+            const list = symbolAssignments.get(sym);
+            if (list) list.push(n.right);
+            else symbolAssignments.set(sym, [n.right]);
+          }
+        }
+        ts.forEachChild(n, collectAssignments);
+      };
+      collectAssignments(sf);
+    }
+    const resolveFilteredCollection = (
+      expr: ts.Expression,
+      seen = new Set<ts.Symbol>(),
+    ): string | undefined => {
+      const u = unwrapExpr(expr);
+      if (ts.isCallExpression(u) && ts.isPropertyAccessExpression(u.expression) && u.expression.name.text === 'filter') {
+        const text = u.getText(sf);
+        if (/(?:task|turn|owner|service|sender)/i.test(text)) return text;
+      }
+      if (ts.isIdentifier(u)) {
+        const sym = resolveSymbol(u);
+        if (!sym || seen.has(sym)) return undefined;
+        seen.add(sym);
+        for (const decl of sym.declarations ?? []) {
+          if (ts.isVariableDeclaration(decl) && decl.initializer) {
+            const hit = resolveFilteredCollection(decl.initializer, seen);
+            if (hit) return hit;
+          }
+        }
+        for (const assigned of symbolAssignments.get(sym) ?? []) {
+          const hit = resolveFilteredCollection(assigned, seen);
+          if (hit) return hit;
+        }
+      }
+      return undefined;
+    };
     const resolveFilterCountExpr = (
       expr: ts.Expression,
-      seen = new Set<ts.Symbol | string>(),
+      seen = new Set<ts.Symbol>(),
     ): string | undefined => {
       const u = unwrapExpr(expr);
       const text = u.getText(sf);
       if (isFilterLengthText(text)) return text;
+      if (ts.isPropertyAccessExpression(u) && u.name.text === 'length') {
+        const collection = resolveFilteredCollection(u.expression, new Set(seen));
+        if (collection) return `${collection}.length`;
+      }
       if (ts.isIdentifier(u)) {
-        const sym = checker.getSymbolAtLocation(u);
+        const sym = resolveSymbol(u);
         if (sym && !seen.has(sym)) {
           seen.add(sym);
           for (const decl of sym.declarations ?? []) {
@@ -580,10 +636,10 @@ export function scanSourceProject(options: ScanOptions): {
               if (hit) return hit;
             }
           }
-        }
-        if (!seen.has(u.text) && localFilterCounts.has(u.text)) {
-          seen.add(u.text);
-          return localFilterCounts.get(u.text);
+          for (const assigned of symbolAssignments.get(sym) ?? []) {
+            const hit = resolveFilterCountExpr(assigned, seen);
+            if (hit) return hit;
+          }
         }
       }
       if (ts.isBinaryExpression(u)) {
@@ -602,10 +658,6 @@ export function scanSourceProject(options: ScanOptions): {
           const key = `${rel}:${node.name.text}`;
           if (requiredEntrypoints.some(e => `${e.file}:${e.symbol}` === key)) {
             foundEntrypoints.add(key);
-          }
-          if (isQuotaStore && node.initializer) {
-            const countExpr = resolveFilterCountExpr(node.initializer);
-            if (countExpr) localFilterCounts.set(node.name.text, countExpr);
           }
         } else if (isOrdinary && node.initializer && ts.isObjectBindingPattern(node.name)) {
           for (const el of node.name.elements) {
@@ -688,10 +740,6 @@ export function scanSourceProject(options: ScanOptions): {
       }
       if (isQuotaStore && ts.isStringLiteralLike(node) && /SELECT\s+COUNT\s*\(/i.test(node.text) && /(?:owner|turn_id|service|kind)/i.test(node.text)) {
         emit('P2', rel, sf, node, 'conditional-count-sql', `Conditional quota COUNT SQL is forbidden in '${rel}'`);
-      }
-      if (isQuotaStore && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) {
-        const countExpr = resolveFilterCountExpr(node.right);
-        if (countExpr) localFilterCounts.set(node.left.text, countExpr);
       }
       if (isQuotaStore && ts.isBinaryExpression(node)
         && (node.operatorToken.kind === ts.SyntaxKind.GreaterThanEqualsToken
@@ -1181,6 +1229,31 @@ describe('single-turn human parity AST guard (P1-P5)', () => {
         allowlist: [],
       });
       expect(flippedTempVarCap.violations.some(v => v.rule === 'P2' && v.file === 'src/core/scheduler.ts' && v.symbol === 'task-count-cap')).toBe(true);
+    });
+
+    it('catches recursive comparator aliases and filtered collection .length without cross-function false positives (r3)', () => {
+      const guard3 = scanSourceProject({
+        files: baseFiles({
+          'src/worker.ts': 'function cmpR3(a: any, b: any) { return a.senderType === "user" ? -1 : 1; } export function orderR3(items: any[]) { const order = cmpR3; return items.sort(order); }',
+          'src/core/scheduler.ts': 'export function countR3(tasks: Array<{ owner?: string }>, owner: string) { const mine = tasks.filter(t => t.owner === owner); const n = mine.length; if (n >= 20) throw new Error("cap"); }',
+        }),
+        allowlist: [],
+      });
+      expect(guard3.violations.map(v => [v.file, v.rule, v.symbol])).toEqual([
+        ['src/core/scheduler.ts', 'P2', 'task-count-cap'],
+        ['src/worker.ts', 'P3', 'senderType'],
+      ]);
+
+      const guard4 = scanSourceProject({
+        files: baseFiles({
+          'src/core/scheduler.ts': [
+            'export function auditR3(tasks: Array<{ owner?: string }>, owner: string) { const numR3 = tasks.filter(t => t.owner === owner).length; return numR3 > 0; }',
+            'export function bytesR3(numR3: number) { return numR3 > 1000; }',
+          ].join('\n'),
+        }),
+        allowlist: [],
+      });
+      expect(guard4.violations).toEqual([]);
     });
 
     it('accepts clean refactors, exact turnId equality, delivery chatId format check, and dedicated personal auth module', () => {
