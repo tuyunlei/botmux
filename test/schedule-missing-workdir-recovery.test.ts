@@ -500,6 +500,7 @@ describe('decision board batch refused for a missing working directory', () => {
 // the worker would realpath the link and grant its target readWrite.
 describe('scheduled fire refused when a turn-created task\'s workingDir was swapped', () => {
   let store: import('../src/services/schedule-authority-store.js').ScheduleAuthorityStore;
+  let authorityDataDir: string;
   let scheduler: typeof import('../src/core/scheduler.js');
   const turn = { directTurn: { turnId: 'om_creating_turn', maxTasksPerTurn: 64 } };
 
@@ -508,7 +509,8 @@ describe('scheduled fire refused when a turn-created task\'s workingDir was swap
     scheduler = await import('../src/core/scheduler.js');
     const { setScheduleScope } = await import('../src/services/schedule-store.js');
     setScheduleScope(APP);
-    store = ScheduleAuthorityStore.open(mkdtempSync(join(tmpRoot, 'authority-')));
+    authorityDataDir = mkdtempSync(join(tmpRoot, 'authority-'));
+    store = ScheduleAuthorityStore.open(authorityDataDir);
     store.initializeApp(APP, []);
     scheduler.setScheduleAuthorityStore(store);
   });
@@ -553,17 +555,37 @@ describe('scheduled fire refused when a turn-created task\'s workingDir was swap
   it('refuses a swapped delegated task the same way', async () => {
     const dir = join(realDir('deleg-'), 'sub');
     mkdirSync(dir);
-    const result = scheduler.commitDelegatedTask({
-      params: { id: 'de1e9a7e', name: '每日告警汇总', schedule: 'every 30m', prompt: TASK_PROMPT, workingDir: dir,
-        chatId: CHAT, chatType: 'group', larkAppId: APP, executionPosition: 'topic', rootMessageId: ROOT },
-      grantId: 'grant-1', requestHash: 'hash-1',
-      control: { openId: OWNER, unionId: 'on_owner', credentialOpenId: OWNER, runScopes: [], selfManage: false },
-      sourceMessageId: 'om_src', sourceSessionId: 'src-session', targetTurnId: 'om_creating_turn',
-      targetGeneration: 1, maxTasksPerTurn: 64,
-    });
-    expect(result.ok).toBe(true);
+    // Seed a legacy v1 delegated row directly in SQLite (the write chain was removed).
+    const { scheduleAuthorityDbPath } = await import('../src/services/schedule-authority-store.js');
+    const { openDatabaseSyncOrThrow } = await import('../src/services/sqlite-compat.js');
+    const { canonicalScheduleInput } = await import('../src/services/schedule-store.js');
+    const { computeInputHash } = await import('../src/utils/canonical-input-hash.js');
+    const delegated: ScheduledTask = {
+      id: 'de1e9a7e', name: '每日告警汇总', schedule: 'every 30m',
+      parsed: { kind: 'interval', minutes: 30, display: '每 30 分钟' },
+      prompt: TASK_PROMPT, workingDir: dir, chatId: CHAT, chatType: 'group',
+      scope: 'thread', executionPosition: 'topic', rootMessageId: ROOT,
+      larkAppId: APP, enabled: true,
+      createdAt: '2026-10-26T00:00:00.000Z', nextRunAt: '2026-10-26T00:30:00.000Z',
+    };
+    const db = openDatabaseSyncOrThrow(scheduleAuthorityDbPath(authorityDataDir));
+    try {
+      db.prepare(`INSERT INTO schedule_authority_tasks
+        (schema_version, app_id, task_id, kind, state, task_json, canonical_hash,
+         root_repair_provenance, control_open_id, control_union_id, credential_open_id,
+         run_scopes_json, self_manage, grant_id, request_hash, source_message_id,
+         source_session_id, target_turn_id, target_generation, created_at, updated_at)
+        VALUES (1, ?, ?, 'delegated', 'active', ?, ?, 'authority', ?, ?, ?, '[]', 0, ?, ?, ?, ?, ?, 1, ?, ?)`)
+        .run(
+          APP, delegated.id, JSON.stringify(delegated),
+          computeInputHash(canonicalScheduleInput(delegated)),
+          OWNER, 'on_owner', OWNER, 'grant-1', 'hash-1',
+          'om_src', 'src-session', 'om_creating_turn',
+          delegated.createdAt, delegated.createdAt,
+        );
+    } finally { db.close(); }
     swapToLink(dir, realDir('home-'));
-    await expect(fire((result as { task: ScheduledTask }).task)).rejects.toThrow(/schedule_working_dir_swapped/);
+    await expect(fire(delegated)).rejects.toThrow(/schedule_working_dir_swapped/);
     expect(mocks.started).not.toHaveBeenCalled();
   });
 

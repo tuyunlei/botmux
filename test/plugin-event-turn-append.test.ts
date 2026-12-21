@@ -98,10 +98,16 @@ it('rechecks the append grant before dispatch', async () => {
   expect(submitProposals(proposals, pluginId, [append], now())[0]?.state).toBe('denied');
 });
 
-it('plans delivery: an append joins a running turn, otherwise it is an ordinary queued start', () => {
+it('plans delivery: an append joins a running turn without claiming native confirmation early, otherwise it is an ordinary queued start', () => {
   expect(startDeliveryPlan(undefined, true)).toEqual({ queueAfterActiveTurn: true });
   expect(startDeliveryPlan(undefined, false)).toEqual({ queueAfterActiveTurn: true });
-  expect(startDeliveryPlan('append', true)).toEqual({ queueAfterActiveTurn: false, receipt: 'appended' });
+  expect(startDeliveryPlan('append', true)).toEqual({ queueAfterActiveTurn: false });
+  expect(startDeliveryPlan('append', { phase: 'running', appendable: true, executionKey: 'turn-1#2' }))
+    .toEqual({ queueAfterActiveTurn: false, expectedExecutionKey: 'turn-1#2' });
+  expect(startDeliveryPlan('append', { phase: 'running', appendable: false, executionKey: 'turn-1#2' }))
+    .toEqual({ queueAfterActiveTurn: true });
+  expect(startDeliveryPlan('append', { phase: 'waiting', appendable: false, executionKey: 'turn-1#2' }))
+    .toEqual({ queueAfterActiveTurn: true, receipt: 'started' });
   expect(startDeliveryPlan('append', false)).toEqual({ queueAfterActiveTurn: true, receipt: 'started' });
 });
 

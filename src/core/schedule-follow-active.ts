@@ -30,6 +30,7 @@
 import * as sessionStore from '../services/session-store.js';
 import * as scheduleStore from '../services/schedule-store.js';
 import { logger } from '../utils/logger.js';
+import { parseScheduledTurnId } from './scheduled-turn-provenance.js';
 import type { ScheduledTask, Session } from '../types.js';
 
 export interface AcceptedActivityEntry {
@@ -44,17 +45,71 @@ export type FollowActiveCandidate = Pick<Session, 'chatId' | 'rootMessageId' | '
   recentActivities?: readonly AcceptedActivityEntry[];
 };
 
+const MAX_ACCEPTED_ACTIVITY_RECEIPTS = 64;
+const MAX_TURN_CAUSAL_KEYS = 32;
+
 export function followActiveTaskCausalKey(task: Pick<ScheduledTask, 'larkAppId' | 'id'>): string {
   return `${task.larkAppId ?? ''}:${task.id}`;
 }
 
+/** Persist the inherited causal key for a derived turn (e.g. `self:job` continuation
+ *  or retry) so follow-active never guesses causality from turnId text prefixes. */
+export function bindTurnCausalActivityKey(
+  session: Pick<Session, 'turnCausalKeys'>,
+  turnId: string,
+  causalKey: string,
+): void {
+  if (!turnId) return;
+  const map: Record<string, string> = { ...(session.turnCausalKeys ?? {}) };
+  delete map[turnId];
+  map[turnId] = causalKey;
+  const keys = Object.keys(map);
+  while (keys.length > MAX_TURN_CAUSAL_KEYS) {
+    const oldest = keys.shift();
+    if (oldest !== undefined) delete map[oldest];
+  }
+  session.turnCausalKeys = map;
+}
+
+/** Resolve the causal chain key (`<appId>:<taskId>` or `''`) from durable
+ *  session run bindings and inherited continuation keys rather than guessing
+ *  from turnId string prefixes. */
+export function resolveSessionCausalActivityKey(
+  session: Pick<Session, 'scheduledRun' | 'scheduledRuns' | 'turnCausalKeys'>,
+  appId: string | undefined,
+  turnId?: string,
+  explicitCausalKey?: string,
+): string {
+  if (explicitCausalKey !== undefined) return explicitCausalKey;
+  if (turnId) {
+    const inherited = session.turnCausalKeys?.[turnId];
+    if (inherited !== undefined) return inherited;
+    const bound = session.scheduledRuns?.[turnId]
+      ?? (session.scheduledRun?.turnId === turnId ? session.scheduledRun : undefined);
+    if (bound?.taskId) return followActiveTaskCausalKey({ larkAppId: appId, id: bound.taskId });
+    const parsedTaskId = parseScheduledTurnId(turnId);
+    if (parsedTaskId) return followActiveTaskCausalKey({ larkAppId: appId, id: parsedTaskId });
+  }
+  return '';
+}
+
 /** Update a session's bounded (max 2 distinct causal keys) activity tracker when
- *  a real input is accepted. Does not touch `lastHumanMessageAt`. */
+ *  a real input is accepted. Deduplicates by `(session, turn, attempt)` receipt
+ *  so replays and dual admission hooks never bump `seq` or refresh `at`. */
 export function recordAcceptedSessionActivity(
-  session: Pick<Session, 'recentActivities' | 'lastAcceptedActivitySeq'>,
+  session: Pick<Session, 'recentActivities' | 'lastAcceptedActivitySeq' | 'acceptedActivityReceipts'>,
   key: string,
   atIso: string = new Date().toISOString(),
-): void {
+  receiptKey?: string,
+): boolean {
+  if (receiptKey) {
+    const receipts = session.acceptedActivityReceipts ?? [];
+    if (receipts.includes(receiptKey)) return false;
+    const nextReceipts = [...receipts, receiptKey];
+    session.acceptedActivityReceipts = nextReceipts.length > MAX_ACCEPTED_ACTIVITY_RECEIPTS
+      ? nextReceipts.slice(nextReceipts.length - MAX_ACCEPTED_ACTIVITY_RECEIPTS)
+      : nextReceipts;
+  }
   const nextSeq = (session.lastAcceptedActivitySeq ?? 0) + 1;
   session.lastAcceptedActivitySeq = nextSeq;
   const kept = (session.recentActivities ?? []).filter(entry => entry.key !== key);
@@ -64,6 +119,7 @@ export function recordAcceptedSessionActivity(
     return dt !== 0 ? dt : (b.seq ?? 0) - (a.seq ?? 0);
   });
   session.recentActivities = kept.slice(0, 2);
+  return true;
 }
 
 function isThreadRootOf(chatId: string, s: FollowActiveCandidate): boolean {
