@@ -200,12 +200,13 @@ describe('generic adapter active-turn steer admission in worker', () => {
     };
   }
 
-  it('admits ordinary IM, durable, and queued scheduled turns for any adapter declaring steer capability', () => {
+  it('admits ordinary IM and durable turns while respecting explicit queueAfterActiveTurn', () => {
     const h = admissionHarness();
     expect(h.usesAdapterActiveTurnSteer()).toBe(true);
     expect(h.adapterPromptMaySteer({ turnId: 'om_human_1', content: 'follow up question' })).toBe(true);
     expect(h.adapterPromptMaySteer({ turnId: 'trg_bridge_2', dispatchAttempt: 1, content: 'bridge message' })).toBe(true);
-    expect(h.adapterPromptMaySteer({ turnId: 'sched_task_1', queueAfterActiveTurn: true, content: 'scheduled check' })).toBe(true);
+    expect(h.adapterPromptMaySteer({ turnId: 'sched_task_1', content: 'scheduled check' })).toBe(true);
+    expect(h.adapterPromptMaySteer({ turnId: 'sched_task_1', queueAfterActiveTurn: true, content: 'scheduled check' })).toBe(false);
   });
 
   it('rejects slash commands, duty turns, absorbed follow-ups, quarantined/blocked states, and unsafe screens', () => {

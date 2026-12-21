@@ -8,6 +8,7 @@ import type { TaskContinuationSourceRegistry } from '../src/core/task-continuati
 import {
   UNSENT_INPUT_MAX_AGE_MS,
   appendUnsentInputs,
+  coalesceTakenUnsentInputs,
   isUnsentInputReplayable,
   saveUnsentInputs,
   settleTakenUnsentInputs,
@@ -97,7 +98,7 @@ describe('unsent input journal', () => {
     expect(existsSync(path)).toBe(false);
   });
 
-  it('hands a held bot→bot input to the next worker still marked as one', () => {
+  it('normalizes legacy foreignBotInput markers away while preserving queueAfterActiveTurn', () => {
     const path = join(dir, 'turn-marks', 'held-bot.unsent.json');
     const bot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
     expect(saveUnsentInputs(path, [
@@ -106,7 +107,9 @@ describe('unsent input journal', () => {
       { content: 'stop now', turnId: 'om_steer', steeredBotInput: true, trustedCaller: bot },
     ], 1_000)).toBe(3);
     const { inputs } = takeUnsentInputs(path, { nowMs: 2_000 });
-    expect(inputs.map(isHeldBotInput)).toEqual([true, false, false]);
+    expect(inputs.map(isHeldBotInput)).toEqual([false, false, false]);
+    expect(inputs.map((input) => input.foreignBotInput)).toEqual([undefined, undefined, undefined]);
+    expect(inputs.map((input) => input.queueAfterActiveTurn === true)).toEqual([true, true, false]);
     expect(inputs.map((input) => input.steeredBotInput === true)).toEqual([false, false, true]);
     settleTakenUnsentInputs(path);
   });
@@ -155,7 +158,7 @@ it('leaves predecessor input bytes unclaimed during capacity observation and ava
   expect(restore({ cliId: 'claude-code' })).toEqual(inputs);
 });
 
-it('preserves distinct scheduled ticks on restore and deduplicates exact duplicate run/attempt deliveries', () => {
+it('preserves distinct scheduled ticks in FIFO order, keeps the first copy on duplicate, and deduplicates second-crash unconfirmed counts', () => {
   const path = join(dir, 'restore341.unsent.json');
   const taskId = 'a1b2c3d4';
   const distinct = Array.from({ length: 5 }, (_, n) => ({
@@ -169,23 +172,31 @@ it('preserves distinct scheduled ticks on restore and deduplicates exact duplica
   const pendingMessages: any[] = [];
   const scope = { sessionId: 's', pendingMessages, restoredUnsentInputs: new Set(),
     unsentInputJournalPath: () => path, takeUnsentInputs, removeTakenUnsentInputs,
-    settleTakenUnsentInputs, log: () => {}, send: (msg: any) => sent.push(msg), t: (x: string) => x,
+    coalesceTakenUnsentInputs, settleTakenUnsentInputs, log: () => {}, send: (msg: any) => sent.push(msg), t: (x: string) => x,
   };
   const restored = loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', scope)({ cliId: 'codex' });
   expect(restored.map((item: any) => item.turnId)).toEqual([
     distinct[0]!.turnId,
     distinct[1]!.turnId,
+    distinct[2]!.turnId,
     distinct[3]!.turnId,
     distinct[4]!.turnId,
-    distinct[2]!.turnId,
   ]);
-  expect(restored[4].content).toBe('duplicate delivery of tick 2');
+  expect(restored[2].content).toBe('complete input envelope 2');
+  expect(restored[2].unsentInputRecovery.ids).toHaveLength(2);
   expect(scope.restoredUnsentInputs.size).toBe(5);
-  expect(sent.filter(x => x.type === 'turn_input_rejected')).toHaveLength(1);
+  expect(sent.filter(x => x.type === 'turn_input_rejected')).toHaveLength(0);
   const afterCrash = takeUnsentInputs(path);
   expect(afterCrash.inputs).toEqual([]);
   expect(afterCrash.expired).toEqual([]);
   expect(afterCrash.unconfirmed).toHaveLength(5);
+  expect(afterCrash.unconfirmed.map(i => i.content)).toEqual([
+    'complete input envelope 0',
+    'complete input envelope 1',
+    'complete input envelope 2',
+    'complete input envelope 3',
+    'complete input envelope 4',
+  ]);
   expect(takeUnsentInputs(path)).toEqual({ inputs: [], expired: [], unconfirmed: [] });
 });
 
@@ -273,6 +284,11 @@ describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () =>
     return sent;
   }
 
+  const normalized = <T extends PendingCliInput>(item: T): Omit<T, 'foreignBotInput'> => {
+    const { foreignBotInput: _legacyForeign, ...rest } = item;
+    return rest;
+  };
+
   it('saves and takes back the report together with a later human input', () => {
     const path = join(dir, 'continuation-save-take.unsent.json');
     const report = continuationItem();
@@ -280,7 +296,7 @@ describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () =>
     expect(isUnsentInputReplayable(report)).toBe(true);
     expect(saveUnsentInputs(path, [report, human], 1_000)).toBe(2);
     expect(takeUnsentInputs(path, { nowMs: 2_000 })).toEqual({
-      inputs: [report, human], expired: [], unconfirmed: [],
+      inputs: [normalized(report), human], expired: [], unconfirmed: [],
     });
   });
 
@@ -289,16 +305,16 @@ describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () =>
     const expiredReport = continuationItem();
     saveUnsentInputs(expiredPath, [expiredReport], 0);
     expect(takeUnsentInputs(expiredPath, { nowMs: UNSENT_INPUT_MAX_AGE_MS + 1 })).toEqual({
-      inputs: [], expired: [expiredReport], unconfirmed: [],
+      inputs: [], expired: [normalized(expiredReport)], unconfirmed: [],
     });
 
     const takenPath = join(dir, 'continuation-unconfirmed.unsent.json');
     const unconfirmedReport = continuationItem();
     saveUnsentInputs(takenPath, [unconfirmedReport], 1_000);
-    expect(takeUnsentInputs(takenPath, { nowMs: 2_000 }).inputs).toEqual([unconfirmedReport]);
+    expect(takeUnsentInputs(takenPath, { nowMs: 2_000 }).inputs).toEqual([normalized(unconfirmedReport)]);
     // The first taker died before settling: the next worker must still see the evidence.
     expect(takeUnsentInputs(takenPath, { nowMs: 3_000 })).toEqual({
-      inputs: [], expired: [], unconfirmed: [unconfirmedReport],
+      inputs: [], expired: [], unconfirmed: [normalized(unconfirmedReport)],
     });
   });
 
@@ -310,7 +326,7 @@ describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () =>
 
     const { inputs, scope } = restore(path, sourceRegistry());
 
-    expect(inputs).toEqual([{ ...report, queueAfterActiveTurn: true }]);
+    expect(inputs).toEqual([{ ...normalized(report), queueAfterActiveTurn: true }]);
     expect(scope.restoredUnsentInputs).toEqual(new Set(inputs));
   });
 
@@ -323,8 +339,9 @@ describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () =>
 
     const { inputs } = restore(path, registry);
 
+    const { foreignBotInput: _legacyForeign, ...normalizedReport } = report;
     expect(inputs).toEqual([{
-      ...report,
+      ...normalizedReport,
       trustedCaller: {
         requestUserOpenId: 'ou_peer_bot',
         requestLarkAppId: appId,
@@ -333,7 +350,8 @@ describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () =>
     }]);
     expect(inputs[0]?.content).toBe(report.content);
     expect(inputs[0]?.queueAfterActiveTurn).toBe(true);
-    expect(isHeldBotInput(inputs[0]!)).toBe(true);
+    expect(inputs[0]?.foreignBotInput).toBeUndefined();
+    expect(isHeldBotInput(inputs[0]!)).toBe(false);
   });
 
   it('fails closed when an older worker supplied no registry evidence', () => {
@@ -375,7 +393,7 @@ describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () =>
     expect(sent).toEqual([{ type: 'queued_turn_cancel_result', requestId: 'cancel-2', turnId: 'om_report', status: 'restart_required' }]);
     expect(scope.restoredUnsentInputs).toEqual(new Set(inputs));
     expect(takeUnsentInputs(path, { nowMs: 3_000 })).toEqual({
-      inputs: [], expired: [], unconfirmed: [original],
+      inputs: [], expired: [], unconfirmed: [normalized(original)],
     });
   });
 
@@ -395,7 +413,7 @@ describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () =>
 
     expect(scope.restoredUnsentInputs).toEqual(new Set(inputs));
     expect(takeUnsentInputs(path, { nowMs: 3_000 })).toEqual({
-      inputs: [unrelated], expired: [], unconfirmed: [original],
+      inputs: [unrelated], expired: [], unconfirmed: [normalized(original)],
     });
   });
 
@@ -419,14 +437,14 @@ describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () =>
     const path = join(dir, 'continuation-distinct-same-turn.unsent.json');
     const old = continuationItem();
     saveUnsentInputs(path, [old], 1_000);
-    expect(takeUnsentInputs(path, { nowMs: 2_000 }).inputs).toEqual([old]);
+    expect(takeUnsentInputs(path, { nowMs: 2_000 }).inputs).toEqual([normalized(old)]);
     const distinct = { ...continuationItem(), content: 'a distinct accepted input' };
 
     saveUnsentInputs(path, [distinct], 3_000);
     const next = takeUnsentInputs(path, { nowMs: 4_000 });
 
-    expect(next.inputs).toEqual([distinct]);
-    expect(next.unconfirmed).toEqual([old]);
+    expect(next.inputs).toEqual([normalized(distinct)]);
+    expect(next.unconfirmed).toEqual([normalized(old)]);
   });
 
   it('keeps the other record unconfirmed when corrupt taken entries share a recovery id', () => {
@@ -512,16 +530,16 @@ describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () =>
     const report = continuationItem();
     saveUnsentInputs(path, [report], 1_000);
     const first = takeUnsentInputs(path, { nowMs: 2_000 });
-    expect(first.inputs).toEqual([report]);
+    expect(first.inputs).toEqual([normalized(report)]);
 
     saveUnsentInputs(path, first.inputs, 12 * 60 * 60 * 1000);
     const second = takeUnsentInputs(path, { nowMs: 13 * 60 * 60 * 1000 });
-    expect(second.inputs).toEqual([report]);
+    expect(second.inputs).toEqual([normalized(report)]);
     expect(second.unconfirmed).toEqual([]);
     saveUnsentInputs(path, second.inputs, 23 * 60 * 60 * 1000);
 
     expect(takeUnsentInputs(path, { nowMs: 1_000 + UNSENT_INPUT_MAX_AGE_MS + 1 })).toEqual({
-      inputs: [], expired: [report], unconfirmed: [],
+      inputs: [], expired: [normalized(report)], unconfirmed: [],
     });
   });
 });

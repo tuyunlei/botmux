@@ -94,10 +94,14 @@ export async function registerHostedSchedule(
 
 /** Drop the task's registration. Removing an unknown task succeeds. */
 export async function revokeHostedSchedule(
-  req: { appId: string; scheduleId: string },
+  req: { appId: string; scheduleId: string; idempotencyKey?: string },
   opts: HostedScheduleClientOptions,
 ): Promise<{ ok: true } | HostedScheduleFailure> {
   const result = await serializedMutation(req, opts,
-    () => post('revoke', { appId: req.appId, scheduleId: req.scheduleId }, opts));
+    () => post('revoke', {
+      appId: req.appId,
+      scheduleId: req.scheduleId,
+      ...(req.idempotencyKey ? { idempotencyKey: req.idempotencyKey } : {}),
+    }, opts));
   return result.ok ? { ok: true } : result;
 }
