@@ -783,8 +783,10 @@ describe('reply-card runtime eligibility and recovery', () => {
     };
     if (entry === 'scheduled') ds.currentTurnId = 'schedule:test';
     if (entry === 'non-lark') ds.chatId = 'discord:channel';
-    expect(replyCardModeFor(ds)).toBe('legacy');
-    expect(existsSync(new TurnReplyCardStore(dir).directory)).toBe(false);
+    // Single-turn model: turn-id prefix no longer blocks unified reply cards;
+    // the remaining 8 capability/exclusion entries stay on the legacy path.
+    expect(replyCardModeFor(ds)).toBe(entry === 'scheduled' ? 'unified' : 'legacy');
+    if (entry !== 'scheduled') expect(existsSync(new TurnReplyCardStore(dir).directory)).toBe(false);
   });
 
   it.each((['grok', 'traex', 'pi', 'doubao', 'remote-runner'] as const).flatMap(cliId =>
@@ -1184,8 +1186,8 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(replyCardModeFor(ds)).toBe('legacy');
   });
 
-  it.each(['v3_run_turn', 'schedule:daily:1', 'doc-comment:1'])('does not claim non-ordinary turn %s', turnId => {
-    expect(replyCardModeFor(session(), turnId)).toBe('legacy');
+  it.each(['v3_run_turn', 'schedule:daily:1', 'doc-comment:1'])('uses unified reply card regardless of turn-id prefix %s when delivery-capable', turnId => {
+    expect(replyCardModeFor(session(), turnId)).toBe('unified');
   });
 
   it('keeps API-only, non-Lark, adopted, remote and substitute sessions compatible', () => {

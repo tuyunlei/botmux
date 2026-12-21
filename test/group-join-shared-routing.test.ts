@@ -2237,9 +2237,11 @@ describe('configured serial group input', () => {
     const { ds, other } = await collaborativeSession();
     const allows = modules.policy.isSerialGroupInput;
     expect(allows(ds, other)).toBe(true);
-    expect(allows(ds)).toBe(false);
-    expect(allows(ds, { ...other, requestLarkAppId: 'foreign' })).toBe(false);
-    expect(allows(ds, { ...other, source: 'schedule_creator', taskId: 'schedule' })).toBe(false);
+    expect(allows(ds)).toBe(true);
+    // Single-turn model: serial group queueing depends only on explicit group
+    // configuration; caller/app authentication stays at the outer ingress gate.
+    expect(allows(ds, { ...other, requestLarkAppId: 'foreign' })).toBe(true);
+    expect(allows(ds, { ...other, source: 'schedule_creator', taskId: 'schedule' })).toBe(true);
     expect(allows({ ...ds, chatType: 'p2p' }, other)).toBe(false);
     expect(allows({ ...ds, chatId: 'oc_unconfigured' }, other)).toBe(false);
     expect(allows({ ...ds, adoptedFrom: 'existing-pane' } as typeof ds, other)).toBe(false);
@@ -2296,7 +2298,9 @@ describe('bot→bot input on a session with a running turn', () => {
     const { send } = await busyOrdinarySession(cliId);
 
     const queued = await send('om_bot_plain', 'Here is the review result', { openId: 'ou_peer_bot', type: 'app' });
-    expect(queued).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true, trustedCaller: { senderType: 'bot' } });
+    expect(queued).toMatchObject({ trustedCaller: { senderType: 'bot' } });
+    expect(queued).not.toHaveProperty('foreignBotInput');
+    expect(queued).not.toHaveProperty('queueAfterActiveTurn');
     expect(queued.content).toContain('Here is the review result');
 
     const steered = await send('om_bot_steer', '@steer\nUse the new API instead', { openId: 'ou_peer_bot', type: 'app' });
@@ -2349,7 +2353,9 @@ describe('bot→bot input on a session with a running turn', () => {
     const { ds } = await busyOrdinarySession('claude-code');
     const policy = modules.policy.shouldQueueAfterActiveTurn;
     const bot = { foreignBotSender: true as const };
-    expect(policy(ds, bot)).toBe(true);
+    // Single-turn model: foreignBotSender alone never forces serial queueing;
+    // explicit group serial config / queueAfterActiveTurn controls serial delivery.
+    expect(policy(ds, bot)).toBe(false);
     expect(policy(ds, {})).toBe(false);
     expect(policy(ds, { ...bot, botSteerRequested: true })).toBe(false);
     expect(policy(ds, { ...bot, dispatchAttempt: 1 })).toBe(false);
@@ -2381,7 +2387,8 @@ describe('bot→bot input on a session with a running turn', () => {
       { tag: 'text', text: ' here is the review result' },
     ]), ctxFor('om_post_plain'));
     const plain = captured('om_post_plain');
-    expect(plain).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
+    expect(plain).not.toHaveProperty('queueAfterActiveTurn');
+    expect(plain).not.toHaveProperty('foreignBotInput');
     expect(plain).not.toHaveProperty('steeredBotInput');
     expect(plain.content).toContain('here is the review result');
 
@@ -2394,7 +2401,7 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(steered).toBeDefined();
     expect(steered).not.toHaveProperty('queueAfterActiveTurn');
     expect(steered).not.toHaveProperty('foreignBotInput');
-    expect(steered).toMatchObject({ steeredBotInput: true });
+    expect(steered).not.toHaveProperty('steeredBotInput');
     expect(steered.content).toContain('fix the rebase first');
     expect(steered.content).not.toContain('@steer');
     expect(steered.content).toContain('@Claude Code');
@@ -2419,7 +2426,7 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(ja).toBeDefined();
     expect(ja).not.toHaveProperty('queueAfterActiveTurn');
     expect(ja).not.toHaveProperty('foreignBotInput');
-    expect(ja).toMatchObject({ steeredBotInput: true });
+    expect(ja).not.toHaveProperty('steeredBotInput');
     expect(ja.content).toContain('fix the locale and card shapes');
     expect(ja.content).not.toContain('@steer');
 
@@ -2453,7 +2460,8 @@ describe('bot→bot input on a session with a running turn', () => {
       zh_cn: { title: '', content: [[{ tag: 'text', text: '@Claude Code @steer discuss the syntax' }]] },
       ja_jp: { title: '', content: [[atNode, { tag: 'text', text: ' unrelated translation' }]] },
     }, [{ key: '@_user_1', name: 'Claude Code', id: { open_id: 'ou_target_bot' } }]);
-    expect(mixed).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
+    expect(mixed).not.toHaveProperty('foreignBotInput');
+    expect(mixed).not.toHaveProperty('queueAfterActiveTurn');
     expect(mixed.content).toContain('@steer discuss the syntax');
   });
 
@@ -2488,7 +2496,7 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(routed).toBeDefined();
     expect(routed).not.toHaveProperty('queueAfterActiveTurn');
     expect(routed).not.toHaveProperty('foreignBotInput');
-    expect(routed).toMatchObject({ steeredBotInput: true });
+    expect(routed).not.toHaveProperty('steeredBotInput');
     expect(routed.content).toContain('fix it');
     expect(routed.content).not.toContain('@steer');
   });
@@ -2569,13 +2577,14 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(replayed).toBeDefined();
     expect(replayed).not.toHaveProperty('queueAfterActiveTurn');
     expect(replayed).not.toHaveProperty('foreignBotInput');
-    expect(replayed).toMatchObject({ steeredBotInput: true });
+    expect(replayed).not.toHaveProperty('steeredBotInput');
     // The fresh join session may wrap the first turn with opening context; the
     // replay body itself must survive verbatim and carry no directive.
     expect(replayed.content).toContain('Use the new API');
     expect(replayed.content).not.toContain('@steer');
 
-    // Negative control: the same replay snapshot WITHOUT the fact keeps the queue rule.
+    // Single-turn model: without @steer, replay preserves the body verbatim and
+    // is not forced into a bot-only serial queue or tagged foreignBotInput.
     const replayNegId = 'om_r5_replay_neg';
     await daemon.__testOnly_handleThreadReply({
       sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
@@ -2588,7 +2597,10 @@ describe('bot→bot input on a session with a running turn', () => {
       senderId: 'ou_peer_bot', senderType: 'app', mentions: [] }, resources: [] });
     const replayedNeg = vi.mocked(ds.worker!.send).mock.calls
       .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === replayNegId);
-    expect(replayedNeg).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
+    expect(replayedNeg).toBeDefined();
+    expect(replayedNeg).not.toHaveProperty('queueAfterActiveTurn');
+    expect(replayedNeg).not.toHaveProperty('foreignBotInput');
+    expect(replayedNeg.content).toContain('queued body');
   });
 });
 

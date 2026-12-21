@@ -374,18 +374,34 @@ describe('createTask — canonical input includes parsed.runAt (codex round 4)',
     // silently.
     const { createTask, IdempotencyConflictError } = await freshImport();
     const id = 'wf_parsed_drift';
-    createTask({
+    const first = createTask({
       ...BASE_PARAMS,
       id,
       schedule: '30m',
       parsed: { kind: 'once', runAt: '2026-05-19T12:00:00Z', display: '30 分钟后' },
     });
+    // Single-turn #12: relative duration retries freeze the initial runAt instead of conflicting.
+    const replay = createTask({
+      ...BASE_PARAMS,
+      id,
+      schedule: '30m',
+      parsed: { kind: 'once', runAt: '2026-05-19T13:00:00Z', display: '30 分钟后' },
+    });
+    expect(replay.parsed?.runAt).toBe(first.parsed?.runAt);
+
+    // Absolute schedules with drifted parsed.runAt MUST still conflict.
+    createTask({
+      ...BASE_PARAMS,
+      id: 'wf_abs_drift',
+      schedule: '2026-05-19T12:00:00Z',
+      parsed: { kind: 'once', runAt: '2026-05-19T12:00:00Z', display: '2026-05-19 12:00' },
+    });
     expect(() =>
       createTask({
         ...BASE_PARAMS,
-        id,
-        schedule: '30m',
-        parsed: { kind: 'once', runAt: '2026-05-19T13:00:00Z', display: '30 分钟后' },
+        id: 'wf_abs_drift',
+        schedule: '2026-05-19T12:00:00Z',
+        parsed: { kind: 'once', runAt: '2026-05-19T13:00:00Z', display: '2026-05-19 13:00' },
       }),
     ).toThrow(IdempotencyConflictError);
   });
