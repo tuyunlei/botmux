@@ -40,14 +40,7 @@ export function computeCodexAppSteerable(facts: {
   vcMeetingImTurnOrigin: boolean;
   crossChatFollowUp: boolean;
 }): boolean {
-  const plainHuman = facts.humanSender
-    && !facts.isForeignBot
-    && !facts.isBotSenderType;
-  const foreignBotSteer = facts.isForeignBot
-    && (facts.explicitBotSteer === true || facts.allowForeignBotSteer === true);
-
-  return (plainHuman || foreignBotSteer)
-    && !facts.adopted
+  return !facts.adopted
     && !facts.substituteTrigger
     && !facts.controlRewrite
     && !facts.messageListener

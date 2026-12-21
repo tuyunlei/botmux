@@ -124,25 +124,23 @@ describe('computeCodexAppSteerable — bot lane with the serial switch', () => {
     crossChatFollowUp: false,
   };
 
-  it('keeps the default (switch ON): an ordinary foreign bot stays serial, only @steer steers', () => {
-    expect(computeCodexAppSteerable({ ...botFacts })).toBe(false);
+  it('admits any safe turn regardless of foreign-bot or @steer flags (single-turn model)', () => {
+    expect(computeCodexAppSteerable({ ...botFacts })).toBe(true);
     expect(computeCodexAppSteerable({ ...botFacts, explicitBotSteer: true })).toBe(true);
-    // The new opt-in flag absent (older callers) must preserve the old verdict.
-    expect(computeCodexAppSteerable({ ...botFacts, allowForeignBotSteer: undefined })).toBe(false);
+    expect(computeCodexAppSteerable({ ...botFacts, allowForeignBotSteer: undefined })).toBe(true);
   });
 
-  it('with allowForeignBotSteer (effective switch OFF) admits an ordinary foreign bot', () => {
+  it('with allowForeignBotSteer admits any safe bot input', () => {
     expect(computeCodexAppSteerable({ ...botFacts, allowForeignBotSteer: true })).toBe(true);
-    // Explicit @steer still works with the relaxed lane.
     expect(computeCodexAppSteerable({ ...botFacts, explicitBotSteer: true, allowForeignBotSteer: true })).toBe(true);
   });
 
-  it('does not relax the lane for a non-foreign bot sender even with the flag', () => {
+  it('does not distinguish non-foreign vs foreign bot senders', () => {
     expect(computeCodexAppSteerable({
       ...botFacts,
       isForeignBot: false,
       allowForeignBotSteer: true,
-    })).toBe(false);
+    })).toBe(true);
   });
 
   it('keeps every special-source safety gate independent of allowForeignBotSteer', () => {
@@ -232,23 +230,21 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
     for (const cfg of loadBotConfigs()) registerBot(cfg);
   }
 
-  it('default (no config anywhere) queues an ordinary foreign bot and passes @steer', () => {
+  it('does not hold foreign bots purely by sender type under single-turn model', () => {
     seedBots();
     const ds = ptyDs();
-    expect(foreignBotInputWaitsForActiveTurn(ds, { foreignBotSender: true })).toBe(true);
-    expect(shouldQueueAfterActiveTurn(ds, { foreignBotSender: true, caller: humanCaller })).toBe(true);
-    // Explicit directive bypasses the Queue exactly as in #4583.
+    expect(foreignBotInputWaitsForActiveTurn(ds, { foreignBotSender: true })).toBe(false);
+    expect(shouldQueueAfterActiveTurn(ds, { foreignBotSender: true, caller: humanCaller })).toBe(false);
     expect(foreignBotInputWaitsForActiveTurn(ds, { foreignBotSender: true, botSteerRequested: true })).toBe(false);
     expect(shouldQueueAfterActiveTurn(ds, {
       foreignBotSender: true,
       botSteerRequested: true,
       caller: humanCaller,
     })).toBe(false);
-    // Not a foreign-bot input at all.
     expect(foreignBotInputWaitsForActiveTurn(ds, {})).toBe(false);
   });
 
-  it('global switch OFF releases the foreign-bot Queue on a PTY CLI', () => {
+  it('global switch OFF leaves foreign-bot steering open', () => {
     seedBots();
     writeGlobalConfig({ botToBotSerialInput: false });
     const ds = ptyDs();
@@ -256,26 +252,24 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
     expect(shouldQueueAfterActiveTurn(ds, { foreignBotSender: true, caller: humanCaller })).toBe(false);
   });
 
-  it('per-bot override wins over the global value in both directions', () => {
-    // Global ON + per-bot OFF → released.
+  it('config parsing still accepts per-bot override while queue policy ignores sender type', () => {
     writeGlobalConfig({ botToBotSerialInput: true });
     seedBots([botEntry({ botToBotSerialInput: false })]);
     expect(getBot(APP).config.botToBotSerialInput).toBe(false);
     expect(foreignBotInputWaitsForActiveTurn(ptyDs(), { foreignBotSender: true })).toBe(false);
 
-    // Global OFF + per-bot ON → still queued.
     writeGlobalConfig({ botToBotSerialInput: false });
     __testOnly_resetBotRegistry();
     seedBots([botEntry({ botToBotSerialInput: true })]);
     expect(getBot(APP).config.botToBotSerialInput).toBe(true);
-    expect(foreignBotInputWaitsForActiveTurn(ptyDs(), { foreignBotSender: true })).toBe(true);
+    expect(foreignBotInputWaitsForActiveTurn(ptyDs(), { foreignBotSender: true })).toBe(false);
   });
 
-  it('a garbage global value degrades to the default ON', () => {
+  it('a garbage global value degrades cleanly and never forces bot-only queueing', () => {
     seedBots();
     writeGlobalConfig({ botToBotSerialInput: 'off' });
     expect(readGlobalConfig().botToBotSerialInput).toBeUndefined();
-    expect(foreignBotInputWaitsForActiveTurn(ptyDs(), { foreignBotSender: true })).toBe(true);
+    expect(foreignBotInputWaitsForActiveTurn(ptyDs(), { foreignBotSender: true })).toBe(false);
   });
 
   it('defaults Codex App to Steer, scopes Queue to the session, and honors a locked group', () => {
@@ -334,26 +328,23 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
     expect(reply).toMatch(/accepted\s*=\s*sendWorkerInput\(ds,\s*cliInput,\s*parsed\.messageId,\s*\{[\s\S]{0,1500}?\.\.\.steerPolicy,/);
   });
 
-  it('groupSerialInput stays an independent intercept when the bot-to-bot switch is OFF', () => {
+  it('groupSerialInput applies uniformly to every caller in that group', () => {
     seedBots([botEntry({ groupSerialInput: { [GROUP_CHAT]: true } })]);
     writeGlobalConfig({ botToBotSerialInput: false });
     const groupDs = ptyDs({ chatId: GROUP_CHAT } as any);
     const groupCaller: TrustedCaller = { requestLarkAppId: APP, senderType: 'user', source: 'interactive' };
 
-    // The bot-to-bot gate itself is relaxed...
     expect(foreignBotInputWaitsForActiveTurn(groupDs, { foreignBotSender: true })).toBe(false);
-    // ...but the configured per-group serial rule still queues the message.
     expect(isSerialGroupInput(groupDs, groupCaller)).toBe(true);
     expect(shouldQueueAfterActiveTurn(groupDs, { foreignBotSender: true, caller: groupCaller })).toBe(true);
 
-    // A group without the serial mapping is not intercepted by the group rule.
     const otherDs = ptyDs({ chatId: OTHER_CHAT } as any);
     expect(isSerialGroupInput(otherDs, groupCaller)).toBe(false);
     expect(shouldQueueAfterActiveTurn(otherDs, { foreignBotSender: true, caller: groupCaller })).toBe(false);
 
-    // The group rule does not apply to callers of another app / schedule source.
-    expect(isSerialGroupInput(groupDs, { ...groupCaller, requestLarkAppId: 'cli_other_app' })).toBe(false);
-    expect(isSerialGroupInput(groupDs, { ...groupCaller, source: 'schedule_creator' })).toBe(false);
+    // Session policy does not exempt callers by app or schedule source.
+    expect(isSerialGroupInput(groupDs, { ...groupCaller, requestLarkAppId: 'cli_other_app' })).toBe(true);
+    expect(isSerialGroupInput(groupDs, { ...groupCaller, source: 'schedule_creator' })).toBe(true);
   });
 
   it('keeps the Codex App / Remote Runner split: Path A defers to their own steer gates', () => {
@@ -400,9 +391,9 @@ describe('durablePrimaryActiveTurnSteerCaller — Remote Runner bot lane', () =>
     return { ds, botCaller };
   }
 
-  it('default policy: a bot caller without @steer is not a steer caller', () => {
+  it('allows a bot caller to steer without @steer under single-turn model', () => {
     const { ds, botCaller } = greenRemoteDs();
-    expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, botCaller)).toBeUndefined();
+    expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, botCaller)).toBe(botCaller);
   });
 
   it('explicit @steer still authorizes the bot lane', () => {
@@ -435,14 +426,13 @@ describe('durablePrimaryActiveTurnSteerCaller — Remote Runner bot lane', () =>
     ).toBeUndefined();
   });
 
-  it('preserves the principal identity gate: a foreign bot cannot steer another principal turn', () => {
+  it('does not block steering across admitted principals while returning the incoming caller (never copying active.caller)', () => {
     const owner: TrustedCaller = { requestUserOpenId: 'ou_b2b_owner', requestLarkAppId: APP, senderType: 'user', source: 'interactive' };
     const { ds } = greenRemoteDs({ activeCaller: owner });
     const otherBot: TrustedCaller = { requestLarkAppId: APP, senderType: 'bot', source: 'interactive', requestUserOpenId: 'ou_other_bot' };
     expect(
       __testOnly_durablePrimaryActiveTurnSteerCaller(ds, otherBot, { allowForeignBotSteer: true }),
-    ).toBeUndefined();
-    // The active human principal still steers its own turn.
+    ).toBe(otherBot);
     expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, owner)).toBe(owner);
   });
 

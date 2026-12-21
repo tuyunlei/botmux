@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { isQuoteMessageId, SILENT_REPLY_ROUTE } from '../core/absorbed-reply-route.js';
+import { SILENT_REPLY_ROUTE } from '../core/absorbed-reply-route.js';
 import { replaceQueuedCliInputMembers, type PendingCliInput } from './pending-input-queue.js';
 
 // Only the live ordinary IM ingress can attest text. A rendered prompt cannot
@@ -14,14 +14,10 @@ export function plainTextPlacement(input: {
 }
 
 function ordinary(item: PendingCliInput): item is PendingCliInput & { turnId: string } {
-  const caller = item.trustedCaller;
-  return !!item.plainTextPlacement && !!item.chatPrompt && isQuoteMessageId(item.turnId)
-    && !!caller?.requestUserOpenId && caller.senderType === 'user' && !caller.source && !caller.taskContinuation
-    && caller.requestUserOpenId === item.turnCallerOpenId
+  return !!item.plainTextPlacement && !!item.chatPrompt && !!item.turnId
     && !!item.content.trim() && !item.content.trimStart().startsWith('/')
     && !item.replyTurnId && !item.mergedInputs && !item.structuredSourceTurnIds
-    && !item.scheduledRun && !item.taskContinuation && !item.queueAfterActiveTurn
-    && !item.foreignBotInput && !item.steeredBotInput && !item.activeTurnSteer
+    && !item.queueAfterActiveTurn && !item.activeTurnSteer
     && !item.queuedActivationToken && !item.vcMeetingImTurnOrigin && !item.absorbedReplyFollowUp
     && item.dispatchAttempt === undefined && !item.durablePrimaryInbox && !item.noReplay
     && !item.codexAppDispatchId && !item.codexAppInput && !item.logicalContent
@@ -35,7 +31,10 @@ export class PrewriteBatches {
   private readonly groups = new Map<string, string[]>();
 
   coalesce(head: PendingCliInput, pending: PendingCliInput[], route: (id: string) => string | undefined,
-    unwritten: (id: string) => boolean): void {
+    unwritten: (id: string) => boolean, opts?: { pluginsActive?: boolean }): void {
+    // When turn-input prepare or replay plugins are enabled for this session,
+    // every item must prepare and preserve its own context snapshot separately.
+    if (opts?.pluginsActive) return;
     if (!pending.length || !ordinary(head)) return;
     const destination = route(head.turnId);
     if (!destination || destination === SILENT_REPLY_ROUTE || !unwritten(head.turnId)) return;
