@@ -198,6 +198,45 @@ process.stdout.write(JSON.stringify({ total: 1 }) + '\\n');
     });
   });
 
+  it('forwards originClaim only when turn/attempt match and strips inherited capability', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-session-tool-cap-test-'));
+    roots.push(root);
+    const observed = join(root, 'observed.json');
+    const fixture = join(root, 'fixture.mjs');
+    writeFileSync(fixture, `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
+  cap: process.env.BOTMUX_REMOTE_RUNNER_ORIGIN_CAPABILITY ?? null,
+}));
+process.stdout.write('{}');
+`);
+    chmodSync(fixture, 0o755);
+
+    const validCap = 'ab'.repeat(32);
+    await runRemoteRunnerSessionTool({ tool: 'history', limit: 1 }, {
+      sessionId: 'session-1',
+      turnId: 'turn-1',
+      chatId: 'oc_current',
+      dispatchAttempt: 2,
+      originClaim: { capability: validCap, turnId: 'turn-1', dispatchAttempt: 2 },
+      cliPath: fixture,
+      env: { PATH: process.env.PATH },
+    });
+    expect(JSON.parse(readFileSync(observed, 'utf8'))).toEqual({ cap: validCap });
+
+    // Inherited stale capability must be scrubbed when originClaim does not match.
+    await runRemoteRunnerSessionTool({ tool: 'history', limit: 1 }, {
+      sessionId: 'session-1',
+      turnId: 'turn-2',
+      chatId: 'oc_current',
+      dispatchAttempt: 2,
+      originClaim: { capability: validCap, turnId: 'turn-1', dispatchAttempt: 2 },
+      cliPath: fixture,
+      env: { PATH: process.env.PATH, BOTMUX_REMOTE_RUNNER_ORIGIN_CAPABILITY: 'cd'.repeat(32) },
+    });
+    expect(JSON.parse(readFileSync(observed, 'utf8'))).toEqual({ cap: null });
+  });
+
   it('packages bounded quoted attachments without exposing host paths', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-session-tool-quoted-test-'));
     roots.push(root);
