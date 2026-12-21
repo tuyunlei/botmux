@@ -34,20 +34,17 @@ describe('task-routing caller authority gate', () => {
     expect(res).toEqual({ ok: true, callerKind: 'owner_turn', turnId: 'om_turn_1' });
   });
 
-  it('rejects non-owner human turns in regular groups for assign run', () => {
-    const res = authorizeTaskRoutingSessionAction(baseInput({
+  it('allows any admitted non-owner human or bot turn in a regular session under the single-turn model', () => {
+    const colleague = authorizeTaskRoutingSessionAction(baseInput({
       liveTrustedCaller: {
         requestLarkAppId: 'cli_bot1',
         requestUserOpenId: 'ou_colleague',
         senderType: 'user',
       },
     }));
-    expect(res.ok).toBe(false);
-    if (!res.ok) expect(res.status).toBe(403);
-  });
+    expect(colleague.ok).toBe(true);
 
-  it('fails closed on open bots with empty adminOpenIds even when canOperate returns true', () => {
-    const res = authorizeTaskRoutingSessionAction(baseInput({
+    const openBot = authorizeTaskRoutingSessionAction(baseInput({
       adminOpenIds: [],
       canOperate: () => true,
       liveTrustedCaller: {
@@ -56,10 +53,8 @@ describe('task-routing caller authority gate', () => {
         senderType: 'user',
       },
     }));
-    expect(res.ok).toBe(false);
-  });
+    expect(openBot.ok).toBe(true);
 
-  it('rejects bot-triggered, webhook, silent-listener, and recovery turns for assign run', () => {
     const botTurn = authorizeTaskRoutingSessionAction(baseInput({
       liveTrustedCaller: {
         requestLarkAppId: 'cli_bot1',
@@ -67,7 +62,10 @@ describe('task-routing caller authority gate', () => {
         senderType: 'bot',
       },
     }));
-    expect(botTurn.ok).toBe(false);
+    expect(botTurn.ok).toBe(true);
+  });
+
+  it('still rejects silent-listener and recovery turns for assign run', () => {
 
     const listenerTurn = authorizeTaskRoutingSessionAction(baseInput({
       session: { messageListenerRun: { sourceMessageId: 'om_ml_1', replyMode: 'none' } },
@@ -95,7 +93,7 @@ describe('task-routing caller authority gate', () => {
     expect(recoveryTurn.ok).toBe(false);
   });
 
-  it('allows steward sessions in the steward chat for owner batches and patrol schedules, but blocks non-owner humans or foreign groups', () => {
+  it('allows steward sessions uniformly without caller/source filtering (target outer gate governs cross-session dispatch)', () => {
     const steward = { enabled: true, chatId: 'oc_steward_chat' };
 
     const batchTurn = authorizeTaskRoutingSessionAction(baseInput({
@@ -120,7 +118,6 @@ describe('task-routing caller authority gate', () => {
     }));
     expect(patrolTurn).toEqual({ ok: true, callerKind: 'steward_session', turnId: 'sched:patrol-1' });
 
-    // Non-owner schedule_creator even inside steward chat must still be rejected!
     const nonOwnerSchedule = authorizeTaskRoutingSessionAction(baseInput({
       chatId: 'oc_steward_chat',
       scope: 'chat',
@@ -133,10 +130,9 @@ describe('task-routing caller authority gate', () => {
         source: 'schedule_creator',
       },
     }));
-    expect(nonOwnerSchedule.ok).toBe(false);
+    expect(nonOwnerSchedule).toEqual({ ok: true, callerKind: 'steward_session', turnId: 'sched:patrol-2' });
 
-    // Non-owner human speaking even inside steward chat must still be rejected!
-    const intruderInSteward = authorizeTaskRoutingSessionAction(baseInput({
+    const strangerInSteward = authorizeTaskRoutingSessionAction(baseInput({
       chatId: 'oc_steward_chat',
       scope: 'chat',
       steward,
@@ -146,9 +142,10 @@ describe('task-routing caller authority gate', () => {
         senderType: 'user',
       },
     }));
-    expect(intruderInSteward.ok).toBe(false);
+    expect(strangerInSteward.ok).toBe(true);
+    if (strangerInSteward.ok) expect(strangerInSteward.callerKind).toBe('steward_session');
 
-    // Steward bot invoked by a non-owner in a regular group must NOT inherit steward privilege!
+    // A regular group never gains steward callerKind.
     const stewardInOtherGroup = authorizeTaskRoutingSessionAction(baseInput({
       chatId: 'oc_other_group',
       steward,
@@ -158,7 +155,8 @@ describe('task-routing caller authority gate', () => {
         senderType: 'user',
       },
     }));
-    expect(stewardInOtherGroup.ok).toBe(false);
+    expect(stewardInOtherGroup.ok).toBe(true);
+    if (stewardInOtherGroup.ok) expect(stewardInOtherGroup.callerKind).not.toBe('steward_session');
   });
 
   it('allows read-only recommend/status/history in regular sessions while blocking receiver and assistant sessions', () => {

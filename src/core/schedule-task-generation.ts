@@ -48,6 +48,51 @@ export class ScheduleTaskGenerationConflictError extends Error {
   }
 }
 
+/** Full definition + runtime state CAS token for managed schedule mutations.
+ *  Unlike the authorization-only fingerprint, this detects concurrent pause,
+ *  disable, completion, active-run changes, prompt/schedule/trigger edits, and
+ *  destination/directory changes inside SQLite transactions. */
+export function scheduleTaskRevisionFingerprint(task: ScheduledTask): string {
+  const claim = task.runAsClaim;
+  const payload = JSON.stringify([
+    task.id ?? '',
+    task.larkAppId ?? '',
+    task.chatId ?? '',
+    task.chatIds ?? null,
+    task.chatType ?? '',
+    task.executionPosition ?? '',
+    task.rootMessageId ?? '',
+    task.scope ?? '',
+    task.deliver ?? '',
+    task.workingDir ?? '',
+    task.name ?? '',
+    task.schedule ?? '',
+    task.prompt ?? '',
+    task.calendar ?? null,
+    task.calendarDayType ?? null,
+    task.silent === true,
+    task.followActive === true,
+    task.topicTitle ?? null,
+    task.model ?? null,
+    task.reasoningEffort ?? null,
+    task.resultDelivery ?? null,
+    task.untilDone ? { deadline: task.untilDone.deadline ?? null, retryMinutes: task.untilDone.retryMinutes ?? null, status: task.untilDone.status ?? null } : null,
+    task.notify ?? null,
+    task.messageTrigger ?? null,
+    task.preconditionRef ?? null,
+    task.enabled === true,
+    task.disabledReason ?? null,
+    task.lastRunId ?? null,
+    task.lastStatus ?? null,
+    task.creatorLarkAppId ?? '',
+    task.ownerOpenId ?? '',
+    task.ownerUnionId ?? '',
+    task.ownerAccess ?? '',
+    claim ? [claim.larkAppId, claim.openId, claim.unionId] : null,
+  ]);
+  return `rev1:${createHash('sha256').update(payload).digest('hex')}`;
+}
+
 /** Shared by the scheduler's early check and each store's atomic write. The
  * store invocation must sit inside its SQLite transaction / file lock. */
 export function assertScheduleTaskGeneration(
@@ -55,7 +100,10 @@ export function assertScheduleTaskGeneration(
   expectedFingerprint: string | undefined,
 ): void {
   if (expectedFingerprint === undefined) return;
-  if (scheduleTaskAuthorizationFingerprint(task) !== expectedFingerprint) {
+  const actual = expectedFingerprint.startsWith('rev1:')
+    ? scheduleTaskRevisionFingerprint(task)
+    : scheduleTaskAuthorizationFingerprint(task);
+  if (actual !== expectedFingerprint) {
     throw new ScheduleTaskGenerationConflictError(task.id);
   }
 }

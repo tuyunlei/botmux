@@ -343,7 +343,12 @@ export function updateTaskWithOptionalPrecondition(
   updates: ScheduleUpdateParams,
   appId: string,
   precondition?: SchedulePreconditionUpdateInput,
-  options: { messageTriggerCleared?: boolean; messageTriggerSet?: boolean } = {},
+  options: {
+    messageTriggerCleared?: boolean;
+    messageTriggerSet?: boolean;
+    expectedFingerprint?: string;
+    audit?: import('../services/schedule-authority-store.js').ScheduleMutationAuditEntry;
+  } = {},
 ): SchedulePreconditionUpdateResult {
   // The rollback below writes this snapshot back into the authority, so it must
   // never come from the sandbox-writable schedules.json projection.
@@ -400,7 +405,11 @@ export function updateTaskWithOptionalPrecondition(
   // Do not expose a task-row event until the protected sidecar transition has
   // also committed. A later failure restores the row without Dashboard ever
   // observing a transient chat target or other editable value.
-  const updated = scheduler.updateTask(id, updates, { deferEvent: true });
+  const updated = scheduler.updateTask(id, updates, {
+    deferEvent: true,
+    ...(options.expectedFingerprint !== undefined ? { expectedFingerprint: options.expectedFingerprint } : {}),
+    ...(options.audit !== undefined ? { audit: options.audit } : {}),
+  });
   if (!updated.ok) {
     if (staged) {
       try {

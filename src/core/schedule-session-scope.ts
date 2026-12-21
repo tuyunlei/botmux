@@ -153,7 +153,7 @@ function matchesActiveRunAnchor(session: SessionScope, task: TaskScope): boolean
 }
 
 function isGroupLevelPosition(position: ScheduleExecutionPosition | undefined): boolean {
-  return position === undefined || position === 'top-level' || position === 'new-topic' || position === 'follow-active';
+  return position === undefined || position === 'top-level' || position === 'new-topic';
 }
 
 function checkWorkingDir(

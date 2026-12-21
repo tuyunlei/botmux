@@ -115,68 +115,92 @@ describe('host-only schedule authority store', () => {
       .toThrow('schedule_authority_app_required');
   });
 
-  it('enforces the live per-owner talker quota transactionally after identical replay', () => {
+  it('allows creating more than 20 tasks in one turn without per-owner or per-turn quota, replaying identical ids', () => {
     store.initializeApp(APP, []);
-    const turn = (turnId: string) => ({ turnId, maxTasksPerTurn: 1, maxLiveTasksPerOwner: 1 });
-    const first = task('talker01', { ownerAccess: 'talk', ownerOpenId: 'ou_alice', ownerUnionId: 'on_alice' });
-    expect(store.createDirect(first, turn('om_one'))).toMatchObject({ id: 'talker01' });
-    // The committed row fills the quota, but its own identical retry returns
-    // before counting and remains a successful no-op.
-    expect(store.createDirect(first, turn('om_one'))).toMatchObject({ id: 'talker01' });
-    expect(() => store.createDirect(task('talker02', {
-      ownerAccess: 'talk', ownerOpenId: 'ou_alice', ownerUnionId: 'on_alice',
-    }), turn('om_two'))).toThrow('schedule_talker_task_limit');
-
-    store.updateTask(APP, first.id, current => ({ ...current, enabled: false, disabledReason: 'manual' }));
-    expect(store.getRecord(APP, first.id)?.state).toBe('paused');
-    expect(() => store.createDirect(task('talker03', {
-      ownerAccess: 'talk', ownerOpenId: 'ou_alice', ownerUnionId: 'on_alice',
-    }), turn('om_three'))).toThrow('schedule_talker_task_limit');
-
-    store.updateTask(APP, first.id, current => ({ ...current, enabled: false, disabledReason: 'once_completed' }));
-    expect(store.getRecord(APP, first.id)?.state).toBe('completed');
-    expect(store.createDirect(task('talker04', {
-      ownerAccess: 'talk', ownerOpenId: 'ou_alice', ownerUnionId: 'on_alice',
-    }), turn('om_four'))).toMatchObject({ id: 'talker04' });
-  });
-
-  it('atomically commits one grant and returns the same receipt after response loss', () => {
-    store.initializeApp(APP, []);
-    const input = {
-      appId: APP,
-      grantId: 'dispatch:delivery-1:cli_target',
-      requestHash: 'sha256:req1',
-      task: task(),
-      control: { openId: 'ou_user_target', unionId: 'on_user', credentialOpenId: 'ou_user_source',
-        runScopes: ['bytedcli'] as const, selfManage: true },
-      sourceMessageId: 'om_kickoff',
-      sourceSessionId: 'source-session',
-      targetTurnId: 'om_kickoff',
-      targetGeneration: 3,
-      maxTasksPerTurn: 64,
-    };
-    expect(store.commitDelegated(input)).toMatchObject({ ok: true, replay: false, task: { id: 'a1b2c3d4' } });
-    expect(store.commitDelegated(input)).toMatchObject({ ok: true, replay: true, task: { id: 'a1b2c3d4' } });
-    expect(store.getRecord(APP, 'a1b2c3d4')).toMatchObject({
-      kind: 'delegated', state: 'active', controlOpenId: 'ou_user_target',
-      controlUnionId: 'on_user', credentialOpenId: 'ou_user_source',
-      runScopes: ['bytedcli'], selfManage: true, targetGeneration: 3,
+    const turn = (turnId: string) => ({
+      turnId,
+      targetGeneration: 4,
+      sourceSessionId: 's1',
+      installationKey: 'inst-1',
+      tenantKey: 'tenant-1',
+      spaceKey: 'default:inst-1:cli_target:oc_chat',
+      managementScope: 'chat' as const,
+      fixedRootMessageId: null,
     });
+    for (let i = 0; i < 25; i++) {
+      const id = `aa0000${i.toString(16).padStart(2, '0')}`;
+      const created = store.createDirectWithReplay(task(id, {
+        ownerAccess: 'talk', ownerOpenId: 'ou_alice', ownerUnionId: 'on_alice',
+      }), turn('same-turn'));
+      expect(created.replay).toBe(false);
+      expect(created.task.id).toBe(id);
+    }
+    const replay = store.createDirectWithReplay(task('aa000000', {
+      ownerAccess: 'talk', ownerOpenId: 'ou_alice', ownerUnionId: 'on_alice',
+    }), turn('same-turn'));
+    expect(replay.replay).toBe(true);
+    expect(store.getRecord(APP, 'aa000000')?.targetGeneration).toBe(4);
+    expect(store.getScopeBinding(APP, 'aa000000')).toMatchObject({
+      installationKey: 'inst-1',
+      tenantKey: 'tenant-1',
+      spaceKey: 'default:inst-1:cli_target:oc_chat',
+      managementScope: 'chat',
+    });
+    expect(store.listMutationAudit(APP, 'aa000000')).toHaveLength(1);
+    expect(() => store.createDirectWithReplay(task('aa000000', {
+      prompt: 'different prompt',
+      ownerAccess: 'talk', ownerOpenId: 'ou_alice', ownerUnionId: 'on_alice',
+    }), turn('same-turn'))).toThrow('schedule_task_id_conflict');
   });
 
-  it('lets one turn create multiple canonical tasks but rejects a reused task id', () => {
+  it('writes direct tasks atomically with scope binding and audit, and invalidates legacy delegated auth permanently on edit', () => {
     store.initializeApp(APP, []);
-    const base = {
-      appId: APP, grantId: 'grant-1', requestHash: 'hash-1', task: task(),
-      control: { openId: 'ou_user', unionId: 'on_user', runScopes: [] as const },
-      sourceMessageId: 'om_1', sourceSessionId: 's1', targetTurnId: 'om_1', targetGeneration: 1,
-      maxTasksPerTurn: 64,
-    };
-    expect(store.commitDelegated(base).ok).toBe(true);
-    expect(store.commitDelegated({ ...base, requestHash: 'hash-2', task: task('deadbeef') }))
-      .toMatchObject({ ok: true, replay: false, task: { id: 'deadbeef' } });
-    expect(store.commitDelegated({ ...base, grantId: 'grant-2', requestHash: 'hash-2' }))
-      .toEqual({ ok: false, error: 'task_id_conflict' });
+    const raw = new DatabaseSync(scheduleAuthorityDbPath(dataDir));
+    try {
+      raw.prepare(`
+        INSERT INTO schedule_authority_tasks
+          (schema_version, app_id, task_id, kind, state, task_json, canonical_hash,
+           control_open_id, control_union_id, credential_open_id, run_scopes_json, self_manage,
+           grant_id, request_hash, source_message_id, source_session_id, target_turn_id, target_generation,
+           created_at, updated_at)
+        VALUES (1, ?, 'legdel01', 'delegated', 'active', ?, ?, 'ou_user_target', 'on_user', 'ou_user_source',
+                '["bytedcli"]', 1, 'dispatch:delivery-1:cli_target', 'sha256:req1', 'om_kickoff',
+                'source-session', 'om_kickoff', 3, '2026-09-28T00:00:00.000Z', '2026-09-28T00:00:00.000Z')
+      `).run(APP, JSON.stringify(task('legdel01')), computeInputHash(canonicalScheduleInput(task('legdel01'))));
+    } finally { raw.close(); }
+
+    expect(store.getRecord(APP, 'legdel01')).toMatchObject({
+      kind: 'delegated', state: 'active', runScopes: ['bytedcli'],
+      credentialOpenId: 'ou_user_source', selfManage: true,
+    });
+    expect(store.getRecord(APP, 'legdel01')?.delegationInvalidated).toBeUndefined();
+    // Editing the task definition unbinds legacy personal authority permanently.
+    store.updateTask(APP, 'legdel01', current => ({ ...current, prompt: 'updated prompt' }), undefined, undefined, {
+      sessionId: 's2', turnId: 't2', dispatchAttempt: 1, workerGeneration: 2, action: 'update',
+    });
+    expect(store.getRecord(APP, 'legdel01')).toMatchObject({
+      kind: 'delegated', state: 'active', runScopes: [],
+      selfManage: false, delegationInvalidated: true,
+    });
+    expect(store.getRecord(APP, 'legdel01')?.credentialOpenId).toBeUndefined();
+    // Reverting back to the original text must NOT revive invalidated personal authority.
+    store.updateTask(APP, 'legdel01', current => ({ ...current, prompt: 'check status' }));
+    expect(store.getRecord(APP, 'legdel01')).toMatchObject({
+      runScopes: [], selfManage: false, delegationInvalidated: true,
+    });
+    expect(store.getRecord(APP, 'legdel01')?.credentialOpenId).toBeUndefined();
+    expect(store.isDelegationInvalidated(APP, 'legdel01')).toBe(true);
+    expect(store.revoke(APP, 'legdel01')).toBe(true);
+    expect(store.getRecord(APP, 'legdel01')?.state).toBe('revoked');
+  });
+
+  it('lets one turn create multiple canonical tasks via direct write and rejects a reused task id', () => {
+    store.initializeApp(APP, []);
+    const turn = { turnId: 'om_1', targetGeneration: 1, sourceSessionId: 's1', sourceMessageId: 'om_1' };
+    expect(store.createDirectWithReplay(task(), turn)).toMatchObject({ replay: false, task: { id: 'a1b2c3d4' } });
+    expect(store.createDirectWithReplay(task('deadbeef'), turn)).toMatchObject({ replay: false, task: { id: 'deadbeef' } });
+    expect(() => store.createDirectWithReplay(task('a1b2c3d4', { prompt: 'changed' }), turn))
+      .toThrow('schedule_task_id_conflict');
   });
 
   it('keeps owner-fallback person detection aligned with live authority and revocation', () => {
@@ -207,13 +231,15 @@ describe('host-only schedule authority store', () => {
 
   it('persists the requester message separately from its execution turn', () => {
     store.createDirect(task('aabb1234'), {
-      turnId: 'trg_proposal_verified', maxTasksPerTurn: 1,
+      turnId: 'trg_proposal_verified',
       sourceMessageId: 'om_request', sourceSessionId: 'session_request',
+      targetGeneration: 2,
     });
     expect(store.getRecord(APP, 'aabb1234')).toMatchObject({
       kind: 'direct',
       sourceMessageId: 'om_request', sourceSessionId: 'session_request',
       targetTurnId: 'trg_proposal_verified',
+      targetGeneration: 2,
     });
   });
 
@@ -230,20 +256,15 @@ describe('host-only schedule authority store', () => {
     expect(store.listTasks(APP)).toEqual([ownerless]);
   });
 
-  it('bounds distinct tasks per grant without breaking idempotent receipts', () => {
+  it('allows idempotent direct replay across reopening without per-turn quotas', () => {
     store.initializeApp(APP, []);
-    const base = {
-      appId: APP, grantId: 'grant-bounded', requestHash: 'hash-1', task: task(),
-      control: { openId: 'ou_user', unionId: 'on_user', runScopes: [] as const },
-      sourceMessageId: 'om_1', sourceSessionId: 's1', targetTurnId: 'om_1', targetGeneration: 1,
-      maxTasksPerTurn: 2,
-    };
-    expect(store.commitDelegated(base)).toMatchObject({ ok: true, replay: false });
-    expect(store.commitDelegated({ ...base, requestHash: 'hash-2', task: task('deadbeef') }))
-      .toMatchObject({ ok: true, replay: false });
-    expect(store.commitDelegated(base)).toMatchObject({ ok: true, replay: true });
-    expect(store.commitDelegated({ ...base, requestHash: 'hash-3', task: task('facefeed') }))
-      .toEqual({ ok: false, error: 'grant_task_limit' });
+    const turn = { turnId: 'om_1', targetGeneration: 1, sourceSessionId: 's1' };
+    expect(store.createDirectWithReplay(task(), turn)).toMatchObject({ replay: false });
+    expect(store.createDirectWithReplay(task('deadbeef'), turn)).toMatchObject({ replay: false });
+    expect(store.createDirectWithReplay(task(), turn)).toMatchObject({ replay: true });
+    store.close();
+    store = ScheduleAuthorityStore.open(dataDir);
+    expect(store.createDirectWithReplay(task(), turn)).toMatchObject({ replay: true });
   });
 
   it.each([false, true])('rebuilds legacy grant uniqueness (existing control columns: %s)', withControlColumns => {
@@ -296,22 +317,15 @@ describe('host-only schedule authority store', () => {
         targetGeneration: 7, selfManage: withControlColumns,
         ...(withControlColumns ? { credentialOpenId: 'ou_credential' } : {}),
       });
-      const base = {
-        appId: APP, grantId: 'legacy-grant', requestHash: 'hash-1', task: task(),
-        control: { openId: 'ou_user', unionId: 'on_user', credentialOpenId: 'ou_source',
-          runScopes: ['bytedcli'] as const, selfManage: true },
-        sourceMessageId: 'om_1', sourceSessionId: 's1', targetTurnId: 'om_1', targetGeneration: 1,
-        maxTasksPerTurn: 64,
-      };
-      expect(migrated.commitDelegated(base)).toMatchObject({ ok: true, replay: false });
-      expect(migrated.commitDelegated({ ...base, requestHash: 'hash-2', task: task('deadbeef') }))
-        .toMatchObject({ ok: true, replay: false });
-      expect(migrated.commitDelegated(base)).toMatchObject({ ok: true, replay: true });
+      const turn = { turnId: 'om_1', targetGeneration: 1, sourceSessionId: 's1', sourceMessageId: 'om_1' };
+      expect(migrated.createDirectWithReplay(task(), turn)).toMatchObject({ replay: false });
+      expect(migrated.createDirectWithReplay(task('deadbeef'), turn)).toMatchObject({ replay: false });
+      expect(migrated.createDirectWithReplay(task(), turn)).toMatchObject({ replay: true });
       const records = migrated.listRecords(APP);
       migrated.close(); migrated = undefined;
       migrated = ScheduleAuthorityStore.open(legacyDir);
       expect(migrated.listRecords(APP)).toEqual(records);
-      expect(migrated.commitDelegated(base)).toMatchObject({ ok: true, replay: true });
+      expect(migrated.createDirectWithReplay(task(), turn)).toMatchObject({ replay: true });
       migrated.close(); migrated = undefined;
 
       const verified = new DatabaseSync(path);
@@ -459,16 +473,23 @@ describe('host-only schedule authority store', () => {
 
   it('rolls back every authority row when a crash lands before commit', () => {
     store.initializeApp(APP, []);
-    const input = {
-      appId: APP, grantId: 'grant-crash', requestHash: 'hash-crash', task: task(),
-      control: { openId: 'ou_user', unionId: 'on_user', runScopes: [] as const },
-      sourceMessageId: 'om_1', sourceSessionId: 's1', targetTurnId: 'om_1', targetGeneration: 1,
-      maxTasksPerTurn: 64,
+    const turn = {
+      turnId: 'om_1',
+      targetGeneration: 1,
+      sourceSessionId: 's1',
+      sourceMessageId: 'om_1',
+      installationKey: 'inst-1',
+      tenantKey: 'tenant-1',
+      spaceKey: 'default:inst-1:cli_target:oc_chat',
+      managementScope: 'chat' as const,
+      fixedRootMessageId: null,
     };
     __setScheduleAuthorityBeforeCommitTestHook(() => { throw new Error('simulated crash'); });
-    expect(() => store.commitDelegated(input)).toThrow('simulated crash');
+    expect(() => store.createDirectWithReplay(task(), turn)).toThrow('simulated crash');
     expect(store.getRecord(APP, 'a1b2c3d4')).toBeUndefined();
+    expect(store.getScopeBinding(APP, 'a1b2c3d4')).toBeUndefined();
+    expect(store.listMutationAudit(APP, 'a1b2c3d4')).toEqual([]);
     __setScheduleAuthorityBeforeCommitTestHook(undefined);
-    expect(store.commitDelegated(input)).toMatchObject({ ok: true, replay: false });
+    expect(store.createDirectWithReplay(task(), turn)).toMatchObject({ replay: false });
   });
 });
