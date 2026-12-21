@@ -1255,6 +1255,8 @@ describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlemen
         postedByTurn.push({ turnId: tid, body });
         return `om_card_${tid}_${++replySeq}`;
       },
+      proposalIdFromTurnId: () => undefined,
+      hasProposalStore: () => false,
     };
     const handle = loadWorkerPoolMessageHandlers(
       ['turn_input_committed', 'native_input_consumed', 'turn_terminal', 'managed_turn_origin'],

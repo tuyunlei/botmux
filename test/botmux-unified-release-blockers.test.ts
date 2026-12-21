@@ -435,8 +435,9 @@ describe('B2: recalled inputs are dropped before quota hold and skipped by recov
     h.store.recall('oc_review', 'om_m1');
 
     expect(h.scope.claudeQuotaHeadInput()).toBe(m2);
-    // Single-turn model: no human bypass before reset; m2 is tried automatically once retryAtMs arrives.
-    expect(h.scope.claudeQuotaRecoveryInput(episode, now)).toBeUndefined();
+    // Single-turn model: decouple non-automatic login-change probes (available before reset
+    // for the valid FIFO head) from the automatic per-reset attempt (only once retryAtMs arrives).
+    expect(h.scope.claudeQuotaRecoveryInput(episode, now)).toEqual({ input: m2, automatic: false });
     expect(h.scope.claudeQuotaRecoveryInput(episode, now + 60_000)).toEqual({ input: m2, automatic: true });
 
     await h.flush();

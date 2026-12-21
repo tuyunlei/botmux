@@ -461,12 +461,22 @@ describe('静默回合（群秘书摘要）', () => {
     expect(JSON.stringify((wp.sendWorkerInput.mock.calls.at(-1) as any[])[1])).toContain('botmux_reminder');
   });
 
-  it('注入失败且冷启动也抛错：撤销静默登记', async () => {
+  it('注入失败且冷启动抛错（结果未知）：保留静默登记避免子进程泄漏输出', async () => {
     const map = new Map<string, any>();
     const ds = liveSession(map);
     wp.sendWorkerInput.mockReturnValueOnce(false);
     wp.forkWorker.mockImplementationOnce(() => { throw new Error('spawn failed'); });
     await expect(deliverOwnerBatchTurn(SILENT, map, () => false)).rejects.toThrow(/spawn failed/);
+    expect(isSilentScheduledTurn(ds as any, SILENT.turnId)).toBe(true);
+  });
+
+  it('注入失败且冷启动明确拒绝（未写入）：撤销静默登记', async () => {
+    const map = new Map<string, any>();
+    const ds = liveSession(map);
+    wp.sendWorkerInput.mockReturnValueOnce(false);
+    wp.forkWorker.mockReturnValueOnce(false);
+    await expect(deliverOwnerBatchTurn({ ...SILENT, expectedSessionId: ds.session.sessionId }, map, () => false))
+      .rejects.toThrow(/self_continue_delivery_refused/);
     expect(isSilentScheduledTurn(ds as any, SILENT.turnId)).toBe(false);
   });
 

@@ -32,14 +32,14 @@ function run(openId:string|undefined,unionId:string|undefined,reply=vi.fn(async(
   return fn('每小时查询服务','om_root','oc_target',{activeSessions:new Map(),sessionReply:reply},APP,openId,unionId);
 }
 describe('natural schedule automatic grant real host components',()=>{
-  it('atomically grants its verified creator before awaiting delivery and preserves manual revoke after a slow reply',async()=>{
+  it('creates an ownerless task without automatic personal-run grant under single-turn schedule model',async()=>{
     let release!:()=>void;const hold=new Promise<void>(r=>release=r),reply=vi.fn(async()=>hold);
     const pending=run(ACTOR.openId,ACTOR.unionId,reply);
     expect(reply).toHaveBeenCalledOnce();const task=store.listTasks(APP)[0]!;
-    expect(store.getRecord(APP,task.id)).toMatchObject({runScopes:['bytedcli'],credentialOpenId:ACTOR.openId});
-    const saved=store.personalRunAuthorization(APP,task.id)!;store.setPersonalRunAuthorization(APP,task.id,{enabled:false,taskKey:saved.taskKey,expectedRevision:saved.revision});
+    expect(store.getRecord(APP,task.id)?.runScopes).toEqual([]);
+    expect(store.getRecord(APP,task.id)?.credentialOpenId).toBeUndefined();
     vi.setSystemTime(new Date('2026-12-12T00:03:00Z'));release();await pending;
-    expect(store.personalRunAuthorization(APP,task.id)?.enabled).toBe(false);
+    expect(store.getRecord(APP,task.id)?.runScopes).toEqual([]);
   });
   it.each(['mode-off','permission-off','ownerless','union-missing'] as const)('does not make automatic personal consent without a trusted eligible creator: %s',async action=>{
     if(action==='mode-off')bot.config.triggerUserAuth={...mixed,enabled:false};

@@ -865,16 +865,7 @@ describe('SettingsBody switches, nav order, and SettingsPage task-routing reconc
     expect(onSave.mock.calls.at(-1)?.[1]).toEqual({ taskRouting: { enabled: true } });
     const advanced = { ...settings, taskRouting: { enabled: false, policy: '保留原则', matcher: { mode: 'bot' as const, botAppId: 'cli_judge' } } };
     expect((onSave.mock.calls.at(-1)?.[2] as any)(advanced).taskRouting).toEqual({ ...advanced.taskRouting, enabled: true });
-
-    // scheduleChildOneShot
-    const childTitles = new Set(['zh', 'en'].map(locale => createDashboardTranslator(locale as 'zh' | 'en')('settings.scheduleChildOneShot')));
-    const [childRow] = body.root.find(n => isBlock(n) && n.props.id === 'settings-experimental')
-      .findAll(n => childTitles.has(n.props.title) && typeof n.props.onChange === 'function');
-    expect(childRow.props.checked).toBe(false);
-    await act(async () => { childRow.props.onChange(true); });
-    expect(onSave.mock.calls.at(-1)?.[0]).toBe('scheduleBotGrants');
-    expect(onSave.mock.calls.at(-1)?.[1]).toEqual({ scheduleBotGrants: { childOneShotEnabled: true } });
-    expect((onSave.mock.calls.at(-1)?.[2] as any)(settings).scheduleBotGrants.childOneShotEnabled).toBe(true);
+    // scheduleChildOneShot / scheduleDelegationCreate / scheduleDelegationSelfManage switches were retired in 1f9d48d85.
   });
 
   it('SettingsPage reconciles task-routing nav state after a committed PUT loses its response', async () => {

@@ -1277,6 +1277,7 @@ describe('worker synchronous runner_final_advance promotion, chunked finals, /st
         firedAt: '2026-12-13T00:00:01Z',
       },
     })).toBe(false);
+    // Single-turn model (2faaf0032): taskContinuation alone no longer forces serial delivery.
     expect(pendingInputAllowsTypeAhead(true, false, {
       content: 'task continuation',
       turnId: 'om_cont',
@@ -1284,7 +1285,7 @@ describe('worker synchronous runner_final_advance promotion, chunked finals, /st
         senderType: 'user',
         taskContinuation: true,
       },
-    })).toBe(false);
+    })).toBe(true);
   });
 });
 

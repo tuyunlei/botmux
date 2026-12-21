@@ -551,7 +551,7 @@ describe('pre-ready input receipts', () => {
     await handle({ type: 'message', content: 'group fifo', turnId: 'om_serial', queueAfterActiveTurn: true, trustedCaller: bot });
     await handle({ type: 'message', content: 'stop now', turnId: 'om_steer', steeredBotInput: true, trustedCaller: bot });
     expect(h.scope.pendingMessages.map((entry: any) => [entry.turnId, entry.foreignBotInput === true, entry.steeredBotInput === true])).toEqual([
-      ['om_bot', true, false], ['om_serial', false, false], ['om_steer', false, true],
+      ['om_bot', false, false], ['om_serial', false, false], ['om_steer', false, true],
     ]);
   });
 
