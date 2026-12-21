@@ -34,7 +34,6 @@ import type { Session } from '../src/types.js';
 import {
   ensurePendingCliInputEnqueuedAt,
   mergeQueuedCliInput,
-  promoteInteractiveInputPastSchedules,
   resetPreservingPendingCliInputs,
   summarizePendingCliInputQueue,
   type PendingCliInput,
@@ -211,19 +210,16 @@ describe('PendingCliInput enqueuedAt tracking and queue summarization', () => {
     };
     const pending: PendingCliInput[] = [scheduleItem, humanItem];
 
-    // Promotion moves newer human ahead of older schedule, but oldestEnqueuedAt still finds min (tSched).
-    expect(promoteInteractiveInputPastSchedules(pending, () => true)).toBe(true);
-    expect(pending[0]?.turnId).toBe('om_human');
-    expect(pending[0]?.enqueuedAt).toBe(tHuman);
-    expect(pending[1]?.enqueuedAt).toBe(tSched);
+    // Single-turn model preserves strict FIFO; oldestEnqueuedAt finds the minimum across items.
+    expect(pending.map(item => item.turnId)).toEqual([scheduleItem.turnId, 'om_human']);
     expect(summarizePendingCliInputQueue(pending)).toEqual({ pendingCount: 2, oldestEnqueuedAt: tSched });
 
     // Reset preserves entries and their enqueuedAt.
     resetPreservingPendingCliInputs(pending, () => { pending.length = 0; });
-    expect(pending.map(item => item.enqueuedAt)).toEqual([tHuman, tSched]);
+    expect(pending.map(item => item.enqueuedAt)).toEqual([tSched, tHuman]);
 
     // Restart note prefix preserves enqueuedAt.
-    const prefixed = prefixRestartNote(pending[0]!, '[note]');
+    const prefixed = prefixRestartNote(pending[1]!, '[note]');
     expect(prefixed.enqueuedAt).toBe(tHuman);
 
     // Persistence through unsent-input journal preserves enqueuedAt.
@@ -231,7 +227,7 @@ describe('PendingCliInput enqueuedAt tracking and queue summarization', () => {
     const journalPath = join(tmpRoot, 'session.unsent.json');
     expect(saveUnsentInputs(journalPath, pending, tHuman + 5_000)).toBe(2);
     const restored = takeUnsentInputs(journalPath, { nowMs: tHuman + 10_000 });
-    expect(restored.inputs.map(item => item.enqueuedAt)).toEqual([tHuman, tSched]);
+    expect(restored.inputs.map(item => item.enqueuedAt)).toEqual([tSched, tHuman]);
     expect(summarizePendingCliInputQueue(restored.inputs)).toEqual({
       pendingCount: 2,
       oldestEnqueuedAt: tSched,
