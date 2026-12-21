@@ -1768,11 +1768,8 @@ async function handleScheduleCommand(
     const capturedScope: 'thread' | 'chat' = ds?.scope === 'chat' ? 'chat' : 'thread';
     const capturedRootMessageId = capturedScope === 'thread' ? rootId : undefined;
     const { executionPosition: requestedPosition, silent, prompt: schedPrompt } = scheduler.extractScheduleModifiers(parsed.prompt);
-    // Default to group top-level: a schedule created inside a topic (including
-    // an adopted one) must not pin its results to that topic. NL 路径的
-    // extractScheduleModifiers 只有 top-level/new-topic/task（独立话题/专属
-    // 话题）关键词，没有 topic 修饰符；topic 执行只能经 CLI --topic 或
-    // Dashboard 表单显式指定。
+    // Single-turn model: in a thread session, default to this topic; in a flat
+    // chat session, default to group top-level. Explicit keywords still override.
     const executionPosition = (requestedPosition ?? (capturedScope === 'thread' ? 'topic' : 'top-level')) as ScheduleExecutionPosition;
     const taskScope: 'thread' | 'chat' = executionPosition === 'topic' || executionPosition === 'task' ? 'thread' : 'chat';
     const schedName = schedPrompt !== parsed.prompt

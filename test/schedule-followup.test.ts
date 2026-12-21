@@ -7,8 +7,8 @@ describe('follow-up schedule placement', () => {
   it('uses the current verified topic for an until-done request', () => {
     expect(scheduleCreatePlacement(base)).toEqual({ position: 'topic', inferredFollowup: true });
   });
-  it('retains top-level defaults for ordinary reports', () => {
-    expect(scheduleCreatePlacement({ ...base, untilDone: false }).position).toBe('top-level');
+  it('defaults ordinary reports in a verified thread topic to that topic', () => {
+    expect(scheduleCreatePlacement({ ...base, untilDone: false })).toEqual({ position: 'topic', inferredFollowup: false });
   });
   it.each([{ topLevel: true, position: 'top-level' }, { newTopic: true, position: 'new-topic' }, { topic: true, position: 'topic' }])('keeps explicit placement: %j', override => {
     expect(scheduleCreatePlacement({ ...base, ...override })).toMatchObject({ position: override.position, inferredFollowup: false });
