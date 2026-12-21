@@ -340,7 +340,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     tab: 'security',
     titleKey: 'botDefaults.sectionGrant',
     fieldKeys: [
-      'botDefaults.p2pOpen', 'botDefaults.allowArbitraryMention', 'botDefaults.scheduleCreateByTalkers', 'botDefaults.workflowAutoApproveHumanGates',
+      'botDefaults.p2pOpen', 'botDefaults.allowArbitraryMention', 'botDefaults.workflowAutoApproveHumanGates',
       'botDefaults.autoApprovePermissionRequests', 'botDefaults.restrictGrant', 'botDefaults.autoGrantCard',
       'botDefaults.grantRequestToOwnerDm', 'botDefaults.p2pDeniedReply', 'botDefaults.trustSameOwnerBots', 'botDefaults.grantDelegateBots',
       'botDefaults.grantDurationDefault', 'botDefaults.quotaDefault',

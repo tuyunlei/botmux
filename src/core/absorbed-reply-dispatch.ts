@@ -77,5 +77,6 @@ export function allowsAbsorbedMemberReply(ds: DaemonSession, output: {
 }): boolean {
   const host = output.absorbedHost;
   if (!host || output.sessionId !== ds.session.sessionId || host.turnId === output.turnId) return false;
+  if (!ds.session.turnReplyContexts?.[output.turnId]) return false;
   return !turnFinalIsSilent(ds, output.turnId) && Boolean(turnReplyRouteKey(ds, output.turnId));
 }

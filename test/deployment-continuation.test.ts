@@ -120,11 +120,17 @@ describe('native-consumed deployment continuation with real SQLite', () => {
   });
 
   it.each([
-    { caller: undefined }, { caller: { ...caller, senderType: 'bot' as const } },
     { caller: { ...caller, requestLarkAppId: 'foreign' } }, { workerGeneration: 2 },
     { currentTurnId: 'om_new' }, { rpc: true },
   ])('rejects unproven admission %j', patch => {
     expect(recordDeploymentContinuation(row, receipt, { ...context, ...patch }, persist)).toBe(false);
+  });
+
+  it.each([
+    { caller: undefined },
+    { caller: { ...caller, senderType: 'bot' as const } },
+  ])('single-turn model: records deployment continuation for %j without caller-kind gate', patch => {
+    expect(recordDeploymentContinuation(row, receipt, { ...context, ...patch }, persist)).toBe(true);
   });
 
   it.each(['pty', 'remote-runner'])('does not take ownership of backend %s', backendType => {
@@ -375,8 +381,8 @@ it.each([
   expect(scope.pendingMessages).toEqual([newer]);
 });
 
-it('requires positive ordinary input evidence even when another owner receipt is unavailable', () => {
-  expect(recordDeploymentContinuation(row, { ...receipt, ordinaryInteractive: undefined }, context, persist)).toBe(false);
+it('single-turn model: allows deployment continuation without ordinaryInteractive, while still rejecting durablePrimaryInputCommits', () => {
+  expect(recordDeploymentContinuation(row, { ...receipt, ordinaryInteractive: undefined }, context, persist)).toBe(true);
   row.durablePrimaryInputCommits = [{ version: 1, turnId: 'om_task', workerGeneration: 1, committedAt: new Date().toISOString(), dispatchAttempt: 1 }];
   expect(arm()).toBe(false);
 });

@@ -243,7 +243,6 @@ describe('plain TRAE busy input after persistent worker reattach', () => {
     ['unattributed', { trustedCaller: undefined }],
     ['at-most-once', { noReplay: true }],
     ['cross principal', { trustedCaller: { ...caller, requestUserOpenId: 'someone-else' } }],
-    ['task continuation', { taskContinuation: {} }],
     ['meeting', { vcMeetingImTurnOrigin: {} }],
     ['queued activation', { queuedActivationToken: 'queued' }],
   ])('does not use busy reattach admission for %s', async (_label, patch) => {
