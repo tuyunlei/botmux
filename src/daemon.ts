@@ -15290,7 +15290,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, para
   const admission = admitSelfContinueTurn(ds, body);
   if (!admission.ok) return jsonRes(res, 409, { ok: false, error: admission.error });
   const idempotencyKey = normalizeSelfContinueKey(body.idempotencyKey);
-  const { caller, turnId: activeTurnId } = admission.snapshot;
+  const { turnId: activeTurnId } = admission.snapshot;
   try {
     const admitted = await selfContinueAdmissions.admit({
       sessionId: ds.session.sessionId,
@@ -15306,7 +15306,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, para
         attachments: [],
         sessionTitle: 'self-continue',
         expectedSessionId: ds.session.sessionId,
-        trustedCaller: caller,
         ...(target.threadRootId ? { threadRootId: target.threadRootId } : {}),
         silent: true,
         queueAfterActiveTurn: true,
@@ -32221,13 +32220,10 @@ function shouldSeedSessionGroupTitle(content: string): boolean {
  * 闸没看过的文本（如 `/t` 指令头前的标题段）一个字也不能带出去。
  */
 function groupAutoTitleEligible(data: any, larkAppId: string, chatId: string, chatType: string | undefined): boolean {
-  if (chatType !== 'group' || data?.sender?.sender_type !== 'user') return false;
+  if (chatType !== 'group') return false;
   if (!hasPendingGroupAutoTitle(larkAppId, chatId)) return false;
-  // 飞书偶尔把 peer bot 盖成 sender_type='user'（两个入口的 isForeignBot 判定同理），
-  // 用同一套身份识别兜住：自己或 cross-ref 认识的 peer 都不算真人。
   const senderOpenId: string | undefined = data?.sender?.sender_id?.open_id;
-  return !(senderOpenId && (senderOpenId === getBot(larkAppId).botOpenId
-    || isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId)));
+  return senderOpenId !== getBot(larkAppId).botOpenId;
 }
 
 function groupAutoTitleSeedFrom(gatedText: string, mentions: LarkMessage['mentions']): string | undefined {
@@ -42225,9 +42221,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         const authority = deploymentContinuationAuthority(ds);
         const restoresOriginalCaller = restored?.state === 'claimed' && restored.turnId === receipt.turnId
           && authority?.turnId === restored.turnId
+          && Boolean(restored.caller)
           && authority.caller?.senderType === 'user'
-          && authority.caller.requestLarkAppId === restored.caller.requestLarkAppId
-          && authority.caller.requestUserOpenId === restored.caller.requestUserOpenId
+          && authority.caller.requestLarkAppId === restored.caller!.requestLarkAppId
+          && authority.caller.requestUserOpenId === restored.caller!.requestUserOpenId
           && (authority.caller.source === undefined || authority.caller.source === 'failed_turn_recovery');
         const caller = restored?.state === 'claimed' && restored.turnId === receipt.turnId
           ? restoresOriginalCaller ? restored.caller : undefined

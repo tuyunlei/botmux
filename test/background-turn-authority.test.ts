@@ -227,7 +227,7 @@ describe('BackgroundTurnAuthorityHold — eligibility & predicates', () => {
     expect(isAuthorityHoldEligibleTask('monitor')).toBe(false);
   });
 
-  it('strictly allowlists single-human interactive non-adopt non-durable un-adopted IM turns', () => {
+  it('allows any registered non-adopt turn with complete provenance regardless of caller or turnId prefix', () => {
     expect(isAuthorityHoldEligibleTurn({ turnId: 'om_a', caller: HUMAN_A })).toBe(true);
     expect(isAuthorityHoldEligibleTurn({ turnId: 'om_a', identityTurnId: 'om_a', caller: HUMAN_A })).toBe(true);
     expect(isAuthorityHoldEligibleTurn({ turnId: 'join_1', caller: HUMAN_A })).toBe(true);
@@ -237,35 +237,28 @@ describe('BackgroundTurnAuthorityHold — eligibility & predicates', () => {
       caller: HUMAN_A,
       speakers: [{ openId: HUMAN_A.requestUserOpenId, turnId: 'om_a' }],
     })).toBe(true);
-
-    // Rejected classes (3.10 fail-closed)
-    expect(isAuthorityHoldEligibleTurn({ turnId: 'om_a' })).toBe(false); // callerless
-    expect(isAuthorityHoldEligibleTurn({ turnId: 'om_a', caller: BOT_CALLER })).toBe(false); // bot-sent
+    // Single-turn model: callerless, bot, schedule, trigger, recovery, and attempt-bearing turns are eligible.
+    expect(isAuthorityHoldEligibleTurn({ turnId: 'om_a' })).toBe(true);
+    expect(isAuthorityHoldEligibleTurn({ turnId: 'om_a', caller: BOT_CALLER })).toBe(true);
     expect(isAuthorityHoldEligibleTurn({
       turnId: 'om_a',
       caller: { ...HUMAN_A, source: 'schedule_creator', taskId: 't1' },
-    })).toBe(false);
+    })).toBe(true);
+    expect(isAuthorityHoldEligibleTurn({ turnId: 'om_a', caller: HUMAN_A, dispatchAttempt: 1 })).toBe(true);
+    expect(isAuthorityHoldEligibleTurn({ turnId: 'om_b', identityTurnId: 'om_a', caller: HUMAN_A })).toBe(true);
+    expect(isAuthorityHoldEligibleTurn({ turnId: 'schedule:task1:u1', caller: HUMAN_A })).toBe(true);
+    expect(isAuthorityHoldEligibleTurn({ turnId: 'trg_abc', caller: HUMAN_A })).toBe(true);
+    expect(isAuthorityHoldEligibleTurn({ turnId: 'trg_runas_abc', caller: HUMAN_A })).toBe(true);
+    expect(isAuthorityHoldEligibleTurn({ turnId: 'local-123', caller: HUMAN_A })).toBe(true);
+    expect(isAuthorityHoldEligibleTurn({ turnId: 'local-headless-123', caller: HUMAN_A })).toBe(true);
+    expect(isAuthorityHoldEligibleTurn({ turnId: 'scheduled-fire1', caller: HUMAN_A })).toBe(true);
+    expect(isAuthorityHoldEligibleTurn({ turnId: 'auto-compact:1', caller: HUMAN_A })).toBe(true);
+    expect(isAuthorityHoldEligibleTurn({ turnId: 'bmx-recovery-1', caller: HUMAN_A })).toBe(true);
+    expect(isAuthorityHoldEligibleTurn({ turnId: 'board:app:1', caller: HUMAN_A })).toBe(true);
+
+    // Still rejected: adopt sessions, incomplete provenance, and missing turnId.
     expect(isAuthorityHoldEligibleTurn({ turnId: 'om_a', caller: HUMAN_A, provenanceIncomplete: true })).toBe(false);
-    expect(isAuthorityHoldEligibleTurn({
-      turnId: 'om_a2',
-      caller: HUMAN_A,
-      speakers: [
-        { openId: HUMAN_B.requestUserOpenId, turnId: 'om_b' },
-        { openId: HUMAN_A.requestUserOpenId, turnId: 'om_a2' },
-      ],
-    })).toBe(false); // mixed-principal steer (A -> B -> A)
     expect(isAuthorityHoldEligibleTurn({ turnId: 'om_a', caller: HUMAN_A, adoptMode: true })).toBe(false);
-    expect(isAuthorityHoldEligibleTurn({ turnId: 'om_a', caller: HUMAN_A, dispatchAttempt: 1 })).toBe(false);
-    expect(isAuthorityHoldEligibleTurn({ turnId: 'om_b', identityTurnId: 'om_a', caller: HUMAN_A })).toBe(false);
-    expect(isAuthorityHoldEligibleTurn({ turnId: 'schedule:task1:u1', caller: HUMAN_A })).toBe(false);
-    expect(isAuthorityHoldEligibleTurn({ turnId: 'trg_abc', caller: HUMAN_A })).toBe(false);
-    expect(isAuthorityHoldEligibleTurn({ turnId: 'trg_runas_abc', caller: HUMAN_A })).toBe(false);
-    expect(isAuthorityHoldEligibleTurn({ turnId: 'local-123', caller: HUMAN_A })).toBe(false);
-    expect(isAuthorityHoldEligibleTurn({ turnId: 'local-headless-123', caller: HUMAN_A })).toBe(false);
-    expect(isAuthorityHoldEligibleTurn({ turnId: 'scheduled-fire1', caller: HUMAN_A })).toBe(false);
-    expect(isAuthorityHoldEligibleTurn({ turnId: 'auto-compact:1', caller: HUMAN_A })).toBe(false);
-    expect(isAuthorityHoldEligibleTurn({ turnId: 'bmx-recovery-1', caller: HUMAN_A })).toBe(false);
-    expect(isAuthorityHoldEligibleTurn({ turnId: 'board:app:1', caller: HUMAN_A })).toBe(false);
     expect(isAuthorityHoldEligibleTurn({ turnId: undefined, caller: HUMAN_A })).toBe(false);
   });
 

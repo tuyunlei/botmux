@@ -162,18 +162,17 @@ describe('self-continue delivery target', () => {
   });
 });
 
-describe('self-continue exact turn and caller admission', () => {
+describe('self-continue exact turn admission', () => {
   const body = { originTurnId: 'turn-a', originDispatchAttempt: 2 };
 
-  it('admits only the exact live turn and preserves the complete direct-human caller', () => {
+  it('admits the exact live execution without capturing or requiring caller identity', () => {
     const admission = admitSelfContinueTurn(makeTurnDs(), body);
     expect(admission.ok).toBe(true);
     if (!admission.ok) return;
     expect(admission.snapshot).toMatchObject({
-      sessionId: 'session-a', turnId: 'turn-a', dispatchAttempt: 2, capability: 'cap-a', caller: OWNER,
+      sessionId: 'session-a', turnId: 'turn-a', dispatchAttempt: 2, capability: 'cap-a',
     });
-    expect(admission.snapshot.caller).not.toBe(OWNER);
-    expect(admission.snapshot.caller.verifiedEmail).toBe(OWNER.verifiedEmail);
+    expect('caller' in admission.snapshot).toBe(false);
   });
 
   it.each([
@@ -185,10 +184,10 @@ describe('self-continue exact turn and caller admission', () => {
     expect(admitSelfContinueTurn(makeTurnDs(), request)).toEqual({ ok: false, error: 'active_turn_required' });
   });
 
-  it('requires activeInteractiveTurn to belong to the same live turn', () => {
+  it('ignores activeInteractiveTurn mismatch when managedTurnOrigin matches and rejects closed sessions', () => {
     const ds = makeTurnDs();
     ds.activeInteractiveTurn!.turnId = 'turn-other';
-    expect(admitSelfContinueTurn(ds, body)).toEqual({ ok: false, error: 'active_turn_required' });
+    expect(admitSelfContinueTurn(ds, body).ok).toBe(true);
     const closed = makeTurnDs();
     closed.session.status = 'closed';
     expect(admitSelfContinueTurn(closed, body)).toEqual({ ok: false, error: 'active_turn_required' });
@@ -198,18 +197,13 @@ describe('self-continue exact turn and caller admission', () => {
     ['bot', { senderType: 'bot' }],
     ['schedule', { source: 'schedule_creator', taskId: 'task-a' }],
     ['failed recovery', { source: 'failed_turn_recovery' }],
-  ])('does not relabel a %s caller as direct human', (_name, override) => {
-    const caller = { ...OWNER, ...override } as TrustedCaller;
-    expect(admitSelfContinueTurn(makeTurnDs(caller), body)).toEqual({ ok: false, error: 'direct_human_turn_required' });
-  });
-
-  it('rejects a caller from another app or a task-continuation principal', () => {
-    expect(admitSelfContinueTurn(makeTurnDs({ ...OWNER, requestLarkAppId: 'other' }), body))
-      .toEqual({ ok: false, error: 'direct_human_turn_required' });
-    expect(admitSelfContinueTurn(makeTurnDs({
-      ...OWNER,
+    ['other app', { requestLarkAppId: 'other' }],
+    ['task continuation', {
       taskContinuation: { appId: 'app', openId: 'ou_owner', sourceSessionId: 'source', sourceTurnId: 'turn-source' },
-    }), body)).toEqual({ ok: false, error: 'direct_human_turn_required' });
+    }],
+  ])('admits %s turns under the single-turn model when execution matches', (_name, override) => {
+    const caller = { ...OWNER, ...override } as TrustedCaller;
+    expect(admitSelfContinueTurn(makeTurnDs(caller), body).ok).toBe(true);
   });
 });
 
@@ -230,7 +224,7 @@ describe('self-continue send-boundary revalidation', () => {
     ['origin rotation', (ds: DaemonSession) => { ds.managedTurnOrigin!.turnId = 'turn-b'; }],
     ['attempt rotation', (ds: DaemonSession) => { ds.managedTurnOrigin!.dispatchAttempt = 3; }],
     ['capability rotation', (ds: DaemonSession) => { ds.managedTurnOrigin!.capability = 'cap-b'; }],
-    ['caller replacement', (ds: DaemonSession) => { ds.activeInteractiveTurn!.caller = { ...OWNER, requestUserOpenId: 'ou_other' }; }],
+    ['worker generation rotation', (ds: DaemonSession) => { ds.workerGeneration = (ds.workerGeneration ?? 0) + 1; }],
   ])('rejects %s after an asynchronous admission gap', (_name, mutate) => {
     const ds = makeTurnDs();
     const admission = admitSelfContinueTurn(ds, { originTurnId: 'turn-a', originDispatchAttempt: 2 });
