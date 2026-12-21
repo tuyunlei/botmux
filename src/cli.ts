@@ -11666,7 +11666,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     process.exit(1);
   }
   const scheduleSession = frozenRelaySession ?? resolvedSchedule?.session ?? null;
-  const frozenOriginClaim: ManagedOriginCapabilityClaim | null = frozenRelaySession
+  const scheduleOriginClaim: ManagedOriginCapabilityClaim | null = frozenRelaySession
     ? (readManagedOriginCapability(
         resolveDataDir(),
         frozenRelaySession.sessionId,
@@ -11738,7 +11738,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
         path: SCHEDULE_LIST_ROUTE,
         sessionId: scheduleSession.sessionId,
         larkAppId: cliScopeAppId,
-        originClaim: frozenOriginClaim,
+        originClaim: scheduleOriginClaim,
         body: { ...(filter ? { chatId: filter } : {}) },
       });
       const body = await response.json().catch(() => ({})) as { ok?: boolean; tasks?: typeof tasks; total?: number; error?: string; detail?: string };
@@ -12038,7 +12038,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
         path: SCHEDULE_DELEGATED_ADD_ROUTE,
         sessionId: cur?.sessionId ?? '',
         larkAppId,
-        originClaim: cur ? frozenOriginClaim : null,
+        originClaim: cur ? scheduleOriginClaim : null,
         body: {
           ...(trustedRemoteRunnerRelay ? { remoteRunnerSessionTool: true } : {}),
           task: {
@@ -12158,7 +12158,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
         path: SCHEDULE_MANAGED_MUTATE_ROUTE,
         sessionId: mutationSession?.sessionId ?? '',
         larkAppId: mutationAppId,
-        originClaim: mutationSession ? frozenOriginClaim : null,
+        originClaim: mutationSession ? scheduleOriginClaim : null,
         body: {
           ...(trustedRemoteRunnerRelay ? { remoteRunnerSessionTool: true } : {}),
           action,
