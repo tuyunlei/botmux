@@ -23,6 +23,7 @@ interface GuardAllowlistEntry {
   readonly file: string;
   readonly rule: GuardRule;
   readonly symbol: string;
+  readonly functionName?: string;
   readonly reason: string;
 }
 
@@ -42,7 +43,7 @@ const ORDINARY_DECISION_FILES = new Set([
   'src/core/self-continue-budget.ts',
   'src/core/schedule-follow-active.ts',
   'src/core/schedule-managed-update.ts',
-  'src/core/schedule-final-cleanup.ts',
+  'src/cli/schedule-final-cleanup.ts',
 ]);
 
 const DELIVERY_AWARE_FILES = new Set([
@@ -51,7 +52,14 @@ const DELIVERY_AWARE_FILES = new Set([
   'src/core/turn-reply-card.ts',
   'src/core/long-task-reminder-eligibility.ts',
   'src/core/schedule-managed-update.ts',
-  'src/core/schedule-final-cleanup.ts',
+  'src/cli/schedule-final-cleanup.ts',
+]);
+
+const WORKER_AND_DAEMON_SORT_FILES = new Set([
+  'src/worker.ts',
+  'src/daemon.ts',
+  'src/core/worker-pool.ts',
+  'src/cli.ts',
 ]);
 
 const SCOPE_AND_QUEUE_NO_DELIVERY_AUTH = new Set(
@@ -156,13 +164,22 @@ const PRODUCTION_ALLOWLIST: readonly GuardAllowlistEntry[] = [
     file: 'src/core/turn-reply-card.ts',
     rule: 'P3',
     symbol: 'om_',
+    functionName: 'updateTurnReplyPreparationStage',
     reason: 'Selects Feishu replyMessage(anchor) vs sendMessage(chatId) delivery API by message ID format.',
   },
   {
-    file: 'src/utils/pending-input-queue.ts',
+    file: 'src/core/turn-reply-card.ts',
     rule: 'P3',
-    symbol: 'senderType',
-    reason: 'isHeldBotInput compatibility predicate for persisted foreignBotInput journal entries.',
+    symbol: 'om_',
+    functionName: 'settleTurnReplyPreparationStage',
+    reason: 'Selects Feishu replyMessage(anchor) vs sendMessage(chatId) delivery API by message ID format.',
+  },
+  {
+    file: 'src/core/turn-reply-card.ts',
+    rule: 'P3',
+    symbol: 'om_',
+    functionName: 'settleDisconnectedReplyCard',
+    reason: 'Selects Feishu replyMessage(rootId) vs sendMessage(chatId) delivery API by message ID format.',
   },
 ];
 
@@ -254,6 +271,32 @@ function isInFunctionCallNamed(node: ts.Node, names: Set<string>): boolean {
   return false;
 }
 
+function enclosingFunctionName(node: ts.Node): string | undefined {
+  let cur: ts.Node | undefined = node.parent;
+  let nearest: string | undefined;
+  while (cur) {
+    if (ts.isFunctionDeclaration(cur) && cur.name) return cur.name.text;
+    if (ts.isMethodDeclaration(cur) && ts.isIdentifier(cur.name)) return cur.name.text;
+    if (!nearest && (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) && cur.parent) {
+      if (ts.isVariableDeclaration(cur.parent) && ts.isIdentifier(cur.parent.name)) {
+        nearest = cur.parent.name.text;
+      } else if (ts.isPropertyAssignment(cur.parent) && ts.isIdentifier(cur.parent.name)) {
+        nearest = cur.parent.name.text;
+      }
+    }
+    cur = cur.parent;
+  }
+  return nearest;
+}
+
+function accessedMemberName(node: ts.Node): string | undefined {
+  if (ts.isPropertyAccessExpression(node)) return node.name.text;
+  if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) {
+    return node.argumentExpression.text;
+  }
+  return undefined;
+}
+
 function isRegexPrefixLiteral(text: string): boolean {
   return /\^?\(?(?:om_|trg_|join_|cct_|schedule:|wf:|board:|bmx-)/.test(text);
 }
@@ -316,7 +359,12 @@ export function scanSourceProject(options: ScanOptions): {
   const foundEntrypoints = new Set<string>();
 
   const emit = (rule: GuardRule, file: string, sourceFile: ts.SourceFile, node: ts.Node, symbol: string, message: string) => {
-    const allowIdx = allowlist.findIndex(entry => entry.file === file && entry.rule === rule && entry.symbol === symbol);
+    const fnName = enclosingFunctionName(node);
+    const allowIdx = allowlist.findIndex(entry =>
+      entry.file === file
+      && entry.rule === rule
+      && entry.symbol === symbol
+      && (entry.functionName === undefined || entry.functionName === fnName));
     if (allowIdx !== -1) {
       matchedAllowlist.add(allowIdx);
       return;
@@ -325,8 +373,25 @@ export function scanSourceProject(options: ScanOptions): {
     violations.push({ rule, file, line, column, symbol, message });
   };
 
-  // Detect cross-file helper functions whose direct return expression classifies a turn prefix.
+  // Detect intra- and cross-file helper functions classifying turn prefixes or
+  // extracting delivery/source fields (including literal bracket subscripts).
   const prefixWrapperFunctions = new Map<string, string>();
+  const deliveryWrapperFunctions = new Map<string, { file: string; field: string }>();
+  const sourceWrapperFunctions = new Map<string, { file: string; field: string }>();
+  const findFieldRead = (expr: ts.Node, fieldSet: ReadonlySet<string>): string | undefined => {
+    let hit: string | undefined;
+    const walkExpr = (child: ts.Node) => {
+      if (hit || ts.isFunctionLike(child)) return;
+      const member = accessedMemberName(child);
+      if (member && fieldSet.has(member)) {
+        hit = member;
+        return;
+      }
+      ts.forEachChild(child, walkExpr);
+    };
+    walkExpr(expr);
+    return hit;
+  };
   const containsPrefixCheck = (expr: ts.Node): boolean => {
     let found = false;
     const walkExpr = (child: ts.Node) => {
@@ -355,23 +420,34 @@ export function scanSourceProject(options: ScanOptions): {
           : ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)
             ? node.parent.name.text
             : undefined;
-        if (fnName && fnName.length >= 4 && !new Set(['send', 'message', 'parse']).has(fnName)) {
-          let returnsPrefixCheck = false;
-          if (!ts.isBlock(node.body)) {
-            returnsPrefixCheck = containsPrefixCheck(node.body);
-          } else {
+        if (fnName && fnName.length >= 3 && !new Set(['send', 'message', 'parse']).has(fnName)) {
+          const returnsExpr = (predicate: (expr: ts.Node) => unknown): unknown => {
+            if (!ts.isBlock(node.body!)) return predicate(node.body!);
+            let result: unknown;
             const scanReturns = (stmt: ts.Node) => {
-              if (ts.isFunctionLike(stmt)) return;
-              if (ts.isReturnStatement(stmt) && stmt.expression && containsPrefixCheck(stmt.expression)) {
-                returnsPrefixCheck = true;
+              if (result || ts.isFunctionLike(stmt)) return;
+              if (ts.isReturnStatement(stmt) && stmt.expression) {
+                result = predicate(stmt.expression);
                 return;
               }
               ts.forEachChild(stmt, scanReturns);
             };
             scanReturns(node.body);
-          }
-          if (returnsPrefixCheck && node.body && (ts.isBlock(node.body) ? node.body.statements.length <= 2 : true)) {
-            prefixWrapperFunctions.set(fnName, rel);
+            return result;
+          };
+          const smallBody = ts.isBlock(node.body) ? node.body.statements.length <= 2 : true;
+          if (smallBody) {
+            if (fnName.length >= 4 && returnsExpr(containsPrefixCheck)) {
+              prefixWrapperFunctions.set(fnName, rel);
+            }
+            const deliveryHit = returnsExpr(expr => findFieldRead(expr, DELIVERY_FIELDS)) as string | undefined;
+            if (deliveryHit && (ORDINARY_DECISION_FILES.has(rel) || rel.startsWith('src/utils/'))) {
+              deliveryWrapperFunctions.set(fnName, { file: rel, field: deliveryHit });
+            }
+            const sourceHit = returnsExpr(expr => findFieldRead(expr, SOURCE_CLASSIFICATION_FIELDS)) as string | undefined;
+            if (sourceHit && (ORDINARY_DECISION_FILES.has(rel) || rel.startsWith('src/utils/'))) {
+              sourceWrapperFunctions.set(fnName, { file: rel, field: sourceHit });
+            }
           }
         }
       }
@@ -409,6 +485,7 @@ export function scanSourceProject(options: ScanOptions): {
     const isLegacyCompat = LEGACY_COMPAT_MODULES.has(rel);
     const isScopePureModule = rel === 'src/core/schedule-session-scope.ts';
     const isQuotaStore = rel === 'src/services/schedule-authority-store.ts' || rel === 'src/core/scheduler.ts';
+    const isWorkerOrDaemon = WORKER_AND_DAEMON_SORT_FILES.has(rel);
 
     const localSourceAliases = new Set<string>();
     const localDeliveryAliases = new Set<string>();
@@ -494,23 +571,49 @@ export function scanSourceProject(options: ScanOptions): {
         }
       }
 
-      // P2: forbid service/per-turn/per-owner count quotas in creation/store paths
-      if (isQuotaStore && ts.isIdentifier(node) && /^(?:maxTasksPerTurn|maxTasksPerOwner|serviceTaskLimit|perTurnTaskCap)$/i.test(node.text)) {
+      // P2: forbid service/per-turn/per-owner count quotas (including renamed caps) in creation/store paths
+      if (isQuotaStore && ts.isIdentifier(node)
+        && (/^(?:maxTasksPerTurn|maxTasksPerOwner|serviceTaskLimit|perTurnTaskCap)$/i.test(node.text)
+          || /(?:perTurn|perOwner|perService|serviceTask|turnTask|ownerTask|taskQuota|turnQuota|serviceQuota|ownerQuota|taskCap|turnCap|serviceCap)/i.test(node.text))) {
         emit('P2', rel, sf, node, node.text, `Quota identifier '${node.text}' is forbidden in schedule store/scheduler`);
       }
       if (isQuotaStore && ts.isStringLiteralLike(node) && /SELECT\s+COUNT\s*\(/i.test(node.text) && /(?:owner|turn_id|service|kind)/i.test(node.text)) {
         emit('P2', rel, sf, node, 'conditional-count-sql', `Conditional quota COUNT SQL is forbidden in '${rel}'`);
       }
+      if (isQuotaStore && ts.isBinaryExpression(node)
+        && (node.operatorToken.kind === ts.SyntaxKind.GreaterThanEqualsToken
+          || node.operatorToken.kind === ts.SyntaxKind.GreaterThanToken)) {
+        const leftText = node.left.getText(sf);
+        if (/\.filter\([\s\S]*\)\.length\b/.test(leftText) && /(?:task|turn|owner|service|sender)/i.test(leftText)) {
+          emit('P2', rel, sf, node, 'task-count-cap', `Task-count cap comparison '${leftText}' is forbidden in '${rel}'`);
+        }
+      }
+
+      // P3: inside worker/daemon/cli/worker-pool, forbid sorting queue items by source classification fields
+      if (isWorkerOrDaemon) {
+        const member = accessedMemberName(node);
+        if (member && SOURCE_CLASSIFICATION_FIELDS.has(member) && isInFunctionCallNamed(node, new Set(['sort']))) {
+          emit('P3', rel, sf, node, member, `Runtime entrypoint '${rel}' sorts by source field '${member}'`);
+        }
+      }
 
       // P3: inside ordinary decision modules, forbid branching on source classification fields, prefix checks, wrapper calls, or sorting by isBot
       if (isOrdinary) {
-        if (ts.isPropertyAccessExpression(node) && SOURCE_CLASSIFICATION_FIELDS.has(node.name.text)) {
+        const member = accessedMemberName(node);
+        if (member && SOURCE_CLASSIFICATION_FIELDS.has(member)) {
           if (isInsideCondition(node) || isInFunctionCallNamed(node, new Set(['sort', 'filter', 'find']))) {
-            emit('P3', rel, sf, node, node.name.text, `Ordinary decision branches/sorts on source field '${node.name.text}'`);
+            emit('P3', rel, sf, node, member, `Ordinary decision branches/sorts on source field '${member}'`);
           }
         }
         if (ts.isIdentifier(node) && localSourceAliases.has(node.text) && isInsideCondition(node)) {
           emit('P3', rel, sf, node, node.text, `Ordinary decision branches on aliased source field '${node.text}'`);
+        }
+        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)
+          && sourceWrapperFunctions.has(node.expression.text)) {
+          const hit = sourceWrapperFunctions.get(node.expression.text)!;
+          if (isInsideCondition(node) || isInFunctionCallNamed(node, new Set(['sort', 'filter', 'find']))) {
+            emit('P3', rel, sf, node, hit.field, `Ordinary decision calls source helper '${node.expression.text}' (reads '${hit.field}')`);
+          }
         }
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
           && PREFIX_METHODS.has(node.expression.name.text)) {
@@ -540,13 +643,21 @@ export function scanSourceProject(options: ScanOptions): {
 
       // P4: inside auth/scope/queue/hold/budget/follow-active modules, forbid branching on delivery attributes
       if (isNoDeliveryAuth) {
-        if (ts.isPropertyAccessExpression(node) && DELIVERY_FIELDS.has(node.name.text)) {
+        const member = accessedMemberName(node);
+        if (member && DELIVERY_FIELDS.has(member)) {
           if (isInsideCondition(node) || isInFunctionCallNamed(node, new Set(['filter', 'find', 'sort']))) {
-            emit('P4', rel, sf, node, node.name.text, `Auth/scope/queue module branches on delivery field '${node.name.text}'`);
+            emit('P4', rel, sf, node, member, `Auth/scope/queue module branches on delivery field '${member}'`);
           }
         }
         if (ts.isIdentifier(node) && localDeliveryAliases.has(node.text) && isInsideCondition(node)) {
           emit('P4', rel, sf, node, node.text, `Auth/scope/queue module branches on aliased delivery field '${node.text}'`);
+        }
+        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)
+          && deliveryWrapperFunctions.has(node.expression.text)) {
+          const hit = deliveryWrapperFunctions.get(node.expression.text)!;
+          if (isInsideCondition(node) || isInFunctionCallNamed(node, new Set(['filter', 'find', 'sort']))) {
+            emit('P4', rel, sf, node, hit.field, `Auth/scope/queue module calls delivery helper '${node.expression.text}' (reads '${hit.field}')`);
+          }
         }
       }
 
@@ -615,6 +726,52 @@ export function scanSourceProject(options: ScanOptions): {
           message: `daemon.ts must register ipcRoute('POST', ${routeConst})`,
         });
       }
+    }
+    const cliSrc = options.files.get('src/cli.ts') ?? '';
+    if (!cliSrc.trim()) {
+      violations.push({
+        rule: 'P5',
+        file: 'src/cli.ts',
+        line: 1,
+        column: 1,
+        symbol: 'cli-empty',
+        message: 'src/cli.ts must not be empty',
+      });
+    } else {
+      for (const routeConst of ['SCHEDULE_DELEGATED_ADD_ROUTE', 'SCHEDULE_MANAGED_MUTATE_ROUTE', 'SCHEDULE_LIST_ROUTE']) {
+        if (!cliSrc.includes(routeConst)) {
+          violations.push({
+            rule: 'P5',
+            file: 'src/cli.ts',
+            line: 1,
+            column: 1,
+            symbol: routeConst,
+            message: `src/cli.ts must route schedule commands through ${routeConst}`,
+          });
+        }
+      }
+    }
+    const workerSrc = options.files.get('src/worker.ts') ?? '';
+    if (!workerSrc.includes('coalescePendingScheduledInputs(')) {
+      violations.push({
+        rule: 'P5',
+        file: 'src/worker.ts',
+        line: 1,
+        column: 1,
+        symbol: 'coalescePendingScheduledInputs',
+        message: 'src/worker.ts must wire coalescePendingScheduledInputs',
+      });
+    }
+    const workerPoolSrc = options.files.get('src/core/worker-pool.ts') ?? '';
+    if (!workerPoolSrc.includes('recordAcceptedSessionActivity(')) {
+      violations.push({
+        rule: 'P5',
+        file: 'src/core/worker-pool.ts',
+        line: 1,
+        column: 1,
+        symbol: 'recordAcceptedSessionActivity',
+        message: 'src/core/worker-pool.ts must record accepted session activity',
+      });
     }
     for (const fn of ['assertCreateScope', 'assertTaskScope', 'assertUpdateScope', 'requireSessionAuthority', 'assertSessionCurrent']) {
       if (!daemonSrc.includes(`${fn}(`)) {
@@ -780,6 +937,61 @@ describe('single-turn human parity AST guard (P1-P5)', () => {
       });
       expect(violations.some(v => v.rule === 'P5' && v.symbol === 'SCHEDULE_LIST_ROUTE')).toBe(true);
       expect(staleAllowlist).toHaveLength(1);
+    });
+
+    it('catches all five previously escaping mutations (empty CLI, worker sender sort, queue senderType, helper+subscript silent guard, renamed task cap)', () => {
+      // 1. Emptied CLI file
+      const emptyCli = scanSourceProject({
+        files: baseFiles({
+          'src/cli.ts': '',
+          'src/core/dashboard-ipc-server.ts': 'pathname === SCHEDULE_DELEGATED_ADD_ROUTE; pathname === SCHEDULE_MANAGED_MUTATE_ROUTE; pathname === SCHEDULE_LIST_ROUTE;',
+          'src/daemon.ts': "activeExecution(lockedTarget); ipcRoute('POST', SCHEDULE_LIST_ROUTE); ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE); ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE); assertCreateScope(); assertTaskScope(); assertUpdateScope(); requireSessionAuthority(); assertSessionCurrent();",
+          'src/worker.ts': 'coalescePendingScheduledInputs();',
+          'src/core/worker-pool.ts': 'recordAcceptedSessionActivity();',
+        }),
+        allowlist: [],
+        enforceRepoWiring: true,
+      });
+      expect(emptyCli.violations.some(v => v.rule === 'P5' && v.file === 'src/cli.ts')).toBe(true);
+
+      // 2. Worker sorts queue items by senderType
+      const workerSort = scanSourceProject({
+        files: baseFiles({
+          'src/worker.ts': "export function q(items: Array<{ senderType?: string }>) { return items.sort((a, b) => (a.senderType === 'user' ? -1 : 1)); }",
+        }),
+        allowlist: [],
+      });
+      expect(workerSort.violations.some(v => v.rule === 'P3' && v.file === 'src/worker.ts' && v.symbol === 'senderType')).toBe(true);
+
+      // 3. Queue module adds another senderType check (no allowlist escape)
+      const queueSender = scanSourceProject({
+        files: baseFiles({
+          'src/utils/pending-input-queue.ts': "export function allow(item: { trustedCaller?: { senderType?: string } }) { return item.trustedCaller?.senderType === 'bot'; }",
+        }),
+        allowlist: PRODUCTION_ALLOWLIST,
+      });
+      expect(queueSender.violations.some(v => v.rule === 'P3' && v.file === 'src/utils/pending-input-queue.ts' && v.symbol === 'senderType')).toBe(true);
+
+      // 4. Prepare skips via helper + literal bracket subscript reading `silent`
+      const helperSubscript = scanSourceProject({
+        files: baseFiles({
+          'src/utils/prewrite-batch.ts': [
+            "function isQuietFlag(x: Record<string, unknown>) { return Boolean(x['silent']); }",
+            'export function prepare(item: Record<string, unknown>) { if (isQuietFlag(item)) return null; return item; }',
+          ].join('\n'),
+        }),
+        allowlist: [],
+      });
+      expect(helperSubscript.violations.some(v => v.rule === 'P4' && v.file === 'src/utils/prewrite-batch.ts' && v.symbol === 'silent')).toBe(true);
+
+      // 5. Scheduler adds renamed count cap
+      const renamedCap = scanSourceProject({
+        files: baseFiles({
+          'src/core/scheduler.ts': 'export function add(tasks: Array<{ owner?: string }>, owner: string) { const limitByOwner = 20; if (tasks.filter(t => t.owner === owner).length >= limitByOwner) throw new Error("cap"); }',
+        }),
+        allowlist: [],
+      });
+      expect(renamedCap.violations.some(v => v.rule === 'P2' && v.file === 'src/core/scheduler.ts')).toBe(true);
     });
 
     it('accepts clean refactors, exact turnId equality, delivery chatId format check, and dedicated personal auth module', () => {

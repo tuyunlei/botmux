@@ -64,8 +64,18 @@ export function isClaudeQuotaRejection(text: string, limit: CliUsageLimitState):
     || !isTransientRateLimit(limit);
 }
 
+export const CLAUDE_QUOTA_AUTOMATIC_RETRY_WINDOW_MS = 5 * 60 * 60_000;
+
 export function claudeQuotaRetryReady(episode: ClaudeQuotaEpisode, now: number): boolean {
   return episode.limit.retryReady || episode.limit.retryAtMs <= now;
+}
+
+/** True once a spent automatic recovery window has elapsed and a brand-new
+ *  reset window warrants one fresh automatic attempt for the queue head. */
+export function claudeQuotaAutomaticWindowReady(episode: ClaudeQuotaEpisode, now: number): boolean {
+  if (!episode.automaticAttempted) return false;
+  const anchorMs = Math.max(episode.limit.retryAtMs, episode.lastAttemptAt ?? episode.at);
+  return now - anchorMs >= CLAUDE_QUOTA_AUTOMATIC_RETRY_WINDOW_MS;
 }
 
 export function advanceClaudeQuota(
@@ -90,6 +100,10 @@ export function advanceClaudeQuota(
       // A claim granted before the reset is offered again once it passes.
       if (claim && ((signal.runtime && claim.runtime !== signal.runtime)
         || (!claim.attemptedAt && claim.at < active!.limit.retryAtMs && claudeQuotaRetryReady(active!, now)))) return release();
+      if (active && !claim && claudeQuotaAutomaticWindowReady(active, now)) {
+        const { automaticAttempted: _oldAttempt, stalledNotified: _oldStalled, ...episode } = active;
+        return { active: { ...episode, limit: { ...episode.limit, retryAtMs: now, retryReady: true } } };
+      }
       return current;
     case 'refused': {
       const refusal = signal.refusal;
@@ -107,11 +121,18 @@ export function advanceClaudeQuota(
       return { active: { ...active, login: signal.login } };
     case 'menu': {
       if (!active || active.id !== signal.episodeId || active.claim || !signal.canEscape) return current;
-      if (signal.automatic && active.automaticAttempted) return current;
+      const newWindow = Boolean(signal.automatic && claudeQuotaAutomaticWindowReady(active, now));
+      if (signal.automatic && active.automaticAttempted && !newWindow) return current;
       const changed = !signal.automatic && !!(active.login && signal.login && active.login !== signal.login);
-      if (!changed && !claudeQuotaRetryReady(active, now)) return current;
+      if (!changed && !newWindow && !claudeQuotaRetryReady(active, now)) return current;
+      const baseEpisode = newWindow
+        ? (() => {
+            const { automaticAttempted: _a, stalledNotified: _s, ...rest } = active;
+            return { ...rest, limit: { ...rest.limit, retryAtMs: now, retryReady: true } };
+          })()
+        : active;
       return {
-        active: { ...active, claim: {
+        active: { ...baseEpisode, claim: {
           id: signal.requestId, at: now, turnId: signal.inputTurnId,
           ...(signal.runtime ? { runtime: signal.runtime } : {}),
           ...(signal.automatic ? { automatic: true } : {}),
