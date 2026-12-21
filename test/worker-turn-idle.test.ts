@@ -510,7 +510,7 @@ describe('worker turn-idle channel', () => {
     expect(publishedIdentity(harness)).toMatchObject({ turnId: NEXT_TURN_ID, identityTurnId: NEXT_TURN_ID });
   }, 60_000);
 
-  it('delivers an owner interruption past scheduled input without settling the live turn', async () => {
+  it('keeps an owner follow-up in FIFO order behind a queued scheduled input without settling the live turn', async () => {
     const owner = {
       requestUserOpenId: 'ou_queue_owner', requestUserUnionId: 'on_queue_owner',
       requestLarkAppId: 'app_turn_idle', senderType: 'user' as const,
@@ -526,16 +526,27 @@ describe('worker turn-idle channel', () => {
     harness.child.send({
       type: 'message', content: 'human interruption', turnId: NEXT_TURN_ID, trustedCaller: owner,
     } satisfies DaemonToWorker);
-    await waitFor(harness, () => queuedTurnIds(harness).includes(NEXT_TURN_ID)
-      && harness.messages.some(message => message.type === 'turn_execution_started'
-        && message.turnId === NEXT_TURN_ID),
-      'human input to reach the CLI type-ahead write and publish its execution receipt', 10_000);
+    await waitFor(harness, () => harness.logs.join('').includes('human interruption'),
+      'worker to queue the owner follow-up behind scheduled input');
+    await delay(300);
     expect(activeTurnId(harness)).toBe(TURN_ID);
-    expect(publishedIdentity(harness).callerOpenId).toBe(owner.requestUserOpenId);
     expect(harness.messages.some(message => message.type === 'turn_execution_started'
-      && message.turnId === NEXT_TURN_ID)).toBe(true);
+      && message.turnId === NEXT_TURN_ID)).toBe(false);
     expect(harness.messages.some(message => message.type === 'turn_execution_started'
       && message.turnId === scheduleId)).toBe(false);
+
+    harness.child.send({ type: 'turn_idle', turnId: TURN_ID, seq: 1 } satisfies DaemonToWorker);
+    await waitFor(harness, () => harness.messages.some(message => message.type === 'turn_execution_started'
+      && message.turnId === scheduleId),
+      'scheduled input to start first after the live turn reports idle', 10_000);
+    expect(harness.messages.some(message => message.type === 'turn_execution_started'
+      && message.turnId === NEXT_TURN_ID)).toBe(false);
+
+    harness.child.send({ type: 'turn_idle', turnId: scheduleId, seq: 2 } satisfies DaemonToWorker);
+    await waitFor(harness, () => harness.messages.some(message => message.type === 'turn_execution_started'
+      && message.turnId === NEXT_TURN_ID),
+      'owner follow-up to start after the scheduled input reports idle', 10_000);
+    expect(publishedIdentity(harness).callerOpenId).toBe(owner.requestUserOpenId);
   }, 60_000);
 
   it('writes a scheduled continuation once the type-ahead successor that blocked it reports idle', async () => {
