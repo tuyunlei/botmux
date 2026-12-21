@@ -281,17 +281,30 @@ export function scheduledRecoveryInputTask(item: PendingCliInput): string | unde
 }
 
 export function coalesceAutomaticScheduledInputs(pending: PendingCliInput[]): PendingCliInput[] {
-  // Single-turn model: only deduplicate exact duplicate (taskId, run/turnId, attempt)
-  // deliveries — distinct admitted ticks of the same task stay in FIFO order.
-  const seen = new Set<string>();
+  // Single-turn model: preserve FIFO order by keeping the FIRST admitted copy
+  // per (taskId, run/turnId, attempt) and merging recovery credentials from any
+  // duplicate copies onto that retained entry.
+  const keptByRunKey = new Map<string, PendingCliInput>();
   const dropped: PendingCliInput[] = [];
-  for (let index = pending.length - 1; index >= 0; index--) {
+  for (let index = 0; index < pending.length; index++) {
     const item = pending[index]!;
     const taskId = automaticScheduledInputTask(item);
     if (!taskId) continue;
     const runKey = `${taskId}\0${item.scheduledRun?.runId ?? item.turnId ?? ''}\0${item.dispatchAttempt ?? ''}`;
-    if (seen.has(runKey)) dropped.unshift(...pending.splice(index, 1));
-    else seen.add(runKey);
+    const kept = keptByRunKey.get(runKey);
+    if (!kept) {
+      keptByRunKey.set(runKey, item);
+      continue;
+    }
+    if (item.unsentInputRecovery) {
+      const prior = kept.unsentInputRecovery;
+      kept.unsentInputRecovery = {
+        ids: [...new Set([...(prior?.ids ?? []), ...item.unsentInputRecovery.ids])],
+        savedAtMs: prior ? Math.min(prior.savedAtMs, item.unsentInputRecovery.savedAtMs) : item.unsentInputRecovery.savedAtMs,
+      };
+    }
+    dropped.push(...pending.splice(index, 1));
+    index--;
   }
   return dropped;
 }
@@ -579,17 +592,13 @@ export function terminalReleasesDurableTurn(
     && current.dispatchAttempt === terminal.dispatchAttempt;
 }
 
-/** A foreign bot's message the daemon held behind the running turn under the
- *  bot→bot Queue rule (`foreignBotInput`). Group serial inputs and workflow
- *  handoffs carry no marker and keep their own rules; inputs with their own
- *  delivery owner (schedule, durable delivery, continuation, activation,
- *  meeting, Codex App) never qualify. */
+/** Compatibility predicate for persisted `foreignBotInput` journal entries.
+ *  Single-turn model: normalized purely on generic serial/ownership markers —
+ *  never branches on `senderType`. */
 export function isHeldBotInput(item: PendingCliInput): boolean {
   return item.foreignBotInput === true
     && item.queueAfterActiveTurn === true
-    && item.trustedCaller?.senderType === 'bot'
-    && item.trustedCaller.source === undefined
-    && !item.trustedCaller.taskContinuation
+    && !item.trustedCaller?.taskContinuation
     && !item.taskContinuation
     && item.dispatchAttempt === undefined
     && !item.durablePrimaryInbox

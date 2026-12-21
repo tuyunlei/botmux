@@ -11406,9 +11406,8 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       ...(untilDoneInput ? { untilDone: untilDoneInput } : {}),
       ...(notify ? { notify } : {}),
     };
-    // --on-message-from: validated now, applied right after creation through
-    // the same managed update route (and the same creator/admin gate) as
-    // `schedule update --on-message-from`.
+    // --on-message-from: validated now and committed atomically inside the
+    // single schedule add IPC request (no second write window).
     let addMessageTrigger: ReturnType<typeof readMessageTriggerFlags>;
     try {
       addMessageTrigger = readMessageTriggerFlags(messageTriggerFlagValues(flag => argValue(rest, flag)), false);
@@ -11523,15 +11522,11 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     process.exit(1);
   }
 
-  // Persistent task-management actions are distinct from schedule:create; a
-  // create grant alone never authorizes them. Pause/remove (in any turn) and
-  // `done` (in the task's own scheduled turn) skip the local check and go to
-  // the owning daemon: only it can tell a scheduled self-manager or a bot turn
-  // cleaning up a bot-policy task in its original topic from a person, and it
-  // still requires the current human administrator from everyone else. Other
-  // actions need current-human proof here first. Host-terminal administration
-  // authenticates to the owning daemon; neither path falls back to editing
-  // schedules.json.
+  // Single-turn model: every session mutation carries the frozen execution
+  // claim to the owning daemon, which verifies live Session Authority and
+  // task scope in a single shared handler. Host-terminal administration
+  // authenticates through the host IPC channel; neither path falls back to
+  // editing schedules.json locally.
   const mutationSession = scheduleSession;
   const managedMutation = async (
     action: 'update' | 'remove' | 'pause' | 'resume' | 'run' | 'done',

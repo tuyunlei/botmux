@@ -13,19 +13,21 @@ describe('schedule final cleanup plan', () => {
     })).toEqual({ ok: true, taskId: 'a1b2c3d4' });
   });
 
-  it('requires an explicit final and a scheduled turn', () => {
+  it('requires an explicit final and lets daemon resolve self for opaque turn ids', () => {
     expect(planScheduleFinalCleanup({
       requested: true,
       responseKind: 'progress',
       turnId: scheduledTurn,
       incompatible: [],
     })).toMatchObject({ ok: false });
+    // Single-turn model: `self` is a parameter alias resolved by the daemon
+    // from its authoritative active-run binding rather than turnId prefixes.
     expect(planScheduleFinalCleanup({
       requested: true,
       responseKind: 'final',
-      turnId: 'om_human',
+      turnId: 'om_opaque',
       incompatible: [],
-    })).toMatchObject({ ok: false });
+    })).toEqual({ ok: true, taskId: 'self' });
   });
 
   it('rejects a non-canonical final shape before provider effects', () => {

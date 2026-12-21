@@ -1091,6 +1091,13 @@ export interface Session {
   recentActivities?: Array<{ key: string; at: string; seq?: number }>;
   /** Monotonic sequence counter for accepted inputs on this session. */
   lastAcceptedActivitySeq?: number;
+  /** Bounded ring of recent `(sessionId, turnId, dispatchAttempt)` acceptance
+   *  receipts so re-delivering/replaying the same accepted input does not
+   *  refresh activity timestamps or bump `lastAcceptedActivitySeq`. */
+  acceptedActivityReceipts?: string[];
+  /** Bounded map from derived turn ID (e.g. `self:<key>`) to the inherited
+   *  causal chain key (`<appId>:<taskId>` or `''`) from its origin execution. */
+  turnCausalKeys?: Record<string, string>;
   /** 最近一轮的结果（已交付 / 中断 / 无最终输出），由 daemon 在轮次终态处写入。
    *  只供会话任务状态推导使用（core/session-task-status.ts）。 */
   lastTurn?: import('./core/session-task-status.js').SessionLastTurn;
