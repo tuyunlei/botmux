@@ -74,14 +74,19 @@ describe('long-task reminder eligibility mirrors the per-turn auxiliary-card gat
   it.each([
     'auto-compact:idle:lzz0001',
     'auto-compact:lzz0001',
+  ])('internal maintenance turn %s never qualifies', turnId => {
+    expect(canSendLongTaskReminder(session(), turnId)).toBe(false);
+  });
+
+  it.each([
     'schedule:job-1:uuid',
     'trg_external',
     'workflow-event:run-1:2',
     'background:job-1',
     'cct_card_click',
     'failedTurnRecovery:om_x',
-  ])('daemon-minted/non-human turn %s never qualifies', turnId => {
-    expect(canSendLongTaskReminder(session(), turnId)).toBe(false);
+  ])('single-turn model: non-maintenance turn %s qualifies when visible gates pass', turnId => {
+    expect(canSendLongTaskReminder(session(), turnId)).toBe(true);
   });
 
   it('suppresses a chat-scope substitute turn just like the streaming card gates', () => {

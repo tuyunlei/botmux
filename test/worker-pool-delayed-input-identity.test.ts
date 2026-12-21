@@ -67,6 +67,8 @@ function fixture(withCapacity = true) {
     // 本套件只验证容量身份窗与精确回滚，助理门由其专属测试覆盖，这里桩成放行。
     assistantTransferInputDeliveryAllowed: () => true,
     assistantLiveInputAdmission: () => true,
+    resolveSessionCausalActivityKey: () => '',
+    recordAcceptedSessionActivity: () => false,
   };
   for (const name of ['refreshExecutionCapacityOwner', 'publishExecutionCapacity', 'turnCallerOpenIdFor', 'withTurnCaller',
     'bufferTransferInput', 'afterWorkerIpcBootstrap', 'releaseWorkerIpcBootstrap']) scope[name] = loadWorkerPoolFunction(name, scope);
@@ -156,7 +158,7 @@ describe('FIX-M3 actual delayed dispatch closure with native capacity/store and 
     expect(h.ds.session.codexAppDispatchLedger).toEqual([]);
   });
 
-  it('admitted input cancels only another turn’s recall on the same worker', () => {
+  it('admitted input leaves another turn’s recall intact under the single-turn model', () => {
     const h = fixture(false);
     const makeWait = (turnId: string) => ({
       turnId, lifecycle: new AbortController(), recall: new AbortController(),
@@ -175,7 +177,8 @@ describe('FIX-M3 actual delayed dispatch closure with native capacity/store and 
 
     h.scope.assistantTransferInputDeliveryAllowed = () => true;
     expect(h.scope.sendWorkerSessionInput(h.ds, h.scope.message)).toBe(true);
-    expect(earlier.recall.signal.reason).toMatchObject({ message: 'turn_input_new_input' });
+    // Single-turn model (2faaf0032): admitted inputs no longer cancel another turn's recall.
+    expect(earlier.recall.signal.aborted).toBe(false);
     expect(earlier.lifecycle.signal.aborted).toBe(false);
     expect(retry.recall.signal.aborted).toBe(false);
     expect(other.recall.signal.aborted).toBe(false);

@@ -103,6 +103,11 @@ export function advanceClaudeQuota(
       delete episode.automaticAttempted;
       delete episode.lastAutomaticAttemptAt;
     }
+    if (requeued && claim?.changedLogin && episode.usedLogins) {
+      const remaining = episode.usedLogins.filter(login => login !== claim.changedLogin);
+      if (remaining.length > 0) episode.usedLogins = remaining;
+      else delete episode.usedLogins;
+    }
     return { active: episode };
   };
   switch (signal.kind) {

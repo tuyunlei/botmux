@@ -38,6 +38,8 @@ vi.mock('../src/services/session-store.js', () => ({
 
 const storeUpdateTask = vi.fn();
 vi.mock('../src/services/schedule-store.js', () => ({
+  effectiveScheduleChatIds: (task: { chatId: string; chatIds?: readonly string[] }) =>
+    task.chatIds?.length ? [...task.chatIds] : [task.chatId],
   updateTask: (...a: any[]) => storeUpdateTask(...a),
 }));
 
