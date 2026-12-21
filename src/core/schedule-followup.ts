@@ -7,10 +7,11 @@ export function scheduleCreatePlacement(input: {
   if (input.newTopic) return { position: 'new-topic', inferredFollowup: false };
   if (input.topLevel) return { position: 'top-level', inferredFollowup: false };
   if (input.topic || input.followActive) return { position: 'topic', inferredFollowup: false };
-  const currentTopic = input.chatId === input.currentChatId && input.currentScope === 'thread'
-    && typeof input.rootMessageId === 'string' && input.rootMessageId.trim().length > 0;
+  const trimmedRoot = typeof input.rootMessageId === 'string' ? input.rootMessageId.trim() : '';
+  const validFeishuRoot = /^om_[A-Za-z0-9_-]+$/.test(trimmedRoot) && trimmedRoot !== input.chatId;
+  const currentTopic = input.chatId === input.currentChatId && input.currentScope === 'thread' && validFeishuRoot;
   if (currentTopic) return { position: 'topic', inferredFollowup: Boolean(input.untilDone) };
-  if (input.currentChatType === 'p2p' && input.currentScope !== 'chat' && input.rootMessageId) {
+  if (input.currentChatType === 'p2p' && input.currentScope !== 'chat' && validFeishuRoot) {
     return { position: 'topic', inferredFollowup: false };
   }
   return { position: 'top-level', inferredFollowup: false };

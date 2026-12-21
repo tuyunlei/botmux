@@ -401,7 +401,7 @@ describe('managed directory write barrier', () => {
     expect(existsSync(join(data, 'session-stores', 'appA', 'sessions.db'))).toBe(false);
   });
 
-  it('protects initializeApp backfill and commitDelegated publications', () => {
+  it('protects initializeApp backfill and createDirect publications', () => {
     const backfillTask = (id: string, dir: string): ScheduledTask => ({
       id, name: 'poll', schedule: 'every 30m',
       parsed: { kind: 'interval', minutes: 30, display: 'every 30m' },
@@ -409,7 +409,7 @@ describe('managed directory write barrier', () => {
       executionPosition: 'top-level', larkAppId: 'cli_app_backfill', enabled: true,
       createdAt: '2026-11-03T00:00:00.000Z', nextRunAt: '2026-11-03T00:30:00.000Z',
     });
-    const delegatedTask = (id: string, dir: string): ScheduledTask => ({
+    const directTask = (id: string, dir: string): ScheduledTask => ({
       id, name: 'poll', schedule: 'every 30m',
       parsed: { kind: 'interval', minutes: 30, display: 'every 30m' },
       prompt: 'check status', workingDir: dir, chatId: 'oc_chat', scope: 'chat',
@@ -424,16 +424,17 @@ describe('managed directory write barrier', () => {
     expect(retireManagedDirectories(id, [candidate(a)], [])).toEqual([]);
     expect(existsSync(a)).toBe(true);
 
-    // Delegated tasks publish straight into the authority DB.
+    // Direct authority tasks publish straight into the authority DB inside
+    // the same managed-directory reservation barrier.
+    store.initializeApp('cli_app_delegated', []);
     const id2 = beginDirectoryCollection();
-    const result = store.commitDelegated({
-      appId: 'cli_app_delegated', grantId: 'grant-1', requestHash: 'hash-1',
-      task: delegatedTask('a1b2c3d4', b),
-      control: { openId: 'ou_user', unionId: 'on_user', runScopes: [] as const },
-      sourceMessageId: 'om_1', sourceSessionId: 's1', targetTurnId: 'om_1',
-      targetGeneration: 1, maxTasksPerTurn: 64,
+    const result = store.createDirect(directTask('a1b2c3d4', b), {
+      turnId: 'om_1',
+      sourceMessageId: 'om_1',
+      sourceSessionId: 's1',
+      targetGeneration: 1,
     });
-    expect(result.ok).toBe(true);
+    expect(result.id).toBe('a1b2c3d4');
     expect(retireManagedDirectories(id2, [candidate(b)], [])).toEqual([]);
     expect(existsSync(b)).toBe(true);
   });
