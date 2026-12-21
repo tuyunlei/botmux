@@ -1694,6 +1694,14 @@ export interface DaemonSession {
    * (including deferred replay). Keyed by contract eventId when available and
    * pruned whenever the worker generation changes. */
   managedTurnOriginPending?: Map<unknown, import('./managed-turn-epoch.js').ManagedTurnPending>;
+  /** Worker-published secret-free execution view for routing & busy/append decisions. */
+  activeExecutionState?: {
+    workerGeneration: number;
+    turnId?: string;
+    dispatchAttempt?: number;
+    phase: 'running' | 'waiting' | 'idle';
+    appendable: boolean;
+  };
   /** Bounded per-worker-generation tombstone set of revoked managed-origin
    *  capabilities. Prevents an async-delayed `managed_turn_origin` from
    *  reinstalling a capability whose `managed_turn_origin_revoked` already
