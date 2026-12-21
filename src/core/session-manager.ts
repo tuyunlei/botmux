@@ -7911,6 +7911,11 @@ export async function executeScheduledTask(
           existing.deferredScheduleUnconfirmedTurnId = scheduledTurnId;
           if (runtime?.runId) existing.session.deferredScheduleRun.runId = runtime.runId;
           else delete existing.session.deferredScheduleRun.runId;
+          if (runtime?.runId && task.manualRunAuthorization?.runId === runtime.runId) {
+            existing.session.deferredScheduleRun.allowPausedManual = true;
+          } else {
+            delete existing.session.deferredScheduleRun.allowPausedManual;
+          }
           sessionStore.updateSession(existing.session);
         }
         const input = buildFollowUpCliInput(firePrompt, existing.session.sessionId, {
@@ -8064,6 +8069,9 @@ export async function executeScheduledTask(
         ...(topicTitle ? { topicTitle } : {}),
         createdAt: new Date(now).toISOString(),
         ...(runtime?.runId ? { runId: runtime.runId } : {}),
+        ...(runtime?.runId && task.manualRunAuthorization?.runId === runtime.runId
+          ? { allowPausedManual: true as const }
+          : {}),
       };
     }
     session.lastMessageAt = new Date(now).toISOString();
