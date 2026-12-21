@@ -482,7 +482,21 @@ export function bindRuntimeTaskRootMessageId(
   rootMessageId: string,
   appId?: string,
   reason: RuntimeTaskRootBindReason = 'task-materialize',
-  options: { awaitSession?: boolean } = {},
+  options: {
+    awaitSession?: boolean;
+    activeRunGuard?: {
+      appId: string;
+      chatId: string;
+      runId: string;
+      sessionId: string;
+      workerGeneration: number;
+      expectedRunId: string;
+      expectedSessionId: string;
+      expectedGeneration: number;
+      expectedVersion?: number;
+      allowPausedManual?: boolean;
+    };
+  } = {},
 ): boolean {
   assertScheduleAuthorityAvailable();
   const normalizedRoot = rootMessageId.trim();
@@ -510,6 +524,7 @@ export function bindRuntimeTaskRootMessageId(
       reason,
       afterRoot: normalizedRoot,
       awaitSession: options.awaitSession,
+      ...(options.activeRunGuard ? { activeRunGuard: options.activeRunGuard } : {}),
     });
     if (!updated) return false;
     project(updated);
@@ -1016,12 +1031,13 @@ const inFlightRemovedObservers = new Set<string>();
 /** Registers the one observer told about every removed task, including tasks a finished run removed. */
 export function setScheduleRemovedObserver(observer: typeof removedObserver): void { removedObserver = observer; }
 
-function isObserverAckOk(result: unknown): boolean {
-  if (result === false) return false;
-  if (result && typeof result === 'object' && 'ok' in result && (result as { ok?: unknown }).ok === false) {
-    return false;
+function isObserverAckOk(result: unknown, opts: { allowVoid?: boolean } = {}): boolean {
+  if (result === true) return true;
+  if (result === undefined && opts.allowVoid) return true;
+  if (result && typeof result === 'object' && 'ok' in result && (result as { ok?: unknown }).ok === true) {
+    return true;
   }
-  return true;
+  return false;
 }
 
 function runPreconditionCleanupStep(task: ScheduledTask, appId: string | undefined, useAuthority: boolean): boolean {
@@ -1050,7 +1066,7 @@ function runRemovedObserverStep(
   task: ScheduledTask,
   appId: string | undefined,
   useAuthority: boolean,
-  updatedAt?: string,
+  stableIdempotencyKey?: string,
 ): boolean {
   if (!removedObserver) {
     // Keep removed_observer durable until an observer is registered so startup
@@ -1059,7 +1075,7 @@ function runRemovedObserverStep(
   }
   const key = `${appId ?? ''}\0${task.id}`;
   if (inFlightRemovedObservers.has(key)) return false;
-  const idempotencyKey = `${appId ?? ''}:${task.id}:${updatedAt ?? 'revoked'}`;
+  const idempotencyKey = stableIdempotencyKey || `${appId ?? ''}:${task.id}:revoked`;
   let result: ScheduleRemovedObserverResult;
   try {
     result = removedObserver(task, { appId, idempotencyKey });
@@ -1096,7 +1112,9 @@ function runRemovedObserverStep(
     });
     return false;
   }
-  const ok = isObserverAckOk(result);
+  // Synchronous legacy void callbacks represent completed local cleanup; async
+  // observers above must resolve with explicit confirmation (`true` / `{ ok: true }`).
+  const ok = isObserverAckOk(result, { allowVoid: true });
   if (appId && useAuthority) {
     try {
       if (ok) authorityStore!.completePendingSidecar(appId, task.id, 'removed_observer');
@@ -1111,14 +1129,14 @@ function cleanupRemovedTaskSidecars(task: ScheduledTask): boolean {
   const useAuthority = !!(appId && authorityStore?.isInitialized(appId));
   const preconditionOk = runPreconditionCleanupStep(task, appId, useAuthority);
   const logsOk = runLogCleanupStep(task, appId, useAuthority);
-  let observerUpdatedAt: string | undefined;
+  let stableIdempotencyKey: string | undefined;
   if (appId && useAuthority) {
     try {
-      observerUpdatedAt = authorityStore!.listPendingSidecars(appId, task.id)
-        .find(item => item.kind === 'removed_observer')?.updatedAt;
+      stableIdempotencyKey = authorityStore!.listPendingSidecars(appId, task.id)
+        .find(item => item.kind === 'removed_observer')?.idempotencyKey;
     } catch { /* non-fatal */ }
   }
-  const observerOk = runRemovedObserverStep(task, appId, useAuthority, observerUpdatedAt);
+  const observerOk = runRemovedObserverStep(task, appId, useAuthority, stableIdempotencyKey);
   return preconditionOk && logsOk && observerOk;
 }
 
@@ -1127,6 +1145,11 @@ function cleanupRemovedTaskSidecars(task: ScheduledTask): boolean {
 export function flushPendingSidecars(appId?: string, taskId?: string): void {
   const effectiveAppId = authorityAppId(appId);
   if (!effectiveAppId || !authorityStore?.isInitialized(effectiveAppId)) return;
+  try {
+    authorityStore.splitLegacyRevokeCleanup(effectiveAppId, taskId);
+  } catch (error) {
+    logger.warn(`[scheduler] failed to split legacy revoke_cleanup sidecars for ${effectiveAppId}: ${error}`);
+  }
   let pending;
   try {
     pending = authorityStore.listPendingSidecars(effectiveAppId, taskId);
@@ -1153,6 +1176,12 @@ export function flushPendingSidecars(appId?: string, taskId?: string): void {
         scheduleStore.projectAuthoritativeTask(current.task, effectiveAppId);
         authorityStore.completePendingSidecar(effectiveAppId, item.taskId, item.kind);
       } else if (item.kind === 'precondition_cleanup' || item.kind === 'log_cleanup' || item.kind === 'removed_observer' || item.kind === 'revoke_cleanup') {
+        if (item.kind === 'revoke_cleanup') {
+          // If a legacy row somehow survived or raced in, split it instead of
+          // executing the observer against the un-split legacy kind.
+          authorityStore.splitLegacyRevokeCleanup(effectiveAppId, item.taskId);
+          continue;
+        }
         const current = authorityStore.getRecord(effectiveAppId, item.taskId);
         const snapshot = item.task ?? current?.task;
         if (!snapshot) {
@@ -1168,9 +1197,7 @@ export function flushPendingSidecars(appId?: string, taskId?: string): void {
         } else if (item.kind === 'log_cleanup') {
           runLogCleanupStep(snapshot, effectiveAppId, true);
         } else if (item.kind === 'removed_observer') {
-          runRemovedObserverStep(snapshot, effectiveAppId, true, item.updatedAt);
-        } else if (cleanupRemovedTaskSidecars(snapshot)) {
-          authorityStore.completePendingSidecar(effectiveAppId, item.taskId, item.kind);
+          runRemovedObserverStep(snapshot, effectiveAppId, true, item.idempotencyKey);
         }
       }
     } catch (error) {
@@ -2397,9 +2424,15 @@ export function parseScheduleWithKind(input: string): { parsed: ParsedSchedule; 
   const s = input.trim();
   if (!s) throw new Error('empty schedule');
 
-  // Chinese NL (match only the schedule portion — prompt is separate)
+  // Chinese NL (bare schedule expression — reject trailing text on relative durations
+  // so create and replay always agree on time kind).
   const zh = parseChineseSchedule(s);
   if (zh) {
+    const isZhRelative = scheduleStore.RELATIVE_ZH_DURATION_MINUTES_RE.test(s)
+      || scheduleStore.RELATIVE_ZH_DURATION_HOURS_RE.test(s);
+    if (isZhRelative && zh.rest.trim()) {
+      throw new Error(`invalid schedule '${input}': unexpected trailing text '${zh.rest.trim()}'`);
+    }
     const relative = zh.parsed.kind === 'once' && scheduleStore.isRelativeScheduleExpression(s);
     return { parsed: zh.parsed, relative };
   }
