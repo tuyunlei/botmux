@@ -30,7 +30,26 @@ import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import * as larkClient from '../src/im/lark/client.js';
 import * as scheduler from '../src/core/scheduler.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
-import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
+import { DatabaseSync } from 'node:sqlite';
+import { ScheduleAuthorityStore, scheduleAuthorityDbPath } from '../src/services/schedule-authority-store.js';
+import { computeInputHash } from '../src/utils/canonical-input-hash.js';
+import { canonicalScheduleInput } from '../src/services/schedule-store.js';
+
+function seedLegacyDelegated(dataDir: string, appId: string, id: string, grantId: string): void {
+  const task = { id, name: 'poll', schedule: 'every 30m', parsed: { kind: 'interval', minutes: 30, display: 'every 30m' },
+    prompt: 'check', workingDir: '/repo', chatId: 'oc_chat', scope: 'chat', executionPosition: 'top-level',
+    larkAppId: appId, enabled: true, createdAt: '2026-09-28T00:00:00.000Z', nextRunAt: '2026-09-28T00:30:00.000Z' } as const;
+  const db = new DatabaseSync(scheduleAuthorityDbPath(dataDir));
+  try {
+    db.prepare(`INSERT INTO schedule_authority_tasks
+      (schema_version, app_id, task_id, kind, state, task_json, canonical_hash,
+       control_open_id, control_union_id, run_scopes_json, self_manage, grant_id, request_hash,
+       source_message_id, source_session_id, target_turn_id, target_generation, created_at, updated_at)
+      VALUES (1, ?, ?, 'delegated', 'active', ?, ?, 'ou_delegate', 'on_delegate', '[]', 0, ?, ?,
+              'om_kickoff', 'source-session', 'om_kickoff', 1, '2026-09-28T00:00:00.000Z', '2026-09-28T00:00:00.000Z')`)
+      .run(appId, id, JSON.stringify(task), computeInputHash(canonicalScheduleInput(task)), grantId, `hash-${id}`);
+  } finally { db.close(); }
+}
 import { registerBot } from '../src/bot-registry.js';
 import { setDeploymentOwner } from '../src/services/deployment-identity.js';
 import { redactSchedulesForPublic } from '../src/dashboard/public-redact.js';
@@ -625,14 +644,7 @@ describe('taskAcceptsRecordedCreator', () => {
   });
 
   it('leaves delegated tasks to their delegation', () => {
-    scheduler.commitDelegatedTask({
-      params: { id: 'd1d2d3d4', name: 'poll', schedule: 'every 30m', prompt: 'check', workingDir: '/repo',
-        chatId: 'oc_chat', executionPosition: 'top-level', larkAppId: APP },
-      grantId: 'grant-d1', requestHash: 'hash-d1',
-      control: { openId: 'ou_delegate', unionId: 'on_delegate', runScopes: [], selfManage: false },
-      sourceMessageId: 'om_kickoff', sourceSessionId: 'source-session', targetTurnId: 'om_kickoff',
-      targetGeneration: 1, maxTasksPerTurn: 64,
-    });
+    seedLegacyDelegated(config.session.dataDir, APP, 'd1d2d3d4', 'grant-d1');
     scheduler.addTask({ id: 'a1b2c3d4', name: 'n', schedule: 'every 1h', prompt: 'p', workingDir: '/repo',
       chatId: 'oc_chat', larkAppId: APP, owner: { kind: 'ownerless' } });
     expect(scheduler.taskAcceptsRecordedCreator('d1d2d3d4', APP)).toBe(false);
@@ -644,14 +656,7 @@ describe('taskAcceptsRecordedCreator', () => {
   });
 
   it('keeps control columns as the creator for direct tasks, and as the delegation for delegated ones', () => {
-    scheduler.commitDelegatedTask({
-      params: { id: 'd1d2d3d4', name: 'poll', schedule: 'every 30m', prompt: 'check', workingDir: '/repo',
-        chatId: 'oc_chat', executionPosition: 'top-level', larkAppId: APP },
-      grantId: 'grant-d1', requestHash: 'hash-d1',
-      control: { openId: 'ou_delegate', unionId: 'on_delegate', runScopes: [], selfManage: false },
-      sourceMessageId: 'om_kickoff', sourceSessionId: 'source-session', targetTurnId: 'om_kickoff',
-      targetGeneration: 1, maxTasksPerTurn: 64,
-    });
+    seedLegacyDelegated(config.session.dataDir, APP, 'd1d2d3d4', 'grant-d1');
     scheduler.addTask({ id: 'a1b2c3d4', name: 'n', schedule: 'every 1h', prompt: 'p', workingDir: '/repo',
       chatId: 'oc_chat', larkAppId: APP, owner: { kind: 'human', openId: 'ou_first', unionId: 'on_first' } });
     const reown = (task: any) => ({ ...task, ownerOpenId: 'ou_next', ownerUnionId: 'on_next' });
