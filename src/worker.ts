@@ -48702,6 +48702,17 @@ function hybridRpcTurnBlocksAdministrativeInput(): boolean {
 /** Only a fresh authenticated human IM message may enter the active native
  * turn. Preserve the existing XPI control policy and every explicit FIFO fence. */
 function hybridRpcInputMaySteer(item: PendingCliInput, expectedTurnId: string): boolean {
+  const exp = item.expectedHostExecution;
+  if (exp) {
+    const snap = typeof activeTurnAuthority !== 'undefined' ? activeTurnAuthority.snapshot() : undefined;
+    const curTurnId = snap?.turnId ?? currentBotmuxTurnId;
+    const curAttempt = snap?.dispatchAttempt ?? currentBotmuxDispatchAttempt;
+    if ((exp.sessionId !== undefined && typeof sessionId === 'string' && sessionId !== exp.sessionId)
+      || (exp.turnId !== undefined && curTurnId !== exp.turnId)
+      || (exp.dispatchAttempt !== undefined && curAttempt !== exp.dispatchAttempt)) {
+      return false;
+    }
+  }
   return !lastInitConfig?.adoptMode
     && !!item.turnId
     && item.dispatchAttempt === undefined
@@ -49035,6 +49046,17 @@ function replayingClaudeSteer(item?: PendingCliInput): ManagedClaudeSteerReceipt
 }
 
 function claudePromptMaySteer(item: PendingCliInput): boolean {
+  const exp = item.expectedHostExecution;
+  if (exp) {
+    const snap = activeTurnAuthority.snapshot();
+    const curTurnId = snap?.turnId ?? currentBotmuxTurnId;
+    const curAttempt = snap?.dispatchAttempt ?? currentBotmuxDispatchAttempt;
+    if ((exp.sessionId !== undefined && typeof sessionId === 'string' && sessionId !== exp.sessionId)
+      || (exp.turnId !== undefined && curTurnId !== exp.turnId)
+      || (exp.dispatchAttempt !== undefined && curAttempt !== exp.dispatchAttempt)) {
+      return false;
+    }
+  }
   return !!item.turnId && !!currentBotmuxTurnId && item.turnId !== currentBotmuxTurnId
     && !item.queueAfterActiveTurn
     && !(typeof inputForcesSerialTurn === 'function' && inputForcesSerialTurn(item))
@@ -49066,6 +49088,17 @@ function adapterPromptMaySteer(item: PendingCliInput | undefined): boolean {
   if (!usesAdapterActiveTurnSteer()) return false;
   if (!item?.turnId || !currentBotmuxTurnId || item.turnId === currentBotmuxTurnId) return false;
   if (item.queueAfterActiveTurn) return false;
+  if (item.expectedHostExecution) {
+    const exp = item.expectedHostExecution;
+    const snap = activeTurnAuthority.snapshot();
+    const curTurnId = snap?.turnId ?? currentBotmuxTurnId;
+    const curAttempt = snap?.dispatchAttempt ?? currentBotmuxDispatchAttempt;
+    if ((exp.sessionId !== undefined && typeof sessionId === 'string' && sessionId !== exp.sessionId)
+      || (exp.turnId !== undefined && curTurnId !== exp.turnId)
+      || (exp.dispatchAttempt !== undefined && curAttempt !== exp.dispatchAttempt)) {
+      return false;
+    }
+  }
   if (typeof inputForcesSerialTurn === 'function' && inputForcesSerialTurn(item)) return false;
   if (item.absorbedReplyFollowUp) return false;
   if (isDutyTurn(item.turnId) || isDutyTurn(currentBotmuxTurnId) || privateTurnBlocksSuccessor(item.turnId)) return false;
@@ -50795,6 +50828,18 @@ async function flushPending(): Promise<void> {
         keepPromptReadyAfterHold();
         break;
       }
+      if (pendingMessages[0]?.expectedHostExecution) {
+        const snap = activeTurnAuthority.snapshot();
+        if (snap) {
+          const exp = pendingMessages[0].expectedHostExecution;
+          if ((exp.sessionId !== undefined && typeof sessionId === 'string' && sessionId !== exp.sessionId)
+            || (exp.turnId !== undefined && snap.turnId !== exp.turnId)
+            || (exp.dispatchAttempt !== undefined && snap.dispatchAttempt !== exp.dispatchAttempt)) {
+            keepPromptReadyAfterHold();
+            break;
+          }
+        }
+      }
       const admittedPromotion = pendingInterruptionPromotion;
       if (admittedPromotion
         && (!admittedPromotion.turnBound || pendingMessages[0] === admittedPromotion.movedItem)) {
@@ -51006,6 +51051,27 @@ async function flushPending(): Promise<void> {
         foregroundRevokedBeforeWrite = true;
         throw new SubmissionWriteError('Claude foreground lease changed before input write', undefined, false);
       };
+      if (item.expectedHostExecution) {
+        const exp = item.expectedHostExecution;
+        const liveSnap = activeTurnAuthority.snapshot();
+        const hostNow = claudeSteering ? claudeSteerHost : adapterSteering ? adapterSteerHost : liveSnap;
+        const mismatch = !!hostNow && (
+          (exp.sessionId !== undefined && typeof sessionId === 'string' && sessionId !== exp.sessionId)
+          || (exp.turnId !== undefined && hostNow.turnId !== exp.turnId)
+          || (exp.dispatchAttempt !== undefined && hostNow.dispatchAttempt !== exp.dispatchAttempt)
+        );
+        const liveMismatch = !!liveSnap && (
+          (exp.sessionId !== undefined && typeof sessionId === 'string' && sessionId !== exp.sessionId)
+          || (exp.turnId !== undefined && liveSnap.turnId !== exp.turnId)
+          || (exp.dispatchAttempt !== undefined && liveSnap.dispatchAttempt !== exp.dispatchAttempt)
+        );
+        if (mismatch || liveMismatch || ((claudeSteering || adapterSteering) && !hostNow)) {
+          pendingMessages.unshift(item);
+          cliSubmissionInFlight = null;
+          keepPromptReadyAfterHold();
+          break;
+        }
+      }
       if (claudeSteering) appendAbsorbedReplyNote(item, claudeSteerHost);
       else if (adapterSteering) appendAbsorbedReplyNote(item, adapterSteerHost);
       // The turn-input result rewrites the text actually written (and its
@@ -53969,6 +54035,7 @@ function sendToPty(
     displayText?: string;
     chatPrompt?: true;
     plainTextPlacement?: string;
+    expectedHostExecution?: PendingCliInput['expectedHostExecution'];
     codexAppInput?: CodexAppTurnInput;
     localImages?: string[];
     dispatchAttempt?: number;
@@ -54035,6 +54102,7 @@ function sendToPty(
       && traexAutoModelController?.capacityCurrentlyBlocking()))
       ? { queueAfterActiveTurn: true } : {}),
     ...(opts.queueIfOtherSender ? { queueIfOtherSender: true as const } : {}),
+    ...(opts.expectedHostExecution ? { expectedHostExecution: opts.expectedHostExecution } : {}),
     ...(opts.steeredBotInput ? { steeredBotInput: true } : {}),
     ...(opts.replyTurnId ? { replyTurnId: opts.replyTurnId } : {}),
     ...(opts.codexAppDispatchId ? { codexAppDispatchId: opts.codexAppDispatchId } : {}),
@@ -75492,6 +75560,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               ? { plainTextPlacement: msg.plainTextPlacement } : {}),
             ...(effectiveQueueAfterActiveTurn ? { queueAfterActiveTurn: true } : {}),
             ...(msg.queueIfOtherSender ? { queueIfOtherSender: true as const } : {}),
+            ...(msg.expectedHostExecution ? { expectedHostExecution: msg.expectedHostExecution } : {}),
             ...(msg.steeredBotInput ? { steeredBotInput: true } : {}),
             codexAppInput,
             ...(msg.localImages?.length ? { localImages: msg.localImages } : {}),
