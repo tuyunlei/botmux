@@ -185,9 +185,15 @@ describe('/g --auto: daemon seed hook', () => {
     expect(mocks.scheduleGroupAutoTitle).toHaveBeenCalledWith({ larkAppId: APP, chatId: GROUP, userText: '看下这个报错' });
   });
 
-  it('ignores bot senders and unregistered groups', async () => {
+  it('seeds from accepted bot text in a registered group and ignores unregistered groups', async () => {
     await deliver(groupEvent(GROUP, '/role profile apply suite --quiet', { senderType: 'app' }));
+    expect(mocks.scheduleGroupAutoTitle).not.toHaveBeenCalled();
+
     await deliver(groupEvent(GROUP, '这是机器人发的正文', { senderType: 'app' }));
+    expect(mocks.scheduleGroupAutoTitle).toHaveBeenCalledTimes(1);
+    expect(mocks.scheduleGroupAutoTitle).toHaveBeenCalledWith({ larkAppId: APP, chatId: GROUP, userText: '这是机器人发的正文' });
+
+    mocks.scheduleGroupAutoTitle.mockClear();
     await deliver(groupEvent(PLAIN_GROUP, '普通群里的消息'));
     expect(mocks.scheduleGroupAutoTitle).not.toHaveBeenCalled();
   });
@@ -204,11 +210,13 @@ describe('/g --auto: daemon seed hook', () => {
     expect(mocks.scheduleGroupAutoTitle).toHaveBeenCalledWith({ larkAppId: APP, chatId: GROUP, userText: '帮我看看登录报错' });
   });
 
-  it('ignores a known peer bot even when Lark stamps it sender_type=user', async () => {
+  it('seeds from accepted text sent by a known peer bot (single-turn model)', async () => {
     writePeerCrossRef(mocks.dataDir, APP, { codex: PEER_BOT });
     await deliver(groupEvent(GROUP, '我来接手这个任务，先看下仓库结构', { senderOpenId: PEER_BOT }));
     expect(mocks.evaluatePromptGate).toHaveBeenCalled();
-    expect(mocks.scheduleGroupAutoTitle).not.toHaveBeenCalled();
+    expect(mocks.scheduleGroupAutoTitle).toHaveBeenCalledWith({
+      larkAppId: APP, chatId: GROUP, userText: '我来接手这个任务，先看下仓库结构',
+    });
   });
 
   it('seeds only from the text the gate validated: the /t prompt, never its title segment', async () => {

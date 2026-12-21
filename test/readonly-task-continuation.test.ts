@@ -532,7 +532,7 @@ describe('ReadonlyTaskContinuationCoordinator', () => {
     }));
   });
 
-  it('requires a persisted authenticated caller for a new inherited-authority lease', () => {
+  it('accepts a callerless inherited-authority lease while rejecting malformed caller objects', () => {
     const coordinator = new ReadonlyTaskContinuationCoordinator({
       schedule: (_delayMs, run) => run,
       cancel: vi.fn(),
@@ -543,15 +543,20 @@ describe('ReadonlyTaskContinuationCoordinator', () => {
       now: () => 2_000,
     });
 
-    expect(() => coordinator.start({
+    expect(coordinator.start({
       turnId: 'om_original',
       workerGeneration: 1,
       authorizationMode: 'inherited',
-      trustedCaller: {} as any,
+    }).status).toBe('active');
+    expect(() => coordinator.start({
+      turnId: 'om_bad',
+      workerGeneration: 1,
+      authorizationMode: 'inherited',
+      trustedCaller: { requestLarkAppId: '' } as any,
     })).toThrow('continuation_authority_required');
   });
 
-  it('fails visibly when a restored inherited-authority lease lacks its caller', () => {
+  it('restores an inherited-authority lease even when it lacks a caller (single-turn model)', () => {
     const warn = vi.fn();
     const coordinator = new ReadonlyTaskContinuationCoordinator({
       schedule: (_delayMs, run) => run,
@@ -565,10 +570,7 @@ describe('ReadonlyTaskContinuationCoordinator', () => {
 
     coordinator.restore(state({ trustedCaller: undefined }));
 
-    expect(warn).toHaveBeenCalledWith(expect.objectContaining({
-      status: 'failed',
-      lastErrorCode: 'continuation_authority_not_resumable',
-    }));
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it('waits for worker/RPC readiness without consuming a continuation attempt', () => {

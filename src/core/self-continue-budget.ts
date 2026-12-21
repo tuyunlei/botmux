@@ -1,4 +1,3 @@
-import type { TrustedCaller } from '../types.js';
 import { activeSessionKey, sessionKey, type DaemonSession } from './types.js';
 
 /** 受管自续跑的滑动窗口预算与投递目标校验。 */
@@ -78,18 +77,19 @@ export interface SelfContinueTurnSnapshot {
   turnId: string;
   dispatchAttempt?: number;
   capability?: string;
-  caller: TrustedCaller;
+  workerGeneration?: number;
 }
 
 export type SelfContinueTurnAdmission =
   | { ok: true; snapshot: SelfContinueTurnSnapshot }
-  | { ok: false; error: 'active_turn_required' | 'direct_human_turn_required' };
+  | { ok: false; error: 'active_turn_required' };
 
 function claimedDispatchAttempt(raw: unknown): number | undefined {
   return typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0 ? raw : undefined;
 }
 
-/** 所有鉴权路径都必须证明同一个实时轮次；本产品入口只接受真人即时回合。 */
+/** Single-turn model: any live admitted execution may request a self-continuation
+ *  within the session's sliding window budget. */
 export function admitSelfContinueTurn(
   ds: DaemonSession,
   body: Record<string, unknown>,
@@ -100,14 +100,8 @@ export function admitSelfContinueTurn(
   if (ds.session.status !== 'active' || !live?.turnId || !claimedTurnId
     || live.turnId !== claimedTurnId
     || (body.originDispatchAttempt !== undefined && claimedAttempt === undefined)
-    || live.dispatchAttempt !== claimedAttempt
-    || ds.activeInteractiveTurn?.turnId !== live.turnId) {
+    || live.dispatchAttempt !== claimedAttempt) {
     return { ok: false, error: 'active_turn_required' };
-  }
-  const caller = ds.activeInteractiveTurn.caller;
-  if (caller.senderType !== 'user' || caller.source !== undefined || caller.taskContinuation
-    || caller.requestLarkAppId !== ds.larkAppId) {
-    return { ok: false, error: 'direct_human_turn_required' };
   }
   return {
     ok: true,
@@ -117,29 +111,26 @@ export function admitSelfContinueTurn(
       turnId: live.turnId,
       ...(live.dispatchAttempt !== undefined ? { dispatchAttempt: live.dispatchAttempt } : {}),
       ...(live.capability ? { capability: live.capability } : {}),
-      caller: structuredClone(caller),
+      ...(ds.workerGeneration !== undefined ? { workerGeneration: ds.workerGeneration } : {}),
     },
   };
 }
 
-/** 在 active-session key 锁内、实际发送前重验异步等待期间没有换会话/换轮/换身份。 */
+/** Revalidate live session, generation, and execution tuple immediately before dispatch. */
 export function assertSelfContinueTurnCurrent(
   ds: DaemonSession,
   activeSessions: Map<string, DaemonSession>,
   snapshot: SelfContinueTurnSnapshot,
 ): void {
   const live = ds.managedTurnOrigin;
-  const active = ds.activeInteractiveTurn;
-  const sameCaller = active && JSON.stringify(active.caller) === JSON.stringify(snapshot.caller);
   if (ds !== snapshot.daemonSession
     || activeSessions.get(activeSessionKey(ds)) !== ds
     || ds.session.status !== 'active'
     || ds.session.sessionId !== snapshot.sessionId
+    || ds.workerGeneration !== snapshot.workerGeneration
     || live?.turnId !== snapshot.turnId
     || live.dispatchAttempt !== snapshot.dispatchAttempt
-    || live.capability !== snapshot.capability
-    || active?.turnId !== snapshot.turnId
-    || !sameCaller) {
+    || live.capability !== snapshot.capability) {
     throw new Error('self_continue_origin_changed');
   }
 }
