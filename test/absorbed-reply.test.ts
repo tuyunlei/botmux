@@ -163,16 +163,20 @@ describe('workerReplyRouteFor', () => {
 describe('allowsAbsorbedMemberReply', () => {
   const output = (extra: Record<string, unknown> = {}) =>
     ({ sessionId: 'sid_1', turnId: MEMBER, absorbedHost: { turnId: 'trg_internal' }, ...extra });
-  it('publishes any non-silent turn of this session with a known visible destination absorbed by another turn', () => {
+  it('publishes any non-silent turn of this session with its own frozen reply context absorbed by another turn', () => {
     const ds = daemonSession();
     expect(allowsAbsorbedMemberReply(ds, output())).toBe(true);
     expect(allowsAbsorbedMemberReply(ds, output({ absorbedHost: undefined }))).toBe(false);
     expect(allowsAbsorbedMemberReply(ds, output({ absorbedHost: { turnId: MEMBER } }))).toBe(false);
     expect(allowsAbsorbedMemberReply(ds, output({ sessionId: 'sid_other' }))).toBe(false);
-    // Known session thread root is a valid visible destination even without a per-turn record.
-    expect(allowsAbsorbedMemberReply(ds, output({ turnId: 'om_unbound' }))).toBe(true);
+    // Turns without their own frozen reply context must never fall back to the session root.
+    expect(allowsAbsorbedMemberReply(ds, output({ turnId: 'om_unbound' }))).toBe(false);
+    expect(allowsAbsorbedMemberReply(ds, output({ turnId: 'trg_schedule' }))).toBe(false);
+    // Once a non-IM turn has a frozen reply context, quoteability (`om_`) is not required.
+    ds.session.turnReplyContexts!.trg_schedule = { target: { mode: 'thread', rootMessageId: 'om_root' } };
     expect(allowsAbsorbedMemberReply(ds, output({ turnId: 'trg_schedule' }))).toBe(true);
-    // Silent turns are never published.
+    // Silent turns are never published, even with a frozen reply context.
+    ds.session.turnReplyContexts!.trg_schedule_silent = { target: { mode: 'thread', rootMessageId: 'om_root' } };
     recordTriggerFailureSuppression(ds, 'trg_schedule_silent');
     expect(allowsAbsorbedMemberReply(ds, output({ turnId: 'trg_schedule_silent' }))).toBe(false);
   });

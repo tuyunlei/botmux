@@ -305,11 +305,14 @@ describe('a turn that failed without output, then more input (daemon side)', () 
     s.input('trg_2', '继续');
     await s.rewound('trg_2', 'trg_1');
     await s.failed('trg_2');
+    await new Promise(done => setTimeout(done, 100));
     expect(updateMessage).not.toHaveBeenCalled();
-    expect(s.failureCards()).toHaveLength(2);
-    expect(s.failureCards()[1]).not.toContain(repeatLine(2));
+    // Single-turn model: trg_2 is tracked like an ordinary turn and posts a recovery-failed card.
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    const secondCard = String(sessionReply.mock.calls[1]![1]);
+    expect(secondCard).not.toContain(repeatLine(2));
     // It may have done something: the existing caution and continue button stay.
-    expect(s.failureCards()[1]).not.toContain(t('card.turn_failed.retry_direct').slice(0, 12));
+    expect(secondCard).not.toContain(t('card.turn_failed.retry_direct').slice(0, 12));
     expect(s.ds.session.failedTurnRewindChain).toBeUndefined();
     // Not a direct failure: the next input goes in as it is.
     expect(s.input('trg_3', '继续').failedTurnRewind).toBeUndefined();
@@ -323,8 +326,9 @@ describe('a turn that failed without output, then more input (daemon side)', () 
     await s.rewound('trg_2', 'trg_1');
     updateMessage.mockRejectedValueOnce(new Error('message too old to update'));
     await s.failed('trg_2', { directFailure: true });
-    expect(s.failureCards()).toHaveLength(2);
-    expect(s.failureCards()[1]).toContain(repeatLine(2));
+    await new Promise(done => setTimeout(done, 100));
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(String(sessionReply.mock.calls[1]![1])).toContain(repeatLine(2));
     expect(s.ds.session.failedTurnRewindChain).toMatchObject({ turnId: 'trg_2', cardMessageId: 'om_card_2' });
     s.input('trg_3', '继续');
     await s.rewound('trg_3', 'trg_2');

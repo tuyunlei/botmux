@@ -387,14 +387,14 @@ describe('task-routing probe, service orchestration, and IPC aperture', () => {
       const noCap = await post('sess_owner', { action: 'status' });
       expect(noCap.status).toBe(403);
 
-      // 2. Stranger in regular group can read status, but is blocked from `run`
+      // 2. Single-turn model (1f9d48d85): any admitted non-receiver, non-assistant
+      // session in this bot/chat space may inspect and drive local task-routing state.
       const guestStatus = await post('sess_guest', { originCapability: capGuest, action: 'status' });
       expect(guestStatus.status).toBe(200);
       expect(guestStatus.json.ok).toBe(true);
 
-      const guestRun = await post('sess_guest', { originCapability: capGuest, action: 'run', task: '偷偷派活' });
-      expect(guestRun.status).toBe(403);
-      expect(guestRun.json.error).toBe('assign_run_forbidden');
+      const guestRun = await post('sess_guest', { originCapability: capGuest, action: 'run', task: '正常派活' });
+      expect(guestRun.status).toBe(200);
 
       // 2b. Isolated Codex App turn with non-sendable sink is blocked from `run` (409 origin_not_sendable)
       const isolatedRun = await post('sess_isolated_codex', {
@@ -521,8 +521,8 @@ describe('task-routing probe, service orchestration, and IPC aperture', () => {
         selectedAppId: 'cli_cand_1',
         outcome: 'dispatched',
       });
-      expect(missingTurn.status).toBe(409);
-      expect(missingTurn.json.error).toBe('routing_record_turn_mismatch');
+      expect(missingTurn.status).toBe(403);
+      expect(missingTurn.json.error).toBe('assign_run_forbidden');
 
       // Forged settlementToken -> 403
       sessions.sess_owner.managedTurnOrigin.turnId = 'om_turn_1';

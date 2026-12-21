@@ -613,6 +613,8 @@ describe('Antigravity ACP adapter & worker steer state machine', () => {
       type: 'steer_accepted',
       appTurnId: 'turn-host',
       turnId: 'turn-steer',
+      appDispatchAttempt: 1,
+      dispatchAttempt: 2,
     });
 
     expect(await scope.handleTrustedCodexAppMarker('final', {

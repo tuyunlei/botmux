@@ -971,6 +971,8 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
         postedByTurn.push({ turnId: tid, body });
         return opts.onScopedReply ? opts.onScopedReply(tid, body) : `om_card_${++replySeq}`;
       },
+      proposalIdFromTurnId: () => undefined,
+      hasProposalStore: () => false,
     };
     const handle = loadWorkerPoolMessageHandlers(
       ['turn_input_committed', 'native_input_consumed', 'turn_terminal'],
