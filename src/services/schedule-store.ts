@@ -141,6 +141,14 @@ export function canonicalScheduleInput(t: {
   ownerAccess?: 'talk';
   untilDone?: Pick<ScheduleUntilDone, 'deadline' | 'retryMinutes'>;
   notify?: readonly ScheduleNotifyEvent[];
+  messageTrigger?: {
+    chatId: string;
+    senderIds: readonly string[];
+    maxPerHour?: number;
+    maxPerDay?: number;
+    includeKeywords?: readonly string[];
+    excludeKeywords?: readonly string[];
+  };
 }): unknown {
   const targets = normalizeScheduleChatTargets({ chatId: t.chatId, chatIds: t.chatIds });
   return {
@@ -203,6 +211,16 @@ export function canonicalScheduleInput(t: {
       ? { deadline: t.untilDone.deadline, retryMinutes: t.untilDone.retryMinutes }
       : undefined,
     notify: t.notify?.length ? [...t.notify] : undefined,
+    messageTrigger: t.messageTrigger
+      ? {
+          chatId: t.messageTrigger.chatId,
+          senderIds: [...t.messageTrigger.senderIds].sort(),
+          maxPerHour: t.messageTrigger.maxPerHour,
+          maxPerDay: t.messageTrigger.maxPerDay,
+          includeKeywords: t.messageTrigger.includeKeywords?.length ? [...t.messageTrigger.includeKeywords] : undefined,
+          excludeKeywords: t.messageTrigger.excludeKeywords?.length ? [...t.messageTrigger.excludeKeywords] : undefined,
+        }
+      : undefined,
   };
 }
 
