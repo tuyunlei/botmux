@@ -136,16 +136,16 @@ describe('scheduled input rejected at the write edge', () => {
   });
 });
 
-describe('deferred scheduled input retired by coalesce while its write-edge admission is pending', () => {
-  it.each(['retain', 'reject'] as const)('a late %s neither revives nor re-rejects it, and the newer run is written', async late => {
+describe('deferred scheduled input when a newer distinct run arrives while its write-edge admission is pending', () => {
+  it.each(['retain', 'reject'] as const)('keeps both runs in FIFO order across a late %s without rejecting the earlier run on enqueue', async late => {
     const edgeA = deferredAdmission();
-    const { h, item: runA, rejections } = scheduledHarness(['allow', edgeA.answer, 'allow', 'allow'], true);
+    const { h, item: runA, fireRetry, rejections } = scheduledHarness(['allow', edgeA.answer, 'allow', 'allow', 'allow', 'allow'], true);
     const flushA = h.flush();
     // A has been parked back in the queue and is awaiting its write edge.
     await edgeA.asked;
     expect(h.scope.pendingMessages).toEqual([runA]);
 
-    // Same task, newer run: the real enqueue-time coalesce keeps B, retires A.
+    // Single-turn FIFO: a distinct newer run stays behind A instead of retiring it.
     const turnB = scheduledTurnId('b');
     const runB = {
       content: 'run B', turnId: turnB, queueAfterActiveTurn: true,
@@ -153,17 +153,24 @@ describe('deferred scheduled input retired by coalesce while its write-edge admi
     };
     h.scope.pendingMessages.push(runB);
     loadWorkerFunction<() => void>('coalescePendingScheduledInputs', h.scope)();
-    expect(h.scope.pendingMessages).toEqual([runB]);
-    expect(rejections(runA.turnId)).toBe(1);
+    expect(h.scope.pendingMessages).toEqual([runA, runB]);
+    expect(rejections(runA.turnId)).toBe(0);
 
     edgeA.settle(late);
     await flushA;
-    // A stays retired: not queued again, not rejected twice, never written.
-    expect(h.scope.pendingMessages).not.toContain(runA);
-    expect(rejections(runA.turnId)).toBe(1);
-    // The same flush moves on to B: no further ready edge is needed.
-    const written = h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message);
-    expect(written).toEqual(['run B']);
+    if (late === 'reject') {
+      expect(rejections(runA.turnId)).toBe(1);
+      expect(h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message)).toEqual(['run B']);
+    } else {
+      expect(rejections(runA.turnId)).toBe(0);
+      expect(h.scope.pendingMessages).toEqual([runA, runB]);
+      await fireRetry();
+      expect(h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message)).toEqual(['payload']);
+      expect(h.scope.pendingMessages).toEqual([runB]);
+      await h.flush();
+      expect(h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message)).toEqual(['payload', 'run B']);
+      expect(rejections(runA.turnId)).toBe(0);
+    }
     expect(rejections(turnB)).toBe(0);
     expect(h.scope.pendingMessages).toEqual([]);
   });
@@ -221,7 +228,7 @@ const NOT_PREPARED = { captureIdentity: 0, activeTurnStarted: 0, inflight: 0, wr
 const PREPARED_ONCE = { captureIdentity: 1, activeTurnStarted: 1, inflight: 1, written: 1 };
 
 describe('deferred scheduled input retired while its write-edge admission is pending, then allowed late', () => {
-  it('coalesce: the retired run is never prepared, and the newer run is written in the same flush', async () => {
+  it('coalesce with a distinct run: keeps both in FIFO order, writes A first, and leaves B queued behind A', async () => {
     const edgeA = deferredAdmission();
     const { h, item: runA, rejections } = scheduledHarness(['allow', edgeA.answer, 'allow', 'allow'], true);
     const authority = useRealTurnAuthority(h.scope);
@@ -236,23 +243,19 @@ describe('deferred scheduled input retired while its write-edge admission is pen
     };
     h.scope.pendingMessages.push(runB);
     loadWorkerFunction<() => void>('coalescePendingScheduledInputs', h.scope)();
-    expect(h.scope.pendingMessages).toEqual([runB]);
-    expect(rejections(runA.turnId)).toBe(1);
+    expect(h.scope.pendingMessages).toEqual([runA, runB]);
+    expect(rejections(runA.turnId)).toBe(0);
 
     edgeA.settle('allow');
     await flushA;
-    // A left no capture identity, started authority, in-flight or written mark.
-    expect(preparedFor(h.scope, runA.turnId)).toEqual(NOT_PREPARED);
-    expect(rejections(runA.turnId)).toBe(1);
-    expect(h.scope.pendingMessages).not.toContain(runA);
-    // The very same flush moved on: B owns the authority and is the only write.
     const written = h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message);
-    expect(written).toEqual(['run B']);
-    expect(preparedFor(h.scope, turnB)).toEqual(PREPARED_ONCE);
-    expect(authority.snapshot()).toMatchObject({ turnId: turnB, started: true });
+    expect(written).toEqual(['payload']);
+    expect(preparedFor(h.scope, runA.turnId)).toEqual(PREPARED_ONCE);
+    expect(authority.snapshot()).toMatchObject({ turnId: runA.turnId, started: true });
     expect(h.scope.cliGenerationTurnWrites).toBe(1);
+    expect(rejections(runA.turnId)).toBe(0);
     expect(rejections(turnB)).toBe(0);
-    expect(h.scope.pendingMessages).toEqual([]);
+    expect(h.scope.pendingMessages).toEqual([runB]);
   });
 
   it('STOP: the retired run is never prepared and is rejected exactly once', async () => {
@@ -301,27 +304,29 @@ describe('deferred scheduled input retired while its write-edge admission is pen
     if (retire === 'coalesce') {
       h.scope.pendingMessages.push(runB);
       loadWorkerFunction<() => void>('coalescePendingScheduledInputs', h.scope)();
-      expect(h.scope.pendingMessages).toEqual([runB]);
+      expect(h.scope.pendingMessages).toEqual([runA, runB]);
+      expect(rejections(runA.turnId)).toBe(0);
     } else {
       loadWorkerFunction<() => void>('discardScheduledBacklogForStop', h.scope)();
       expect(h.scope.pendingMessages).toEqual([]);
+      expect(rejections(runA.turnId)).toBe(1);
     }
-    expect(rejections(runA.turnId)).toBe(1);
     // Still parked: nothing of A may have been committed yet.
     expect(preparedFor(h.scope, runA.turnId)).toEqual(NOT_PREPARED);
 
     releasePrecheck();
     await flushA;
-    expect(preparedFor(h.scope, runA.turnId)).toEqual(NOT_PREPARED);
-    expect(rejections(runA.turnId)).toBe(1);
-    expect(h.scope.pendingMessages).toEqual([]);
     if (retire === 'coalesce') {
-      // Same flush, no extra ready edge: B owns the authority and is written.
-      expect(preparedFor(h.scope, turnB)).toEqual(PREPARED_ONCE);
-      expect(authority.snapshot()).toMatchObject({ turnId: turnB, started: true });
+      expect(preparedFor(h.scope, runA.turnId)).toEqual(PREPARED_ONCE);
+      expect(authority.snapshot()).toMatchObject({ turnId: runA.turnId, started: true });
       expect(h.scope.cliGenerationTurnWrites).toBe(1);
+      expect(rejections(runA.turnId)).toBe(0);
       expect(rejections(turnB)).toBe(0);
+      expect(h.scope.pendingMessages).toEqual([runB]);
     } else {
+      expect(preparedFor(h.scope, runA.turnId)).toEqual(NOT_PREPARED);
+      expect(rejections(runA.turnId)).toBe(1);
+      expect(h.scope.pendingMessages).toEqual([]);
       expect(authority.snapshot()).toBeUndefined();
       expect(h.scope.cliGenerationTurnWrites).toBe(0);
     }
@@ -368,33 +373,35 @@ describe('deferred scheduled input retired while its write-edge admission is pen
     if (retire === 'coalesce') {
       h.scope.pendingMessages.push(runB);
       loadWorkerFunction<() => void>('coalescePendingScheduledInputs', h.scope)();
-      expect(h.scope.pendingMessages).toEqual([runB]);
+      expect(h.scope.pendingMessages).toEqual([runA, runB]);
+      expect(rejections(runA.turnId)).toBe(0);
     } else {
       loadWorkerFunction<() => void>('discardScheduledBacklogForStop', h.scope)();
       expect(h.scope.pendingMessages).toEqual([]);
+      expect(rejections(runA.turnId)).toBe(1);
     }
-    expect(rejections(runA.turnId)).toBe(1);
 
     releasePrecheck();
     await flushA;
     expect(preparedFor(h.scope, runA.turnId)).toEqual(NOT_PREPARED);
-    expect(rejections(runA.turnId)).toBe(1);
     expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
-    expect(h.scope.holdNativeInputForHardBlock).not.toHaveBeenCalled();
     expect(h.scope.send.mock.calls.filter(([event]: [any]) =>
       event.type === 'user_notify' || event.type === 'turn_terminal')).toEqual([]);
 
     if (retire === 'coalesce') {
-      expect(submittedTexts).toEqual(['run B']);
-      expect(preparedFor(h.scope, turnB)).toEqual(PREPARED_ONCE);
-      expect(authority.snapshot()).toMatchObject({ turnId: turnB, started: true });
+      expect(rejections(runA.turnId)).toBe(0);
       expect(rejections(turnB)).toBe(0);
+      expect(submittedTexts).toEqual([]);
+      expect(h.scope.holdNativeInputForHardBlock).toHaveBeenCalledTimes(1);
+      expect(h.scope.pendingMessages).toEqual([runA, runB]);
     } else {
+      expect(rejections(runA.turnId)).toBe(1);
+      expect(h.scope.holdNativeInputForHardBlock).not.toHaveBeenCalled();
       expect(submittedTexts).toEqual([]);
       expect(authority.snapshot()).toBeUndefined();
       expect(h.scope.cliGenerationTurnWrites).toBe(0);
+      expect(h.scope.pendingMessages).toEqual([]);
     }
-    expect(h.scope.pendingMessages).toEqual([]);
   });
 
   it('an admitted deferred run that keeps its queue ownership is prepared once, at beforeSubmit', async () => {
@@ -584,26 +591,35 @@ describe('deferred scheduled input interrupted during the adapter precheck', () 
       await stopCli(h.scope);
     }
     expect(h.scope.cliInterruptGeneration).toBe(1);
-    expect(rejections(runA.turnId)).toBe(1);
+    if (retire === 'coalesce') {
+      expect(rejections(runA.turnId)).toBe(0);
+      expect(h.scope.pendingMessages).toEqual([runA, expect.objectContaining({ turnId: turnB })]);
+    } else {
+      expect(rejections(runA.turnId)).toBe(1);
+    }
     release();
     await flushA;
 
     expect(preparedFor(h.scope, runA.turnId)).toEqual(NOT_PREPARED);
-    expect(rejections(runA.turnId)).toBe(1);
-    expect(h.scope.pendingMessages).toEqual([]);
     if (retire === 'coalesce') {
-      // Same flush, fresh generation: B is written, not held by A's interrupt.
-      expect(preparedFor(h.scope, turnB)).toEqual(PREPARED_ONCE);
-      expect(authority.snapshot()).toMatchObject({ turnId: turnB, started: true });
+      expect(rejections(runA.turnId)).toBe(0);
+      expect(h.scope.pendingMessages).toEqual([runA, expect.objectContaining({ turnId: turnB })]);
+      await h.flush();
+      expect(preparedFor(h.scope, runA.turnId)).toEqual(PREPARED_ONCE);
+      expect(authority.snapshot()).toMatchObject({ turnId: runA.turnId, started: true });
       expect(h.scope.cliGenerationTurnWrites).toBe(1);
+      expect(rejections(runA.turnId)).toBe(0);
       expect(rejections(turnB)).toBe(0);
+      expect(h.scope.pendingMessages).toEqual([expect.objectContaining({ turnId: turnB })]);
     } else {
+      expect(rejections(runA.turnId)).toBe(1);
+      expect(h.scope.pendingMessages).toEqual([]);
       expect(authority.snapshot()).toBeUndefined();
       expect(h.scope.cliGenerationTurnWrites).toBe(0);
+      await h.flush();
+      expect(rejections(runA.turnId)).toBe(1);
+      expect(preparedFor(h.scope, runA.turnId)).toEqual(NOT_PREPARED);
     }
-    await h.flush();
-    expect(rejections(runA.turnId)).toBe(1);
-    expect(preparedFor(h.scope, runA.turnId)).toEqual(NOT_PREPARED);
   });
 
   it('a Web wire dirtied during the precheck holds it until the CLI is rebuilt, then it is written once', async () => {

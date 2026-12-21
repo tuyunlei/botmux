@@ -215,7 +215,7 @@ describe.skipIf(!hasBwrap)('sandbox session-data root', () => {
       });
       expect(result.error).toBeUndefined();
       expect(result.status).not.toBe(0);
-      expect(result.stderr).toContain('无法验证本轮调用者');
+      expect(result.stderr).toContain('当前 Bot daemon 不在线');
       expect(existsSync(join(f.ownBotHome, 'schedules.json'))).toBe(false);
     } finally {
       cleanup(f, plan);
