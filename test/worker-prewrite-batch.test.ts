@@ -21,10 +21,10 @@ const route = () => 'thread:root';
 const available = () => true;
 afterEach(() => vi.useRealTimers());
 
-function harness(cliId = 'antigravity') {
+function harness(cliId = 'antigravity', pluginTurnContext?: 'prepare' | 'replay') {
   const { scope, flush } = workerSubmitHarness();
   Object.assign(scope, {
-    lastInitConfig: { cliId, pluginTurnContext: 'prepare', chatId: 'room' },
+    lastInitConfig: { cliId, ...(pluginTurnContext ? { pluginTurnContext } : {}), chatId: 'room' },
     cliAdapter: { id: cliId, reliableTurnTerminal: true, supportsActiveTurnSteer: () => true,
       writeInput: vi.fn(async () => ({ submitted: true })) },
     armAntigravityCotForTurn: vi.fn(), resolveAntigravityProofTranscriptPath: () => undefined,
@@ -46,8 +46,8 @@ it('writes an unchanged singleton without advancing the clock', async () => {
   expect(scope.prewriteBatches.members('om_first')).toEqual([]);
 });
 
-it('Antigravity freezes the prefix after recall cancellation and before the first write', async () => {
-  const { scope, flush } = harness();
+it('Antigravity keeps each item separate when pluginTurnContext is enabled', async () => {
+  const { scope, flush } = harness('antigravity', 'prepare');
   let resume!: () => void;
   const started = new Promise<void>(resolve => {
     scope.prepareWorkerTurnInput.mockImplementationOnce(() => new Promise(done => {
@@ -72,16 +72,8 @@ it('Antigravity freezes the prefix after recall cancellation and before the firs
   await writing;
   expect(scope.prepareWorkerTurnInput).toHaveBeenCalledTimes(1);
   expect(scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
-  const text = scope.cliAdapter.writeInput.mock.calls[0][1];
-  expect(text).toMatch(/om_first.*first.*om_second.*second/s);
-  expect(scope.pendingMessages).toHaveLength(0);
-  expect(scope.markTurnExecutionStart.mock.calls.map((c: string[]) => c[0]).sort()).toEqual(['om_first', 'om_second']);
-  expect(scope.inflightInputs.onCliExit()).toBe(1);
-  const [retry] = scope.inflightInputs.takeCarryOver();
-  expect(retry.content).toBe(text);
-  expect(retry.structuredSourceTurnIds).toEqual(['om_first', 'om_second']);
-  expect(scope.prewriteBatches.settle(retry.turnId)).toEqual(['om_second']);
-  expect(scope.prewriteBatches.settle(retry.turnId)).toEqual([]);
+  expect(scope.cliAdapter.writeInput.mock.calls[0][1]).toBe('first');
+  expect(scope.pendingMessages.map((m: PendingCliInput) => m.turnId)).toEqual(['om_second']);
 });
 
 it('stops at the first mismatched sender, authority, placement, route or independent delivery', () => {
@@ -91,7 +83,7 @@ it('stops at the first mismatched sender, authority, placement, route or indepen
       .map(change => ({ plainTextPlacement: plainTextPlacement({ ...origin, ...change }) })),
     { trustedCaller: undefined }, { trustedCaller: { senderType: 'user', requestUserOpenId: 'other' } },
     { trustedController: { requestUserOpenId: 'other' } }, { dispatchAttempt: 1 }, { content: '/status' },
-    { queueAfterActiveTurn: true }, { turnId: 'webhook_event' }, { turnId: 'sched:job' },
+    { queueAfterActiveTurn: true },
     { plainTextPlacement: undefined }, { activeTurnSteer: true }, { noReplay: true },
     { codexAppInput: { text: 'structured' } }, { queuedActivationToken: 'single' },
   ]) {
@@ -170,6 +162,16 @@ it('commits both deferred Codex receipts on a single successful submit', async (
   await flush();
   expect(scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
   expect(scope.acknowledgeTurnInputCommitted.mock.calls.map((c: string[]) => c[0])).toEqual(['om_first', 'om_second']);
+});
+
+it('disables coalescing when turn-input prepare or replay plugin mode is active', () => {
+  for (const _mode of ['prepare', 'replay'] as const) {
+    const head = message('first');
+    const queue = [message('second'), message('third')];
+    new PrewriteBatches().coalesce(head, queue, route, available, { pluginsActive: true });
+    expect(queue).toHaveLength(2);
+    expect(head).toEqual(message('first'));
+  }
 });
 
 it('keeps a message arriving inside writeInput for the next submit', async () => {

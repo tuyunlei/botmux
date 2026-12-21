@@ -105,11 +105,25 @@ export function parseSubmission(value: unknown): Submission {
  * turn or steers it in where the CLI supports that, and otherwise runs it right
  * after. The receipt names which: `appended` or `started`.
  */
-export function startDeliveryPlan(delivery: StartDelivery | undefined, sessionRunningTurn: boolean):
-  { queueAfterActiveTurn: boolean; receipt?: 'appended' | 'started' } {
+export function startDeliveryPlan(
+  delivery: StartDelivery | undefined,
+  sessionExecution: boolean | { phase: 'idle' | 'waiting' | 'running'; appendable: boolean } | undefined,
+): { queueAfterActiveTurn: boolean; receipt?: 'appended' | 'started' } {
   if (delivery !== 'append') return { queueAfterActiveTurn: true };
-  return sessionRunningTurn ? { queueAfterActiveTurn: false, receipt: 'appended' }
-    : { queueAfterActiveTurn: true, receipt: 'started' };
+  if (sessionExecution === undefined) return { queueAfterActiveTurn: true, receipt: 'started' };
+  if (typeof sessionExecution === 'boolean') {
+    return sessionExecution
+      ? { queueAfterActiveTurn: false, receipt: 'appended' }
+      : { queueAfterActiveTurn: true, receipt: 'started' };
+  }
+  if (sessionExecution.phase === 'running') {
+    // Only advertise `appended` when the active execution is genuinely appendable;
+    // otherwise queue cleanly without claiming native append succeeded.
+    return sessionExecution.appendable
+      ? { queueAfterActiveTurn: false, receipt: 'appended' }
+      : { queueAfterActiveTurn: true };
+  }
+  return { queueAfterActiveTurn: true, receipt: 'started' };
 }
 
 /** A turn the host started for an accepted proposal carries the proposal ID
