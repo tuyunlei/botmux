@@ -5,6 +5,7 @@ export interface ScheduleFinalCleanupPlanInput {
   requested: boolean;
   responseKind?: TurnSendKind;
   turnId?: string;
+  explicitTaskId?: string;
   incompatible: readonly string[];
 }
 
@@ -13,10 +14,9 @@ export type ScheduleFinalCleanupPlan =
   | { ok: false; error: string };
 
 /**
- * Resolve the exact task that may be removed after a final answer is delivered.
- * The caller supplies only presentation incompatibilities; task identity always
- * comes from the authenticated scheduled turn and can never be selected by the
- * model.
+ * Resolve the exact task alias (`self` or explicit task id) removed after a
+ * confirmed final answer is delivered. The owning daemon resolves `self` from
+ * its authoritative task/run binding and enforces the session scope.
  */
 export function planScheduleFinalCleanup(
   input: ScheduleFinalCleanupPlanInput,
@@ -28,18 +28,12 @@ export function planScheduleFinalCleanup(
       error: '--schedule-remove-self 只能与显式 --response-kind final 一起使用',
     };
   }
-  const taskId = parseScheduledTurnId(input.turnId ?? '');
-  if (!taskId) {
-    return {
-      ok: false,
-      error: '--schedule-remove-self 只能由当前 scheduled turn 删除自身任务',
-    };
-  }
   if (input.incompatible.length > 0) {
     return {
       ok: false,
       error: `--schedule-remove-self 不支持这些发送形态：${input.incompatible.join(', ')}`,
     };
   }
+  const taskId = input.explicitTaskId?.trim() || parseScheduledTurnId(input.turnId ?? '') || 'self';
   return { ok: true, taskId };
 }
