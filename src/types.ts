@@ -1109,6 +1109,12 @@ export interface Session {
    *  topic where a person most recently spoke without being dragged along by
    *  a bot's own output. */
   lastHumanMessageAt?: string;
+  /** Up to two most recent accepted activities with distinct causal chain keys
+   *  (`<appId>:<taskId>` for scheduled runs, `''` for non-task inputs), used by
+   *  `schedule add --follow-active` to exclude a task's own feedback chain. */
+  recentActivities?: Array<{ key: string; at: string; seq?: number }>;
+  /** Monotonic sequence counter for accepted inputs on this session. */
+  lastAcceptedActivitySeq?: number;
   /** 最近一轮的结果（已交付 / 中断 / 无最终输出），由 daemon 在轮次终态处写入。
    *  只供会话任务状态推导使用（core/session-task-status.ts）。 */
   lastTurn?: import('./core/session-task-status.js').SessionLastTurn;
