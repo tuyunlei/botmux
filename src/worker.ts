@@ -22566,6 +22566,19 @@ async function runCurrentWorkerSessionTool(
     ...(currentBotmuxDispatchAttempt !== undefined
       ? { dispatchAttempt: currentBotmuxDispatchAttempt }
       : {}),
+    ...(sandboxRelayCapability?.token
+      && sandboxRelayCapability.turnId === turnId
+      && sandboxRelayCapability.dispatchAttempt === currentBotmuxDispatchAttempt
+      ? {
+          originClaim: {
+            capability: sandboxRelayCapability.token,
+            turnId,
+            ...(currentBotmuxDispatchAttempt !== undefined
+              ? { dispatchAttempt: currentBotmuxDispatchAttempt }
+              : {}),
+          },
+        }
+      : {}),
     ...(attachmentTransfer ? { attachmentTransfer } : {}),
     ...(request.tool === 'history' && lastInitConfig.substituteReadOnly ? { excludeDashboardHistory: true } : {}),
     ...(request.tool === 'quoted' && lastInitConfig.substituteReadOnly
