@@ -755,8 +755,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'noteOwnerChooserInputWrite') return () => {};
     if (key === 'claudeLimitEvidenceAfterMs') return 0;
     if (key === 'claudeQuotaBlocksAutomatic') return () => {
-      const tracker = scope.usageLimitTracker as { detectedThisTurn(seq: number): boolean; currentTurn(): number } | undefined;
-      return tracker?.detectedThisTurn(tracker.currentTurn()) ?? false;
+      const tracker = scope.usageLimitTracker as { detectedThisTurn?(seq: number): boolean; currentTurn?(): number } | undefined;
+      return typeof tracker?.detectedThisTurn === 'function'
+        && typeof tracker?.currentTurn === 'function'
+        && tracker.detectedThisTurn(tracker.currentTurn());
     };
     if (key === 'claudeQuotaCanWrite') return () => true;
     // The episode holds come from the real functions, which are inert with no

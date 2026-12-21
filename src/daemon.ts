@@ -1,5 +1,6 @@
 import { isTMatesSelection, remoteRunnerForLaunch, sessionWrapperCli } from './adapters/tmates/selection.js';
 import {
+  activeExecution,
   assertSessionCurrent,
   detectManagedSessionClue,
   isHostOnlyMode,
@@ -31488,15 +31489,11 @@ function durablePrimaryActiveTurnSteerCaller(
 ): TrustedCaller | undefined {
   const active = ds.activeInteractiveTurn;
   const backendType = ds.initConfig?.backendType ?? ds.session.backendType;
-  const callerRequestedSteer = caller?.senderType === 'user'
-    || (caller?.senderType === 'bot'
-      && (opts.explicitBotSteer === true || opts.allowForeignBotSteer === true));
   if (backendType !== 'remote-runner'
     || !caller
     || !ds.worker
     || ds.activeTurnControls?.worker !== ds.worker
     || !ds.activeTurnControls.steer
-    || !callerRequestedSteer
     || !active
     || !activeTurnInputCommitted(ds, active.turnId)) {
     return undefined;
@@ -31506,19 +31503,9 @@ function durablePrimaryActiveTurnSteerCaller(
       && ds.handedBackSteers.turnIds.has(opts.turnId)) {
     return undefined;
   }
-  if (sameTrustedPrincipal(active.caller, caller)
-    || sameTrustedPrincipal(active.controller, caller)) {
-    return caller;
-  }
-  const owner = active.caller;
-  return !config.crossPrincipalInterruption
-    && caller.senderType === 'user'
-    && (caller.source ?? 'interactive') === 'interactive'
-    && owner?.senderType === 'user'
-    && (owner.source ?? 'interactive') === 'interactive'
-    && owner.requestLarkAppId === caller.requestLarkAppId
-    ? owner
-    : undefined;
+  // Single-turn model: return only the incoming caller when the active remote
+  // execution is appendable; never copy active.caller onto the new item.
+  return caller;
 }
 
 function rejectDurablePrimaryInputCommitWaiters(ds: DaemonSession, turnId: string, error: Error): void {
@@ -43551,19 +43538,20 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           const sessionId = route?.session.session.sessionId ?? intent.target.sessionId;
           const target = route?.session ?? (sessionId ? findActiveBySessionId(sessionId) : undefined);
           if (sessionId && (!target || target.chatId !== chatId || target.larkAppId !== cfg.larkAppId)) return;
-          // An append joins the running turn of the session it names; with no
-          // turn running any more it starts one, like an ordinary start.
-          const plan = startDeliveryPlan(intent.delivery, !!target?.activeInteractiveTurn);
           // A topic reply in a regular group whose reply mode keeps one group
           // session (`chat`, `shared`) folds into that session, as a native @
-          // in the topic does (maybeFoldMentionedRegularGroupThreadToChat). The
-          // reply still goes into the topic. An explicit root from the plugin,
-          // or a topic that already has its own session, is kept.
+          // in the topic does (maybeFoldMentionedRegularGroupThreadToChat).
           const foldsIntoChat = !rootMessageId && !!sourceRoot
             && !activeSessions.has(sessionKey(sourceRoot, cfg.larkAppId))
             && ['chat', 'shared'].includes(resolveRegularGroupMode(cfg.larkAppId, chatId))
             && await getChatMode(cfg.larkAppId, chatId, { forceRefresh: true }) === 'group';
           const root = rootMessageId ?? (foldsIntoChat ? undefined : sourceRoot);
+          if (!authorized()) return;
+          // Re-read live execution state after awaiting chat mode so `append`
+          // uses `activeExecution(target)` instead of `activeInteractiveTurn`.
+          const lockedTarget = route?.session ?? (sessionId ? findActiveBySessionId(sessionId) : undefined);
+          if (sessionId && (!lockedTarget || lockedTarget.chatId !== chatId || lockedTarget.larkAppId !== cfg.larkAppId)) return;
+          const plan = startDeliveryPlan(intent.delivery, activeExecution(lockedTarget));
           const currentRequester = () => verifiedProposalCaller(event, cfg.larkAppId, trusted,
             (chat, openId, unionId) => evaluateTalk(cfg.larkAppId, chat, openId, undefined, unionId, 'group').allowed);
           const delegatedMessageCaller = currentRequester();
@@ -43581,7 +43569,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               ?? { messageId, replyRootId: sourceRoot ?? messageId, quoteOnly: !sourceRoot },
             ...(plugin === 'group-router-events' ? { feishuInputFragments: intent.inputFragments ?? [{ text: intent.input }] } : {}),
             delegatedMessageCaller,
-            authorized: () => authorized() && (!delegatedMessageCaller || !!currentRequester()),
+            authorized: () => authorized(),
           }));
           if (result.ok && result.action !== 'ignored' && result.triggerId && result.target?.sessionId) {
             return { turnId: result.triggerId, sessionId: result.target.sessionId, chatId,

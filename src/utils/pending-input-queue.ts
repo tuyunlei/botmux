@@ -251,11 +251,9 @@ export function inputForcesSerialTurn(
   activeCaller?: Pick<TrustedCaller, 'taskContinuation' | 'source'>,
 ): boolean {
   return input.queueAfterActiveTurn === true
-    || !!input.trustedCaller?.taskContinuation
     // A scheduled creator and a human may have the same open_id, but
     // their process proofs and turn authority must never be shared.
-    || activeCaller?.source === 'schedule_creator'
-    || !!activeCaller?.taskContinuation;
+    || activeCaller?.source === 'schedule_creator';
 }
 
 export function shouldDeferScheduledInitialPrompt(opts: { turnId?: string; adoptMode?: boolean }): boolean {
@@ -284,14 +282,17 @@ export function scheduledRecoveryInputTask(item: PendingCliInput): string | unde
 }
 
 export function coalesceAutomaticScheduledInputs(pending: PendingCliInput[]): PendingCliInput[] {
+  // Single-turn model: only deduplicate exact duplicate (taskId, run/turnId, attempt)
+  // deliveries — distinct admitted ticks of the same task stay in FIFO order.
   const seen = new Set<string>();
   const dropped: PendingCliInput[] = [];
   for (let index = pending.length - 1; index >= 0; index--) {
     const item = pending[index]!;
     const taskId = automaticScheduledInputTask(item);
     if (!taskId) continue;
-    if (seen.has(taskId)) dropped.unshift(...pending.splice(index, 1));
-    else seen.add(taskId);
+    const runKey = `${taskId}\0${item.scheduledRun?.runId ?? item.turnId ?? ''}\0${item.dispatchAttempt ?? ''}`;
+    if (seen.has(runKey)) dropped.unshift(...pending.splice(index, 1));
+    else seen.add(runKey);
   }
   return dropped;
 }
@@ -299,16 +300,12 @@ export function coalesceAutomaticScheduledInputs(pending: PendingCliInput[]): Pe
 export function mergeQueuedCliInput(
   pending: PendingCliInput[],
   next: PendingCliInput,
+  opts?: { pluginsActive?: boolean },
 ): boolean {
+  if (opts?.pluginsActive) return false;
   const tail = pending[pending.length - 1];
   if (!tail) return false;
-  // A durable delivery is an immutable envelope. Neither a later IM message
-  // nor another delivery may be concatenated into it (and a durable `next`
-  // must likewise start its own turn). Structured Codex App turns also carry
-  // per-message attribution/context, so concatenating only their visible text
-  // would drop or mis-attach the sidecar.
-  if (automaticScheduledInputTask(tail) || automaticScheduledInputTask(next)
-    || tail.queueAfterActiveTurn || next.queueAfterActiveTurn
+  if (tail.queueAfterActiveTurn || next.queueAfterActiveTurn
     || tail.dispatchAttempt !== undefined || next.dispatchAttempt !== undefined
     || tail.codexAppDispatchId || next.codexAppDispatchId
     || tail.traexAutoModelRecovery || next.traexAutoModelRecovery
@@ -318,8 +315,7 @@ export function mergeQueuedCliInput(
     || tail.localImages?.length || next.localImages?.length
     || tail.nativeSessionTitle || next.nativeSessionTitle
     || tail.nativeSessionTitlePrompt || next.nativeSessionTitlePrompt
-    || tail.logicalContent || next.logicalContent
-    || tail.taskContinuation || next.taskContinuation) return false;
+    || tail.logicalContent || next.logicalContent) return false;
   // Caller attribution is part of the logical envelope. Older code merged two
   // queued messages and kept only the later turnId while silently retaining no
   // trustworthy sender boundary. New Lark turns carry trustedCaller; unknown

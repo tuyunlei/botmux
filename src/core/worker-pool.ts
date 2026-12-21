@@ -862,13 +862,6 @@ export function cancelWorkerTurnInputs(worker: ChildProcess | undefined | null, 
   for (const request of workerTurnInputs.get(worker) ?? []) request.lifecycle.abort(new Error(reason));
 }
 
-function supersedeWorkerRecall(worker: ChildProcess | undefined | null, incomingTurnId?: string): void {
-  if (!worker) return;
-  for (const waiting of workerTurnInputs.get(worker) ?? []) {
-    if (waiting.turnId !== incomingTurnId) waiting.recall.abort(new Error('turn_input_new_input'));
-  }
-}
-
 function trackLifecycleRetirement(ds: DaemonSession, worker: ChildProcess): void {
   cancelWorkerTurnInputs(worker, 'turn_input_worker_retired');
   let workers = lifecycleRetiringWorkers.get(ds);
@@ -1687,7 +1680,7 @@ import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from '../services/provider-retry-hin
 import { publishAttentionPatch, publishClosedSessionPatch, raiseDaemonAttention } from './session-activity.js';
 import { publishSessionCliTitlePreview, publishSessionRuntimePreview } from './session-display-preview.js';
 import { isOrdinaryImTurnId } from './ordinary-im-turn.js';
-import { foreignBotInputWaitsForActiveTurn, isSerialGroupInput, shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
+import { shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
 import {
   attachOrdinaryTurnRecovery,
   beginOrdinaryTurnRecovery,
@@ -21784,7 +21777,6 @@ function sendOrdinaryImDeliveryTracked(
   pendingOrdinaryImDeliveries.set(key, record);
   onIpcDispatchAttempted?.();
   const accepted = sendOrdinaryImDeliveryAttempt(record);
-  if (accepted && message.type === 'message') supersedeWorkerRecall(worker, message.turnId);
   return accepted;
 }
 
@@ -22288,9 +22280,6 @@ export function sendWorkerSessionInput(
     }
   };
   const admitted = () => {
-    if (message.type === 'message' || message.type === 'raw_input' || message.type === 'inject_command') {
-      supersedeWorkerRecall(ds.worker, 'turnId' in message ? message.turnId : undefined);
-    }
     if ((message.type === 'message' || message.type === 'raw_input') && message.turnId
       && typeof publishTurnLifecycle === 'function') {
       publishTurnLifecycle(ds, 'admitted', {
@@ -25767,7 +25756,6 @@ function recordAdmittedOrdinaryUserTurn(
   turnId: string,
   opts: { beginRecovery: boolean; dispatchAttempt?: number; input?: OrdinaryTurnRetryInput },
 ): void {
-  supersedeWorkerRecall(ds.worker, turnId);
   publishTurnLifecycle(ds, 'admitted', { turnId, dispatchAttempt: opts.dispatchAttempt });
   const priorRecoveryStatus = ds.session.ordinaryTurnRecovery?.status;
   const priorReadonlyStatus = ds.session.readonlyTaskContinuation?.status;
@@ -27126,7 +27114,6 @@ function sendWorkerInputUnmetered(
       return false;
     }
     if (admission && admission.kind !== 'dispatch') {
-      supersedeWorkerRecall(ds.worker, turnId);
       return true;
     }
     if (admission?.kind === 'dispatch') {
@@ -27280,26 +27267,13 @@ function sendWorkerInputUnmetered(
     try { sessionStore.updateSession(ds.session); }
     catch (err) { logger.warn(`[${tag(ds)}] Could not restore idle-compact retry after rejected input: ${err instanceof Error ? err.message : String(err)}`); }
   };
-  // Preserve the bot queue marker on followed replies. Their continuation
-  // independently forces serial delivery and still excludes bot type-ahead.
-  const explicitSerialInput = !!opts.queueAfterActiveTurn
-    || !!opts.trustedCaller?.taskContinuation
-    || (opts.dispatchAttempt === undefined && opts.trustedCaller?.source === 'schedule_creator');
+  const explicitSerialInput = !!opts.queueAfterActiveTurn;
   const activeTurnQueue = shouldQueueAfterActiveTurn(ds, {
     turnId: effectiveTurnId, dispatchAttempt: opts.dispatchAttempt,
     codexAppSteerable: opts.codexAppSteerable, caller: opts.trustedCaller,
-    ...(opts.foreignBotSender ? { foreignBotSender: true as const } : {}),
-    ...(opts.botSteerRequested ? { botSteerRequested: true as const } : {}),
   });
-  const foreignBotInput = activeTurnQueue && !opts.queueAfterActiveTurn
-    && opts.trustedCaller?.source !== 'schedule_creator' && !isSerialGroupInput(ds, opts.trustedCaller);
-  // The `@steer` that let a foreign bot past the Queue rule also lets it pass
-  // bot inputs that rule already holds in the worker (promoteInteractiveInputPastSchedules).
-  // Only where that rule applies: not durable delivery, a serial input, or a
-  // session the rule skips (Codex App, Remote Runner, adopted).
-  const steeredBotInput = !!opts.foreignBotSender && !!opts.botSteerRequested
-    && opts.dispatchAttempt === undefined && !explicitSerialInput && !isSerialGroupInput(ds, opts.trustedCaller)
-    && foreignBotInputWaitsForActiveTurn(ds, { foreignBotSender: true });
+  const foreignBotInput = false;
+  const steeredBotInput = false;
   // Route through sendWorkerSessionInput so an in-flight routing transfer
   // buffers this turn instead of dropping it (master's transfer input gate),
   // while preserving PR #597's accepted-dispatch ledger + reply-context wiring.
@@ -42992,6 +42966,19 @@ function setupWorkerHandlers(
                 policyCapability: terminalOrigin.policyCapability,
               }
             : undefined;
+          ds.activeExecutionState = {
+            phase: 'idle',
+            workerGeneration: gen,
+            appendable: false,
+          };
+        } else if (retainOriginForBackground) {
+          ds.activeExecutionState = {
+            phase: 'waiting',
+            workerGeneration: ds.workerGeneration ?? 0,
+            turnId: msg.turnId,
+            ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+            appendable: false,
+          };
         }
         if (internalSuppressedTerminal) {
           // All exact-turn capacity/input/auth cleanup above still runs. The
@@ -44903,6 +44890,19 @@ function setupWorkerHandlers(
             ? { preexistingProcessIdentities }
             : {}),
         };
+        ds.activeExecutionState = msg.turnId
+          ? {
+              phase: 'running',
+              workerGeneration: ds.workerGeneration ?? 0,
+              turnId: msg.turnId,
+              ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+              appendable: !ds.initConfig?.adoptMode && !ds.adoptedFrom,
+            }
+          : {
+              phase: 'idle',
+              workerGeneration: ds.workerGeneration ?? 0,
+              appendable: false,
+            };
         if (publicationSequence !== undefined) {
           ds.managedTurnOriginContractOrder!.current = {
             capability: msg.capability,
