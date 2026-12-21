@@ -7,7 +7,7 @@ import { CURRENT_EXECUTION_ROUTE, CURRENT_EXECUTION_IDENTITY_ROUTE, CURRENT_INTE
 import { CURRENT_ACTOR_ROUTE } from '../cli/current-actor.js';
 import { INTERNAL_TASK_CONTROL_ROUTE } from './internal-task-control.js';
 import { MANAGED_ORIGIN_ATTEST_ROUTE } from './managed-origin-attestation.js';
-import { SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE } from './dispatch-user-delegation.js';
+import { SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_LIST_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE } from './dispatch-user-delegation.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../platform/credential-grant-budget.js';
 import { resolveLoopbackPeerProcesses, type LoopbackPeerResolution } from './current-actor-attestation.js';
 import { PROTECTED_LOOPBACK_ATTESTATION_HEADER, verifyProtectedLoopbackProxyAttestation } from './protected-loopback-attestation.js';
@@ -41,6 +41,7 @@ export function managedSessionLoopbackServices(port: number): ProtectedLoopbackS
     ['managed-origin-attest', MANAGED_ORIGIN_ATTEST_ROUTE, 30_000],
     ['schedule-delegated-add', SCHEDULE_DELEGATED_ADD_ROUTE, 180_000],
     ['schedule-managed-mutate', SCHEDULE_MANAGED_MUTATE_ROUTE, 180_000],
+    ['schedule-list', SCHEDULE_LIST_ROUTE, 30_000],
   ];
   return routes.map(([id, path, upstreamTimeoutMs]) => ({
     id, path, upstreamTimeoutMs,

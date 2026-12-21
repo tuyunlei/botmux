@@ -17976,7 +17976,6 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   const [ownerDm, setOwnerDm] = useState(props.bot.grantRequestToOwnerDm === true);
   const [restrict, setRestrict] = useState(props.bot.restrictGrantCommands === true);
   const [p2pOpen, setP2pOpen] = useState(props.bot.p2pOpen === true);
-  const [talkerSchedules, setTalkerSchedules] = useState(props.bot.scheduleCreateByTalkers === true);
   const [autoWorkflowGates, setAutoWorkflowGates] = useState(props.bot.workflowAutoApproveHumanGates === true);
   const [autoApprovePermission, setAutoApprovePermission] = useState(props.bot.autoApprovePermissionRequests === true);
   const [trustSameOwner, setTrustSameOwner] = useState(props.bot.trustSameOwnerBots !== false);
@@ -18007,10 +18006,6 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   useEffect(() => {
     setP2pOpen(props.bot.p2pOpen === true);
   }, [props.bot.p2pOpen]);
-
-  useEffect(() => {
-    setTalkerSchedules(props.bot.scheduleCreateByTalkers === true);
-  }, [props.bot.scheduleCreateByTalkers]);
 
   useEffect(() => {
     setAutoWorkflowGates(props.bot.workflowAutoApproveHumanGates === true);
@@ -18078,7 +18073,6 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         setOwnerDm(body.grantRequestToOwnerDm === true);
         setRestrict(body.restrictGrantCommands === true);
         setP2pOpen(body.p2pOpen === true);
-        setTalkerSchedules(body.scheduleCreateByTalkers === true);
         setAutoWorkflowGates(body.workflowAutoApproveHumanGates === true);
         setAutoApprovePermission(body.autoApprovePermissionRequests === true);
         setTrustSameOwner(body.trustSameOwnerBots !== false);
@@ -18250,18 +18244,6 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
             const previous = p2pOpen;
             setP2pOpen(checked);
             void savePatch({ p2pOpen: checked }, 'p2pOpen', () => setP2pOpen(previous));
-          }}
-        />
-        <ToggleRow
-          checked={talkerSchedules}
-          disabled={busy !== null}
-          dataAction="toggle-schedule-create-by-talkers"
-          title={tr('botDefaults.scheduleCreateByTalkers')}
-          help={tr('botDefaults.scheduleCreateByTalkersHelp')}
-          onChange={checked => {
-            const previous = talkerSchedules;
-            setTalkerSchedules(checked);
-            void savePatch({ scheduleCreateByTalkers: checked }, 'talkerSchedules', () => setTalkerSchedules(previous));
           }}
         />
         <ToggleRow

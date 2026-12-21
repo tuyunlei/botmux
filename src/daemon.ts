@@ -1,5 +1,26 @@
 import { selectHumanRequest } from './core/current-turn-provenance.js';
 import { findAuthenticatedAncestorSessionContext } from './core/session-marker.js';
+import {
+  assertSessionCurrent,
+  detectManagedSessionClue,
+  isHostOnlyMode,
+  projectSessionScope,
+  requireSessionAuthority,
+  SessionAuthorityError,
+  type SessionAuthorityRegistry,
+} from './core/session-authority.js';
+import {
+  assertCreateScope,
+  assertTaskScope,
+  assertUpdateScope,
+  assertWorkingDirContainment,
+  type CreateScopeInput,
+  type ScheduleScopeAction,
+  type SessionScope,
+  type TaskScope,
+} from './core/schedule-session-scope.js';
+import { scheduleTaskRevisionFingerprint, ScheduleTaskGenerationConflictError } from './core/schedule-task-generation.js';
+import { readMessageTriggerInput, resolveMessageTriggerForTask } from './core/schedule-message-trigger.js';
 import { recoverInternalParentWakeActions } from './services/internal-parent-recovery.js';
 import { sessionContractPrimary } from './core/session-contract-primary.js';
 import {InternalTaskProgramPump} from './services/internal-task-program-pump.js';
@@ -50,7 +71,7 @@ import { resolveAskDeliveryRoute } from './core/native-gateway-ask-dispatch.js';
 import { wireAskCardDelivery } from './core/native-gateway-ask-control.js';
 import { isCoreOnlyProcess, isNativeGatewayCoreProcess } from './core/runtime-mode.js';
 import { createdGroupWorkingDir } from './services/created-groups-store.js';
-import { configuredCliExecutionMode, delegatedCliExecutionAllowed } from './core/cli-execution-mode.js';
+import { configuredCliExecutionMode } from './core/cli-execution-mode.js';
 import { advancePendingStreamingCardTurn } from './core/streaming-card-post-slot.js';
 import { resolveNativeScheduledControlActor } from './core/scheduled-control-actor.js';
 import { startBotEventObservers } from './core/plugins/events/runtime.js';
@@ -204,7 +225,6 @@ import {
   isMultiTopicOrchestrationEnabled,
   isDispatchTaskTreeCardEnabled,
   isWorkflowFeatureEnabled,
-  SCHEDULE_DELEGATION_DEFAULT_MAX_TASKS_PER_TURN,
 } from './global-config.js';
 import { observeExecutionCapacityStartup } from './core/execution-capacity-startup-observer.js';
 import { buildDashboardUrls, reportDashboardUrls } from './core/dashboard-url.js';
@@ -540,7 +560,7 @@ import {
 } from './core/tmux-upgrade.js';
 import { preferredManagedTmuxSocket } from './adapters/backend/tmux-socket.js';
 import { isBotAdmin } from './im/lark/grant-owner.js';
-import { readAttestedProcessStartIdentity, readProcessStartIdentity } from './utils/process-identity.js';
+import { readProcessStartIdentity } from './utils/process-identity.js';
 import { entryNeedsContactResolve } from './setup/bot-config-editor.js';
 import { missingCliExecutableAfterRetry } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
@@ -1076,9 +1096,8 @@ import { assertDispatchTaskApproved, confirmDispatchTask, deliverApprovedDispatc
 import { dispatchConsentCardAvailable, downloadMessageResource } from './im/lark/client.js';
 import { TakeoverIngress, type TakeoverIngressRouting } from './services/takeover-ingress.js';
 import { sendTakeoverNotice } from './services/takeover-lark-output.js';
-import { authorityForDispatch, resolveDispatchSenderUnionId, directHumanForDispatchOnly, dispatchCallerFromReply, deliverDispatchWithUser, resolveDispatchUser, scheduleCreateCapabilities, DISPATCH_USER_DELIVERY_ROUTE, DISPATCH_USER_DELIVERY_MAX_BYTES, SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE, DISPATCH_USER_MENTION_PREPARE_ROUTE, DISPATCH_USER_MENTION_BIND_ROUTE, registerPendingDispatchUser, readPendingDispatchUser, bindPendingDispatchUser, dropPendingDispatchUser, handoffMessageMatches, readHandoffMessage } from './core/dispatch-user-delegation.js';
+import { authorityForDispatch, resolveDispatchSenderUnionId, directHumanForDispatchOnly, dispatchCallerFromReply, deliverDispatchWithUser, resolveDispatchUser, scheduleCreateCapabilities, DISPATCH_USER_DELIVERY_ROUTE, DISPATCH_USER_DELIVERY_MAX_BYTES, SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_LIST_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE, DISPATCH_USER_MENTION_PREPARE_ROUTE, DISPATCH_USER_MENTION_BIND_ROUTE, registerPendingDispatchUser, readPendingDispatchUser, bindPendingDispatchUser, dropPendingDispatchUser, handoffMessageMatches, readHandoffMessage } from './core/dispatch-user-delegation.js';
 import { resolveMessageSenderUnionId, resolveUnionIdFromOpenId } from './im/lark/client.js';
-import { personOf } from './services/person-directory.js';
 import { trustedCallerFromInbound } from './core/inbound-trusted-caller.js';
 import { ScheduleAuthorityStore } from './services/schedule-authority-store.js';
 import {
@@ -1092,11 +1111,9 @@ import {
 } from './services/durable-primary-turn-admission.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
 import { matchingScheduleBotGrant, botScheduleAuthority, assertScheduleBotGrantActive } from './core/schedule-bot-grant.js';
-import { isBotAuthoredTurnCaller, matchingScheduleBotTurnFollowUpGrant, scheduleBotTurnFollowUpGrantId, validateScheduleBotTurnFollowUp, type ScheduleBotTurnFollowUpDecision } from './core/schedule-bot-turn-follow-up.js';
-import { authorizeDelegatedScheduleRun, authorizeScheduleSelfManage } from './core/schedule-delegated-runtime.js';
-import { authorizeTalkerScheduleRun, countLiveTalkerTasks, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, originalTalkerGroupTurn, talkerAuthorityIdentityIntact, talkerScheduleChatType, talkerSchedulePolicy, talkerScheduleScopeError } from './core/schedule-talker.js';
+import { authorizeDelegatedScheduleRun } from './core/schedule-delegated-runtime.js';
 import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, isManualScheduleRun, isManualScheduledTurn, parseScheduledTurnId, readScheduledTaskFromAuthority } from './core/scheduled-turn-provenance.js';
-import { validateScheduleChildOneShot } from './core/schedule-child-one-shot.js';
+import type { ScheduledTask } from './types.js';
 import {
   assertScheduledReplayAuthority,
   assertScheduledReplayPrincipal,
@@ -1119,7 +1136,6 @@ import { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUn
 import { resolveRunAs, resolveWebhookUserIdentity } from './core/run-as.js';
 import { setOpeningRouteRelease } from './core/opening-route-release.js';
 import { capabilityOn, delegatesOnMention, dispatchOnlyToolsForTurn, TRIGGER_USER_AUTH_TOOLS } from './services/trigger-user-auth.js';
-import { capabilityOfTool, bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { triggerSessionTurn, reconcileIdempotencyLeasesOnBoot, convergeIdempotentAsyncTurnOnWorkerExit, externalEventOpensOwnTopic, type TriggerSessionInternalOptions } from './core/trigger-session.js';
 import {
   runIdempotencyFailClose,
@@ -1719,7 +1735,7 @@ import { addBotToChat, isInChat, listChatMemberDisplays, addUsersToChatByOpenId 
 import { initSessionGroups, isSessionGroup, getSessionGroup, touchSessionGroup } from './services/session-groups-store.js';
 import { isValidAssistantOpenId, resolveAssistantOwnerOpenId, setAssistantOwnerChangedListener } from './core/assistant-mode.js';
 import { getAssistantOwner, markAssistantOwnerLeft, setAssistantOwner } from './services/assistant-owner-store.js';
-import { assistantScheduleCreatorAllowed, assistantSessionStillOwned, isAssistantOwnerOfChat, resolveAssistantSpawn } from './core/assistant-spawn.js';
+import { assistantSessionStillOwned, resolveAssistantSpawn } from './core/assistant-spawn.js';
 import { maybeBirthSessionGroup, declinesSessionGroupBirthAsSlashCommand } from './core/session-group-birth.js';
 import { preflightCollabGroupBirth, startCollabGroupBirth, releaseCollabGroupBirth, recoverRunningCollabGroupBirthsOnStartup } from './core/collab-group-birth.js';
 import { buildCreatorAdmissionReceipt, persistCreatorAdmissionReceipt } from './core/collab-orchestrator.js';
@@ -5923,39 +5939,6 @@ function delegatedScheduleRuntimeDeps(appId: string) {
   };
 }
 
-/** The talker policy as it applies to one person in one chat: the bot-level
- *  switch, or — in personal-assistant mode — being that chat's current owner,
- *  which admits the owner on the same narrow talker terms without the switch.
- *  Read live, so a reclaimed chat or a mode change stops the next fire. */
-function talkerSchedulePolicyFor(
-  appId: string,
-  target: { chatId: string; chatType: 'group' | 'p2p'; openId: string | undefined },
-) {
-  return effectiveTalkerSchedulePolicy(talkerSchedulePolicy(getBot(appId).config),
-    isAssistantOwnerOfChat(appId, target.chatId, target.chatType, target.openId));
-}
-
-/** Live re-admission inputs for a talker-created task (core/schedule-talker):
- *  the bot switch and talk evaluation are read fresh on every call, so turning
- *  the switch off or revoking the person's access stops the next fire. */
-function talkerScheduleRuntimeDeps(
-  appId: string,
-  target: { chatId: string; chatType: 'group' | 'p2p'; openId: string | undefined },
-) {
-  return {
-    appId, knownPerson: personOf,
-    policy: () => talkerSchedulePolicyFor(appId, target),
-    canTalk: (chatId: string, openId: string, unionId: string, chatType: 'group' | 'p2p') =>
-      evaluateTalk(appId, chatId, openId, undefined, unionId, chatType).allowed,
-    resolveTargetOpenId: async (unionId: string) => {
-      const resolved = await resolveTargetAppOpenId(appId, unionId);
-      return resolved.status === 'resolved' ? resolved.openId : undefined;
-    },
-    isChatMember: async (chatId: string, openId: string) =>
-      (await findCurrentChatUserMembers(appId, chatId, [openId])).has(openId),
-  };
-}
-
 function delegatedScheduleCliIdentity(
   authority: import('./services/schedule-authority-store.js').ScheduleAuthorityRecord,
   targetOpenId: string,
@@ -6104,14 +6087,27 @@ async function restoreTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
 async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string, reauthorizeTalkerOnly = false): Promise<void> {
   const principalWorkerGeneration = ds.workerGeneration;
   if (!reauthorizeTalkerOnly && identityPublicationConflicted(ds)) return;
-  if (!reauthorizeTalkerOnly && await prepareDelegatedScheduledTurnIdentity(ds, turnId)) return;
+  if (reauthorizeTalkerOnly) return;
   const taskId = parseScheduledTurnId(turnId);
   if (!taskId) throw new Error('invalid scheduled turn');
   const authority = scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId);
-  // With trigger-user auth off, ordinary tasks keep their historical no-op;
-  // only talker tasks need the independent post-wait admission fence.
-  if (reauthorizeTalkerOnly && !isTalkerScheduledTask(authority?.task)) return;
   if (!authority) throw new Error('schedule authority record missing');
+  // Edited legacy delegated tasks have permanently invalidated old credentials.
+  if (authority.delegationInvalidated) {
+    await publishTurnCliIdentity({
+      currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
+      botConfig: getBot(ds.larkAppId).config,
+      sessionDataDir: config.session.dataDir,
+      sessionId: ds.session.sessionId,
+      senderOpenId: undefined,
+      locale: localeForBot(ds.larkAppId),
+      turnId,
+      storageModel: identityModelForPublication(ds),
+      privateChat: ds.chatType === 'p2p',
+    });
+    return;
+  }
+  if (await prepareDelegatedScheduledTurnIdentity(ds, turnId)) return;
   const task = authority.task;
   // Read the host authority, never the CLI-writable schedules.json projection
   // or the session's last sender. A completed one-shot may still have an
@@ -6125,46 +6121,27 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     || !scheduledTaskExecutionChatMatches(task, ds.chatId, turnId, ds.session)) {
     throw new Error('scheduled turn target does not match its authority');
   }
-  // The claimant from the claim card, else the creator (scheduledTaskRunAs).
-  // open_id is app-scoped. An ownerless/legacy task falls back only to the
-  // current bot owner while that owner can operate; the latest talk-only
-  // session speaker never acquires a scheduled identity here. A revoked
-  // creator or claimant receives a denial; their access loss never promotes
-  // another person.
-  // A talker-created task is different: its creator never had operate access,
-  // so it is re-admitted on talk access + membership instead, and a lapse
-  // refuses the turn outright rather than offering the task to a claimant.
-  let identity: ScheduledRunIdentity;
-  if (isTalkerScheduledTask(task)) {
-    const talkerTarget = { chatId: ds.chatId, chatType: ds.chatType === 'p2p' ? 'p2p' as const : 'group' as const };
-    const admitted = await authorizeTalkerScheduleRun(task, authority,
-      talkerScheduleRuntimeDeps(ds.larkAppId, { ...talkerTarget, openId: authority.controlOpenId }),
-      talkerTarget);
-    // A destination edit during the member lookup must stop this turn
-    // before its creator's credentials can be published.
-    assertScheduledAuthorityCurrent(authority, scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId),
-      { turnId, allowCompleted: true });
-    if (reauthorizeTalkerOnly) return;
-    identity = { ok: true, openId: admitted.openId, unionId: admitted.unionId, source: 'creator' };
-  } else {
-    identity = resolveScheduledRunIdentity(task, ds.larkAppId,
-      (openId, unionId) => canOperate(ds.larkAppId, ds.chatId, openId, unionId));
-  }
+  // Single-turn model: ordinary tasks run without requiring an owner, claim
+  // card, or talker admission. Personal credentials are published ONLY for an
+  // explicit, still-valid creator/claimant/personal-run authorization; missing
+  // credentials NEVER fall back to getOwnerOpenId() and clear stale state.
+  const hasExplicitPersonalGrant = authority.runScopes.includes('bytedcli') && !!authority.credentialOpenId;
+  const identity: ScheduledRunIdentity = hasExplicitPersonalGrant
+    ? resolveScheduledRunIdentity(task, ds.larkAppId,
+      (openId, unionId) => canOperate(ds.larkAppId, ds.chatId, openId, unionId))
+    : (task.ownerOpenId
+      ? resolveScheduledRunIdentity(task, ds.larkAppId,
+        (openId, unionId) => canOperate(ds.larkAppId, ds.chatId, openId, unionId))
+      : { ok: false, reason: 'no_creator' });
   if (ds.session.failedTurnRecovery?.scheduleReplay) {
     assertScheduledReplayPrincipal(ds.session, turnId, identity.ok ? identity : undefined);
   }
-  const principalFallback = !identity.ok && identity.reason === 'no_creator';
-  const ownerOpenId = principalFallback ? getOwnerOpenId(ds.larkAppId) : undefined;
-  const ownerFallback = ownerOpenId && canOperate(ds.larkAppId, ds.chatId, ownerOpenId) ? ownerOpenId : undefined;
-  const senderOpenId = identity.ok ? identity.openId : ownerFallback;
-  // A scheduled run has no inbound event to learn the union_id from; the host
-  // authority recorded it with the creator or the claim.
+  const senderOpenId = identity.ok ? identity.openId : undefined;
   if (identity.ok) {
     noteSenderUnionId(ds.larkAppId, identity.openId, identity.unionId);
     noteSessionPrincipal(ds, identity.openId, () => {
       if (ds.workerGeneration !== principalWorkerGeneration) return false;
       if (ds.currentTurnId && ds.currentTurnId !== turnId) return false;
-      if (ds.activeInteractiveTurn && ds.activeInteractiveTurn.turnId !== turnId) return false;
       const origin = ds.managedTurnOrigin;
       return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
     });
@@ -6180,22 +6157,8 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     turnId,
     storageModel: identityModelForPublication(ds),
     privateChat: ds.chatType === 'p2p',
-    ...(ownerFallback ? { validateBeforeWrite: () =>
-      ds.workerGeneration === principalWorkerGeneration
-      && getOwnerOpenId(ds.larkAppId) === ownerFallback
-      && canOperate(ds.larkAppId, ds.chatId, ownerFallback),
-    } : {}),
   });
   if (senderOpenId) clearRestoredLapses({ appId: ds.larkAppId, taskId, openId: senderOpenId, outcomes });
-  if (isTalkerScheduledTask(task)) {
-    // Credential minting/publication can wait on external providers. Re-admit
-    // after the last publication await too; assertScheduledAuthorityCurrent
-    // only detects task edits, not a policy/talk revocation during that wait.
-    const talkerTarget = { chatId: ds.chatId, chatType: ds.chatType === 'p2p' ? 'p2p' as const : 'group' as const };
-    await authorizeTalkerScheduleRun(task, authority,
-      talkerScheduleRuntimeDeps(ds.larkAppId, { ...talkerTarget, openId: authority.controlOpenId }),
-      talkerTarget);
-  }
   assertScheduledAuthorityCurrent(authority, scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId),
     { turnId, allowCompleted: true });
 }
@@ -13020,100 +12983,281 @@ ipcRoute('POST', DISPATCH_USER_MENTION_BIND_ROUTE, async (req, res) => {
  * so an unconstrained value (another bot's role directory, `~`) would be a
  * sandbox escape that merely fires later. Returns the path to persist. */
 function capabilityScheduleWorkingDir(ds: DaemonSession, workingDir: string): string | undefined {
-  // Session cwd branch: both sides canonical (the CLI falls back to the kernel's
-  // resolved process.cwd() while the session records the lexical path, so a
-  // symlinked $HOME makes them differ), and the request may be the cwd itself or
-  // any descendant. A symlink inside the cwd that points elsewhere resolves out.
-  const own = ds.workingDir ?? ds.session.workingDir;
-  if (own) {
-    try {
-      const ownReal = realpathSync(own);
-      const real = realpathSync(workingDir);
-      if (real === ownReal || real.startsWith(`${ownReal}/`)) return real;
-    } catch { /* either side missing → fall through to the role-library branch */ }
-  }
-  // 个人助理模式不支持角色系统：定时任务只能落在本会话 cwd（owner 的 work/）内。
-  if (ds.session.assistantOwnerOpenId) return undefined;
-  const v = validateRoleLibraryPath(workingDir, undefined, ds.larkAppId);
-  return v.ok ? v.resolvedPath : undefined;
+  const checked = assertWorkingDirContainment({
+    requestedDir: workingDir,
+    sessionDir: ds.workingDir ?? ds.session.workingDir,
+    isAssistant: Boolean(ds.session.assistantOwnerOpenId),
+    appId: ds.larkAppId,
+    realpath: p => realpathSync(p),
+    validateRoleLibrary: (p, appId) => {
+      const v = validateRoleLibraryPath(p, undefined, appId);
+      return v.ok ? { ok: true, resolvedPath: v.resolvedPath } : { ok: false };
+    },
+  });
+  return checked.ok ? checked.resolvedPath : undefined;
 }
 
-// Callers are derived from the exact live turn or its authenticated registry entry.
-function scheduleCallerForTurn(ds: DaemonSession, turnId: string): TrustedCaller | undefined {
-  const active = ds.activeInteractiveTurn;
-  if (active?.turnId === turnId) return active.caller;
-  if (!registryTurnMayAuthenticateHuman(ds.session, turnId)) return undefined;
-  return dispatchCallerFromReply(ds.larkAppId, pickTurnReplyTarget(ds.session, turnId));
+const daemonSessionAuthorityRegistry: SessionAuthorityRegistry = {
+  findActiveBySessionId,
+  activeSessions,
+  activeSessionKey,
+};
+
+function readScheduleOriginClaimFromBody(body: Record<string, unknown> | undefined) {
+  const capability = typeof body?.originCapability === 'string' ? body.originCapability : undefined;
+  const turnId = typeof body?.originTurnId === 'string' ? body.originTurnId : undefined;
+  const rawAttempt = body?.originDispatchAttempt;
+  const dispatchAttempt = rawAttempt === undefined ? undefined : rawAttempt as number;
+  const rawGen = body?.originWorkerGeneration;
+  const workerGeneration = rawGen === undefined ? undefined : rawGen as number;
+  if (capability === undefined && turnId === undefined && dispatchAttempt === undefined && workerGeneration === undefined) {
+    return undefined;
+  }
+  return { capability, turnId, dispatchAttempt, workerGeneration };
 }
 
-function scheduleRequestForTurn(ds: DaemonSession, requestMessageId: unknown) {
-  const origin = ds.managedTurnOrigin;
-  if (!origin?.turnId || (requestMessageId !== undefined && typeof requestMessageId !== 'string')) {
-    return { error: 'schedule_request_unproven' } as const;
+function resolveThreadRootOwnershipForChatSession(
+  ds: DaemonSession,
+  rootMessageId: string | null | undefined,
+): 'owned' | 'foreign' | 'unknown' {
+  if (!rootMessageId) return 'unknown';
+  for (const candidate of activeSessions.values()) {
+    if (candidate === ds) continue;
+    if (candidate.larkAppId === ds.larkAppId
+      && candidate.chatId === ds.chatId
+      && candidate.session.status === 'active'
+      && candidate.session.scope !== 'chat'
+      && candidate.session.rootMessageId === rootMessageId) {
+      return 'foreign';
+    }
   }
-  const sessionId = ds.session.sessionId;
-  const processProof = ds.localProcessAttestation;
-  let marker;
-  try {
-    marker = processProof?.cliPid && processProof.cliProcStart
-      && readAttestedProcessStartIdentity(processProof.cliPid) === processProof.cliProcStart
-      ? findAuthenticatedAncestorSessionContext(config.session.dataDir, processProof.cliPid)
+  if (ds.replyThreadAliases?.[rootMessageId] || ds.session.replyThreadAliases?.[rootMessageId]) {
+    return 'owned';
+  }
+  const replyTargets = ds.session.replyTargets;
+  if (replyTargets && Object.values(replyTargets).some(target => target?.rootMessageId === rootMessageId)) {
+    return 'owned';
+  }
+  return 'unknown';
+}
+
+function deriveLegacyTaskSpaceKey(
+  sessionScope: SessionScope,
+  task: ScheduledTask,
+): string {
+  if (isSchedulePrivateDelivery(task.resultDelivery) || task.chatId.startsWith('schedule-private:')) {
+    return `private-virtual:${sessionScope.installationKey}:${sessionScope.appId}:schedule-private:${task.id}`;
+  }
+  return `default:${sessionScope.installationKey}:${sessionScope.appId}:${task.chatId}`;
+}
+
+function checkTaskWorkingDirForAction(
+  ds: DaemonSession,
+  workingDir: string,
+  action: ScheduleScopeAction,
+): 'allowed' | 'denied' | 'missing_safe' {
+  if (!existsSync(workingDir)) {
+    return action === 'pause' || action === 'remove' || action === 'done' || action === 'list' || action === 'read'
+      ? 'missing_safe'
+      : 'denied';
+  }
+  return capabilityScheduleWorkingDir(ds, workingDir) ? 'allowed' : 'denied';
+}
+
+function projectDaemonTaskScope(
+  sessionScope: SessionScope,
+  ds: DaemonSession,
+  record: import('./services/schedule-authority-store.js').ScheduleAuthorityRecord,
+  action: ScheduleScopeAction,
+  taskOverride?: ScheduledTask,
+): TaskScope {
+  const task = taskOverride ?? record.task;
+  const binding = record.scopeBinding;
+  const installationKey = binding?.installationKey ?? sessionScope.installationKey;
+  const tenantKey = binding?.tenantKey ?? sessionScope.tenantKey;
+  const spaceKey = binding?.spaceKey ?? deriveLegacyTaskSpaceKey(sessionScope, task);
+  const pos = task.executionPosition ?? (task.scope === 'thread' && task.rootMessageId ? 'topic' : 'top-level');
+  const targetRoot = pos === 'topic' ? (task.rootMessageId ?? null) : null;
+  const threadRootOwnership = sessionScope.scopeKind === 'chat' && pos === 'topic'
+    ? resolveThreadRootOwnershipForChatSession(ds, targetRoot)
+    : undefined;
+  const activeRunAnchor = binding?.activeRunId && binding.activeRunChatId
+    ? {
+        installationKey,
+        appId: task.larkAppId ?? sessionScope.appId,
+        chatId: binding.activeRunChatId,
+        taskId: task.id,
+        spaceKey,
+        rootMessageId: binding.activeRunRootMessageId ?? null,
+        active: true,
+      }
+    : undefined;
+  const externalDelegationCrossScope = record.kind === 'delegated'
+    && !record.delegationInvalidated
+    && (task.chatId !== sessionScope.chatId
+      || (task.larkAppId !== undefined && task.larkAppId !== sessionScope.appId));
+  return {
+    taskId: task.id,
+    installationKey,
+    tenantKey,
+    appId: task.larkAppId ?? '',
+    spaceKey,
+    targetChatId: task.chatId,
+    executionPosition: pos,
+    targetRootMessageId: targetRoot,
+    ...(threadRootOwnership ? { threadRootOwnership } : {}),
+    ...(activeRunAnchor ? { activeRunAnchor } : {}),
+    ...(task.resultDelivery ? {
+      resultDelivery: {
+        users: task.resultDelivery.users,
+        chats: task.resultDelivery.chats,
+        ...(task.resultDelivery.position ? { position: task.resultDelivery.position } : {}),
+      },
+    } : {}),
+    ...(task.messageTrigger ? { triggerChatIds: [task.messageTrigger.chatId] } : {}),
+    workingDirCheck: checkTaskWorkingDirForAction(ds, task.workingDir, action),
+    ...(task.creatorLarkAppId ? { creatorAppId: task.creatorLarkAppId } : {}),
+    ...(task.creatorChatId ? { creatorChatId: task.creatorChatId } : {}),
+    ...(task.creatorRootMessageId ? { creatorRootMessageId: task.creatorRootMessageId } : {}),
+    ...(externalDelegationCrossScope ? { externalDelegationCrossScope: true } : {}),
+  };
+}
+
+function resolveScheduleAuditSourceMessageId(ds: DaemonSession, turnId: string): string | undefined {
+  const entry = ds.session.replyTargets?.[turnId];
+  const msgId = entry?.verifiedRequest?.messageId;
+  if (typeof msgId !== 'string' || !msgId.trim()) return undefined;
+  if (entry?.verifiedRequest?.turnId && entry.verifiedRequest.turnId !== turnId) return undefined;
+  return msgId;
+}
+
+function resolveDaemonScheduleSession(
+  req: import('node:http').IncomingMessage,
+  body: Record<string, unknown> | undefined,
+): { mode: 'host' } | { mode: 'session'; authority: import('./core/session-authority.js').SessionAuthority; ds: DaemonSession; sessionScope: SessionScope } {
+  const bodySessionId = typeof body?.sessionId === 'string' && body.sessionId.length > 0 ? body.sessionId : undefined;
+  const originClaim = readScheduleOriginClaimFromBody(body);
+  const trustedHost = isTrustedHostIpcRequest(req);
+  const claimedAppId = typeof body?.larkAppId === 'string'
+    ? body.larkAppId
+    : typeof (body?.task as Record<string, unknown> | undefined)?.larkAppId === 'string'
+      ? (body?.task as Record<string, unknown>).larkAppId as string
       : undefined;
-  } catch { /* a stale process cannot vouch for an absorbed request */ }
-  const liveMarker = marker && marker.markerPid === processProof?.cliPid
-    && marker.sessionId === sessionId && marker.turnId === origin.turnId
-    && marker.dispatchAttempt === origin.dispatchAttempt
-    && (marker.identityTurnId ?? marker.turnId) === (origin.identityTurnId ?? origin.turnId)
-    ? marker : undefined;
-  const request = selectHumanRequest(ds.session, liveMarker ?? origin, requestMessageId);
-  if (request.error) return { error: 'schedule_request_unproven', detail: request.error } as const;
-  const turnId = request.turnId ?? origin.identityTurnId ?? origin.turnId;
-  return { turnId, sourceMessageId: request.sourceMessageId, caller: scheduleCallerForTurn(ds, turnId) };
+  const hasClue = detectManagedSessionClue({
+    bodySessionId,
+    originClaim,
+    hasManagedContextClue: body?.remoteRunnerSessionTool === true,
+  });
+  if (!hasClue && isHostOnlyMode({
+    hostMode: true,
+    hmacVerified: trustedHost,
+    appIdMatchesDaemon: Boolean(selfDaemonLarkAppId && (!claimedAppId || claimedAppId === selfDaemonLarkAppId)),
+    bodySessionId,
+    originClaim,
+  })) {
+    return { mode: 'host' };
+  }
+  if (!selfDaemonLarkAppId) {
+    throw new SessionAuthorityError(403, 'schedule_daemon_unbound', 'daemon app id is unbound');
+  }
+  const authority = requireSessionAuthority(
+    {
+      bodySessionId,
+      claimedAppId,
+      trustedHost: false,
+      allowReceiver: false,
+      hasManagedContextClue: hasClue,
+      originClaim,
+    },
+    daemonSessionAuthorityRegistry,
+    { appId: selfDaemonLarkAppId },
+  );
+  const ds = findActiveBySessionId(authority.sessionId)!;
+  const projected = projectSessionScope(authority);
+  const sessionScope: SessionScope = {
+    installationKey: projected.installationKey,
+    tenantKey: projected.tenantKey,
+    appId: projected.appId,
+    sessionId: projected.sessionId,
+    scopeKind: projected.scopeKind,
+    chatId: projected.chatId,
+    rootMessageId: projected.rootMessageId,
+    spaceKey: projected.spaceKey,
+    isAssistant: projected.isAssistant,
+    forbidOutbound: isSilentMessageListenerSession(ds.session),
+  };
+  return { mode: 'session', authority, ds, sessionScope };
 }
 
-// Managed schedule creation. The caller supplies task input only; creator
-// identity, grant scope and the commit authority are derived from this exact
-// live turn and the host-signed dispatch record.
+function sendAuthorityError(res: import('node:http').ServerResponse, error: unknown): void {
+  if (error instanceof SessionAuthorityError) {
+    jsonRes(res, error.status, { ok: false, error: error.code, detail: error.message });
+    return;
+  }
+  throw error;
+}
+
+const SESSION_CREATE_TASK_WHITELIST = new Set([
+  'id', 'name', 'schedule', 'prompt', 'workingDir', 'chatId', 'rootMessageId',
+  'executionPosition', 'deliver', 'larkAppId', 'silent', 'resultDelivery',
+  'followActive', 'topicTitle', 'model', 'reasoningEffort', 'calendar',
+  'calendarDayType', 'untilDone', 'notify', 'messageTrigger',
+]);
+
+// Same-domain read-only schedule listing for session-scoped CLIs. Filters by
+// session scope before counting, returning, or applying --chat-id.
+ipcRoute('POST', SCHEDULE_LIST_ROUTE, async (req, res) => {
+  let body: any;
+  try { body = await readJsonBody(req, 16 * 1024); }
+  catch { return jsonRes(res, 400, { ok: false, error: 'invalid_schedule_request' }); }
+  let resolved;
+  try { resolved = resolveDaemonScheduleSession(req, body); }
+  catch (error) { return sendAuthorityError(res, error); }
+  if (!scheduleAuthorityStore) {
+    return jsonRes(res, 503, { ok: false, error: 'schedule_authority_store_unavailable' });
+  }
+  const appId = selfDaemonLarkAppId;
+  if (!appId) return jsonRes(res, 403, { ok: false, error: 'schedule_daemon_unbound' });
+  const records = scheduleAuthorityStore.listRecords(appId);
+  const chatFilter = typeof body?.chatId === 'string' && body.chatId.trim() ? body.chatId.trim() : undefined;
+  if (resolved.mode === 'host') {
+    const all = records.map(r => r.task);
+    const filtered = chatFilter ? all.filter(t => t.chatId === chatFilter) : all;
+    return jsonRes(res, 200, { ok: true, tasks: filtered, total: filtered.length });
+  }
+  const visible = records
+    .filter(record => assertTaskScope(
+      resolved.sessionScope,
+      projectDaemonTaskScope(resolved.sessionScope, resolved.ds, record, 'list'),
+      'list',
+    ).ok)
+    .map(record => record.task);
+  const filtered = chatFilter ? visible.filter(t => t.chatId === chatFilter) : visible;
+  try { assertSessionCurrent(resolved.authority); }
+  catch (error) { return sendAuthorityError(res, error); }
+  return jsonRes(res, 200, { ok: true, tasks: filtered, total: filtered.length });
+});
+
+// Single-model schedule creation. Every admitted turn inside a session shares
+// the same authority, scope, directory, and ownerless creation rules.
 ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
   let body: any;
   try { body = await readJsonBody(req, 64 * 1024); }
   catch { return jsonRes(res, 400, { ok: false, error: 'invalid_schedule_request' }); }
-  const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : '';
   const remoteRunnerSessionTool = body?.remoteRunnerSessionTool === true;
   if (body?.remoteRunnerSessionTool !== undefined && !remoteRunnerSessionTool) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_schedule_request' });
   }
-  const remoteRunnerControllerOpenId = body?.remoteRunnerControllerOpenId;
-  if (remoteRunnerControllerOpenId !== undefined
-      && (!remoteRunnerSessionTool
-        || typeof remoteRunnerControllerOpenId !== 'string'
-        || !/^ou_[A-Za-z0-9_-]{1,160}$/.test(remoteRunnerControllerOpenId))) {
-    return jsonRes(res, 400, { ok: false, error: 'invalid_schedule_request' });
-  }
-  const ds = sessionId ? findActiveBySessionId(sessionId) : undefined;
-  const trustedHost = isTrustedHostIpcRequest(req);
-  const verified = authorizeSessionScopedIpc({
-    trustedHost, sessionExists: !!ds,
-    receiverSession: !!ds?.session.vcMeetingReceiver, allowReceiver: false,
-    sessionId, liveOrigin: ds?.managedTurnOrigin,
-    claimedCapability: body?.originCapability,
-    claimedTurnId: body?.originTurnId,
-    claimedDispatchAttempt: body?.originDispatchAttempt,
-  });
-  if (!verified.ok || (ds && ds.larkAppId !== selfDaemonLarkAppId)) {
-    return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_origin_unproven' });
-  }
-  // The Remote Runner relay is a host-side caller (it signs with the daemon
-  // secret). A capability-only caller must not be able to claim that role:
-  // otherwise a bot-authored sandboxed turn could name any admin as the
-  // controller and create a task owned by them.
-  if (remoteRunnerSessionTool && !trustedHost) {
+  if (remoteRunnerSessionTool && !isTrustedHostIpcRequest(req)) {
     return jsonRes(res, 403, { ok: false, error: 'schedule_session_tool_host_required' });
   }
+  let resolved;
+  try { resolved = resolveDaemonScheduleSession(req, body); }
+  catch (error) { return sendAuthorityError(res, error); }
   if (!scheduleAuthorityStore) {
     return jsonRes(res, 503, { ok: false, error: 'schedule_authority_store_unavailable' });
   }
-  const task = body.task;
+  const task = body?.task;
   if (!task || typeof task !== 'object' || Array.isArray(task)
     || typeof task.id !== 'string' || !/^[0-9a-f]{8}$/.test(task.id)
     || typeof task.schedule !== 'string' || !task.schedule.trim()
@@ -13134,7 +13278,7 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       || (task.untilDone.retryMinutes !== undefined && typeof task.untilDone.retryMinutes !== 'number')))
     || (task.notify !== undefined && (!Array.isArray(task.notify)
       || task.notify.some((event: unknown) => typeof event !== 'string')))
-    || task.larkAppId !== undefined && task.larkAppId !== (ds?.larkAppId ?? selfDaemonLarkAppId)) {
+    || (task.larkAppId !== undefined && task.larkAppId !== selfDaemonLarkAppId)) {
     return jsonRes(res, 400, { ok: false, error: 'schedule_delegation_scope_invalid' });
   }
   try { task.resultDelivery = normalizeScheduleResultDelivery(task.resultDelivery); }
@@ -13143,8 +13287,6 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
   if (privateTask && task.executionPosition === 'topic') {
     return jsonRes(res, 400, { ok: false, error: 'schedule_private_topic_unsupported' });
   }
-  // Until-done configuration reaches addTask only from a direct human turn or
-  // the host terminal; addTask re-validates it against the parsed schedule.
   const untilDoneParams = {
     ...(task.untilDone !== undefined ? { untilDone: {
       ...(task.untilDone.deadline !== undefined ? { deadline: task.untilDone.deadline as string } : {}),
@@ -13152,17 +13294,28 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
     } } : {}),
     ...(task.notify !== undefined ? { notify: task.notify as Array<'failing' | 'expired'> } : {}),
   };
-  // A host-terminal invocation authenticates with the daemon HMAC rather than
-  // a conversation turn. It may create an ownerless local task, preserving the
-  // historical admin CLI while still committing through the authority store.
-  if (!ds) {
-    if (!trustedHost || task.larkAppId !== selfDaemonLarkAppId) {
-      return jsonRes(res, 403, { ok: false, error: 'schedule_host_admin_required' });
-    }
-    // `--run-as`: the host admin names the person the task runs as. It becomes
-    // the task's creator identity only if that person may operate this bot
-    // now; every fire re-checks the same admission.
-    const { runAs, ownerOpenId: _ownerOpenId, ownerUnionId: _ownerUnionId, ...hostTask } = task;
+  let parsedMessageTrigger: import('./types.js').ScheduleMessageTrigger | undefined;
+  if (task.messageTrigger !== undefined && task.messageTrigger !== null) {
+    const parsedTrigger = readMessageTriggerInput(task.messageTrigger);
+    if (!parsedTrigger.ok) return jsonRes(res, 400, { ok: false, error: parsedTrigger.error });
+    const candidateTrigger = resolveMessageTriggerForTask(
+      {
+        ...task,
+        chatType: resolved.mode === 'session'
+          ? (resolved.ds.chatType === 'p2p' ? 'p2p' : 'topic_group')
+          : task.chatType,
+      } as ScheduledTask,
+      undefined,
+      selfDaemonLarkAppId!,
+      parsedTrigger.input,
+    );
+    if (!candidateTrigger.ok) return jsonRes(res, 400, { ok: false, error: candidateTrigger.error });
+    parsedMessageTrigger = candidateTrigger.trigger;
+  }
+
+  // Genuine host-terminal invocation (no sessionId, no managed context clues, valid HMAC).
+  if (resolved.mode === 'host') {
+    const { runAs, ownerOpenId: _ownerOpenId, ownerUnionId: _ownerUnionId, messageTrigger: _mt, ...hostTask } = task;
     let runAsOwner: scheduler.ScheduleOwner = { kind: 'ownerless' };
     if (runAs !== undefined) {
       const person = selfDaemonLarkAppId ? await resolveRunAs(selfDaemonLarkAppId, task.chatId, runAs) : undefined;
@@ -13176,39 +13329,29 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       runAsOwner = { kind: 'human', openId: person.openId, unionId: person.unionId };
     }
     try {
-      const created = scheduler.addTask({
+      const committed = scheduler.addTaskWithReplay({
         ...hostTask,
+        larkAppId: selfDaemonLarkAppId!,
         owner: runAsOwner,
         ...(runAsOwner.kind === 'human' ? { creatorLarkAppId: selfDaemonLarkAppId } : {}),
+        ...(parsedMessageTrigger ? { messageTrigger: parsedMessageTrigger } : {}),
         ...untilDoneParams,
       });
-      return jsonRes(res, 201, { ok: true, task: created, replay: false });
+      return jsonRes(res, committed.replay ? 200 : 201, { ok: true, task: committed.task, replay: committed.replay });
     } catch (error) {
       return jsonRes(res, 409, { ok: false, error: 'schedule_host_commit_failed',
         detail: error instanceof Error ? error.message : String(error) });
     }
   }
-  if (!ds.managedTurnOrigin?.turnId || ds.workerGeneration === undefined) {
-    return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_origin_unproven' });
+
+  // Session mode: reject forged authority/system fields upfront.
+  for (const key of Object.keys(task)) {
+    if (!SESSION_CREATE_TASK_WHITELIST.has(key)) {
+      return jsonRes(res, 403, { ok: false, error: 'schedule_forbidden_field', detail: `field not allowed: ${key}` });
+    }
   }
-  const originProof = ds.managedTurnOrigin;
-  const turnId = ds.managedTurnOrigin.turnId;
-  const generation = ds.workerGeneration;
-  const request = scheduleRequestForTurn(ds, body.requestMessageId);
-  if (request.error) return jsonRes(res, 403, { ok: false, ...request });
-  if (body.expectedRequestTurnId !== undefined && body.expectedRequestTurnId !== request.turnId) {
-    return jsonRes(res, 409, { ok: false, error: 'schedule_delegation_turn_changed' });
-  }
-  if (request.turnId !== (originProof.identityTurnId ?? originProof.turnId)
-    && !authorizeSessionScopedIpc({
-      trustedHost: false, sessionExists: true, receiverSession: false, allowReceiver: false,
-      sessionId, liveOrigin: originProof, claimedCapability: body.originCapability,
-      claimedTurnId: body.originTurnId, claimedDispatchAttempt: body.originDispatchAttempt,
-    }).ok) {
-    return jsonRes(res, 403, { ok: false, error: 'schedule_request_unproven' });
-  }
-  // Every fire of a task aimed at the source group posts there, so a silent
-  // listener task may only schedule into other groups.
+
+  const { authority, ds, sessionScope } = resolved;
   if (isSilentMessageListenerSession(ds.session)) {
     const rootChatId = typeof task.rootMessageId === 'string'
       ? await getMessageChatId(ds.larkAppId, task.rootMessageId)
@@ -13218,525 +13361,126 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       return jsonRes(res, 403, { ok: false, error: 'silent_message_listener' });
     }
   }
-  if (!trustedHost) {
-    const pinned = capabilityScheduleWorkingDir(ds, task.workingDir);
-    if (!pinned) return jsonRes(res, 403, { ok: false, error: 'schedule_working_dir_forbidden' });
-    task.workingDir = pinned;
+  const pinnedDir = capabilityScheduleWorkingDir(ds, task.workingDir);
+  if (!pinnedDir || !existsSync(pinnedDir)) {
+    return jsonRes(res, 403, { ok: false, error: 'schedule_working_dir_forbidden' });
   }
-  // Every turn-created task (direct, relay, in-session host CLI, delegated)
-  // persists a canonical workingDir: the fire-time swap check compares the
-  // stored value with its own realpath, so a lexical value would read as a swap
-  // on a machine whose $HOME is a symlink. The pin above decides whether the
-  // caller may name the directory at all; this decides what form is stored.
-  if (!existsSync(task.workingDir)) {
-    return jsonRes(res, 403, { ok: false, error: remoteRunnerSessionTool
-      ? 'schedule_session_tool_scope_invalid' : 'schedule_working_dir_forbidden' });
-  }
-  task.workingDir = realpathSync(task.workingDir);
-  const reply = pickTurnReplyTarget(ds.session, request.turnId);
-  const expectedRoot = reply?.rootMessageId
-    ?? ((ds.scope ?? ds.session.scope) === 'thread' ? ds.session.rootMessageId : undefined);
+  const canonicalWorkingDir = realpathSync(pinnedDir);
   if (remoteRunnerSessionTool) {
     const rawExpectedWorkingDir = ds.workingDir ?? ds.session.workingDir;
     let expectedWorkingDir: string | undefined;
     try { expectedWorkingDir = rawExpectedWorkingDir ? realpathSync(rawExpectedWorkingDir) : undefined; }
     catch { expectedWorkingDir = undefined; }
-    if (!expectedWorkingDir
-      || (task.chatId !== ds.chatId && !(privateTask && task.chatId === SCHEDULE_PRIVATE_CHAT_ID))
-      || task.workingDir !== expectedWorkingDir
-      || task.deliver === 'local') {
+    if (!expectedWorkingDir || canonicalWorkingDir !== expectedWorkingDir || task.deliver === 'local') {
       return jsonRes(res, 403, { ok: false, error: 'schedule_session_tool_scope_invalid' });
     }
-    if (task.executionPosition === 'topic'
-      && (!expectedRoot || task.rootMessageId !== expectedRoot)) {
-      return jsonRes(res, 403, { ok: false, error: 'schedule_session_tool_root_mismatch' });
+  }
+
+  const targetRoot = task.executionPosition === 'topic' ? (task.rootMessageId ?? null) : null;
+  if (sessionScope.scopeKind === 'chat' && !privateTask && task.executionPosition === 'topic' && targetRoot) {
+    const ownership = resolveThreadRootOwnershipForChatSession(ds, targetRoot);
+    if (ownership === 'foreign') {
+      return jsonRes(res, 403, { ok: false, error: 'target_root_forbidden', detail: 'root belongs to an independent thread session' });
     }
-    if (task.executionPosition !== 'topic' && task.rootMessageId !== undefined) {
-      return jsonRes(res, 400, { ok: false, error: 'schedule_session_tool_root_forbidden' });
+    if (ownership === 'unknown') {
+      const rootChatId = await getMessageChatId(ds.larkAppId, targetRoot);
+      if (!rootChatId || rootChatId !== sessionScope.chatId) {
+        return jsonRes(res, 403, { ok: false, error: 'target_root_forbidden', detail: 'root chat ownership cannot be proven' });
+      }
     }
   }
-  let controlOpenId: string | undefined;
-  let controlUnionId: string | undefined;
-  let grantId: string;
-  let sourceMessageId = turnId;
-  let sourceSessionId = sessionId;
-  let credentialOpenId: string | undefined;
-  let persistentRunScopes: Array<'bytedcli'> = [];
-  let selfManage = false;
-  let botGrantHolds: (() => boolean) | undefined;
-  let scheduledChildParent: import('./services/schedule-authority-store.js').ScheduleAuthorityRecord | undefined;
-  let scheduledChildParsed: ReturnType<typeof scheduler.parseSchedule> | undefined;
-  let scheduledChildMaxTasksPerTurn: number | undefined;
-  let botTurnFollowUp: { grantId: string; maxTasksPerTurn: number;
-    decide: () => ScheduleBotTurnFollowUpDecision } | undefined;
-  const caller = request.caller;
-  const directHuman = caller?.senderType === 'user'
-    && !caller.source && caller.requestLarkAppId === ds.larkAppId;
-  const providerActor = caller?.senderType === 'bot'
-    && caller.requestLarkAppId === ds.larkAppId
-    && typeof remoteRunnerControllerOpenId === 'string';
-  if (remoteRunnerControllerOpenId && !providerActor) {
-    return jsonRes(res, 403, { ok: false, error: 'schedule_session_tool_controller_forbidden' });
-  }
-  const direct = directHuman || providerActor;
-  const scheduledParentTaskId = parseScheduledTurnId(turnId);
-  const capability = originProof.capability;
-  // A host-registered follow-up grant for this very bot (core/schedule-bot-turn-
-  // follow-up). Considered only for a live turn an authenticated bot message
-  // opened: never a person, a scheduled turn, a recovery or an unknown sender.
-  const botTurnFollowUpGrant = !direct && !scheduledParentTaskId && isBotAuthoredTurnCaller(caller, ds.larkAppId)
-    ? matchingScheduleBotTurnFollowUpGrant(readGlobalConfig().scheduleDelegation, ds.larkAppId)
-    : undefined;
-  // A direct human who is not a bot administrator but may talk here, admitted
-  // under the bot's scheduleCreateByTalkers policy (core/schedule-talker).
-  let talkerOwner = false;
-  try {
-    // A turn that also carries a signed dispatch capability keeps the existing
-    // cross-bot delegation rules; the follow-up grant only fills the gap where
-    // no capability exists. Without a matching grant nothing is looked up here.
-    const botTurnHasDispatchCapability = !!botTurnFollowUpGrant
-      && readGlobalConfig().scheduleDelegation?.createEnabled === true
-      && await (async () => {
-        const delegation = await dispatchUserForTurn(ds, turnId);
-        return delegation?.domain === 'botmux.dispatch-user.v2'
-          && scheduleCreateCapabilities(delegation.authority).some(item => item.action === 'schedule:create'
-            && item.targetAppId === ds.larkAppId && item.targetChatId === ds.chatId);
-      })();
-    if (directHuman) {
-      controlOpenId = caller!.requestUserOpenId;
-      controlUnionId = caller!.requestUserUnionId;
-      if (!controlUnionId && controlOpenId) {
-        // The persisted reply registry may only carry an open_id. Recover
-        // the sender of this exact human turn, never the topic root.
-        const groupTalker = ds.chatType === 'group' && task.chatId === ds.chatId
-          && !getDashboardAdminOpenIds(ds.larkAppId).includes(controlOpenId)
-          && talkerSchedulePolicyFor(ds.larkAppId, { chatId: ds.chatId, chatType: 'group', openId: controlOpenId }).enabled;
-        controlUnionId = (groupTalker
-          ? await resolveDispatchSenderUnionId(ds.session, turnId, ds.larkAppId, controlOpenId,
-            resolveMessageSenderUnionId, resolveUnionIdFromOpenId)
-          : await resolveUnionIdFromOpenId(ds.larkAppId, controlOpenId)) ?? undefined;
-      }
-      grantId = `direct:${sessionId}:${turnId}`;
-      const talkerPolicy = talkerSchedulePolicyFor(ds.larkAppId,
-        { chatId: ds.chatId, chatType: ds.chatType === 'p2p' ? 'p2p' : 'group', openId: controlOpenId });
-      if (controlOpenId && !getDashboardAdminOpenIds(ds.larkAppId).includes(controlOpenId)
-        && talkerPolicy.enabled) {
-        if (!controlUnionId) {
-          return jsonRes(res, 403, { ok: false, error: 'schedule_talker_identity_unresolved' });
-        }
-        const scopeError = talkerScheduleScopeError(task, { chatId: ds.chatId, rootMessageId: expectedRoot });
-        if (scopeError) {
-          return jsonRes(res, scopeError === 'schedule_talker_root_forbidden' ? 400 : 403,
-            { ok: false, error: scopeError });
-        }
-        // The inbound turn already passed the talk gate for this chat; check it
-        // again here so a grant revoked mid-turn cannot still mint a task. Group
-        // membership is enforced by the shared operator gate below.
-        if (!evaluateTalk(ds.larkAppId, ds.chatId, controlOpenId, undefined, controlUnionId, ds.chatType).allowed) {
-          return jsonRes(res, 403, { ok: false, error: 'schedule_talker_operator_denied' });
-        }
-        // Fast-path only: createDirect enforces this quota transactionally.
-        // An existing id must reach its identical-replay/conflict check first,
-        // otherwise a successful create that filled the quota makes its own
-        // retry look like a new over-quota request.
-        const existing = task.id ? scheduleAuthorityStore.getRecord(ds.larkAppId, task.id) : undefined;
-        if (!existing && countLiveTalkerTasks(scheduleAuthorityStore.listRecords(ds.larkAppId), controlOpenId)
-          >= talkerPolicy.maxTasksPerUser) {
-          return jsonRes(res, 403, { ok: false, error: 'schedule_talker_task_limit' });
-        }
-        talkerOwner = true;
-      }
-    } else if (providerActor) {
-      controlOpenId = remoteRunnerControllerOpenId;
-      controlUnionId = await resolveUnionIdFromOpenId(ds.larkAppId, controlOpenId) ?? undefined;
-      grantId = `provider-actor:${sessionId}:${turnId}`;
-    } else if (scheduledParentTaskId) {
-      const rawWorkingDir = ds.workingDir ?? ds.session.workingDir;
-      let sessionWorkingDir: string | undefined;
-      try { sessionWorkingDir = rawWorkingDir ? realpathSync(rawWorkingDir) : undefined; }
-      catch { sessionWorkingDir = undefined; }
-      const parent = scheduleAuthorityStore.getRecord(ds.larkAppId, scheduledParentTaskId);
-      if (!parent) {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_child_one_shot_parent_ineligible' });
-      }
-      let parsed: ReturnType<typeof scheduler.parseSchedule>;
-      try { parsed = scheduler.parseSchedule(task.schedule); }
-      catch {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_child_one_shot_requires_once' });
-      }
-      const childDecision = validateScheduleChildOneShot({
-        policy: readGlobalConfig().scheduleDelegation,
-        parent,
-        task,
-        parsed,
-        larkAppId: ds.larkAppId,
-        chatId: ds.chatId,
-        rootMessageId: expectedRoot,
-        workingDir: sessionWorkingDir ?? '',
-        nowMs: Date.now(),
-      });
-      if (!childDecision.ok) {
-        return jsonRes(res, 403, { ok: false, error: childDecision.error });
-      }
-      const parentAuth = authorizeScheduledTurn({
-        turnId,
-        sessionLarkAppId: ds.larkAppId,
-        sessionChatId: ds.chatId,
-        executionSession: ds.session,
-        loadTask: (appId, taskId) => readScheduledTaskFromAuthority(scheduleAuthorityStore, appId, taskId),
-        isOwnerAllowed: (appId, ownerOpenId) => getDashboardAdminOpenIds(appId).includes(ownerOpenId),
-        isScheduledTurnLive: liveTurnId => ds.scheduledTurnCallers?.has(liveTurnId) === true,
-      });
-      if ('error' in parentAuth
-        || parentAuth.ownerOpenId !== parent.controlOpenId
-        || parent.task.ownerUnionId !== parent.controlUnionId) {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_child_one_shot_parent_ineligible' });
-      }
-      const resolved = await resolveTargetAppOpenId(ds.larkAppId, parent.controlUnionId!);
-      if (resolved.status !== 'resolved' || resolved.openId !== parent.controlOpenId) {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_child_one_shot_parent_ineligible' });
-      }
-      const targetCliConfig = getBot(ds.larkAppId).config;
-      if (!delegatedCliExecutionAllowed(targetCliConfig)) {
-        return jsonRes(res, 403, {
-          ok: false,
-          error: 'schedule_child_one_shot_identity_isolation_required',
-        });
-      }
-      scheduledChildParent = parent;
-      scheduledChildParsed = parsed;
-      scheduledChildMaxTasksPerTurn = childDecision.value.maxTasksPerTurn;
-      controlOpenId = parent.controlOpenId;
-      controlUnionId = parent.controlUnionId;
-      grantId = `schedule-child:${ds.larkAppId}:${scheduledParentTaskId}:${turnId}`;
-      sourceMessageId = turnId;
-      sourceSessionId = sessionId;
-    } else if (botTurnFollowUpGrant && !botTurnHasDispatchCapability) {
-      // Native mode publishes a delegated task's controller as the run's
-      // current actor; a follow-up must stay as anonymous as the bot turn that
-      // asked for it, so it exists only under managed identity isolation.
-      if (configuredCliExecutionMode(getBot(ds.larkAppId).config) === 'native') {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_bot_turn_follow_up_managed_only' });
-      }
-      let parsed: ReturnType<typeof scheduler.parseSchedule>;
-      try { parsed = scheduler.parseSchedule(task.schedule); }
-      catch {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_bot_turn_follow_up_requires_once' });
-      }
-      // Re-runnable with a fresh policy and session directory, so the decision
-      // is repeated right before commit.
-      const decide = () => {
-        const rawWorkingDir = ds.workingDir ?? ds.session.workingDir;
-        let sessionWorkingDir = '';
-        try { sessionWorkingDir = rawWorkingDir ? realpathSync(rawWorkingDir) : ''; }
-        catch { /* an unresolvable session directory matches nothing */ }
-        return validateScheduleBotTurnFollowUp({
-          policy: readGlobalConfig().scheduleDelegation, task, parsed,
-          larkAppId: ds.larkAppId, chatId: ds.chatId, rootMessageId: expectedRoot,
-          workingDir: sessionWorkingDir, nowMs: Date.now(),
-        });
-      };
-      const decision = decide();
-      if (!decision.ok) return jsonRes(res, 403, { ok: false, error: decision.error });
-      const resolved = await resolveTargetAppOpenId(ds.larkAppId, decision.value.grant.controllerUnionId);
-      if (resolved.status !== 'resolved') {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_bot_turn_follow_up_identity_unresolved' });
-      }
-      botTurnFollowUp = { grantId: decision.value.grant.id, maxTasksPerTurn: decision.value.maxTasksPerTurn, decide };
-      controlOpenId = resolved.openId;
-      controlUnionId = decision.value.grant.controllerUnionId;
-      credentialOpenId = resolved.openId;
-      grantId = scheduleBotTurnFollowUpGrantId(decision.value.grant.id, sessionId, turnId);
-      sourceMessageId = turnId;
-      sourceSessionId = sessionId;
-    } else {
-      if (readGlobalConfig().scheduleDelegation?.createEnabled !== true) {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_disabled' });
-      }
-      if (task.chatId !== ds.chatId
-        || (task.executionPosition !== 'top-level' && task.executionPosition !== 'topic')
-        || task.deliver === 'local' || task.followActive === true || task.topicTitle !== undefined
-        // A bot-authored grant covers the schedule shape it was issued for;
-        // until-done / notify are not part of that capability yet.
-        || task.untilDone !== undefined || task.notify !== undefined) {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_scope_invalid' });
-      }
-      if (task.executionPosition === 'topic' && (!expectedRoot || task.rootMessageId !== expectedRoot)) {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_root_mismatch' });
-      }
-      if (task.executionPosition === 'top-level' && task.rootMessageId !== undefined) {
-        return jsonRes(res, 400, { ok: false, error: 'schedule_delegation_root_forbidden' });
-      }
-      const delegation = await dispatchUserForTurn(ds, turnId);
-      const capability = delegation?.domain === 'botmux.dispatch-user.v2'
-        ? scheduleCreateCapabilities(delegation.authority).find(item => item.action === 'schedule:create'
-          && item.targetAppId === ds.larkAppId && item.targetChatId === ds.chatId)
-        : undefined;
-      if (!delegation || !capability) {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_missing' });
-      }
-      if (!capability.allowedExecutionPositions.includes(task.executionPosition)) {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_position_denied' });
-      }
-      const targetPolicy = readGlobalConfig().scheduleDelegation;
-      if (capability.botGrantId) {
-        // Read the policy afresh each time: it is checked again after the
-        // identity lookups below, so a grant revoked meanwhile commits nothing.
-        botGrantHolds = () => {
-          const grant = matchingScheduleBotGrant(readGlobalConfig().scheduleDelegation,
-            delegation.sourceAppId, [ds.larkAppId], ds.chatId);
-          return !!grant && grant.id === capability.botGrantId
-            && grant.controllerUnionId === delegation.authority.unionId
-            && !capability.allowedRunScopes.length && !delegation.authority.tools.length;
-        };
-        if (!botGrantHolds()) return jsonRes(res, 403, { ok: false, error: 'schedule_bot_grant_denied' });
-      }
-      const targetCliConfig = getBot(ds.larkAppId).config;
-      const targetTriggerPolicy = targetCliConfig.triggerUserAuth;
-      if (!delegatedCliExecutionAllowed(targetCliConfig)) {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_target_identity_isolation_required' });
-      }
-      if (capability.allowedRunScopes.some(scope => !targetPolicy?.runScopes?.includes(scope)
-        || configuredCliExecutionMode(targetCliConfig) !== 'native'
-          && !capabilityOn(targetTriggerPolicy, capabilityOfTool(scope)))) {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_run_scope_unsupported' });
-      }
-      if (capability.allowSelfManage === true && targetPolicy?.selfManageEnabled !== true) {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_self_manage_unsupported' });
-      }
-      const resolved = await resolveTargetAppOpenId(ds.larkAppId, delegation.authority.unionId);
-      if (resolved.status !== 'resolved') {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_identity_unresolved' });
-      }
-      controlOpenId = resolved.openId;
-      controlUnionId = delegation.authority.unionId;
-      credentialOpenId = delegation.authority.openId;
-      persistentRunScopes = [...capability.allowedRunScopes];
-      selfManage = capability.allowSelfManage === true;
-      grantId = capability.botGrantId
-        ? `bot-policy:${delegation.sourceAppId}:${capability.botGrantId}:${delegation.deliveryId}:${ds.larkAppId}`
-        : `dispatch:${delegation.deliveryId}:${ds.larkAppId}`;
-      sourceMessageId = delegation.messageId!;
-      sourceSessionId = delegation.sourceSessionId;
-    }
-    // 个人助理模式：会话归主人一人，非管理员里只有主人能在里面创建定时任务；bot
-    // 管理员不受此限（与 Dashboard 一样视为宿主管理面）。非管理员的主人不需要
-    // scheduleCreateByTalkers 开关，按对话用户任务（ownerAccess:'talk'）的规则准入、
-    // 执行期复核与管理（见 talkerSchedulePolicyFor）。闸放在 daemon 侧、对每条创建路径（真人直发、
-    // Remote Runner、bot 转授、定时子任务）的最终控制人生效，且来源会话与目标 chat
-    // 两头都要是这个人的——否则 --chat-id 能把任务投进别人的助理群、在对方目录里
-    // 执行。沙盒里的 CLI 检查可被会话内进程绕过，不能作数。
-    const assistantOwner = ds.session.assistantOwnerOpenId;
-    const authorizationChatId = privateTask ? ds.chatId : task.chatId;
-    const targetChatType = authorizationChatId === ds.chatId && ds.chatType === 'p2p' ? 'p2p' : 'group';
-    const botAdmin = !!controlOpenId && getDashboardAdminOpenIds(ds.larkAppId).includes(controlOpenId);
-    if (!botAdmin && ((assistantOwner && controlOpenId !== assistantOwner)
-      || !assistantScheduleCreatorAllowed(ds.larkAppId, authorizationChatId, targetChatType, controlOpenId))) {
-      return jsonRes(res, 403, { ok: false, error: 'schedule_assistant_owner_only' });
-    }
-    if (!controlOpenId || !controlUnionId
-      || !(talkerOwner || getDashboardAdminOpenIds(ds.larkAppId).includes(controlOpenId))
-      // A capability-only caller in a p2p turn must not aim the task at another
-      // chat the bot happens to be in unless the operator is a member there.
-      || ((ds.chatType === 'group' || (!trustedHost && !privateTask && task.chatId !== ds.chatId))
-        && !(await findCurrentChatUserMembers(ds.larkAppId, authorizationChatId, [controlOpenId])).has(controlOpenId))) {
-      return jsonRes(res, 403, { ok: false, error: talkerOwner ? 'schedule_talker_operator_denied'
-        : botTurnFollowUp ? 'schedule_bot_turn_follow_up_controller_denied' : 'schedule_delegation_operator_denied' });
-    }
-    // Apply the same conflict check as group admission before committing the task.
-    if (talkerOwner && ds.chatType === 'group') {
-      const known = personOf(controlOpenId);
-      if (known && (known.appId !== ds.larkAppId || known.unionId !== controlUnionId)) {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_talker_identity_unresolved' });
-      }
-    }
-    // Re-read after the identity/membership lookups: a switch or talk grant
-    // revoked meanwhile commits nothing.
-    if (talkerOwner && !talkerSchedulePolicyFor(ds.larkAppId,
-      { chatId: ds.chatId, chatType: ds.chatType === 'p2p' ? 'p2p' : 'group', openId: controlOpenId }).enabled) {
-      return jsonRes(res, 403, { ok: false, error: 'schedule_talker_create_disabled' });
-    }
-    if (talkerOwner && !evaluateTalk(ds.larkAppId, ds.chatId, controlOpenId, undefined, controlUnionId, ds.chatType).allowed) {
-      return jsonRes(res, 403, { ok: false, error: 'schedule_talker_operator_denied' });
-    }
-    const currentRequest = scheduleRequestForTurn(ds, body.requestMessageId);
-    if (ds.managedTurnOrigin?.turnId !== turnId || ds.workerGeneration !== generation
-      || ds.managedTurnOrigin.capability !== capability || currentRequest.error
-      || currentRequest.turnId !== request.turnId
-      || currentRequest.caller?.requestUserOpenId !== caller?.requestUserOpenId) {
-      return jsonRes(res, 409, { ok: false, error: 'schedule_delegation_turn_changed' });
-    }
-    if (botGrantHolds && !botGrantHolds()) {
-      return jsonRes(res, 403, { ok: false, error: 'schedule_bot_grant_denied' });
-    }
-    if (scheduledChildParent && scheduledChildParsed) {
-      try {
-        assertScheduledAuthorityCurrent(
-          scheduledChildParent,
-          scheduleAuthorityStore.getRecord(ds.larkAppId, scheduledParentTaskId!),
-          { turnId, allowCompleted: true },
-        );
-      } catch {
-        return jsonRes(res, 409, { ok: false, error: 'schedule_child_one_shot_authority_changed' });
-      }
-      const rawWorkingDir = ds.workingDir ?? ds.session.workingDir;
-      let sessionWorkingDir: string | undefined;
-      try { sessionWorkingDir = rawWorkingDir ? realpathSync(rawWorkingDir) : undefined; }
-      catch { sessionWorkingDir = undefined; }
-      const childDecision = validateScheduleChildOneShot({
-        policy: readGlobalConfig().scheduleDelegation,
-        parent: scheduleAuthorityStore.getRecord(ds.larkAppId, scheduledParentTaskId!),
-        task,
-        parsed: scheduledChildParsed,
-        larkAppId: ds.larkAppId,
-        chatId: ds.chatId,
-        rootMessageId: expectedRoot,
-        workingDir: sessionWorkingDir ?? '',
-        nowMs: Date.now(),
-      });
-      if (!childDecision.ok) {
-        return jsonRes(res, 403, { ok: false, error: childDecision.error });
-      }
-      scheduledChildMaxTasksPerTurn = childDecision.value.maxTasksPerTurn;
-    }
-    if (botTurnFollowUp) {
-      // The native-mode refusal above ran before the identity/membership
-      // awaits; re-check the live mode here so a switch to full native while
-      // those lookups were in flight cannot persist a follow-up whose run
-      // would publish the controller as its actor. No await sits between this
-      // check and the synchronous commit.
-      if (configuredCliExecutionMode(getBot(ds.larkAppId).config) === 'native') {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_bot_turn_follow_up_managed_only' });
-      }
-      // Decide again after the identity and membership lookups: a grant that
-      // was revoked, re-pointed or switched off meanwhile commits nothing.
-      const again = botTurnFollowUp.decide();
-      if (!again.ok) return jsonRes(res, 403, { ok: false, error: again.error });
-      if (again.value.grant.id !== botTurnFollowUp.grantId
-        || again.value.grant.controllerUnionId !== controlUnionId) {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_bot_turn_follow_up_revoked' });
-      }
-      // The administrator check above ran before the membership lookup; a
-      // controller demoted meanwhile would leave a task no run could admit.
-      if (!controlOpenId || !getDashboardAdminOpenIds(ds.larkAppId).includes(controlOpenId)) {
-        return jsonRes(res, 403, { ok: false, error: 'schedule_bot_turn_follow_up_controller_denied' });
-      }
-      botTurnFollowUp.maxTasksPerTurn = again.value.maxTasksPerTurn;
-    }
-    if (!direct && !providerActor && !delegatedCliExecutionAllowed(getBot(ds.larkAppId).config)) {
-      return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_target_identity_isolation_required' });
-    }
-    if (persistentRunScopes.some(scope => !readGlobalConfig().scheduleDelegation?.runScopes?.includes(scope))) {
-      return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_run_scope_unsupported' });
-    }
-    const baseParams = {
-      name: task.name.trim(),
-      schedule: task.schedule,
-      prompt: task.prompt,
-      workingDir: task.workingDir,
-      chatId: task.chatId,
-      rootMessageId: task.executionPosition === 'topic'
-        ? (direct ? task.rootMessageId : expectedRoot)
-        : undefined,
-      executionPosition: task.executionPosition,
-      deliver: task.deliver === 'local' ? 'local' as const : 'origin' as const,
-      larkAppId: ds.larkAppId,
-      creatorChatId: ds.chatId,
-      creatorRootMessageId: expectedRoot,
-      creatorLarkAppId: ds.larkAppId,
-      chatType: ds.chatType === 'p2p' ? 'p2p' as const : 'topic_group' as const,
-      silent: task.silent === true,
-      resultDelivery: task.resultDelivery,
-      followActive: task.followActive === true,
-      topicTitle: typeof task.topicTitle === 'string' ? task.topicTitle : undefined,
-      model: typeof task.model === 'string' ? task.model : undefined,
-      reasoningEffort: task.reasoningEffort,
-      ...(task.calendar !== undefined ? { calendar: task.calendar } : {}),
-      ...(task.calendarDayType !== undefined ? { calendarDayType: task.calendarDayType } : {}),
-    };
-    if (direct) {
-      let created;
-      try {
-        created = scheduler.addTask({ ...baseParams, ...untilDoneParams, id: task.id,
-          owner: { kind: 'human', openId: controlOpenId, unionId: controlUnionId },
-          ...(talkerOwner ? { ownerAccess: 'talk' as const } : {}) }, {
-          directTurn: {
-            turnId: request.turnId,
-            ...(request.sourceMessageId ? { sourceMessageId: request.sourceMessageId, sourceSessionId: sessionId } : {}),
-            // A talker may commit one task per turn; the per-person quota above
-            // bounds the total.
-            maxTasksPerTurn: talkerOwner ? 1 : (readGlobalConfig().scheduleDelegation?.maxTasksPerTurn
-              ?? SCHEDULE_DELEGATION_DEFAULT_MAX_TASKS_PER_TURN),
-            ...(talkerOwner ? {
-              maxLiveTasksPerOwner: talkerSchedulePolicy(getBot(ds.larkAppId).config).maxTasksPerUser,
-            } : {}),
-          },
-          creatingTurn: { sessionId: ds.session.sessionId, turnId: request.turnId },
-          ...(directHuman && !talkerOwner && bytecloudBrokerEnabled(getBot(ds.larkAppId).config.triggerUserAuth)
-            && canOperate(ds.larkAppId, task.chatId, controlOpenId, controlUnionId)
-            ? { personalRunAuthorizationActor: { larkAppId: ds.larkAppId,
-              openId: controlOpenId, unionId: controlUnionId } } : {}),
-        });
-      } catch (error) {
-        if (error instanceof Error && error.message === 'schedule_direct_task_limit') {
-          return jsonRes(res, 403, { ok: false, error: 'schedule_direct_task_limit' });
-        }
-        if (error instanceof Error && error.message === 'schedule_talker_task_limit') {
-          return jsonRes(res, 403, { ok: false, error: 'schedule_talker_task_limit' });
-        }
-        throw error;
-      }
-      return jsonRes(res, 201, { ok: true, task: created, replay: false });
-    }
-    if (task.resultDelivery) return jsonRes(res, 403, { ok: false, error: 'delegated_schedule_result_delivery_denied' });
-    const requestHash = computeInputHash(baseParams);
-    const committedTaskId = createHash('sha256')
-      .update(`botmux.schedule.delegated.v1\0${grantId}\0${requestHash}`)
-      .digest('hex').slice(0, 8);
-    const result = scheduler.commitDelegatedTask({
-      params: { ...baseParams, id: committedTaskId },
-      grantId,
-      requestHash,
-      control: {
-        openId: controlOpenId,
-        unionId: controlUnionId,
-        credentialOpenId: credentialOpenId ?? controlOpenId,
-        runScopes: persistentRunScopes,
-        selfManage,
+  const createScopeInput: CreateScopeInput = {
+    targetChatId: privateTask ? `schedule-private:${task.id}` : task.chatId,
+    executionPosition: task.executionPosition,
+    targetRootMessageId: targetRoot,
+    explicitGroupUpgrade: sessionScope.scopeKind === 'thread' && !privateTask && task.executionPosition !== 'topic',
+    ...(task.resultDelivery ? {
+      resultDelivery: {
+        users: task.resultDelivery.users,
+        chats: task.resultDelivery.chats,
+        ...(task.resultDelivery.position ? { position: task.resultDelivery.position } : {}),
       },
-      sourceMessageId,
-      sourceSessionId,
-      targetTurnId: turnId,
-      targetGeneration: generation,
-      maxTasksPerTurn: scheduledChildMaxTasksPerTurn
-        ?? botTurnFollowUp?.maxTasksPerTurn
-        ?? readGlobalConfig().scheduleDelegation?.maxTasksPerTurn
-        ?? SCHEDULE_DELEGATION_DEFAULT_MAX_TASKS_PER_TURN,
-      controllerBoundToolIdentity: scheduledChildParent !== undefined,
+    } : {}),
+    ...(parsedMessageTrigger ? { triggerChatIds: [parsedMessageTrigger.chatId] } : {}),
+    workingDirCheck: 'allowed',
+  };
+  const scopeDecision = assertCreateScope(
+    privateTask
+      ? {
+          ...sessionScope,
+          scopeKind: 'private_virtual',
+          chatId: `schedule-private:${task.id}`,
+          spaceKey: `private-virtual:${sessionScope.installationKey}:${sessionScope.appId}:schedule-private:${task.id}`,
+        }
+      : sessionScope,
+    createScopeInput,
+  );
+  if (!scopeDecision.ok) {
+    return jsonRes(res, scopeDecision.status, { ok: false, error: scopeDecision.code, detail: scopeDecision.reason });
+  }
+
+  const sourceMessageId = resolveScheduleAuditSourceMessageId(ds, authority.turnId);
+  // Final synchronous revalidation immediately before commit (no await between here and addTaskWithReplay).
+  try { assertSessionCurrent(authority); }
+  catch (error) { return sendAuthorityError(res, error); }
+
+  const spaceKeyForTask = privateTask
+    ? `private-virtual:${sessionScope.installationKey}:${sessionScope.appId}:schedule-private:${task.id}`
+    : sessionScope.spaceKey;
+  const baseParams = {
+    id: task.id,
+    name: task.name.trim(),
+    schedule: task.schedule,
+    prompt: task.prompt,
+    workingDir: canonicalWorkingDir,
+    chatId: task.chatId,
+    rootMessageId: task.executionPosition === 'topic' ? task.rootMessageId : undefined,
+    executionPosition: task.executionPosition,
+    deliver: task.deliver === 'local' ? 'local' as const : 'origin' as const,
+    larkAppId: ds.larkAppId,
+    creatorChatId: ds.chatId,
+    creatorRootMessageId: sessionScope.rootMessageId ?? undefined,
+    creatorLarkAppId: ds.larkAppId,
+    chatType: ds.chatType === 'p2p' ? 'p2p' as const : 'topic_group' as const,
+    silent: task.silent === true,
+    resultDelivery: task.resultDelivery,
+    followActive: task.followActive === true,
+    topicTitle: typeof task.topicTitle === 'string' ? task.topicTitle : undefined,
+    model: typeof task.model === 'string' ? task.model : undefined,
+    reasoningEffort: task.reasoningEffort,
+    ...(task.calendar !== undefined ? { calendar: task.calendar } : {}),
+    ...(task.calendarDayType !== undefined ? { calendarDayType: task.calendarDayType } : {}),
+    ...(parsedMessageTrigger ? { messageTrigger: parsedMessageTrigger } : {}),
+    ...untilDoneParams,
+    owner: { kind: 'ownerless' as const },
+  };
+  try {
+    const committed = scheduler.addTaskWithReplay(baseParams, {
+      directTurn: {
+        turnId: authority.turnId,
+        dispatchAttempt: authority.dispatchAttempt,
+        targetGeneration: authority.workerGeneration,
+        sourceSessionId: authority.sessionId,
+        ...(sourceMessageId ? { sourceMessageId } : {}),
+        installationKey: sessionScope.installationKey,
+        tenantKey: sessionScope.tenantKey,
+        spaceKey: spaceKeyForTask,
+        managementScope: privateTask ? 'private_virtual' : sessionScope.scopeKind,
+        fixedRootMessageId: task.executionPosition === 'topic' ? (task.rootMessageId ?? null) : null,
+      },
+      creatingTurn: { sessionId: authority.sessionId, turnId: authority.turnId },
     });
-    if (!result.ok) {
-      const error = result.error !== 'grant_task_limit' ? result.error
-        : scheduledChildParent ? 'schedule_child_one_shot_task_limit'
-          : botTurnFollowUp ? 'schedule_bot_turn_follow_up_task_limit'
-            : result.error;
-      return jsonRes(res, result.error === 'grant_task_limit' ? 403 : 409, {
-        ok: false,
-        error,
-      });
-    }
-    if (botTurnFollowUp && !result.replay) {
-      // Every use of the host grant is traceable to the bot that opened the turn.
-      logger.info(`[schedule-delegation:audit] bot-turn follow-up grant=${botTurnFollowUp.grantId} `
-        + `target=${ds.larkAppId} chat=${ds.chatId} turn=${turnId} sender=${caller?.requestUserOpenId ?? '-'} `
-        + `controller=${controlUnionId} task=${result.task.id}`);
-    }
-    return jsonRes(res, result.replay ? 200 : 201, { ok: true, task: result.task, replay: result.replay });
+    return jsonRes(res, committed.replay ? 200 : 201, {
+      ok: true,
+      task: committed.task,
+      replay: committed.replay,
+    });
   } catch (error) {
-    return jsonRes(res, 409, {
-      ok: false,
-      error: 'schedule_delegation_commit_failed',
-      detail: error instanceof Error ? error.message : String(error),
-    });
+    const message = error instanceof Error ? error.message : String(error);
+    if (message === 'schedule_task_id_conflict') {
+      return jsonRes(res, 409, { ok: false, error: 'schedule_task_id_conflict' });
+    }
+    return jsonRes(res, 409, { ok: false, error: 'schedule_commit_failed', detail: message });
   }
 });
 
@@ -13914,7 +13658,14 @@ ipcRoute('POST', SESSION_CHAT_TOOLS_ROUTE, async (req, res) => {
   catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
   const ds = typeof body?.sessionId === 'string' ? findActiveBySessionId(body.sessionId) : undefined;
   const turnId = ds?.managedTurnOrigin?.turnId;
-  const caller = ds && turnId ? scheduleCallerForTurn(ds, turnId) : undefined;
+  const active = ds && turnId ? ds.activeInteractiveTurn : undefined;
+  const caller = ds && turnId
+    ? (active?.turnId === turnId
+      ? active.caller
+      : (registryTurnMayAuthenticateHuman(ds.session, turnId)
+        ? dispatchCallerFromReply(ds.larkAppId, pickTurnReplyTarget(ds.session, turnId))
+        : undefined))
+    : undefined;
   const ctx = buildSessionChatContext(ds ? {
     sessionId: ds.session.sessionId, larkAppId: ds.larkAppId, chatId: ds.chatId, turnId, caller,
     liveTurnId: () => findActiveBySessionId(ds.session.sessionId) === ds ? ds.managedTurnOrigin?.turnId : undefined,
@@ -13960,58 +13711,14 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
   if (body?.remoteRunnerSessionTool !== undefined && !remoteRunnerSessionTool) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_schedule_mutation' });
   }
-  const remoteRunnerControllerOpenId = body?.remoteRunnerControllerOpenId;
-  if (remoteRunnerControllerOpenId !== undefined
-      && (!remoteRunnerSessionTool
-        || typeof remoteRunnerControllerOpenId !== 'string'
-        || !/^ou_[A-Za-z0-9_-]{1,160}$/.test(remoteRunnerControllerOpenId))) {
-    return jsonRes(res, 400, { ok: false, error: 'invalid_schedule_mutation' });
+  if (remoteRunnerSessionTool && !isTrustedHostIpcRequest(req)) {
+    return jsonRes(res, 403, { ok: false, error: 'schedule_session_tool_host_required' });
   }
-  const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : '';
-  const ds = sessionId ? findActiveBySessionId(sessionId) : undefined;
-  const trustedHost = isTrustedHostIpcRequest(req);
-  const verified = authorizeSessionScopedIpc({
-    trustedHost, sessionExists: !!ds,
-    receiverSession: !!ds?.session.vcMeetingReceiver, allowReceiver: false,
-    sessionId, liveOrigin: ds?.managedTurnOrigin,
-    claimedCapability: body?.originCapability,
-    claimedTurnId: body?.originTurnId,
-    claimedDispatchAttempt: body?.originDispatchAttempt,
-  });
-  const turnId = ds?.managedTurnOrigin?.turnId;
-  const request = ds && turnId ? scheduleRequestForTurn(ds, body.requestMessageId) : undefined;
-  if (request?.error && verified.ok) return jsonRes(res, 403, { ok: false, ...request });
-  if (ds && verified.ok && body.expectedRequestTurnId !== undefined && body.expectedRequestTurnId !== request?.turnId) {
-    return jsonRes(res, 409, { ok: false, error: 'schedule_mutation_turn_changed' });
-  }
-  if (request?.turnId && request.turnId !== (ds?.managedTurnOrigin?.identityTurnId ?? turnId)
-    && !authorizeSessionScopedIpc({
-      trustedHost: false, sessionExists: true, receiverSession: false, allowReceiver: false,
-      sessionId, liveOrigin: ds?.managedTurnOrigin, claimedCapability: body.originCapability,
-      claimedTurnId: body.originTurnId, claimedDispatchAttempt: body.originDispatchAttempt,
-    }).ok) return jsonRes(res, 403, { ok: false, error: 'schedule_request_unproven' });
-  const caller = request?.caller;
-  const hostAdmin = trustedHost && !ds && body?.larkAppId === selfDaemonLarkAppId;
-  const currentHuman = !!ds && caller?.senderType === 'user' && !caller.source
-    && caller.requestLarkAppId === ds.larkAppId
-    && !!caller.requestUserOpenId;
-  const currentHumanAdmin = currentHuman
-    && getDashboardAdminOpenIds(ds!.larkAppId).includes(caller!.requestUserOpenId!);
-  const providerActor = !!ds && trustedHost && remoteRunnerSessionTool
-    && caller?.senderType === 'bot'
-    && caller.requestLarkAppId === ds.larkAppId
-    && typeof remoteRunnerControllerOpenId === 'string';
-  if (remoteRunnerControllerOpenId && !providerActor) {
-    return jsonRes(res, 403, { ok: false, error: 'schedule_session_tool_controller_forbidden' });
-  }
-  const action = body.action;
-  const scheduledTaskId = turnId ? parseScheduledTurnId(turnId) : null;
-  const requestedId = typeof body.id === 'string' && /^[0-9a-z_]{1,50}$/.test(body.id) ? body.id : '';
-  const id = requestedId === 'self' && scheduledTaskId ? scheduledTaskId : requestedId;
-  if (!verified.ok) {
-    return jsonRes(res, 403, { ok: false, error: 'schedule_mutation_origin_unproven' });
-  }
-  if (!id || !['update', 'remove', 'pause', 'resume', 'run', 'done'].includes(action)) {
+  let resolved;
+  try { resolved = resolveDaemonScheduleSession(req, body); }
+  catch (error) { return sendAuthorityError(res, error); }
+  const action = body?.action;
+  if (!['update', 'remove', 'pause', 'resume', 'run', 'done'].includes(action)) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_schedule_mutation' });
   }
   if (action === 'done' && body.note !== undefined && typeof body.note !== 'string') {
@@ -14020,262 +13727,149 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
   if (!scheduleAuthorityStore) {
     return jsonRes(res, 503, { ok: false, error: 'schedule_authority_store_unavailable' });
   }
-  const appId = ds?.larkAppId ?? selfDaemonLarkAppId;
+  const appId = selfDaemonLarkAppId;
   if (!appId) return jsonRes(res, 403, { ok: false, error: 'schedule_mutation_daemon_unbound' });
-  let authority = scheduleAuthorityStore.getRecord(appId, id);
-  // A talk-only person manages exactly the tasks they created under the
-  // talker policy, from the chat those tasks post into, while the policy is
-  // on. Administrators keep the ordinary path above.
-  const currentHumanTalkerOwner = currentHuman && !currentHumanAdmin
-    && !!authority && authority.kind === 'direct' && isTalkerScheduledTask(authority.task)
-    && authority.controlOpenId === caller!.requestUserOpenId
-    && !!authority.controlUnionId
-    && (caller!.requestUserUnionId === undefined || caller!.requestUserUnionId === authority.controlUnionId)
-    && authority.task.chatId === ds!.chatId
-    && talkerSchedulePolicyFor(ds!.larkAppId,
-      { chatId: ds!.chatId, chatType: ds!.chatType === 'p2p' ? 'p2p' : 'group', openId: caller!.requestUserOpenId }).enabled;
-  if (currentHumanTalkerOwner) {
-    // The static predicate above only proves identity and policy at entry. The
-    // creator's talk access can be revoked, they can leave the group, or the
-    // live turn can be replaced while the admission awaits network lookups.
-    // Re-run the same admission the execution path uses (live switch, creator
-    // binding, talk evaluation, group membership, with re-checks after the
-    // waits) before any management write. Any lookup failure fails closed. This
-    // covers update/resume/run as well as pause/remove through the single
-    // talker gate.
-    const talkerTarget = {
-      chatId: ds!.chatId,
-      chatType: ds!.chatType === 'p2p' ? 'p2p' as const : 'group' as const,
-      openId: caller!.requestUserOpenId,
-    };
-    // Snapshot the whole live-turn tuple: the same turnId can be republished
-    // with a rotated capability, and a worker replacement advances
-    // workerGeneration without changing turnId.
-    const entryTurnId = turnId;
-    const entryCapability = ds!.managedTurnOrigin?.capability;
-    const entryWorkerGeneration = ds!.workerGeneration;
-    let freshAuthority: import('./services/schedule-authority-store.js').ScheduleAuthorityRecord | undefined;
-    let talkerAdmissionOk = false;
-    try {
-      await authorizeTalkerScheduleRun(
-        authority!.task, authority!, talkerScheduleRuntimeDeps(ds!.larkAppId, talkerTarget), talkerTarget,
+
+  const requestedId = typeof body.id === 'string' && /^[0-9a-z_]{1,50}$/.test(body.id) ? body.id : '';
+  let id = requestedId;
+  if (requestedId === 'self') {
+    if (resolved.mode !== 'session') {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_schedule_mutation' });
+    }
+    const selfFromTurn = parseScheduledTurnId(resolved.authority.turnId);
+    if (selfFromTurn) {
+      id = selfFromTurn;
+    } else {
+      const candidates = scheduleAuthorityStore.listRecords(appId).filter(record =>
+        record.scopeBinding?.activeRunId
+        && record.scopeBinding.activeRunChatId === resolved.sessionScope.chatId
+        && (!resolved.sessionScope.rootMessageId
+          || record.scopeBinding.activeRunRootMessageId === resolved.sessionScope.rootMessageId),
       );
-      // Re-read the authority row after the awaits so a pause/revocation/rewrite
-      // in the admission window is observed by the action below rather than
-      // committing against the stale snapshot.
-      freshAuthority = scheduleAuthorityStore.getRecord(appId, id);
-      // The fresh snapshot must be the same controller/task AND still satisfy
-      // every structural authorization invariant (owner/control union match,
-      // no claim, no delegated scopes/selfManage). A concurrent rewrite that
-      // swaps ownerUnionId etc. must not be adopted. enabled/state are
-      // intentionally not compared: a pause landing here must be observed.
-      const authorityUnchanged = !!freshAuthority
-        && freshAuthority.controlOpenId === authority!.controlOpenId
-        && freshAuthority.controlUnionId === authority!.controlUnionId
-        && freshAuthority.task.chatId === authority!.task.chatId
-        && JSON.stringify(freshAuthority.task.chatIds) === JSON.stringify(authority!.task.chatIds)
-        && JSON.stringify(freshAuthority.task.resultDelivery) === JSON.stringify(authority!.task.resultDelivery)
-        && freshAuthority.task.ownerOpenId === authority!.task.ownerOpenId
-        && freshAuthority.task.ownerUnionId === authority!.task.ownerUnionId
-        && originalTalkerGroupTurn(freshAuthority, appId, talkerTarget.chatId)
-          === originalTalkerGroupTurn(authority!, appId, talkerTarget.chatId)
-        && talkerAuthorityIdentityIntact(freshAuthority.task, freshAuthority);
-      const turnTupleUnchanged = ds!.managedTurnOrigin?.turnId === entryTurnId
-        && ds!.managedTurnOrigin?.capability === entryCapability
-        && ds!.workerGeneration === entryWorkerGeneration;
-      talkerAdmissionOk = authorityUnchanged && turnTupleUnchanged;
-    } catch {
-      talkerAdmissionOk = false;
+      if (candidates.length !== 1) {
+        return jsonRes(res, 400, { ok: false, error: 'schedule_self_ambiguous' });
+      }
+      id = candidates[0]!.task.id;
     }
-    if (!talkerAdmissionOk || !freshAuthority) {
-      return jsonRes(res, 403, { ok: false, error: 'schedule_talker_manage_denied' });
-    }
-    // Adopt the fresh record so later enabled/state/scope checks (notably run's
-    // paused-task gate) see a pause that landed during the admission wait.
-    authority = freshAuthority;
   }
-  let providerActorAdmin = false;
-  // A private result task stores the virtual execution anchor as chatId, while
-  // its creator still manages it from the real source conversation recorded in
-  // creatorChatId. Management mutations must accept that authenticated source
-  // binding instead of comparing against the virtual anchor directly.
-  const taskBoundToSession = !!ds && !!authority && (
-    authority.task.chatId === ds.chatId
-    || (isSchedulePrivateDelivery(authority.task.resultDelivery)
-      && authority.task.creatorChatId === ds.chatId)
-  );
-  if (providerActor) {
-    const providerTurnId = ds!.managedTurnOrigin?.turnId;
-    const providerGeneration = ds!.workerGeneration;
-    const providerCapability = ds!.managedTurnOrigin?.capability;
-    if (!providerTurnId || providerGeneration === undefined || !providerCapability
-      || !authority || authority.kind !== 'direct'
-      || !taskBoundToSession
-      || authority.controlOpenId !== remoteRunnerControllerOpenId
-      || !getDashboardAdminOpenIds(ds!.larkAppId).includes(remoteRunnerControllerOpenId)) {
-      return jsonRes(res, 403, { ok: false, error: 'schedule_mutation_operator_denied' });
-    }
-    const controlUnionId = await resolveUnionIdFromOpenId(
-      ds!.larkAppId,
-      remoteRunnerControllerOpenId,
-    ) ?? undefined;
-    if (!controlUnionId || authority.controlUnionId !== controlUnionId
-      || (ds!.chatType === 'group'
-        && !(await listChatMemberOpenIds(ds!.larkAppId, ds!.chatId))
-          .includes(remoteRunnerControllerOpenId))) {
-      return jsonRes(res, 403, { ok: false, error: 'schedule_mutation_operator_denied' });
-    }
-    const currentCaller = scheduleCallerForTurn(ds!, providerTurnId);
-    if (ds!.managedTurnOrigin?.turnId !== providerTurnId
-      || ds!.managedTurnOrigin?.capability !== providerCapability
-      || ds!.workerGeneration !== providerGeneration
-      || currentCaller?.senderType !== 'bot'
-      || currentCaller.requestLarkAppId !== ds!.larkAppId) {
-      return jsonRes(res, 409, { ok: false, error: 'schedule_mutation_turn_changed' });
-    }
-    providerActorAdmin = true;
-  }
-  // Topic cleanup belongs to the bot service authority, so only a bot turn
-  // uses it. People keep the ordinary rules: an administrator manages the task
-  // through the current-human path above, anyone else in the topic is refused.
-  const botPolicyTopicManager = !!ds && caller?.senderType === 'bot'
-    && caller.requestLarkAppId === ds.larkAppId && authority?.kind === 'delegated'
-    && authority.grantId?.startsWith('bot-policy:') === true && authority.selfManage
-    && authority.task.chatId === ds.chatId && !!authority.task.rootMessageId
-    // The topic of this turn, computed exactly as the delegated-add route did
-    // when it stored the task's rootMessageId (not the session's first anchor,
-    // which in a chat-scope session is just its first message).
-    && authority.task.rootMessageId === (pickTurnReplyTarget(ds.session, turnId)?.rootMessageId
-      ?? ((ds.scope ?? ds.session.scope) === 'thread' ? ds.session.rootMessageId : undefined))
-    && (action === 'pause' || action === 'remove');
-  // A scheduled turn may close its own task: pause/remove, or `done` for an
-  // until-done task reporting that the awaited work is finished.
-  const potentialScheduledSelfManager = (!!ds && scheduledTaskId === id
-    && (action === 'pause' || action === 'remove' || action === 'done')) || botPolicyTopicManager;
-  if (!hostAdmin && !currentHumanAdmin && !currentHumanTalkerOwner && !providerActorAdmin
-    && !potentialScheduledSelfManager) {
-    // Distinguish an authenticated human who lacks operator/creator permission
-    // from a turn with no current human (bot/scheduled turn): returning
-    // `current_human_required` when a human actually spoke misleads both the
-    // agent and the user into thinking the thread lost human binding.
-    return jsonRes(res, 403, {
-      ok: false,
-      error: currentHuman
-        ? 'schedule_mutation_operator_denied'
-        : 'schedule_mutation_current_human_required',
-    });
-  }
+  if (!id) return jsonRes(res, 400, { ok: false, error: 'invalid_schedule_mutation' });
+
+  const authority = scheduleAuthorityStore.getRecord(appId, id);
   if (!authority) return jsonRes(res, 404, { ok: false, error: 'schedule_not_found' });
-  if (potentialScheduledSelfManager && action === 'remove' && authority.state === 'revoked') {
+
+  if (resolved.mode === 'session') {
+    const currentTaskScope = projectDaemonTaskScope(
+      resolved.sessionScope, resolved.ds, authority, action as ScheduleScopeAction,
+    );
+    const scopeDecision = assertTaskScope(resolved.sessionScope, currentTaskScope, action as ScheduleScopeAction);
+    if (!scopeDecision.ok) {
+      return jsonRes(res, scopeDecision.status, { ok: false, error: scopeDecision.code, detail: scopeDecision.reason });
+    }
+  }
+
+  if (action === 'remove' && authority.state === 'revoked') {
     return jsonRes(res, 200, { ok: true, replay: true });
   }
-  const scheduledSelfManager = potentialScheduledSelfManager
-    && (authority.kind === 'direct'
-      || (authority.kind === 'delegated' && authority.selfManage));
-  if (potentialScheduledSelfManager && !scheduledSelfManager) {
-    return jsonRes(res, 403, { ok: false, error: 'schedule_self_manage_denied' });
+  if (authority.state === 'revoked') {
+    return jsonRes(res, 404, { ok: false, error: 'schedule_not_found' });
   }
-  if (scheduledSelfManager) {
-    const cleanupTurnId = ds!.managedTurnOrigin?.turnId;
-    const cleanupCapability = ds!.managedTurnOrigin?.capability;
-    const cleanupGeneration = ds!.workerGeneration;
-    try {
-      await authorizeScheduleSelfManage(authority, {
-        selfManageEnabled: readGlobalConfig().scheduleDelegation?.selfManageEnabled === true,
-        validateBotGrant: record => assertScheduleBotGrantActive(record, readGlobalConfig().scheduleDelegation),
-        targetChatId: ds!.chatId,
-        scheduledTurnId: cleanupTurnId,
-        executionSession: ds!.session,
-        allowPaused: botPolicyTopicManager,
-        adminOpenIds: getDashboardAdminOpenIds(appId),
-        currentAdminOpenIds: () => getDashboardAdminOpenIds(appId),
-        resolveTargetOpenId: async unionId => {
-          const resolved = await resolveTargetAppOpenId(appId, unionId);
-          return resolved.status === 'resolved' ? resolved.openId : undefined;
-        },
-        listChatMemberOpenIds: chatId => listChatMemberOpenIds(appId, chatId),
-      });
-      if ((botPolicyTopicManager || scheduledTaskId === id) && (ds!.managedTurnOrigin?.turnId !== cleanupTurnId
-        || ds!.managedTurnOrigin?.capability !== cleanupCapability
-        || ds!.workerGeneration !== cleanupGeneration)) {
-        return jsonRes(res, 409, { ok: false, error: 'schedule_mutation_turn_changed' });
+
+  const expectedFingerprint = scheduleTaskRevisionFingerprint(authority.task);
+  const auditEntry = resolved.mode === 'session'
+    ? {
+        sessionId: resolved.authority.sessionId,
+        turnId: resolved.authority.turnId,
+        dispatchAttempt: resolved.authority.dispatchAttempt,
+        workerGeneration: resolved.authority.workerGeneration,
+        action,
       }
-    } catch (error) {
-      return jsonRes(res, 403, {
-        ok: false,
-        error: 'schedule_self_manage_denied',
-        detail: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-  if (action === 'update' && authority.kind === 'delegated') {
-    return jsonRes(res, 403, { ok: false, error: 'delegated_schedule_reauthorization_required' });
-  }
-  // A capability-only caller borrows the current human administrator's
-  // authority, but the request bytes come from the (untrusted) agent. Keep it
-  // to the tasks this conversation could have created: same chat, and a
-  // workingDir within its reach. Otherwise it could run / pause / remove any
-  // task of this bot, or rewrite the prompt of one pinned to a wider directory
-  // and get that directory's readWrite at the next run — the escape
-  // capabilityScheduleWorkingDir closes on create. Self-management of the
-  // currently running scheduled task keeps its own authorization above.
-  if (!trustedHost && !scheduledSelfManager) {
-    if (!ds || !taskBoundToSession) {
-      return jsonRes(res, 403, { ok: false, error: 'schedule_mutation_scope_forbidden' });
-    }
-    if (!capabilityScheduleWorkingDir(ds, authority.task.workingDir)) {
-      return jsonRes(res, 403, { ok: false, error: 'schedule_working_dir_forbidden' });
-    }
-  }
-  let ok = false;
-  let error: string | undefined;
+    : { action };
+
   if (action === 'resume' && isUntilDoneClosed(authority.task)) {
     return jsonRes(res, 409, { ok: false, error: 'schedule_until_done_closed' });
   }
   if (action === 'done') {
+    if (resolved.mode === 'session') {
+      try { assertSessionCurrent(resolved.authority); }
+      catch (error) { return sendAuthorityError(res, error); }
+    }
     const note = typeof body.note === 'string'
       ? Array.from(body.note.trim()).slice(0, UNTIL_DONE_NOTE_MAX_CHARS).join('')
       : undefined;
-    const result = scheduler.completeTask(id, note);
-    return jsonRes(res, result.ok ? 200 : 409, {
-      ok: result.ok,
-      ...(result.replay ? { replay: true } : {}),
-      ...(result.error ? { error: result.error } : {}),
-    });
+    try {
+      const result = scheduler.completeTask(id, note, expectedFingerprint, auditEntry);
+      return jsonRes(res, result.ok ? 200 : 409, {
+        ok: result.ok,
+        ...(result.replay ? { replay: true } : {}),
+        ...(result.error ? { error: result.error } : {}),
+      });
+    } catch (error) {
+      if (error instanceof ScheduleTaskGenerationConflictError) {
+        return jsonRes(res, 409, { ok: false, error: 'schedule_task_generation_changed' });
+      }
+      throw error;
+    }
   }
   if (action === 'update') {
-    // Same compound operation as the Dashboard PATCH: a changed schedule is
-    // re-parsed with nextRunAt recomputed from now, and a configured
-    // precondition is kept and rebound to the edited task input.
     const parsedUpdate = readManagedScheduleUpdate(body);
     if (!parsedUpdate.ok) return jsonRes(res, 400, { ok: false, error: parsedUpdate.error });
-    // The create route applies talkerScheduleScopeError; the update verb must
-    // enforce the same boundary so a talker cannot first create an ordinary
-    // task and then inject private users / extra result chats (which route
-    // output outside the source conversation). Administrators and the trusted
-    // host keep the full field set.
-    if (currentHumanTalkerOwner && parsedUpdate.updates.resultDelivery !== undefined) {
-      return jsonRes(res, 403, { ok: false, error: 'schedule_talker_scope_invalid' });
+    if (resolved.mode === 'session') {
+      const mergedResultDelivery = parsedUpdate.updates.resultDelivery === null
+        ? undefined
+        : parsedUpdate.updates.resultDelivery ?? authority.task.resultDelivery;
+      const mergedTrigger = parsedUpdate.updates.messageTrigger === null
+        ? undefined
+        : parsedUpdate.updates.messageTrigger
+          ? { chatId: parsedUpdate.updates.messageTrigger.chatId ?? authority.task.chatId, senderIds: parsedUpdate.updates.messageTrigger.senderIds }
+          : authority.task.messageTrigger;
+      const nextTaskCandidate: ScheduledTask = {
+        ...authority.task,
+        ...(parsedUpdate.updates.prompt !== undefined ? { prompt: parsedUpdate.updates.prompt } : {}),
+        ...(parsedUpdate.updates.schedule !== undefined ? { schedule: parsedUpdate.updates.schedule } : {}),
+        ...(parsedUpdate.updates.silent !== undefined ? { silent: parsedUpdate.updates.silent } : {}),
+        resultDelivery: mergedResultDelivery,
+        messageTrigger: mergedTrigger as ScheduledTask['messageTrigger'],
+      };
+      const currentTaskScope = projectDaemonTaskScope(resolved.sessionScope, resolved.ds, authority, 'update');
+      const nextTaskScope = projectDaemonTaskScope(resolved.sessionScope, resolved.ds, authority, 'update', nextTaskCandidate);
+      const updateScopeDecision = assertUpdateScope(resolved.sessionScope, currentTaskScope, nextTaskScope);
+      if (!updateScopeDecision.ok) {
+        return jsonRes(res, updateScopeDecision.status, {
+          ok: false, error: updateScopeDecision.code, detail: updateScopeDecision.reason,
+        });
+      }
+      try { assertSessionCurrent(resolved.authority); }
+      catch (error) { return sendAuthorityError(res, error); }
     }
-    const result = applyManagedScheduleUpdate(id, appId, parsedUpdate.updates);
+    const result = applyManagedScheduleUpdate(id, appId, parsedUpdate.updates, {
+      expectedFingerprint,
+      audit: auditEntry,
+    });
     return result.ok
       ? jsonRes(res, 200, { ok: true, task: result.task })
       : jsonRes(res, 409, { ok: false, error: result.error });
   }
-  if (action === 'remove') ok = scheduler.removeTask(id);
-  else if (action === 'pause') ok = scheduler.disableTask(id);
-  else if (action === 'resume') ok = scheduler.enableTask(id);
-  else if (action === 'run') {
-    // Mirror the legacy CLI/JSON contract: a paused (manually disabled) task
-    // cannot be force-run; the operator must resume it first. The scheduler's
-    // dashboard entry is intentionally permissive, so gate here at the CLI/IPC
-    // mutation boundary rather than inside runTaskNow.
-    if (!authority.task.enabled) {
-      return jsonRes(res, 409, { ok: false, error: 'schedule_task_disabled' });
-    }
-    ok = scheduler.runTaskNow(id);
+
+  if (resolved.mode === 'session') {
+    try { assertSessionCurrent(resolved.authority); }
+    catch (error) { return sendAuthorityError(res, error); }
   }
-  return jsonRes(res, ok ? 200 : 409, { ok, ...(error ? { error } : !ok ? { error: 'not_found_or_denied' } : {}) });
+  if (action === 'run' && !authority.task.enabled) {
+    return jsonRes(res, 409, { ok: false, error: 'schedule_task_disabled' });
+  }
+  let ok = false;
+  try {
+    if (action === 'remove') ok = scheduler.removeTask(id, expectedFingerprint, auditEntry);
+    else if (action === 'pause') ok = scheduler.disableTask(id, expectedFingerprint, auditEntry);
+    else if (action === 'resume') ok = scheduler.enableTask(id, expectedFingerprint, auditEntry);
+    else if (action === 'run') ok = scheduler.runTaskNow(id, expectedFingerprint, auditEntry);
+  } catch (error) {
+    if (error instanceof ScheduleTaskGenerationConflictError) {
+      return jsonRes(res, 409, { ok: false, error: 'schedule_task_generation_changed' });
+    }
+    throw error;
+  }
+  return jsonRes(res, ok ? 200 : 409, { ok, ...(!ok ? { error: 'not_found_or_denied' } : {}) });
 });
 
 // ─── Workflow node handoff routes (design 2026-11-03 §7.2, §9.3) ─────────────
@@ -46327,13 +45921,6 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             scheduleAuthorityStore?.getRecord(effectiveAppId, task.id), { runId: executionContext.runId }) },
       );
       task = authorized.task;
-    } else if (authority.kind === 'direct' && isTalkerScheduledTask(authority.task)) {
-      // A talk-only creator's task: the bot switch, the person's talk access
-      // and group membership are re-checked before the run may enter a queue.
-      const talkerTarget = { chatId: task.chatId, chatType: talkerScheduleChatType(task) };
-      await authorizeTalkerScheduleRun(task, authority,
-        talkerScheduleRuntimeDeps(effectiveAppId, { ...talkerTarget, openId: authority.controlOpenId }),
-        talkerTarget);
     }
     let targetResults: ScheduleRunTargetResult[] | undefined;
     let precondition: ScheduledTaskPreconditionObservation = {
