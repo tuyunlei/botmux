@@ -4,7 +4,7 @@ import { PROPOSAL_CAPABILITIES } from '../grants.js';
 import type { EventV1 } from './contract.js';
 import { eventAllows, type EventObserver } from './grants.js';
 import type { PluginGrant } from '../grants.js';
-import { parseSubmission, proposalCapability, type Proposal, type SubmissionResult } from './proposal-contract.js';
+import { parseSubmission, proposalCapability, ProposalExecutionChangedError, type Proposal, type SubmissionResult } from './proposal-contract.js';
 import { ProposalStore, type NativeDisposition, type NativeRow } from './proposal-store.js';
 import { proposalTtl } from './policy.js';
 import { MESSAGE_RECEIVED, REACTION_CREATED, REACTION_DELETED } from './feishu-event-types.js';
@@ -28,6 +28,11 @@ const chatEvent = (type: string, chat: string) => ({
 /** Whether this plugin may answer this event with some proposal. */
 export function canPropose(observer: EventObserver, event: Omit<EventV1, 'seq'>): boolean {
   const reaction = event.providerType === REACTION_CREATED;
+  const selfApp = event.source?.kind === 'feishu'
+    && event.actor?.kind === 'app'
+    && !!event.actor.appId
+    && event.actor.appId === event.source.appId;
+  if (selfApp) return false;
   const human = event.actor?.kind === 'user' && !!event.actor.openId;
   const admittedApp = event.actor?.kind === 'app'
     && !!(event.actor.appId || event.actor.openId)
@@ -139,6 +144,7 @@ export async function drainProposals(
       eventAllows(observer.grant, 'turn.start.untrusted', event), eventAllows(observer.grant, 'turn.start.mentions_other', event),
       eventAllows(observer.grant, 'turn.start.trusted', event),
     ].join() : undefined;
+    let activeSource: { message: string; chat: string; revision: number } | { reactionMessage: string; chat: string } | undefined;
     try {
       const grant = findGrant();
       const reaction = event.providerType === REACTION_CREATED;
@@ -165,11 +171,13 @@ export async function drainProposals(
           ? messageId && Object.keys(proposal.target).length === 0 && isExclusive(event.scope.id)
             ? { reactionMessage: messageId, chat: event.scope.id } : undefined
           : startSource({ id, plugin, proposal, event }, observers(), grant, store);
-        const untrusted = !reaction && eventAllows(grant.grant, 'turn.start.untrusted', event);
+        const untrusted = !reaction && event.actor?.kind === 'user'
+          && eventAllows(grant.grant, 'turn.start.untrusted', event);
         if (!source || !host.canStart(event, { untrusted }) || !store.beginEffect(id, source)) {
           store.finish(id, 'denied');
           continue;
         }
+        activeSource = source;
         const flags = startFlags(grant);
         const options = {
           quiet: eventAllows(grant.grant, 'turn.start.quiet', event),
@@ -192,7 +200,18 @@ export async function drainProposals(
           && event.receivedAt + proposalTtl() > now());
         store.finish(id, result ? 'accepted' : 'denied', result);
       }
-    } catch {
+    } catch (error) {
+      const confirmedPreWriteSwitch = error instanceof ProposalExecutionChangedError
+        || (error instanceof Error && error.message === 'event_proposal_execution_changed')
+        || (typeof error === 'object' && error !== null
+          && (error as { confirmedNotWritten?: unknown }).confirmedNotWritten === true);
+      if (confirmedPreWriteSwitch) {
+        // Execution switched before any input reached the worker: keep the
+        // proposal queued and release native delegation so the next drain
+        // recomputes against the fresh active execution.
+        store.requeue(id, activeSource);
+        continue;
+      }
       // Any exception after execution began may indicate a lost provider ACK.
       store.finish(id, 'unknown');
     }

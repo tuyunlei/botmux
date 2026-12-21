@@ -356,7 +356,80 @@ export function scanSourceProject(options: ScanOptions): {
   };
 
   const program = ts.createProgram(absFiles, compilerOptions, host);
+  const checker = program.getTypeChecker();
   const foundEntrypoints = new Set<string>();
+
+  const unwrapExpr = (expr: ts.Expression): ts.Expression => {
+    let cur = expr;
+    while (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isNonNullExpression(cur)) {
+      cur = cur.expression;
+    }
+    return cur;
+  };
+
+  const resolveCalleeFunction = (expr: ts.Expression): ts.FunctionLikeDeclaration | undefined => {
+    const target = unwrapExpr(expr);
+    if (ts.isArrowFunction(target) || ts.isFunctionExpression(target)) return target;
+    let sym = checker.getSymbolAtLocation(target);
+    if (!sym) return undefined;
+    if (sym.flags & ts.SymbolFlags.Alias) {
+      sym = checker.getAliasedSymbol(sym);
+    }
+    for (const decl of sym.declarations ?? []) {
+      if (ts.isFunctionDeclaration(decl) || ts.isMethodDeclaration(decl) || ts.isFunctionExpression(decl) || ts.isArrowFunction(decl)) {
+        return decl;
+      }
+      if (ts.isVariableDeclaration(decl) && decl.initializer) {
+        const init = unwrapExpr(decl.initializer);
+        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return init;
+      }
+    }
+    return undefined;
+  };
+
+  const functionTouchesField = (
+    fn: ts.FunctionLikeDeclaration,
+    fields: ReadonlySet<string>,
+    depth = 0,
+    seen = new Set<ts.FunctionLikeDeclaration>(),
+  ): string | undefined => {
+    if (!fn.body || depth > 3 || seen.has(fn)) return undefined;
+    seen.add(fn);
+    let hit: string | undefined;
+    const scan = (node: ts.Node) => {
+      if (hit) return;
+      const member = accessedMemberName(node);
+      if (member && fields.has(member)) {
+        hit = member;
+        return;
+      }
+      if (ts.isCallExpression(node)) {
+        const callee = resolveCalleeFunction(node.expression);
+        if (callee) {
+          hit = functionTouchesField(callee, fields, depth + 1, seen);
+          if (hit) return;
+        }
+      }
+      if (ts.isFunctionLike(node) && node !== fn) {
+        // Inline callback directly inside comparator body is still part of comparator.
+        if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+          ts.forEachChild(node, scan);
+        }
+        return;
+      }
+      ts.forEachChild(node, scan);
+    };
+    scan(fn.body);
+    return hit;
+  };
+
+  const isZeroLiteral = (expr: ts.Expression): boolean => {
+    const u = unwrapExpr(expr);
+    return ts.isNumericLiteral(u) && Number(u.text) === 0;
+  };
+
+  const isFilterLengthText = (text: string): boolean =>
+    /\.filter\([\s\S]*\)\.length\b/.test(text) && /(?:task|turn|owner|service|sender)/i.test(text);
 
   const emit = (rule: GuardRule, file: string, sourceFile: ts.SourceFile, node: ts.Node, symbol: string, message: string) => {
     const fnName = enclosingFunctionName(node);
@@ -489,6 +562,38 @@ export function scanSourceProject(options: ScanOptions): {
 
     const localSourceAliases = new Set<string>();
     const localDeliveryAliases = new Set<string>();
+    const localFilterCounts = new Map<string, string>();
+    const resolveFilterCountExpr = (
+      expr: ts.Expression,
+      seen = new Set<ts.Symbol | string>(),
+    ): string | undefined => {
+      const u = unwrapExpr(expr);
+      const text = u.getText(sf);
+      if (isFilterLengthText(text)) return text;
+      if (ts.isIdentifier(u)) {
+        const sym = checker.getSymbolAtLocation(u);
+        if (sym && !seen.has(sym)) {
+          seen.add(sym);
+          for (const decl of sym.declarations ?? []) {
+            if (ts.isVariableDeclaration(decl) && decl.initializer) {
+              const hit = resolveFilterCountExpr(decl.initializer, seen);
+              if (hit) return hit;
+            }
+          }
+        }
+        if (!seen.has(u.text) && localFilterCounts.has(u.text)) {
+          seen.add(u.text);
+          return localFilterCounts.get(u.text);
+        }
+      }
+      if (ts.isBinaryExpression(u)) {
+        return resolveFilterCountExpr(u.left, seen) ?? resolveFilterCountExpr(u.right, seen);
+      }
+      if (ts.isConditionalExpression(u)) {
+        return resolveFilterCountExpr(u.whenTrue, seen) ?? resolveFilterCountExpr(u.whenFalse, seen);
+      }
+      return undefined;
+    };
 
     const visit = (node: ts.Node) => {
       // Collect exported required entrypoints & track destructured aliases
@@ -497,6 +602,10 @@ export function scanSourceProject(options: ScanOptions): {
           const key = `${rel}:${node.name.text}`;
           if (requiredEntrypoints.some(e => `${e.file}:${e.symbol}` === key)) {
             foundEntrypoints.add(key);
+          }
+          if (isQuotaStore && node.initializer) {
+            const countExpr = resolveFilterCountExpr(node.initializer);
+            if (countExpr) localFilterCounts.set(node.name.text, countExpr);
           }
         } else if (isOrdinary && node.initializer && ts.isObjectBindingPattern(node.name)) {
           for (const el of node.name.elements) {
@@ -580,20 +689,50 @@ export function scanSourceProject(options: ScanOptions): {
       if (isQuotaStore && ts.isStringLiteralLike(node) && /SELECT\s+COUNT\s*\(/i.test(node.text) && /(?:owner|turn_id|service|kind)/i.test(node.text)) {
         emit('P2', rel, sf, node, 'conditional-count-sql', `Conditional quota COUNT SQL is forbidden in '${rel}'`);
       }
+      if (isQuotaStore && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) {
+        const countExpr = resolveFilterCountExpr(node.right);
+        if (countExpr) localFilterCounts.set(node.left.text, countExpr);
+      }
       if (isQuotaStore && ts.isBinaryExpression(node)
         && (node.operatorToken.kind === ts.SyntaxKind.GreaterThanEqualsToken
-          || node.operatorToken.kind === ts.SyntaxKind.GreaterThanToken)) {
-        const leftText = node.left.getText(sf);
-        if (/\.filter\([\s\S]*\)\.length\b/.test(leftText) && /(?:task|turn|owner|service|sender)/i.test(leftText)) {
-          emit('P2', rel, sf, node, 'task-count-cap', `Task-count cap comparison '${leftText}' is forbidden in '${rel}'`);
+          || node.operatorToken.kind === ts.SyntaxKind.GreaterThanToken
+          || node.operatorToken.kind === ts.SyntaxKind.LessThanEqualsToken
+          || node.operatorToken.kind === ts.SyntaxKind.LessThanToken)) {
+        const isGreaterOp = node.operatorToken.kind === ts.SyntaxKind.GreaterThanEqualsToken
+          || node.operatorToken.kind === ts.SyntaxKind.GreaterThanToken;
+        const leftHit = resolveFilterCountExpr(node.left);
+        const rightHit = resolveFilterCountExpr(node.right);
+        const isEmptinessCheck = (leftHit && !rightHit && (
+          (node.operatorToken.kind === ts.SyntaxKind.GreaterThanToken && isZeroLiteral(node.right))
+          || (node.operatorToken.kind === ts.SyntaxKind.LessThanEqualsToken && isZeroLiteral(node.right))
+        )) || (rightHit && !leftHit && (
+          (node.operatorToken.kind === ts.SyntaxKind.LessThanToken && isZeroLiteral(node.left))
+          || (node.operatorToken.kind === ts.SyntaxKind.GreaterThanEqualsToken && isZeroLiteral(node.left))
+        ));
+        if ((leftHit && isGreaterOp && !isEmptinessCheck)
+          || (rightHit && !isGreaterOp && !isEmptinessCheck)) {
+          const matchedText = leftHit ?? rightHit!;
+          emit('P2', rel, sf, node, 'task-count-cap', `Task-count cap comparison '${matchedText}' is forbidden in '${rel}'`);
         }
       }
 
       // P3: inside worker/daemon/cli/worker-pool, forbid sorting queue items by source classification fields
+      // (both inline callbacks and named comparator functions passed to .sort(cmp)).
       if (isWorkerOrDaemon) {
         const member = accessedMemberName(node);
         if (member && SOURCE_CLASSIFICATION_FIELDS.has(member) && isInFunctionCallNamed(node, new Set(['sort']))) {
           emit('P3', rel, sf, node, member, `Runtime entrypoint '${rel}' sorts by source field '${member}'`);
+        }
+        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+          && node.expression.name.text === 'sort' && node.arguments.length >= 1) {
+          const arg0 = unwrapExpr(node.arguments[0]!);
+          if (!ts.isArrowFunction(arg0) && !ts.isFunctionExpression(arg0)) {
+            const cmpFn = resolveCalleeFunction(arg0);
+            const hit = cmpFn ? functionTouchesField(cmpFn, SOURCE_CLASSIFICATION_FIELDS) : undefined;
+            if (hit) {
+              emit('P3', rel, sf, node, hit, `Runtime entrypoint '${rel}' sorts via named comparator touching source field '${hit}'`);
+            }
+          }
         }
       }
 
@@ -630,6 +769,18 @@ export function scanSourceProject(options: ScanOptions): {
           && prefixWrapperFunctions.get(node.expression.text) !== rel) {
           emit('P3', rel, sf, node, node.expression.text, `Ordinary decision calls prefix-classification wrapper '${node.expression.text}'`);
         }
+        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+          && (node.expression.name.text === 'sort' || node.expression.name.text === 'filter' || node.expression.name.text === 'find')
+          && node.arguments.length >= 1) {
+          const arg0 = unwrapExpr(node.arguments[0]!);
+          if (!ts.isArrowFunction(arg0) && !ts.isFunctionExpression(arg0)) {
+            const cmpFn = resolveCalleeFunction(arg0);
+            const hit = cmpFn ? functionTouchesField(cmpFn, SOURCE_CLASSIFICATION_FIELDS) : undefined;
+            if (hit) {
+              emit('P3', rel, sf, node, hit, `Ordinary decision passes named callback touching source field '${hit}'`);
+            }
+          }
+        }
         // Early return on missing messageId inside scope/queue decision modules
         if (isNoDeliveryAuth && ts.isIfStatement(node)) {
           const condText = node.expression.getText(sf);
@@ -657,6 +808,18 @@ export function scanSourceProject(options: ScanOptions): {
           const hit = deliveryWrapperFunctions.get(node.expression.text)!;
           if (isInsideCondition(node) || isInFunctionCallNamed(node, new Set(['filter', 'find', 'sort']))) {
             emit('P4', rel, sf, node, hit.field, `Auth/scope/queue module calls delivery helper '${node.expression.text}' (reads '${hit.field}')`);
+          }
+        }
+        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+          && (node.expression.name.text === 'sort' || node.expression.name.text === 'filter' || node.expression.name.text === 'find')
+          && node.arguments.length >= 1) {
+          const arg0 = unwrapExpr(node.arguments[0]!);
+          if (!ts.isArrowFunction(arg0) && !ts.isFunctionExpression(arg0)) {
+            const cmpFn = resolveCalleeFunction(arg0);
+            const hit = cmpFn ? functionTouchesField(cmpFn, DELIVERY_FIELDS) : undefined;
+            if (hit) {
+              emit('P4', rel, sf, node, hit, `Auth/scope/queue module passes named callback touching delivery field '${hit}'`);
+            }
           }
         }
       }
@@ -992,6 +1155,32 @@ describe('single-turn human parity AST guard (P1-P5)', () => {
         allowlist: [],
       });
       expect(renamedCap.violations.some(v => v.rule === 'P2' && v.file === 'src/core/scheduler.ts')).toBe(true);
+    });
+
+    it('catches named sort comparators and intermediate count-cap variables (r2 equivalent mutations)', () => {
+      const namedComparator = scanSourceProject({
+        files: baseFiles({
+          'src/worker.ts': 'function cmpQ(a: any, b: any) { return a.senderType === "user" ? -1 : 1; } export function orderQ(items: any[]) { return items.sort(cmpQ); }',
+        }),
+        allowlist: [],
+      });
+      expect(namedComparator.violations.some(v => v.rule === 'P3' && v.file === 'src/worker.ts' && v.symbol === 'senderType')).toBe(true);
+
+      const tempVarCap = scanSourceProject({
+        files: baseFiles({
+          'src/core/scheduler.ts': 'export function addQ(tasks: Array<{ owner?: string }>, owner: string) { const n = tasks.filter(t => t.owner === owner).length; if (n >= 20) throw new Error("cap"); }',
+        }),
+        allowlist: [],
+      });
+      expect(tempVarCap.violations.some(v => v.rule === 'P2' && v.file === 'src/core/scheduler.ts' && v.symbol === 'task-count-cap')).toBe(true);
+
+      const flippedTempVarCap = scanSourceProject({
+        files: baseFiles({
+          'src/core/scheduler.ts': 'export function addQ(tasks: Array<{ owner?: string }>, owner: string) { const n = tasks.filter(t => t.owner === owner).length; if (20 <= n) throw new Error("cap"); }',
+        }),
+        allowlist: [],
+      });
+      expect(flippedTempVarCap.violations.some(v => v.rule === 'P2' && v.file === 'src/core/scheduler.ts' && v.symbol === 'task-count-cap')).toBe(true);
     });
 
     it('accepts clean refactors, exact turnId equality, delivery chatId format check, and dedicated personal auth module', () => {

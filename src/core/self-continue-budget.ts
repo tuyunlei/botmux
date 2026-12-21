@@ -293,11 +293,12 @@ export class SelfContinueAdmissionController {
       this.trim();
       return { ok: true, replayed: false, delivered };
     } catch (error) {
-      const isUnknown = error instanceof SelfContinueOutcomeUnknownError
-        || (typeof error === 'object' && error !== null && (error as { outcomeUnknown?: unknown }).outcomeUnknown === true);
-      if (isUnknown) {
-        // Outcome unknown: retain both the reservation and the idempotency record
-        // so later retries must reconcile instead of writing a duplicate turn.
+      const isConfirmedPreWrite = error instanceof SelfContinuePreWriteError
+        || (typeof error === 'object' && error !== null && (error as { confirmedNotWritten?: unknown }).confirmedNotWritten === true);
+      if (!isConfirmedPreWrite) {
+        // Only confirmed pre-write rejections may refund. Any ordinary/unknown
+        // exception after dispatch may have written already: retain both the
+        // reservation and idempotency tombstone so retries cannot double-write.
         entry.unknown = true;
         entry.expiresAt = this.now() + SELF_CONTINUE_WINDOW_MS;
         throw error;

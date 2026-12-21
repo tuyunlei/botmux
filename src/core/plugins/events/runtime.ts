@@ -360,8 +360,12 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
         coverageGap('recipient_limit', recipients.length - boundedRecipients.length);
       }
       const { raw, ...normalized } = event;
-      const proposalRecipients = options.proposals && (!reaction || type === REACTION_CREATED) ? boundedRecipients.filter(observer => canPropose(observer, event))
-        .map(observer => observer.pluginId) : [];
+      const selfEvent = event.actor?.kind === 'app'
+        && (event.actor.appId === options.appId
+          || (!!event.actor.openId && event.actor.openId === projection.botOpenId));
+      const proposalRecipients = options.proposals && !selfEvent && (!reaction || type === REACTION_CREATED)
+        ? boundedRecipients.filter(observer => canPropose(observer, event)).map(observer => observer.pluginId)
+        : [];
       const stored = {
         ...(boundedRecipients.some(observer => eventAllows(observer.grant, 'raw', event)) ? event : normalized),
         ...(proposalRecipients.length ? { proposalRecipients } : {}),
@@ -384,17 +388,21 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
       return { kind: 'done' };
     }
     const { raw, proposalRecipients, reactionRefreshRecipients: _refresh, ...envelope } = event;
-    const propose = !!options.proposals && proposalRecipients?.includes(pluginId) === true && canPropose(observer, envelope);
     const actor = event.actor;
     const self = actor?.kind === 'app' && (actor.appId === options.appId
       || (!!actor.openId && actor.openId === options.botOpenId?.()));
+    const propose = !self && !!options.proposals
+      && proposalRecipients?.includes(pluginId) === true
+      && canPropose(observer, envelope);
     // A message router can judge another app's unclaimed message without
     // gaining a permit to start a turn from it.
-    const observeAppOutcome = !!options.proposals && actor?.kind === 'app' && !self
+    const observeAppOutcome = !self && !!options.proposals && actor?.kind === 'app'
       && event.provenance === 'live' && observer.proposeTypes?.has(event.providerType) === true
       && eventAllows(observer.grant, 'turn.start', envelope);
     let payload = raw !== undefined && eventAllows(observer.grant, 'raw', event) ? { ...envelope, raw } : envelope;
     let submitted = false;
+    let unsettledPending = false;
+    let settledDelegable = true;
     try {
       if ((propose || observeAppOutcome) && isMessageEvent(event.providerType) && event.subject?.kind === 'message') {
         const effects = proposalStore(true)!;
@@ -403,16 +411,18 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
         // (an edit the host acts on) makes that start fail at commit.
         const disposition = effects.native(event.subject.id);
         if (disposition?.state === 'pending') {
-          // Observation alone must not hold up later messages for the entire
-          // proposal window. An unsettled decision is reported as prohibited.
-          const wait = propose ? proposalTtl() : APP_NATIVE_OUTCOME_WAIT_MS;
+          // Separate short native-outcome wait from the 30-minute proposal TTL
+          // so an unsettled app message never stalls the whole chat lane.
+          const wait = (actor?.kind === 'app' || !propose) ? APP_NATIVE_OUTCOME_WAIT_MS : proposalTtl();
           const until = disposition.modified + wait;
           if (until > now()) return { kind: 'held', message: event.subject.id, until };
+          unsettledPending = true;
         }
         // The decline reason is a fact for every plugin; whether it is
         // delegable to this one depends on its grant (delegableFor).
         const shared = deliveryDisposition(disposition?.state) ?? 'prohibited';
         const delegable = delegableFor(observer.grant, envelope, disposition);
+        settledDelegable = delegable;
         const legacy = shared === 'eligible' && !observeAppOutcome && !delegable ? 'prohibited' : shared;
         const reason = disposition?.state === 'pending' ? 'unclassified'
           : disposition?.state === 'recalled' ? undefined : disposition?.reason ?? undefined;
@@ -425,13 +435,15 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
               ...(disposition?.talk ? { talk: disposition.talk } : {}), revision: disposition?.revision ?? 0 },
         };
       }
-      if (propose && !self) {
+      const allowPropose = propose && !self && !unsettledPending
+        && (actor?.kind !== 'app' || !isMessageEvent(event.providerType) || settledDelegable);
+      if (allowPropose) {
         proposalStore(true)!.permit(pluginId, payload, now());
       }
-      const intents = propose
+      const intents = allowPropose
         ? await options.deliver(pluginId, payload, abort.signal, true)
         : await options.deliver(pluginId, payload, abort.signal);
-      if (propose && intents?.length) {
+      if (allowPropose && intents?.length) {
         submitProposals(proposalStore(true)!, pluginId, intents, now());
         submitted = true;
       }

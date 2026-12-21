@@ -103,12 +103,12 @@ it('plans delivery: an append joins a running turn without claiming native confi
   expect(startDeliveryPlan(undefined, false)).toEqual({ queueAfterActiveTurn: true });
   expect(startDeliveryPlan('append', true)).toEqual({ queueAfterActiveTurn: false });
   expect(startDeliveryPlan('append', { phase: 'running', appendable: true, executionKey: 'turn-1#2' }))
-    .toEqual({ queueAfterActiveTurn: false, expectedExecutionKey: 'turn-1#2' });
+    .toEqual({ queueAfterActiveTurn: false, expectedExecutionKey: 'turn-1#2', expectedExecution: { executionKey: 'turn-1#2' } });
   expect(startDeliveryPlan('append', { phase: 'running', appendable: false, executionKey: 'turn-1#2' }))
     .toEqual({ queueAfterActiveTurn: true });
   expect(startDeliveryPlan('append', { phase: 'waiting', appendable: false, executionKey: 'turn-1#2' }))
-    .toEqual({ queueAfterActiveTurn: true, receipt: 'started' });
-  expect(startDeliveryPlan('append', false)).toEqual({ queueAfterActiveTurn: true, receipt: 'started' });
+    .toEqual({ queueAfterActiveTurn: true });
+  expect(startDeliveryPlan('append', false)).toEqual({ queueAfterActiveTurn: true });
 });
 
 it('accepts turn.append in an operator grant', () => {

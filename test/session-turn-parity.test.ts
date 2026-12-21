@@ -10,7 +10,22 @@ import { applyManagedScheduleUpdate } from '../src/core/schedule-managed-update.
 import { coalesceAutomaticScheduledInputs, mergeQueuedCliInput } from '../src/utils/pending-input-queue.js';
 import { ProposalStore } from '../src/core/plugins/events/proposal-store.js';
 import { startDeliveryPlan } from '../src/core/plugins/events/proposal-contract.js';
-import { canPropose, delegableFor } from '../src/core/plugins/events/proposals.js';
+import { canPropose, delegableFor, drainProposals, submitProposals } from '../src/core/plugins/events/proposals.js';
+import { createEventObserverRuntime } from '../src/core/plugins/events/runtime.js';
+import { EventJournal } from '../src/core/plugins/events/journal.js';
+import { proposalTtl } from '../src/core/plugins/events/policy.js';
+import { sweep } from './helpers/plugin-events.js';
+import { mkdirSync, renameSync } from 'node:fs';
+import { scheduleRunLogPath } from '../src/services/schedule-run-log-store.js';
+import {
+  removeTakenUnsentInputs,
+  saveUnsentInputs,
+  settleTakenUnsentInputs,
+  takeUnsentInputs,
+  coalesceTakenUnsentInputs,
+} from '../src/services/unsent-input-journal.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { scheduleTaskRevisionFingerprint, ScheduleTaskGenerationConflictError } from '../src/core/schedule-task-generation.js';
 import {
   activeExecution,
   assertSessionCurrent,
@@ -376,10 +391,16 @@ describe('single-turn session parity matrix (all sources)', () => {
 });
 
 describe('four blocking incident replays', () => {
-  it('replays 14:03 background finish removing an existing owner-created schedule while rejecting stale release', () => {
+  it('replays 14:03 background finish removing an existing owner-created schedule through scheduler, split cleanup, async observer, and revoked replay', async () => {
     const dataDir = makeTempDir('bmx-replay-1403-');
+    const prevDataDir = config.session.dataDir;
+    config.session.dataDir = dataDir;
     const store = ScheduleAuthorityStore.open(dataDir);
     try {
+      store.initializeApp('cli_app_a', []);
+      scheduler.setScheduleAuthorityStore(store);
+      scheduler.setOwnerFilter('cli_app_a', true);
+      scheduleStore.setScheduleScope('cli_app_a');
       const taskId = '1403beef';
       store.createDirect(
         makeTask({
@@ -401,8 +422,27 @@ describe('four blocking incident replays', () => {
           fixedRootMessageId: 'om_root_a',
         },
       );
+      // Bind active run anchor for the executing task, then verify a late old-run callback cannot overwrite a newer run.
+      expect(scheduler.bindActiveTaskRunAnchor({
+        appId: 'cli_app_a', taskId, chatId: 'oc_group_a', rootMessageId: 'om_root_a',
+        runId: 'run-new', sessionId: 'sess_1403', workerGeneration: 4,
+      })).toBe(true);
+      expect(scheduler.bindActiveTaskRunAnchor({
+        appId: 'cli_app_a', taskId, chatId: 'oc_group_a', rootMessageId: 'om_stale',
+        runId: 'run-old', sessionId: 'sess_1403', workerGeneration: 3,
+      })).toBe(false);
+      expect(store.getScopeBinding('cli_app_a', taskId)?.activeRunId).toBe('run-new');
 
-      // Running background host removes the task once.
+      // Inject log directory fault + async observer returning false first, then true.
+      const logPath = scheduleRunLogPath(taskId, 'cli_app_a');
+      mkdirSync(logPath, { recursive: true });
+      let observerCalls = 0;
+      let observerShouldAck = false;
+      scheduler.setScheduleRemovedObserver(async () => {
+        observerCalls++;
+        return observerShouldAck;
+      });
+
       const silentHostTurn = 'schedule:1403beef:aaaaaaaa-bbbb-cccc-dddd-000000001403';
       const { ds, registry, capability } = makeLiveDaemonSession({
         sessionId: 'sess_1403',
@@ -417,6 +457,7 @@ describe('four blocking incident replays', () => {
       );
       const scope = projectSessionScope(authority);
       const binding = store.getScopeBinding('cli_app_a', taskId)!;
+      const fp = scheduleTaskRevisionFingerprint(store.getRecord('cli_app_a', taskId)!.task, binding.activeRunVersion);
       expect(assertTaskScope(scope, {
         taskId,
         installationKey: binding.installationKey,
@@ -428,16 +469,38 @@ describe('four blocking incident replays', () => {
         targetRootMessageId: 'om_root_a',
       }, 'remove')).toEqual({ ok: true });
       assertSessionCurrent(authority);
-      expect(store.revoke('cli_app_a', taskId, undefined, {
+      expect(scheduler.removeTask(taskId, fp, {
         sessionId: 'sess_1403',
         turnId: silentHostTurn,
         workerGeneration: 4,
         action: 'remove',
       })).toBe(true);
+      await new Promise(resolve => setTimeout(resolve, 10));
       expect(store.getRecord('cli_app_a', taskId)?.state).toBe('revoked');
+      // Frozen pre-revocation anchor survives on revokedActiveRun* while live activeRunId is cleared.
+      const revokedBinding = store.getScopeBinding('cli_app_a', taskId)!;
+      expect(revokedBinding.activeRunId).toBeNull();
+      expect(revokedBinding.revokedActiveRunId).toBe('run-new');
+      // Unconfirmed async observer and failed log_cleanup stay pending independently.
+      expect(observerCalls).toBe(1);
+      expect(store.listPendingSidecars('cli_app_a', taskId).map(s => s.kind).sort())
+        .toEqual(['log_cleanup', 'removed_observer']);
 
-      // Duplicate remove checks scope and returns false (already revoked) without resurrecting.
-      expect(store.revoke('cli_app_a', taskId)).toBe(false);
+      // Observer confirms on retry; log_cleanup still failing does NOT re-invoke observer after it confirms.
+      observerShouldAck = true;
+      scheduler.flushPendingSidecars('cli_app_a', taskId);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(observerCalls).toBe(2);
+      expect(store.listPendingSidecars('cli_app_a', taskId).map(s => s.kind)).toEqual(['log_cleanup']);
+
+      // Fixing log path drains only log_cleanup without firing observer a third time.
+      renameSync(logPath, `${logPath}.saved`);
+      scheduler.flushPendingSidecars('cli_app_a', taskId);
+      expect(observerCalls).toBe(2);
+      expect(store.listPendingSidecars('cli_app_a', taskId)).toEqual([]);
+
+      // Duplicate remove returns false (already revoked) without resurrecting.
+      expect(scheduler.removeTask(taskId)).toBe(false);
       expect(store.getRecord('cli_app_a', taskId)?.state).toBe('revoked');
 
       // Silent host stays silent while an answer-requiring member still gets its own reply route.
@@ -454,7 +517,10 @@ describe('four blocking incident replays', () => {
       ds.managedTurnOrigin = undefined;
       expect(() => assertSessionCurrent(authority)).toThrowError(SessionAuthorityError);
     } finally {
+      scheduler.setScheduleRemovedObserver(undefined);
+      scheduler.setScheduleAuthorityStore(null);
       store.close();
+      config.session.dataDir = prevDataDir;
     }
   });
 
@@ -563,8 +629,10 @@ describe('four blocking incident replays', () => {
         targetRootMessageId: 'om_root_b',
       })).toEqual({ ok: true });
 
-      const updated = applyManagedScheduleUpdate(sharedId, 'cli_app_b', { schedule: '*/15 * * * *' });
+      const staleFp = scheduleTaskRevisionFingerprint(store.getRecord('cli_app_b', sharedId)!.task, bindingB.activeRunVersion);
+      const updated = applyManagedScheduleUpdate(sharedId, 'cli_app_b', { schedule: '*/15 * * * *' }, { expectedFingerprint: staleFp });
       expect(updated.ok).toBe(true);
+      expect(() => scheduler.runTaskNow(sharedId, staleFp)).toThrowError(ScheduleTaskGenerationConflictError);
       const updatedB = store.getRecord('cli_app_b', sharedId)!.task;
       expect(updatedB.schedule).toBe('*/15 * * * *');
       expect(updatedB.parsed.expr).toBe('*/15 * * * *');
@@ -633,9 +701,28 @@ describe('four blocking incident replays', () => {
     expect(queue.map(i => i.turnId)).toEqual([dupTurnId, 'om_b']);
     expect(dropped).toEqual([dupA2]);
     expect(dupA1.unsentInputRecovery).toEqual({ ids: ['r1', 'r2'], savedAtMs: 10 });
+
+    // Full worker journal recovery + double crash deduplicates logical unconfirmed items.
+    const jDir = makeTempDir('bmx-replay-journal-');
+    const jPath = join(jDir, 'replay.unsent.json');
+    const jItems = Array.from({ length: 5 }, (_, n) => ({
+      turnId: `schedule:a1b2c3d4:${String(n).padStart(8, '0')}-1234-1234-1234-123456789abc`,
+      content: `input${n}`, queueAfterActiveTurn: true as const,
+    }));
+    jItems.push({ ...jItems[2]!, content: 'dup' });
+    saveUnsentInputs(jPath, jItems, Date.now());
+    const scope = {
+      sessionId: 'replay', pendingMessages: [] as any[], restoredUnsentInputs: new Set<any>(),
+      unsentInputJournalPath: () => jPath, takeUnsentInputs, removeTakenUnsentInputs,
+      settleTakenUnsentInputs, coalesceTakenUnsentInputs, log: () => {}, send: () => {}, t: (k: string) => k,
+    };
+    const taken = loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', scope)({ cliId: 'codex' });
+    expect(taken.map((i: any) => i.content)).toEqual(['input0', 'input1', 'input2', 'input3', 'input4']);
+    expect(taken[2].unsentInputRecovery.ids).toHaveLength(2);
+    expect(takeUnsentInputs(jPath).unconfirmed.map(i => i.content)).toEqual(['input0', 'input1', 'input2', 'input3', 'input4']);
   });
 
-  it('replays Router busy append requiring native confirmation before writing appended and admitting app proposals without loops', () => {
+  it('replays Router busy append with execution_changed requeue, early/late confirmation ordering, short lane wait, and WAKE_ACTIVE checks', async () => {
     const { ds } = makeLiveDaemonSession({
       turnId: 'bg_wake_append',
       workerGeneration: 7,
@@ -658,19 +745,29 @@ describe('four blocking incident replays', () => {
       appendable: true,
     });
     // Plan omits `receipt` until native consumption actually confirms `appended`.
-    expect(startDeliveryPlan('append', exec)).toEqual({
+    expect(startDeliveryPlan('append', exec)).toMatchObject({
       queueAfterActiveTurn: false,
       expectedExecutionKey: 'bg_wake_append#2',
     });
 
-    // Confirming native consumption records `delivery: 'appended'` in ProposalStore.
     const dataDir = makeTempDir('bmx-proposal-confirm-');
     const pStore = new ProposalStore(dataDir, 'cli_app_a');
     try {
       const now = 1_795_555_000_000;
-      const ev = {
+      const grant = [{
+        events: ['im.message.receive_v1'],
+        scope: { chats: ['oc_group_a'] },
+        capabilities: ['observe' as const, 'turn.start' as const, 'turn.append' as const, 'turn.start.cross_thread' as const],
+      }];
+      const observer = {
+        pluginId: 'router',
+        types: new Set(['im.message.receive_v1']),
+        proposeTypes: new Set(['im.message.receive_v1']),
+        grant,
+      };
+      const mkEvent = (ch: string, msgId: string) => ({
         schemaVersion: 1 as const,
-        id: 'b'.repeat(64),
+        id: ch.repeat(64),
         seq: 1,
         source: { kind: 'feishu' as const, appId: 'cli_app_a' },
         scope: { kind: 'chat' as const, id: 'oc_group_a' },
@@ -680,48 +777,121 @@ describe('four blocking incident replays', () => {
         receivedAt: now,
         provenance: 'live' as const,
         actor: { kind: 'app' as const, appId: 'cli_peer_app', openId: 'ou_peer_bot' },
-        subject: { kind: 'message' as const, id: 'om_peer_1' },
+        subject: { kind: 'message' as const, id: msgId },
         nativeDisposition: 'eligible' as const,
         nativeRevision: 0,
-        data: { messageId: 'om_peer_1' },
-      };
-      pStore.beginNative('om_peer_1', 'oc_group_a', now);
-      pStore.settleNative('om_peer_1', 'eligible', now, 0, now);
-      pStore.permit('router', ev, now);
-      const res = pStore.enqueue('router', {
-        eventId: ev.id,
-        proposal: { kind: 'start', key: 'k1', target: { sessionId: 'sess_parity' }, input: 'hi', delivery: 'append' },
-      }, now);
-      expect(pStore.beginEffect(res.id)).toBe(true);
-      pStore.finish(res.id, 'accepted', { turnId: `trg_proposal_${res.id}`, sessionId: 'sess_parity' });
-      pStore.confirmDelivery(res.id, 'appended', { hostTurnId: 'bg_wake_append' });
-      expect(pStore.enqueue('router', {
-        eventId: ev.id,
-        proposal: { kind: 'start', key: 'k1', target: { sessionId: 'sess_parity' }, input: 'hi', delivery: 'append' },
-      }, now).details).toMatchObject({ delivery: 'appended', hostTurnId: 'bg_wake_append' });
+        data: { messageId: msgId },
+      });
 
-      const grant = [{
-        events: ['im.message.receive_v1'],
-        scope: { chats: ['oc_group_a'] },
-        capabilities: ['observe' as const, 'turn.start' as const, 'turn.append' as const],
-      }];
-      const observer = {
-        pluginId: 'router',
-        types: new Set(['im.message.receive_v1']),
-        proposeTypes: new Set(['im.message.receive_v1']),
-        grant,
-      };
-      expect(canPropose(observer, ev)).toBe(true);
-      expect(delegableFor(grant, ev, { state: 'eligible', reason: null, talk: 'allowed' })).toBe(true);
-      // Anti-loop guard: app reply to a pluginTurn stays rejected.
-      const loopEv = { ...ev, addressing: { repliesTo: { pluginTurn: true } } };
+      // 1. Execution switch requeues instead of losing input as unknown, then succeeds against new turn.
+      const evSwitch = mkEvent('1', 'om_peer_sw');
+      pStore.beginNative('om_peer_sw', 'oc_group_a', now);
+      pStore.settleNative('om_peer_sw', 'eligible', now, 0, now);
+      pStore.permit('router', evSwitch, now);
+      const sw = submitProposals(pStore, 'router', [{
+        eventId: evSwitch.id,
+        proposal: { kind: 'start', key: 'sw', target: { sessionId: 'sess_parity' }, input: 'hi', delivery: 'append' },
+      }], now)[0]!;
+      let attempt = 0;
+      await drainProposals(pStore, {
+        ready: () => true,
+        canStart: () => true,
+        action: async () => undefined,
+        start: async () => {
+          attempt++;
+          if (attempt === 1) throw new Error('event_proposal_execution_changed');
+          return { turnId: `trg_proposal_${sw.id}`, sessionId: 'sess_parity', expectedHostTurnId: 'next_turn' };
+        },
+      }, () => [observer], () => now);
+      expect(pStore.native('om_peer_sw')?.state).toBe('eligible');
+      expect(submitProposals(pStore, 'router', [{
+        eventId: evSwitch.id,
+        proposal: { kind: 'start', key: 'sw', target: { sessionId: 'sess_parity' }, input: 'hi', delivery: 'append' },
+      }], now)[0]?.state).toBe('queued');
+      await drainProposals(pStore, {
+        ready: () => true,
+        canStart: () => true,
+        action: async () => undefined,
+        start: async () => {
+          attempt++;
+          // Early confirmation before finish MUST survive, while wrong hostTurnId cannot overwrite.
+          pStore.confirmDelivery(sw.id, 'appended', { hostTurnId: 'next_turn' });
+          return { turnId: `trg_proposal_${sw.id}`, sessionId: 'sess_parity', expectedHostTurnId: 'next_turn' };
+        },
+      }, () => [observer], () => now);
+      expect(submitProposals(pStore, 'router', [{
+        eventId: evSwitch.id,
+        proposal: { kind: 'start', key: 'sw', target: { sessionId: 'sess_parity' }, input: 'hi', delivery: 'append' },
+      }], now)[0]?.details).toMatchObject({ delivery: 'appended', hostTurnId: 'next_turn' });
+
+      // 2. Late confirmation from a different host turn is rejected.
+      const evLate = mkEvent('2', 'om_peer_late');
+      pStore.beginNative('om_peer_late', 'oc_group_a', now);
+      pStore.settleNative('om_peer_late', 'eligible', now, 0, now);
+      pStore.permit('router', evLate, now);
+      const late = submitProposals(pStore, 'router', [{
+        eventId: evLate.id,
+        proposal: { kind: 'start', key: 'late', target: { sessionId: 'sess_parity' }, input: 'hi', delivery: 'append' },
+      }], now)[0]!;
+      expect(pStore.beginEffect(late.id)).toBe(true);
+      pStore.finish(late.id, 'accepted', { turnId: `trg_proposal_${late.id}`, sessionId: 'sess_parity', expectedHostTurnId: 'old' });
+      pStore.confirmDelivery(late.id, 'appended', { hostTurnId: 'other' });
+      expect(submitProposals(pStore, 'router', [{
+        eventId: evLate.id,
+        proposal: { kind: 'start', key: 'late', target: { sessionId: 'sess_parity' }, input: 'hi', delivery: 'append' },
+      }], now)[0]?.details?.delivery).toBeUndefined();
+
+      expect(canPropose(observer, evLate)).toBe(true);
+      expect(delegableFor(grant, evLate, { state: 'eligible', reason: null, talk: 'allowed' })).toBe(true);
+      // Anti-loop guard: app reply to a pluginTurn and self app stay rejected.
+      const loopEv = { ...evLate, addressing: { repliesTo: { pluginTurn: true } } };
       expect(canPropose(observer, loopEv)).toBe(false);
       expect(delegableFor(grant, loopEv, { state: 'eligible', reason: null, talk: 'allowed' })).toBe(false);
+      expect(canPropose(observer, { ...evLate, actor: { kind: 'app', appId: 'cli_app_a' } })).toBe(false);
     } finally {
       pStore.close();
     }
 
-    // Waiting-only or rotated worker generation cannot falsely report appendable execution.
+    // 3. Unsettled peer app message releases the lane within 3s, never blocking for 30m proposal TTL.
+    let at = 1_795_555_000_000;
+    const laneEvents: string[] = [];
+    const journal = new EventJournal(':memory:');
+    const laneDir = makeTempDir('bmx-replay-lane-');
+    const laneObs = {
+      pluginId: 'listener',
+      types: new Set(['im.message.receive_v1']),
+      proposeTypes: new Set(['im.message.receive_v1']),
+      grant: [{ events: ['im.message.receive_v1'], scope: { chats: ['oc_lane'] }, capabilities: ['observe' as const, 'turn.start' as const] }],
+    };
+    const rt = createEventObserverRuntime({
+      appId: 'cli_app_a',
+      observers: () => [laneObs],
+      deliver: async (_p, e) => { laneEvents.push(e.subject?.id ?? ''); return []; },
+      report: () => {},
+      now: () => at,
+      botOpenId: () => 'ou_self',
+      openJournal: () => journal,
+      closeJournal: () => {},
+      proposals: { dataDir: laneDir, host: { ready: () => true, canStart: () => true, start: async () => undefined, action: async () => undefined } },
+    });
+    try {
+      rt.native!.begin('om_a', 'oc_lane');
+      rt.tap('im.message.receive_v1', { sender: { sender_type: 'app', sender_id: { open_id: 'ou_peer' } }, message: { message_id: 'om_a', chat_id: 'oc_lane', chat_type: 'group', message_type: 'text', create_time: String(at - 1000), content: JSON.stringify({ text: 'test' }), mentions: [] } });
+      rt.native!.begin('om_b', 'oc_lane');
+      rt.tap('im.message.receive_v1', { sender: { sender_type: 'user', sender_id: { open_id: 'ou_user' } }, message: { message_id: 'om_b', chat_id: 'oc_lane', chat_type: 'group', message_type: 'text', create_time: String(at - 1000), content: JSON.stringify({ text: 'test' }), mentions: [] } });
+      rt.native!.settle('om_b', 'eligible');
+      await sweep(rt);
+      expect(laneEvents).toEqual([]);
+      at += 3_001;
+      expect(3_001).toBeLessThan(proposalTtl());
+      await sweep(rt);
+      expect(laneEvents).toEqual(['om_a', 'om_b']);
+    } finally {
+      await rt.close();
+      journal.close();
+    }
+
+    // Waiting-only or rotated worker generation cannot falsely report appendable execution or premature `started`.
     ds.activeExecutionState = {
       phase: 'waiting',
       workerGeneration: 7,
@@ -731,7 +901,6 @@ describe('four blocking incident replays', () => {
     expect(activeExecution(ds)?.appendable).toBe(false);
     expect(startDeliveryPlan('append', activeExecution(ds))).toEqual({
       queueAfterActiveTurn: true,
-      receipt: 'started',
     });
 
     ds.managedTurnOrigin = undefined;
