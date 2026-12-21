@@ -28800,14 +28800,25 @@ export function pluginProposalTriggerOptions(id: string, start: {
   expectedExecution?: ExpectedExecutionTuple;
   expectedTarget?: DaemonSession;
   resolveTarget?: () => DaemonSession | undefined;
+  onDispatchPrepared?: TriggerSessionInternalOptions['onDispatchPrepared'];
   delegatedMessage: NonNullable<TriggerSessionInternalOptions['delegatedMessage']>;
   feishuInputFragments?: TriggerSessionInternalOptions['feishuInputFragments'];
   delegatedMessageCaller?: TrustedCaller;
   authorized: () => boolean;
 }): TriggerSessionInternalOptions {
+  const expectedHostExecution = start.expectedExecution
+    ? {
+        ...(start.expectedExecution.sessionId !== undefined ? { sessionId: start.expectedExecution.sessionId } : {}),
+        ...(start.expectedExecution.workerGeneration !== undefined ? { workerGeneration: start.expectedExecution.workerGeneration } : {}),
+        ...(start.expectedExecution.turnId !== undefined ? { turnId: start.expectedExecution.turnId } : {}),
+        ...(start.expectedExecution.dispatchAttempt !== undefined ? { dispatchAttempt: start.expectedExecution.dispatchAttempt } : {}),
+      }
+    : undefined;
   return {
     stableTurnId: proposalTurnId(id), atMostOnce: true, queueBehindOpening: true,
     ...(start.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
+    ...(expectedHostExecution && Object.keys(expectedHostExecution).length > 0 ? { expectedHostExecution } : {}),
+    ...(start.onDispatchPrepared ? { onDispatchPrepared: start.onDispatchPrepared } : {}),
     delegatedMessage: start.delegatedMessage,
     ...(start.delegatedMessageCaller ? { delegatedMessageCaller: start.delegatedMessageCaller } : {}),
     ...(start.feishuInputFragments ? { feishuInputFragments: start.feishuInputFragments } : {}),
@@ -43702,22 +43713,34 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           if (sessionId && (!lockedTarget || lockedTarget.chatId !== chatId || lockedTarget.larkAppId !== cfg.larkAppId)) return;
           const lockedExec = activeExecution(lockedTarget);
           const plan = startDeliveryPlan(intent.delivery, lockedExec);
-          // Persist the expected execution tuple before dispatching so any early
-          // native confirmation can reconcile cleanly even across a daemon restart.
-          if (hasProposalStore(config.session.dataDir, cfg.larkAppId)) {
-            const expectedToPersist: ExpectedExecutionTuple | undefined = plan.expectedExecution
-              ?? (lockedTarget ? { sessionId: lockedTarget.session.sessionId, turnId: proposalTurnId(id) } : undefined);
-            if (expectedToPersist) {
-              let pStore: ProposalStore | undefined;
-              try {
-                pStore = new ProposalStore(config.session.dataDir, cfg.larkAppId);
-                pStore.recordExpectedExecution(id, { ...expectedToPersist });
-              } catch (error) {
-                logger.warn(`[event-observer] failed to persist expected execution for proposal ${id}: ${String(error)}`);
-              } finally {
-                try { pStore?.close(); } catch { /* ignore */ }
-              }
+          // Persist host append expectations separately from the proposal's own
+          // dispatch identity so early native receipts reconcile strictly per scope.
+          const persistExpected = (expected: { host?: ExpectedExecutionTuple; self?: ExpectedExecutionTuple }) => {
+            if (!hasProposalStore(config.session.dataDir, cfg.larkAppId)) return;
+            let pStore: ProposalStore | undefined;
+            try {
+              pStore = new ProposalStore(config.session.dataDir, cfg.larkAppId);
+              pStore.recordExpectedExecution(id, {
+                ...(expected.host ? { host: { ...expected.host } } : {}),
+                ...(expected.self ? { self: { ...expected.self } } : {}),
+              });
+            } catch (error) {
+              logger.warn(`[event-observer] failed to persist expected execution for proposal ${id}: ${String(error)}`);
+            } finally {
+              try { pStore?.close(); } catch { /* ignore */ }
             }
+          };
+          if (plan.expectedExecution || lockedTarget) {
+            persistExpected({
+              ...(plan.expectedExecution ? { host: plan.expectedExecution } : {}),
+              ...(lockedTarget ? {
+                self: {
+                  sessionId: lockedTarget.session.sessionId,
+                  ...(lockedTarget.workerGeneration !== undefined ? { workerGeneration: lockedTarget.workerGeneration } : {}),
+                  turnId: proposalTurnId(id),
+                },
+              } : {}),
+            });
           }
           const currentRequester = () => verifiedProposalCaller(event, cfg.larkAppId, trusted,
             (chat, openId, unionId) => evaluateTalk(cfg.larkAppId, chat, openId, undefined, unionId, 'group').allowed);
@@ -43735,6 +43758,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             ...(plan.expectedExecutionKey ? { expectedExecutionKey: plan.expectedExecutionKey } : {}),
             ...(plan.expectedExecution ? { expectedExecution: plan.expectedExecution } : {}),
             ...(plan.expectedExecution && lockedTarget ? { expectedTarget: lockedTarget } : {}),
+            onDispatchPrepared: (ctx) => {
+              persistExpected({
+                self: {
+                  sessionId: ctx.sessionId,
+                  workerGeneration: ctx.workerGeneration,
+                  turnId: ctx.turnId,
+                  ...(ctx.dispatchAttempt !== undefined ? { dispatchAttempt: ctx.dispatchAttempt } : {}),
+                },
+              });
+            },
             resolveTarget: () => route?.session ?? (sessionId ? findActiveBySessionId(sessionId) : undefined),
             delegatedMessage: route?.delegatedMessage
               ?? { messageId, replyRootId: sourceRoot ?? messageId, quoteOnly: !sourceRoot },

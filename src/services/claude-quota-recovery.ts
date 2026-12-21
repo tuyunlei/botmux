@@ -79,7 +79,10 @@ export function claudeQuotaRetryReady(episode: ClaudeQuotaEpisode, now: number):
  *  reset window warrants one fresh automatic attempt for the queue head. */
 export function claudeQuotaAutomaticWindowReady(episode: ClaudeQuotaEpisode, now: number): boolean {
   if (!episode.automaticAttempted) return false;
-  const anchorMs = Math.max(episode.limit.retryAtMs, episode.lastAutomaticAttemptAt ?? episode.at);
+  const anchorMs = Math.max(
+    episode.limit.retryAtMs,
+    episode.lastAutomaticAttemptAt ?? episode.lastAttemptAt ?? episode.at,
+  );
   return now - anchorMs >= CLAUDE_QUOTA_AUTOMATIC_RETRY_WINDOW_MS;
 }
 
@@ -163,7 +166,12 @@ export function advanceClaudeQuota(
       const nextUsedLogins = claim.changedLogin
         ? [...new Set([...(active.usedLogins ?? []), ...(active.login ? [active.login] : []), claim.changedLogin])]
         : active.usedLogins;
-      return { active: { ...active, ...(claim.automatic ? { automaticAttempted: true, lastAutomaticAttemptAt: signal.at } : {}),
+      const inheritedAutoAt = active.automaticAttempted && active.lastAutomaticAttemptAt === undefined
+        ? (active.lastAttemptAt ?? active.at)
+        : active.lastAutomaticAttemptAt;
+      return { active: { ...active, ...(claim.automatic
+        ? { automaticAttempted: true, lastAutomaticAttemptAt: signal.at }
+        : (inheritedAutoAt !== undefined ? { lastAutomaticAttemptAt: inheritedAutoAt } : {})),
         ...(nextUsedLogins ? { usedLogins: nextUsedLogins } : {}),
         lastAttemptAt: signal.at, claim: { ...claim, attemptedAt: signal.at } } };
     }
