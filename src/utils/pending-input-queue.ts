@@ -601,19 +601,10 @@ export function terminalReleasesDurableTurn(
 }
 
 /** Compatibility predicate for persisted `foreignBotInput` journal entries.
- *  Single-turn model: normalized purely on generic serial/ownership markers —
- *  never branches on `senderType`. */
-export function isHeldBotInput(item: PendingCliInput): boolean {
-  return item.foreignBotInput === true
-    && item.queueAfterActiveTurn === true
-    && !item.trustedCaller?.taskContinuation
-    && !item.taskContinuation
-    && item.dispatchAttempt === undefined
-    && !item.durablePrimaryInbox
-    && !item.queuedActivationToken
-    && !item.vcMeetingImTurnOrigin
-    && !item.codexAppDispatchId
-    && !(item.turnId && parseScheduledTurnId(item.turnId) !== null);
+ *  Single-turn model: legacy `foreignBotInput` markers never bypass explicit
+ *  serial (`queueAfterActiveTurn`) rules or create a separate queue lane. */
+export function isHeldBotInput(_item: PendingCliInput): boolean {
+  return false;
 }
 
 /** A schedule run (automatic, manual or legacy ownerless) queued behind the

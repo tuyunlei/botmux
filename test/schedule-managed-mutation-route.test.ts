@@ -274,11 +274,21 @@ describe('single-model schedule managed mutation route', () => {
     expect((await outOfScopeRevoked.run()).status).toBe(404);
 
     const byAnchor = harness({ action: 'remove', id: 'self', turnId: 'opaque_turn' });
+    byAnchor.ds.session.scheduledRuns = { opaque_turn: { taskId: 'a1b2c3d4', runId: 'run-1', turnId: 'opaque_turn' } };
+    byAnchor.ds.session.scheduledRunOutstanding = { opaque_turn: true };
     byAnchor.record.scopeBinding.activeRunId = 'run-1';
+    byAnchor.record.scopeBinding.activeRunSessionId = byAnchor.ds.session.sessionId;
     byAnchor.record.scopeBinding.activeRunChatId = 'oc_chat';
     byAnchor.record.scopeBinding.activeRunRootMessageId = 'om_root';
     expect((await byAnchor.run()).status).toBe(200);
     expect(byAnchor.scheduler.removeTask).toHaveBeenCalledWith('a1b2c3d4', expect.stringMatching(/^rev1:/), expect.any(Object));
+
+    const unboundOpaque = harness({ action: 'remove', id: 'self', turnId: 'opaque_turn' });
+    unboundOpaque.record.scopeBinding.activeRunId = 'run-1';
+    unboundOpaque.record.scopeBinding.activeRunChatId = 'oc_chat';
+    unboundOpaque.record.scopeBinding.activeRunRootMessageId = 'om_root';
+    expect((await unboundOpaque.run()).status).toBe(400);
+    expect((await unboundOpaque.run()).value.error).toBe('schedule_self_ambiguous');
   });
 
   it('rejects pause on revoked, run on paused, resume on closed until-done, and stale origin', async () => {
