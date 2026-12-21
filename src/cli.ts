@@ -52,8 +52,7 @@ import { buildReplyConsoleUrl } from './core/dashboard-url.js';
  *   botmux session-tmp status|root|idle-max-days — session scratch location and opt-in idle retention
  *   botmux bind|unbind — manage platform binding and platform-provided client defaults
  */
-import { authorizeOwnerlessScheduleCreator, authorizeScheduleOperator,
-  requireScheduleCreatorUnionId, requireScheduleOperatorAuthorization } from './core/schedule-creator-authorization.js';
+import { authorizeScheduleOperator, requireScheduleOperatorAuthorization } from './core/schedule-creator-authorization.js';
 import { messageTriggerFilterLines, messageTriggerFlagValues, messageTriggerLimitText, messageTriggerReceiptLines, readMessageTriggerFlags, readScheduleUpdate, SCHEDULE_UPDATE_USAGE, ScheduleUpdateHelpRequested, ScheduleUpdateUsageError, type ScheduleUpdateInput } from './cli/schedule-update.js';
 import { SCHEDULE_HELP_BODY } from './cli/schedule-help.js';
 import type { ManagedScheduleUpdateReceipt } from './core/schedule-managed-update.js';
@@ -410,7 +409,7 @@ import {
   readWorkflowSubmissionFiles,
   type WorkflowSubmissionPayload,
 } from './core/workflow-node-report.js';
-import { DISPATCH_USER_DELIVERY_ROUTE, DISPATCH_USER_MENTION_PREPARE_ROUTE, DISPATCH_USER_MENTION_BIND_ROUTE, SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE } from './core/dispatch-user-delegation.js';
+import { DISPATCH_USER_DELIVERY_ROUTE, DISPATCH_USER_MENTION_PREPARE_ROUTE, DISPATCH_USER_MENTION_BIND_ROUTE, SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_LIST_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE } from './core/dispatch-user-delegation.js';
 import { SANDBOX_RELAY_ROUTE_GATE_ENV, SANDBOX_SEND_ROUTE_AUTHORIZE_ROUTE } from './core/sandbox-send-route.js';
 import { scheduleIpcErrorMessage } from './core/schedule-ipc-errors.js';
 import {
@@ -7970,7 +7969,7 @@ async function postSessionCliIpc(
     // capability: the request/response HMACs use it strictly as local key material.
     if (!opts?.relayHeaders) throw new Error('Missing protected turn-reply envelope');
     Object.assign(headers, opts.relayHeaders);
-  } else if (!hostSecret || route === 'chat-manager' || route === 'project-workstream') {
+  } else if (!hostSecret || route === 'chat-manager' || route === 'project-workstream' || (opts && 'originClaim' in opts)) {
     const resolvedClaim = opts && 'originClaim' in opts
       ? opts.originClaim ?? null
       : (() => {
@@ -10526,287 +10525,6 @@ async function confinedSessionRow(sid: string): Promise<SessionData | undefined>
   } as unknown as SessionData;
 }
 
-/** The authenticated current-turn tuple this CLI preflight must bind to. */
-interface ScheduleCallerProvenance {
-  sessionId: string;
-  turnId: string;
-  callerOpenId: string;
-  larkAppId: string;
-}
-
-/**
- * Authorize a current-turn caller who is NOT the persisted session owner for a
- * schedule control operation. Two trust paths, identical to the ownerless
- * operate branch:
- *
- * - A daemon-written managed-origin proof is bound to the exact live tuple and
- *   carries the daemon's live allowlist verdict (`scheduleOperator`); an old
- *   daemon without the verdict fails closed rather than falling back.
- * - Without any origin capability (unsandboxed host PTY), the CLI reads the
- *   durable bot registry allowlist + resolution cache of the SAME bot. It must
- *   go through {@link loadBotConfigs} (BOTS_CONFIG-aware), not the hard-coded
- *   ~/.botmux/bots.json reader: the worker pins the daemon's live config onto
- *   CLI children via BOTS_CONFIG, and a custom-registry deployment would
- *   otherwise authorize against the wrong file and falsely deny the
- *   administrator (the #5259 custom-config shape).
- *
- * The daemon's task route repeats the authorization authoritatively; this is
- * the CLI-side preflight that keeps a non-operator from reaching IPC at all.
- */
-async function requireScheduleCallerOperator(input: {
-  dataDir: string;
-  appId: string;
-  provenance: ScheduleCallerProvenance;
-  attested?: ManagedOriginAttestation;
-  attest: () => Promise<ManagedOriginAttestation | undefined>;
-}): Promise<void> {
-  let attested = input.attested;
-  if (!attested) attested = await input.attest();
-  if (attested) {
-    if (attested.sessionId !== input.provenance.sessionId
-      || attested.turnId !== input.provenance.turnId
-      || attested.larkAppId !== input.provenance.larkAppId
-      || attested.callerOpenId !== input.provenance.callerOpenId) {
-      throw new Error('schedule creator provenance changed during authorization');
-    }
-    requireScheduleOperatorAuthorization(attested.scheduleOperator);
-    return;
-  }
-  // A config read failure fails closed as "no bot config", never as an allow.
-  let configuredBot: ReturnType<typeof loadBotConfigs>[number] | undefined;
-  try {
-    configuredBot = loadBotConfigs().find(bot => bot?.larkAppId === input.appId);
-  } catch {
-    // An unreadable/invalid registry fails closed as "no bot config"; the
-    // owning daemon re-checks against its live registry regardless.
-    configuredBot = undefined;
-  }
-  requireScheduleOperatorAuthorization(authorizeScheduleOperator({
-    callerOpenId: input.provenance.callerOpenId,
-    allowedUsers: configuredBot && (Array.isArray(configuredBot.allowedUsers)
-      ? configuredBot.allowedUsers.filter((entry: unknown): entry is string => typeof entry === 'string')
-      : []),
-    resolutionCache: readAllowedUsersResolveCache(input.dataDir, input.appId),
-  }));
-}
-
-/**
- * Resolve the session whose live CLI process is an authenticated ancestor.
- *
- * Routing commands may deliberately fall back to BOTMUX_SESSION_ID after a
- * detached/background launch, but task creator identity is authority: it must
- * never come from an environment-selected session row. Keep this lookup
- * marker-only so changing BOTMUX_SESSION_ID cannot borrow another session's
- * open_id/union_id.
- */
-async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' = 'create', targetTaskId?: string): Promise<CurrentSession | null> {
-  const dataDir = resolveDataDir();
-  let attested: ManagedOriginAttestation | undefined;
-  const attestCurrentOrigin = () => attestCurrentManagedOrigin(dataDir);
-  let provenance: {
-    sessionId: string;
-    turnId: string;
-    callerOpenId: string;
-    larkAppId: string;
-  } | null = null;
-  try {
-    provenance = resolveCurrentTurnProvenance({
-      dataDir,
-      envSessionId: process.env.BOTMUX_SESSION_ID,
-      requestMessageId: process.env.BOTMUX_REQUEST_MESSAGE_ID,
-    });
-  } catch (hostError) {
-    if (hostError instanceof HumanRequestSelectionError || process.env.BOTMUX_REQUEST_MESSAGE_ID !== undefined) throw hostError;
-    // A one-shot is marked completed as soon as its model turn is dispatched,
-    // before that turn has finished. Only in that exact state may the daemon's
-    // live process/turn proof bridge the short authorization window. Historical
-    // turns, manual pauses and legacy disabled rows remain rejected.
-    if (hostError instanceof CurrentTurnProvenanceError
-      && hostError.scheduledTurnAuthError === 'task_disabled') {
-      const marker = findLiveAncestorSessionContext(
-        dataDir, process.ppid, process.env.BOTMUX_SESSION_ID,
-      );
-      const scheduledSession = marker?.sessionId
-        ? loadSessions().get(marker.sessionId)
-        : undefined;
-      if (marker?.turnId && scheduledSession?.larkAppId) {
-        const daemonPort = (() => {
-          try {
-            return findDaemon(scheduledSession.larkAppId)?.ipcPort
-              ?? resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
-          } catch {
-            return resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
-          }
-        })();
-        if (daemonPort) {
-          const { resolveCurrentActor } = await import('./cli/current-actor.js');
-          await resolveCurrentActor({
-            ipcPort: daemonPort,
-            sessionId: marker.sessionId,
-            expectedScheduledTurnId: marker.turnId,
-          });
-          provenance = resolveCurrentTurnProvenance({
-            dataDir,
-            envSessionId: process.env.BOTMUX_SESSION_ID,
-            isScheduledTurnLive: turnId => turnId === marker.turnId,
-          });
-        }
-      }
-      if (!provenance) throw hostError;
-    } else {
-      // Linux bwrap deliberately hides the host PID namespace and shared marker
-      // directory. If this exact turn has a rotating managed-origin capability,
-      // exchange it for a daemon-written host proof instead of treating the
-      // absence of host ancestors as a detached call. A sandbox fixture/legacy
-      // session without that capability fails closed; a claimed BotMux session
-      // must never degrade to a standalone OWNERLESS task.
-      attested = await attestCurrentOrigin();
-      if (!attested?.callerOpenId || !attested.larkAppId) throw hostError;
-      provenance = {
-        sessionId: attested.sessionId,
-        turnId: attested.turnId,
-        callerOpenId: attested.callerOpenId,
-        larkAppId: attested.larkAppId,
-      };
-    }
-  }
-  if (!provenance) return null;
-  let stored: SessionData | undefined;
-  try { stored = loadSessions().get(provenance.sessionId); } catch { /* confined store: use the proof */ }
-  let s: Pick<SessionData, 'sessionId' | 'status' | 'larkAppId' | 'chatId' | 'rootMessageId'
-    | 'workingDir' | 'chatType' | 'scope' | 'ownerOpenId' | 'ownerUnionId'> | undefined = stored;
-  let attestedTurnRootMessageId: string | undefined;
-  if (!s) {
-    // Assistant mode denies the confined CLI the per-bot session store. The
-    // daemon's proof for this exact live turn carries the caller's own row.
-    attested ??= await attestCurrentOrigin();
-    const location = attested?.session;
-    if (location && attested!.sessionId === provenance.sessionId && attested!.turnId === provenance.turnId
-      && attested!.larkAppId === provenance.larkAppId && attested!.callerOpenId === provenance.callerOpenId) {
-      s = { sessionId: provenance.sessionId, larkAppId: provenance.larkAppId, ...location };
-      attestedTurnRootMessageId = location.turnRootMessageId;
-    }
-  }
-  if (!s || s.status !== 'active') throw new Error('authenticated schedule session is no longer active');
-  if (provenance.larkAppId !== s.larkAppId) throw new Error('schedule creator bot does not match the session');
-  // The current-turn provenance authenticates the human who actually invoked
-  // this command. A persisted session owner is useful when present, but older
-  // bot/schedule-created sessions can legitimately be ownerless. In that case
-  // bind the task to the authenticated caller only when the bot's live
-  // resolved allowlist still admits them. Never copy another session owner's
-  // union_id onto the caller.
-  let ownerUnionId: string | undefined;
-  const ownerMatches = !!s.ownerOpenId && provenance.callerOpenId === s.ownerOpenId;
-  if (ownerMatches) {
-    ownerUnionId = s.ownerUnionId;
-  } else if (!s.ownerOpenId && purpose === 'create') {
-    // Ownerless creation needs the caller's own union id (the daemon resolves
-    // the same verdict authoritatively). macOS can retain host ancestry while
-    // denying bots.json, so consult the managed origin even when PID
-    // provenance succeeded.
-    if (process.env.BOTMUX_REQUEST_MESSAGE_ID === undefined) attested ??= await attestCurrentOrigin();
-    if (attested) {
-      if (attested.sessionId !== provenance.sessionId || attested.turnId !== provenance.turnId
-        || attested.larkAppId !== provenance.larkAppId || attested.callerOpenId !== provenance.callerOpenId) {
-        throw new Error('schedule creator provenance changed during authorization');
-      }
-      ownerUnionId = requireScheduleCreatorUnionId(attested.scheduleCreator);
-    } else {
-      // Standalone host CLI retains its durable allowlist lookup. Managed CLI
-      // must never fall back from an unsupported/denied proof to host config.
-      const configuredBot = loadBotsJson().find(bot => bot?.larkAppId === s.larkAppId);
-      const caller = {
-        callerOpenId: provenance.callerOpenId,
-        allowedUsers: configuredBot && (Array.isArray(configuredBot.allowedUsers)
-          ? configuredBot.allowedUsers.filter((entry: unknown): entry is string => typeof entry === 'string')
-          : []),
-        resolutionCache: readAllowedUsersResolveCache(dataDir, s.larkAppId),
-      };
-      ownerUnionId = requireScheduleCreatorUnionId(authorizeOwnerlessScheduleCreator(caller));
-    }
-  } else {
-    if (process.env.BOTMUX_REQUEST_MESSAGE_ID === undefined) attested ??= await attestCurrentOrigin();
-    try {
-      await requireScheduleCallerOperator({
-        dataDir,
-        appId: s.larkAppId,
-        provenance,
-        attested,
-        attest: () => process.env.BOTMUX_REQUEST_MESSAGE_ID === undefined
-          ? attestCurrentOrigin()
-          : Promise.resolve(undefined),
-      });
-    } catch (operatorErr) {
-      // The check above is the administrator allowlist verdict. A talker task
-      // creator is not an administrator, but the daemon route already authorizes
-      // the complete talker predicate against the host authority record (live
-      // switch, personal-assistant exception, union, chat, membership). Mirroring
-      // that predicate here cannot work in a Lark fs sandbox: the registry that
-      // carries scheduleCreateByTalkers is masked from this CLI, and the
-      // schedules.json projection is CLI-writable rather than the authority
-      // record. This preflight therefore applies only the cheap identity/chat
-      // filter and defers the rest to the daemon; a caller that does not match
-      // a readable task keeps the local fail-closed refusal.
-      let talkerCandidate = false;
-      let projectionReadable = false;
-      if (purpose === 'operate' && targetTaskId) {
-        try {
-          const scheduleStore = await import('./services/schedule-store.js');
-          const { isTalkerScheduledTask } = await import('./core/schedule-talker.js');
-          const task = scheduleStore.getTask(targetTaskId, s.larkAppId);
-          // getTask() collapses an unreadable/masked projection to undefined.
-          // Probe the file itself so a sandbox mask is not mistaken for "this
-          // task is not the caller's".
-          try {
-            readFileSync(scheduleStore.scheduleFilePathFor(s.larkAppId), 'utf-8');
-            projectionReadable = true;
-          } catch {
-            projectionReadable = false;
-          }
-          talkerCandidate = !!task
-            && isTalkerScheduledTask(task)
-            && task.ownerOpenId === provenance.callerOpenId
-            && !!task.ownerUnionId
-            && task.chatId === s.chatId;
-        } catch {
-          projectionReadable = false;
-          talkerCandidate = false;
-        }
-      }
-      const proofBound = !!attested
-        && attested.sessionId === provenance.sessionId
-        && attested.turnId === provenance.turnId
-        && attested.larkAppId === provenance.larkAppId
-        && attested.callerOpenId === provenance.callerOpenId;
-      // Personal-assistant confinement redirects BOT_HOME to the owner's user
-      // home and denies the bot-level session store + schedules projection; the
-      // session row is absent and `s` is built from the verified proof location.
-      // In that shape (or whenever the projection is masked) the CLI cannot
-      // evaluate the predicate, so defer to the authoritative daemon route.
-      const proofOnlyConfined = !stored && !!attested?.session;
-      const deferToDaemon = !talkerCandidate
-        && proofBound
-        && (proofOnlyConfined || !projectionReadable);
-      if (!talkerCandidate && !deferToDaemon) throw operatorErr;
-    }
-  }
-  return {
-    sessionId: s.sessionId,
-    turnId: provenance.turnId,
-    chatId: s.chatId,
-    rootMessageId: s.rootMessageId,
-    scheduleRootMessageId: s.scope === 'chat'
-      ? (stored ? pickTurnReplyTarget(stored, provenance.turnId)?.rootMessageId : attestedTurnRootMessageId)
-      : s.rootMessageId,
-    workingDir: s.workingDir,
-    larkAppId: s.larkAppId,
-    chatType: s.chatType,
-    scope: s.scope,
-    ownerOpenId: provenance.callerOpenId,
-    ownerUnionId,
-  };
-}
-
 /** Pick a value from --flag <value> or --flag=value style args. */
 function argValue(args: string[], ...flags: string[]): string | undefined {
   for (let i = 0; i < args.length; i++) {
@@ -11233,8 +10951,36 @@ Context flags: --session-id, --lark-app-id, --chat-id, --working-dir/--repo`);
   process.exit(1);
 }
 
+async function resolveScheduleSession(): Promise<{
+  session: CurrentSession | null;
+  originClaim: ManagedOriginCapabilityClaim | null;
+  hasSessionClue: boolean;
+}> {
+  const dataDir = resolveDataDir();
+  const hasSessionClue = Boolean(
+    process.env.BOTMUX_SESSION_ID
+    || process.env.BOTMUX_SEND_RELAY
+    || process.env.BOTMUX_ORIGIN_CHANNEL_ID
+    || process.env.BOTMUX_MANAGED_ORIGIN_CAPABILITY
+    || process.env.BOTMUX_TURN_ID,
+  );
+  const current = await detectCurrentSession() ?? await detectConfinedCurrentSession();
+  if (!current) {
+    if (hasSessionClue) {
+      throw new Error('当前处于受管会话上下文，但无法定位活会话；拒绝降级为宿主终端或本地文件操作。');
+    }
+    return { session: null, originClaim: null, hasSessionClue: false };
+  }
+  const claim = readManagedOriginCapability(
+    dataDir,
+    current.sessionId,
+    process.env.BOTMUX_SEND_RELAY,
+    process.env.BOTMUX_ORIGIN_CHANNEL_ID,
+  ) ?? null;
+  return { session: current, originClaim: claim, hasSessionClue: true };
+}
+
 async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
-  const requestMessageId = process.env.BOTMUX_REQUEST_MESSAGE_ID;
   const remoteRunnerSessionTool = rest.includes('--remote-runner-session-tool');
   if (remoteRunnerSessionTool && process.env.BOTMUX_HOST_RELAY_AUTHORIZED !== '1') {
     console.error('botmux schedule refused: --remote-runner-session-tool requires the owning worker\'s live turn authority');
@@ -11246,14 +10992,6 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     && !!process.env.BOTMUX_TURN_ID;
   if (remoteRunnerSessionTool && !trustedRemoteRunnerRelay) {
     console.error('botmux schedule refused: the Remote Runner relay is missing its frozen session/turn');
-    process.exit(1);
-  }
-  const remoteRunnerControllerOpenId = trustedRemoteRunnerRelay
-    ? process.env.BOTMUX_REMOTE_RUNNER_CONTROLLER_OPEN_ID?.trim()
-    : undefined;
-  if (remoteRunnerControllerOpenId
-      && !/^ou_[A-Za-z0-9_-]{1,160}$/.test(remoteRunnerControllerOpenId)) {
-    console.error('botmux schedule refused: Remote Runner controller identity is invalid');
     process.exit(1);
   }
   rest = rest.filter(arg => arg !== '--remote-runner-session-tool');
@@ -11291,6 +11029,9 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
   // writes to the right file even when invoked outside the daemon env.
   process.env.SESSION_DATA_DIR ??= resolveDataDir();
 
+  const resolvedSchedule = trustedRemoteRunnerRelay
+    ? (() => undefined)()
+    : await resolveScheduleSession();
   const frozenRelaySession = trustedRemoteRunnerRelay
     ? await detectCurrentSession()
     : undefined;
@@ -11298,6 +11039,15 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     console.error('botmux schedule refused: the Remote Runner relay session is unavailable');
     process.exit(1);
   }
+  const scheduleSession = frozenRelaySession ?? resolvedSchedule?.session ?? null;
+  const frozenOriginClaim: ManagedOriginCapabilityClaim | null = frozenRelaySession
+    ? (readManagedOriginCapability(
+        resolveDataDir(),
+        frozenRelaySession.sessionId,
+        process.env.BOTMUX_SEND_RELAY,
+        process.env.BOTMUX_ORIGIN_CHANNEL_ID,
+      ) ?? null)
+    : (resolvedSchedule?.originClaim ?? null);
 
   const scheduler = await import('./core/scheduler.js');
   const scheduleStore = await import('./services/schedule-store.js');
@@ -11354,29 +11104,43 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     return;
   }
   if (!sub || sub === 'list' || sub === 'ls') {
+    const filter = argValue(rest, '--chat-id');
     let tasks: ReturnType<typeof scheduleStore.listTasksStrict>;
-    try {
-      tasks = cliScopeAppId
-        ? scheduleStore.listTasksStrict()
-        : scheduleStore.listTasksForBots(allBotAppIds());
-    } catch (error) {
-      // Never print "no tasks" for a store this process cannot read: inside a
-      // personal-assistant sandbox the bot-level store is withheld on purpose
-      // (it holds every owner's tasks), and an empty listing would send the
-      // agent looking for tasks that do exist.
-      const code = (error as NodeJS.ErrnoException)?.code;
-      console.error(`botmux schedule: 读不到定时任务列表（${code ?? (error as Error)?.message ?? 'unknown'}）。`
-        + '个人助理模式的沙盒里看不到任务列表；管理任务请用创建时返回的任务 id。');
-      process.exit(1);
+    let totalCount: number;
+    if (scheduleSession?.sessionId && cliScopeAppId) {
+      const response = await postCurrentSessionDaemonRoute({
+        path: SCHEDULE_LIST_ROUTE,
+        sessionId: scheduleSession.sessionId,
+        larkAppId: cliScopeAppId,
+        originClaim: frozenOriginClaim,
+        body: { ...(filter ? { chatId: filter } : {}) },
+      });
+      const body = await response.json().catch(() => ({})) as { ok?: boolean; tasks?: typeof tasks; total?: number; error?: string; detail?: string };
+      if (!response.ok || body.ok !== true || !Array.isArray(body.tasks)) {
+        console.error(`botmux schedule: ${scheduleIpcErrorMessage(body.error) ?? body.detail ?? body.error ?? `HTTP ${response.status}`}`);
+        process.exit(1);
+      }
+      tasks = body.tasks;
+      totalCount = typeof body.total === 'number' ? body.total : tasks.length;
+    } else {
+      try {
+        tasks = cliScopeAppId
+          ? scheduleStore.listTasksStrict()
+          : scheduleStore.listTasksForBots(allBotAppIds());
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        console.error(`botmux schedule: 读不到定时任务列表（${code ?? (error as Error)?.message ?? 'unknown'}）。`);
+        process.exit(1);
+      }
+      tasks = filter ? tasks.filter(t => t.chatId === filter) : tasks;
+      totalCount = tasks.length;
     }
     if (tasks.length === 0) {
       console.log('暂无定时任务。\n\n用法:\n  botmux schedule add "每日17:50" "帮我看AI新闻"\n  botmux schedule add "every 2h" "检查构建"\n  botmux schedule add "0 9 * * *" "每天早安"');
       return;
     }
-    const filter = argValue(rest, '--chat-id');
-    const filtered = filter ? tasks.filter(t => t.chatId === filter) : tasks;
-    console.log(`定时任务 (${filtered.length}${filter ? '/' + tasks.length : ''}):\n`);
-    for (const t of filtered) {
+    console.log(`定时任务 (${tasks.length}${filter ? '/' + totalCount : ''}):\n`);
+    for (const t of tasks) {
       const status = t.enabled ? '✅' : '⏸️';
       const next = t.nextRunAt ? new Date(t.nextRunAt).toLocaleString('zh-CN', { timeZone: scheduleTimeZone() }) : '—';
       const last = t.lastRunAt ? new Date(t.lastRunAt).toLocaleString('zh-CN', { timeZone: scheduleTimeZone() }) : '—';
@@ -11428,21 +11192,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       process.exit(1);
     }
 
-    let cur = frozenRelaySession ?? await detectCurrentSession() ?? await detectConfinedCurrentSession();
-    let creatorAuthError: unknown;
-    let expectedRequestTurnId: string | undefined;
-    if (!trustedRemoteRunnerRelay) {
-      try {
-        const authenticated = await detectAuthenticatedCurrentSession();
-        if (authenticated) {
-          cur = authenticated;
-          expectedRequestTurnId = authenticated.turnId;
-        }
-      } catch (error) {
-        if (error instanceof HumanRequestSelectionError) throw error;
-        creatorAuthError = error;
-      }
-    }
+    const cur = scheduleSession;
     // Match both `--run-as x` and `--run-as=x`: the includes() idiom used for
     // other flags only catches the spaced form, and an agent in a session using
     // the equals form would have the flag silently ignored by the daemon's
@@ -11564,12 +11314,6 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       ? reasoningEffortArg
       : undefined;
     if (!chatId) {
-      // A managed session whose creator check failed cannot locate itself;
-      // that refusal, not the missing flag, is what the caller must see.
-      if (creatorAuthError && process.env.BOTMUX_SESSION_ID) {
-        console.error(`botmux schedule: ${creatorAuthError instanceof Error ? creatorAuthError.message : String(creatorAuthError)}`);
-        process.exit(1);
-      }
       console.error('无法推断 chat-id。请加上 --chat-id <CHAT_ID>，或从 Lark 话题内的 CLI 会话中运行本命令。');
       process.exit(1);
     }
@@ -11660,103 +11404,50 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
 
     let task;
     try {
-      // A bot-authored current turn cannot satisfy the direct-human creator
-      // resolver. Give the owning daemon one chance to consume a signed,
-      // message-bound schedule:create capability. The daemon derives identity
-      // and scope from live state; this request contains task input only.
-      if (cur?.sessionId && larkAppId && cur.larkAppId === larkAppId) {
-        const delegatedTaskId = explicitTaskId ?? randomBytes(4).toString('hex');
-        let response: Response | undefined;
-        try {
-          response = await postCurrentSessionDaemonRoute({
-            path: SCHEDULE_DELEGATED_ADD_ROUTE,
-            sessionId: cur.sessionId,
-            larkAppId,
-            requireOriginClaim: requestMessageId !== undefined,
-            body: {
-              requestMessageId, expectedRequestTurnId,
-              ...(trustedRemoteRunnerRelay ? { remoteRunnerSessionTool: true } : {}),
-              ...(remoteRunnerControllerOpenId ? { remoteRunnerControllerOpenId } : {}),
-              task: {
-              id: delegatedTaskId,
-              name,
-              schedule: rawSchedule,
-              prompt: promptArg,
-              workingDir,
-              chatId,
-              rootMessageId: executionPosition === 'topic' ? rootMessageId : undefined,
-              executionPosition,
-              larkAppId,
-              deliver,
-              silent,
-              resultDelivery,
-              model,
-              reasoningEffort,
-              ...scheduleCalendarFields,
-              ...(wantsFollowActive ? { followActive: true } : {}),
-              ...(topicTitle ? { topicTitle } : {}),
-              ...untilDoneFields,
-              },
-            },
-          });
-        } catch (error) {
-          if (creatorAuthError) throw creatorAuthError;
-          throw error;
-        }
-        if (response) {
-          const body = await response.json() as { ok?: boolean; task?: any; error?: string; detail?: string };
-          if (!response.ok || body.ok !== true || !body.task) {
-            const daemonMessage = scheduleIpcErrorMessage(body.error);
-            // A live owning daemon can make a more specific, authority-backed
-            // decision than the CLI's preliminary creator probe. Preserve the
-            // probe error only for unrecognized / legacy daemon responses; in
-            // particular, a delegated child must surface the explicit
-            // no-grandchildren or per-turn quota refusal.
-            if (daemonMessage) throw new Error(daemonMessage);
-            if (body.error === 'schedule_request_unproven' && body.detail) throw new Error(body.detail);
-            if (creatorAuthError) throw creatorAuthError;
-            throw new Error(body.detail ?? body.error ?? `HTTP ${response.status}`);
-          }
-          task = body.task;
-        }
+      if (!larkAppId) {
+        throw new Error('无法确定可用的 Bot daemon；定时任务未创建。');
       }
-      if (!cur && larkAppId) {
-        // Never retry a managed session's refused creator check as an
-        // ownerless host-terminal task.
-        if (creatorAuthError && process.env.BOTMUX_SESSION_ID) throw creatorAuthError;
-        const hostTaskId = explicitTaskId ?? randomBytes(4).toString('hex');
-        const runAs = argValue(rest, '--run-as');
-        const response = await postCurrentSessionDaemonRoute({
-          path: SCHEDULE_DELEGATED_ADD_ROUTE,
-          sessionId: '',
-          larkAppId,
-          body: { task: {
-            id: hostTaskId, name, schedule: rawSchedule, prompt: promptArg,
-            workingDir, chatId,
+      const taskId = explicitTaskId ?? randomBytes(4).toString('hex');
+      const runAs = !cur ? argValue(rest, '--run-as') : undefined;
+      const response = await postCurrentSessionDaemonRoute({
+        path: SCHEDULE_DELEGATED_ADD_ROUTE,
+        sessionId: cur?.sessionId ?? '',
+        larkAppId,
+        originClaim: cur ? frozenOriginClaim : null,
+        body: {
+          ...(trustedRemoteRunnerRelay ? { remoteRunnerSessionTool: true } : {}),
+          task: {
+            id: taskId,
+            name,
+            schedule: rawSchedule,
+            prompt: promptArg,
+            workingDir,
+            chatId,
             rootMessageId: executionPosition === 'topic' ? rootMessageId : undefined,
-            executionPosition, larkAppId, silent, model, reasoningEffort,
+            executionPosition,
+            larkAppId,
             deliver,
+            silent,
             resultDelivery,
+            model,
+            reasoningEffort,
             ...scheduleCalendarFields,
             ...(wantsFollowActive ? { followActive: true } : {}),
             ...(topicTitle ? { topicTitle } : {}),
             ...(runAs ? { runAs } : {}),
+            ...(addMessageTrigger ? { messageTrigger: addMessageTrigger } : {}),
             ...untilDoneFields,
-          } },
-        });
-        const body = await response.json() as { ok?: boolean; task?: any; error?: string; detail?: string };
-        if (!response.ok || body.ok !== true || !body.task) {
-          throw new Error(scheduleIpcErrorMessage(body.error) ?? body.detail ?? body.error ?? `HTTP ${response.status}`);
-        }
-        task = body.task;
+          },
+        },
+      });
+      const body = await response.json() as { ok?: boolean; task?: any; error?: string; detail?: string };
+      if (!response.ok || body.ok !== true || !body.task) {
+        const daemonMessage = scheduleIpcErrorMessage(body.error);
+        if (daemonMessage) throw new Error(daemonMessage);
+        throw new Error(body.detail ?? body.error ?? `HTTP ${response.status}`);
       }
-      if (!task) {
-        if (creatorAuthError) throw creatorAuthError;
-        throw new Error('无法确定可用的 Bot daemon；定时任务未创建。');
-      }
+      task = body.task;
     } catch (err) {
-      // Sandboxed sessions can only write their OWN bot's store — a cross-bot
-      // `--lark-app-id` (or a scope pointing at another bot) fails closed here.
       if (/EPERM|EACCES|not permitted/i.test(String(err))) {
         console.error(`无法写入目标 bot 的定时任务存储（${larkAppId ?? '未指定'}）：沙盒会话只能管理自己 bot 的任务。`);
         process.exit(1);
@@ -11775,7 +11466,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     if (executionPosition === 'new-topic' && topicTitle?.trim()) console.log(`   新话题标题: ${topicTitle.trim()}`);
     if (placement.inferredFollowup) console.log('   跟进落点: 当前问题的原话题（显式 --top-level / --new-topic 可覆盖）');
     for (const line of scheduleSupportLines(task, 'zh').slice(1)) console.log(`   ${line}`);
-    if (wantsFollowActive) console.log(`   跟随活跃话题: 上次落点没关就投那里；关了投本群里人最近说话的话题；都没有就新开顶层话题（起点 ${rootMessageId}）`);
+    if (wantsFollowActive) console.log(`   跟随活跃话题: 上次落点没关就投那里；关了投本群里最近有其他活动的话题；都没有就新开顶层话题（起点 ${rootMessageId}）`);
     if (silent) console.log('   静默: 触发时不发「执行中」提示，由模型判断是否需要 botmux send 报警');
     if (task.untilDone) {
       const fmt = (iso: string) => new Date(iso).toLocaleString('zh-CN', { timeZone: scheduleTimeZone() });
@@ -11784,30 +11475,8 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       if (task.untilDone.deadline) console.log(`   截止: ${fmt(task.untilDone.deadline)}（到点做最后一次收尾执行，之后关闭）`);
     }
     if (task.notify?.length) console.log(`   通知创建人: ${task.notify.join(', ')}`);
-    if (addMessageTrigger) {
-      let receipt: ManagedScheduleUpdateReceipt | undefined;
-      let failure: string | undefined;
-      try {
-        const response = await postCurrentSessionDaemonRoute({
-          path: SCHEDULE_MANAGED_MUTATE_ROUTE,
-          sessionId: cur?.sessionId ?? '',
-          larkAppId: larkAppId!,
-          requireOriginClaim: requestMessageId !== undefined,
-          body: { action: 'update', id: task.id, larkAppId, messageTrigger: addMessageTrigger,
-            requestMessageId, expectedRequestTurnId },
-        });
-        const body = await response.json() as { ok?: boolean; error?: string; task?: ManagedScheduleUpdateReceipt };
-        if (response.ok && body.ok === true && body.task && 'messageTrigger' in body.task) receipt = body.task;
-        else failure = scheduleIpcErrorMessage(body.error) ?? body.error ?? `HTTP ${response.status}（daemon 可能版本过旧）`;
-      } catch (err) {
-        failure = err instanceof Error ? err.message : String(err);
-      }
-      if (!receipt) {
-        console.error(`⚠️ 任务已创建，但消息触发没有设置成功：${failure}`);
-        console.error(`   处理后可运行 botmux schedule update ${task.id} --on-message-from ${addMessageTrigger.senderIds.join(',')} 重试。`);
-        process.exit(1);
-      }
-      for (const line of messageTriggerReceiptLines(receipt.messageTrigger, receipt.enabled)) console.log(`   ${line}`);
+    if (task.messageTrigger) {
+      for (const line of messageTriggerReceiptLines(task.messageTrigger, task.enabled)) console.log(`   ${line}`);
     }
     if (model || reasoningEffort) {
       console.log(`   模型: ${[model ?? '（bot 默认）', reasoningEffort ? `思考强度 ${reasoningEffort}` : ''].filter(Boolean).join(' / ')}`);
@@ -11838,16 +11507,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
   // actions need current-human proof here first. Host-terminal administration
   // authenticates to the owning daemon; neither path falls back to editing
   // schedules.json.
-  const mutationSession = await detectCurrentSession() ?? await detectConfinedCurrentSession();
-  const pauseOrRemove = ['remove', 'rm', 'delete', 'del', 'pause', 'disable'].includes(sub);
-  const scheduledSelfManageCandidate = !!mutationSession?.turnId
-    && mutationSession.turnId.startsWith('schedule:')
-    && (pauseOrRemove || sub === 'done');
-  let expectedRequestTurnId: string | undefined;
-  if (!trustedRemoteRunnerRelay && requestMessageId === undefined
-      && (sub === 'update' || (mutationSession && !scheduledSelfManageCandidate && !pauseOrRemove))) {
-    expectedRequestTurnId = (await detectAuthenticatedCurrentSession('operate', id))?.turnId;
-  }
+  const mutationSession = scheduleSession;
   const managedMutation = async (
     action: 'update' | 'remove' | 'pause' | 'resume' | 'run' | 'done',
     extra: Record<string, unknown> = {},
@@ -11877,11 +11537,9 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
         path: SCHEDULE_MANAGED_MUTATE_ROUTE,
         sessionId: mutationSession?.sessionId ?? '',
         larkAppId: mutationAppId,
-        requireOriginClaim: requestMessageId !== undefined,
+        originClaim: mutationSession ? frozenOriginClaim : null,
         body: {
-          requestMessageId, expectedRequestTurnId,
           ...(trustedRemoteRunnerRelay ? { remoteRunnerSessionTool: true } : {}),
-          ...(remoteRunnerControllerOpenId ? { remoteRunnerControllerOpenId } : {}),
           action,
           id,
           larkAppId: mutationAppId,
@@ -15049,6 +14707,14 @@ async function cmdSend(
     process.exit(2);
   }
   const scheduleRemoveSelfTaskId = scheduleCleanupPlan.taskId;
+  const scheduleCleanupOriginClaim = scheduleRemoveSelfTaskId
+    ? (readManagedOriginCapability(
+        resolveDataDir(),
+        sid,
+        process.env.BOTMUX_SEND_RELAY,
+        process.env.BOTMUX_ORIGIN_CHANNEL_ID,
+      ) ?? null)
+    : null;
   let scheduleSelfCleanup: {
     requested: true;
     taskId: string;
@@ -15064,6 +14730,7 @@ async function cmdSend(
         path: SCHEDULE_MANAGED_MUTATE_ROUTE,
         sessionId: sid,
         larkAppId: s.larkAppId!,
+        originClaim: scheduleCleanupOriginClaim,
         body: { action: 'remove', id: scheduleRemoveSelfTaskId },
       });
       const body = await response.json().catch(() => ({})) as {
@@ -20468,33 +20135,34 @@ async function postCurrentSessionDaemonRoute(input: {
   try { discoveredPort = findDaemon(input.larkAppId)?.ipcPort; } catch { /* masked registry */ }
   const port = resolveDaemonIpcPort(discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
   if (!port) throw new Error('当前 Bot daemon 不在线');
+  const hasExplicitClaim = 'originClaim' in input;
+  const resolvedClaim = hasExplicitClaim
+    ? input.originClaim ?? undefined
+    : (input.requireOriginClaim || !hostSecret
+      ? readManagedOriginCapability(
+          resolveDataDir(),
+          input.sessionId,
+          relayDir,
+          process.env.BOTMUX_ORIGIN_CHANNEL_ID,
+        )
+      : undefined);
+  const claimFields = resolvedClaim ? {
+    originCapability: resolvedClaim.capability,
+    originTurnId: resolvedClaim.turnId,
+    originDispatchAttempt: resolvedClaim.dispatchAttempt,
+  } : {};
   if (hostSecret) {
-    const hostClaim = input.requireOriginClaim
-      ? readManagedOriginCapability(resolveDataDir(), input.sessionId, relayDir, process.env.BOTMUX_ORIGIN_CHANNEL_ID)
-      : undefined;
     return fetchDaemonIpc(port, input.path, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         sessionId: input.sessionId,
         ...input.body,
-        ...(hostClaim ? {
-          originCapability: hostClaim.capability,
-          originTurnId: hostClaim.turnId,
-          originDispatchAttempt: hostClaim.dispatchAttempt,
-        } : {}),
+        ...claimFields,
       }),
       signal: input.signal,
     }, hostSecret);
   }
-  const originClaim = input.originClaim !== undefined
-    ? input.originClaim ?? undefined
-    : readManagedOriginCapability(
-        resolveDataDir(),
-        input.sessionId,
-        relayDir,
-        process.env.BOTMUX_ORIGIN_CHANNEL_ID,
-      );
   return loopbackFetch(`http://127.0.0.1:${port}${input.path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -20502,9 +20170,7 @@ async function postCurrentSessionDaemonRoute(input: {
     body: JSON.stringify({
       sessionId: input.sessionId,
       ...input.body,
-      originCapability: originClaim?.capability,
-      originTurnId: originClaim?.turnId,
-      originDispatchAttempt: originClaim?.dispatchAttempt,
+      ...claimFields,
     }),
   });
 }
@@ -25565,7 +25231,7 @@ async function assertBotsInviteCallerIsOperator(
       || attested.callerOpenId !== turn.callerOpenId) {
       throw new Error('caller provenance changed during authorization');
     }
-    requireScheduleOperatorAuthorization(attested.scheduleOperator);
+    requireScheduleOperatorAuthorization(attested.inviteOperator ?? attested.scheduleOperator);
     return;
   }
   const configuredBot = configs.find(bot => bot?.larkAppId === turn.larkAppId);

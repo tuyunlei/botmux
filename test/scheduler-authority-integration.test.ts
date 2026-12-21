@@ -10,7 +10,9 @@ import { config } from '../src/config.js';
 import { logger } from '../src/utils/logger.js';
 import type { ScheduledTask } from '../src/types.js';
 import * as scheduler from '../src/core/scheduler.js';
-import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
+import { DatabaseSync } from 'node:sqlite';
+import { ScheduleAuthorityStore, scheduleAuthorityDbPath } from '../src/services/schedule-authority-store.js';
+import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
 import * as preconditionStore from '../src/services/schedule-precondition-store.js';
 import { createTaskWithOptionalPrecondition, updateTaskWithOptionalPrecondition } from '../src/core/schedule-precondition-config.js';
@@ -50,18 +52,26 @@ afterEach(() => {
 });
 
 function commit(id = 'a1b2c3d4') {
-  return scheduler.commitDelegatedTask({
-    params: {
-      id, name: 'poll', schedule: 'every 30m', prompt: 'check', workingDir: '/repo',
-      chatId: 'oc_chat', executionPosition: 'top-level', larkAppId: APP,
-    },
-    grantId: `grant-${id}`, requestHash: `hash-${id}`,
-    control: { openId: 'ou_user', unionId: 'on_user', credentialOpenId: 'ou_user_source',
-      runScopes: [], selfManage: false },
-    sourceMessageId: 'om_kickoff', sourceSessionId: 'source-session',
-    targetTurnId: 'om_kickoff', targetGeneration: 1,
-    maxTasksPerTurn: 64,
-  });
+  const task: ScheduledTask = {
+    id, name: 'poll', schedule: 'every 30m',
+    parsed: { kind: 'interval', minutes: 30, display: 'every 30m' },
+    prompt: 'check', workingDir: '/repo', chatId: 'oc_chat', scope: 'chat',
+    executionPosition: 'top-level', larkAppId: APP, enabled: true,
+    createdAt: '2026-09-28T00:00:00.000Z', nextRunAt: '2026-09-28T00:30:00.000Z',
+  };
+  const db = new DatabaseSync(scheduleAuthorityDbPath(dataDir));
+  try {
+    db.prepare(`INSERT INTO schedule_authority_tasks
+      (schema_version, app_id, task_id, kind, state, task_json, canonical_hash,
+       control_open_id, control_union_id, credential_open_id, run_scopes_json, self_manage,
+       grant_id, request_hash, source_message_id, source_session_id, target_turn_id, target_generation,
+       created_at, updated_at)
+      VALUES (1, ?, ?, 'delegated', 'active', ?, ?, 'ou_user', 'on_user', 'ou_user_source', '[]', 0,
+              ?, ?, 'om_kickoff', 'source-session', 'om_kickoff', 1, '2026-09-28T00:00:00.000Z', '2026-09-28T00:00:00.000Z')`)
+      .run(APP, id, JSON.stringify(task), computeInputHash(scheduleStore.canonicalScheduleInput(task)), `grant-${id}`, `hash-${id}`);
+  } finally { db.close(); }
+  scheduleStore.projectAuthoritativeTask(task, APP);
+  return { ok: true, replay: false, task };
 }
 
 describe('creation observer', () => {
@@ -385,17 +395,28 @@ describe('scheduler host authority integration', () => {
       expect(scheduler.scheduledWorkingDirSwapReason(task)).toMatch(/^schedule_working_dir_swapped: task swap0001/);
     });
 
-    it('refuses a swapped delegated task too', () => {
+    it('refuses a swapped legacy delegated task too', () => {
       const dir = realDir('deleg/sub');
-      const result = scheduler.commitDelegatedTask({
-        params: { ...params, id: 'deleg001', workingDir: dir },
-        grantId: 'grant-deleg', requestHash: 'hash-deleg',
-        control: { openId: 'ou_user', unionId: 'on_user', credentialOpenId: 'ou_user', runScopes: [], selfManage: false },
-        sourceMessageId: 'om_kickoff', sourceSessionId: 'source-session',
-        targetTurnId: 'om_kickoff', targetGeneration: 1, maxTasksPerTurn: 64,
-      });
-      expect(result.ok).toBe(true);
-      const task = (result as { task: ScheduledTask }).task;
+      const seededTask: ScheduledTask = {
+        id: 'deleg001', name: 'poll', schedule: 'every 30m',
+        parsed: { kind: 'interval', minutes: 30, display: 'every 30m' },
+        prompt: 'check', workingDir: dir, chatId: 'oc_chat', scope: 'chat',
+        executionPosition: 'top-level', larkAppId: APP, enabled: true,
+        createdAt: '2026-09-28T00:00:00.000Z', nextRunAt: '2026-09-28T00:30:00.000Z',
+      };
+      const db = new DatabaseSync(scheduleAuthorityDbPath(dataDir));
+      try {
+        db.prepare(`INSERT INTO schedule_authority_tasks
+          (schema_version, app_id, task_id, kind, state, task_json, canonical_hash,
+           control_open_id, control_union_id, credential_open_id, run_scopes_json, self_manage,
+           grant_id, request_hash, source_message_id, source_session_id, target_turn_id, target_generation,
+           created_at, updated_at)
+          VALUES (1, ?, 'deleg001', 'delegated', 'active', ?, ?, 'ou_user', 'on_user', 'ou_user', '[]', 0,
+                  'grant-deleg', 'hash-deleg', 'om_kickoff', 'source-session', 'om_kickoff', 1,
+                  '2026-09-28T00:00:00.000Z', '2026-09-28T00:00:00.000Z')`)
+          .run(APP, JSON.stringify(seededTask), computeInputHash(scheduleStore.canonicalScheduleInput(seededTask)));
+      } finally { db.close(); }
+      const task = store.getRecord(APP, 'deleg001')!.task;
       expect(scheduler.scheduledWorkingDirSwapReason(task)).toBeUndefined();
       swap(dir, realDir('elsewhere'));
       expect(scheduler.scheduledWorkingDirSwapReason(task)).toMatch(/schedule_working_dir_swapped/);
@@ -459,25 +480,22 @@ describe('scheduler host authority integration', () => {
       expect(JSON.stringify(scheduleStore.getTask('turn0001', APP))).not.toContain('om_turn');
     });
 
-    it('refuses the task past the limit, but a different turn and the host stay unaffected', () => {
+    it('allows creating past old per-turn direct limit with no quota for any turn', () => {
       scheduler.addTask({ ...params, id: 'turn0001' }, turn());
       scheduler.addTask({ ...params, id: 'turn0002' }, turn());
-      expect(() => scheduler.addTask({ ...params, id: 'turn0003' }, turn()))
-        .toThrow('schedule_direct_task_limit');
-      expect(store.getRecord(APP, 'turn0003')).toBeUndefined();
-      expect(scheduleStore.getTask('turn0003', APP)).toBeUndefined();
+      expect(scheduler.addTask({ ...params, id: 'turn0003' }, turn()).id).toBe('turn0003');
+      expect(store.getRecord(APP, 'turn0003')?.targetTurnId).toBe('om_turn');
       expect(scheduler.addTask({ ...params, id: 'turn0004' }, turn('om_other')).id).toBe('turn0004');
       expect(scheduler.addTask({ ...params, id: 'host0001' }).id).toBe('host0001');
       expect(store.getRecord(APP, 'host0001')?.targetTurnId).toBeUndefined();
     });
 
-    it('keeps a removed task on the turn quota', () => {
+    it('still allows creating after removing a task from the same turn (no turn quota)', () => {
       scheduler.addTask({ ...params, id: 'turn0001' }, turn());
       scheduler.addTask({ ...params, id: 'turn0002' }, turn());
       expect(scheduler.removeTask('turn0001')).toBe(true);
       expect(store.getRecord(APP, 'turn0001')?.targetTurnId).toBe('om_turn');
-      expect(() => scheduler.addTask({ ...params, id: 'turn0003' }, turn()))
-        .toThrow('schedule_direct_task_limit');
+      expect(scheduler.addTask({ ...params, id: 'turn0003' }, turn()).id).toBe('turn0003');
     });
 
     it('replays an identical create without consuming quota', () => {

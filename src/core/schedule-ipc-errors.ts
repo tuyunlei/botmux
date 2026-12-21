@@ -1,39 +1,27 @@
-/** Actionable CLI text for the schedule IPC refusals a sandboxed (capability-only)
- *  session can hit. Unknown codes fall through unchanged so existing callers keep
- *  their raw-code behavior. */
+/** Actionable CLI text for schedule IPC refusals under the single-turn model.
+ *  Unknown codes fall through unchanged so existing callers keep raw-code behavior. */
 const SCHEDULE_IPC_ERROR_TEXT: Record<string, string> = {
   schedule_working_dir_forbidden:
-    '沙盒会话只能把定时任务钉在当前工作目录（含其子目录）或本 bot 角色库 ~/botmux-roles/<appId>/ 子树内；'
+    '会话只能把定时任务钉在当前工作目录（含其子目录）或本 bot 角色库 ~/botmux-roles/<appId>/ 子树内；'
+    + '请改用这些目录下的 --workdir，或到宿主终端操作。',
+  working_dir_forbidden:
+    '会话只能把定时任务钉在当前工作目录（含其子目录）或本 bot 角色库 ~/botmux-roles/<appId>/ 子树内；'
     + '请改用这些目录下的 --workdir，或到宿主终端操作。',
   schedule_mutation_scope_forbidden:
-    '沙盒会话只能管理本会话所在群、且工作目录在当前目录或本 bot 角色库内的定时任务；'
-    + '请到任务所在的群里操作，或到宿主终端操作。',
-  schedule_direct_task_limit:
-    '本轮对话创建的定时任务已达上限（删除任务不会退回额度）；请在下一条消息里继续创建。',
-  schedule_child_one_shot_disabled:
-    '当前宿主未开启“定时任务创建一次性子任务”；请由管理员在 Dashboard 实验性设置中开启。定时任务未创建。',
-  schedule_child_one_shot_parent_ineligible:
-    '当前定时轮缺少可复核的真人控制人，或控制人已失去管理员/群成员资格；定时任务未创建。',
-  schedule_child_one_shot_descendant_denied:
-    '一次性子任务不能继续创建孙任务；定时任务未创建。',
-  schedule_child_one_shot_scope_invalid:
-    '定时子任务只能使用当前 Bot、当前群、当前话题和完全相同的工作目录；不支持跨群、顶层、新话题、跟随话题、日历或 until-done。定时任务未创建。',
-  schedule_child_one_shot_requires_once:
-    '定时子任务只接受未来一次性时间，不接受 cron 或 interval。定时任务未创建。',
-  schedule_child_one_shot_in_past:
-    '定时子任务的执行时间已经过去；请换一个将来的时间。定时任务未创建。',
-  schedule_child_one_shot_horizon_exceeded:
-    '定时子任务超出宿主允许的最远时间窗；请缩短延迟，或由管理员调整 childOneShotMaxDelayMinutes。定时任务未创建。',
-  schedule_child_one_shot_identity_isolation_required:
-    '当前 Bot 未启用完整的 triggerUserAuth 身份隔离，无法保证子任务不继承旧会话凭据；定时任务未创建。',
-  schedule_child_one_shot_authority_changed:
-    '创建期间父任务的授权发生变化；本次没有创建任务，请重新执行。',
-  schedule_child_one_shot_task_limit:
-    '当前定时轮创建的一次性子任务已达上限（删除任务不会退回额度）；定时任务未创建。',
-  schedule_message_trigger_identity_required:
-    '这个任务没有创建人身份（宿主终端或机器人创建的任务），消息触发后无人可代为执行，不能设置；'
-    + '请由需要以自己身份执行的人在会话里重新创建任务后再设置。未执行任何修改。',
-  schedule_message_trigger_delegated_unsupported: '委托创建的任务暂不支持消息触发；未执行任何修改。',
+    '会话只能管理本会话作用域内的定时任务；请到任务所在会话操作，或到宿主终端操作。',
+  group_scope_required:
+    '独立话题会话默认只能创建或管理本话题任务；如需群顶层、新话题或跟随话题任务，请到群级会话或宿主终端操作。',
+  target_chat_forbidden: '目标群超出当前会话作用域；定时任务未修改。',
+  target_root_forbidden: '目标话题超出当前会话作用域；定时任务未修改。',
+  private_recipient_forbidden: '私信收件人缺少当前空间已核准的独立外发绑定；定时任务未修改。',
+  outbound_forbidden: '当前会话禁止自动外发；定时任务未修改。',
+  external_delegation_cross_scope: '该历史外部委托绑定了跨域目标，不能在当前会话改写为本地任务。',
+  session_execution_stale: '当前执行凭据已失效或被轮换；请重试当前命令。',
+  session_generation_changed: '当前会话 worker 已换代；请重试当前命令。',
+  session_scope_changed: '当前会话作用域已变更；请重试当前命令。',
+  installation_ambiguous: '多租户应用缺少明确的 installation 绑定；请求已拒绝。',
+  tenant_mismatch: '租户或 installation 绑定不匹配；请求已拒绝。',
+  origin_unproven: '缺少当前活会话的执行证明；请求已拒绝。',
   schedule_message_trigger_chat_mismatch: '--trigger-chat-id 必须是任务自己执行的群；未执行任何修改。',
   schedule_message_trigger_group_only: '消息触发只支持群聊任务；未执行任何修改。',
   schedule_message_trigger_lifecycle_unsupported:
@@ -46,7 +34,6 @@ const SCHEDULE_IPC_ERROR_TEXT: Record<string, string> = {
   invalid_message_trigger_keywords: '--trigger-include / --trigger-exclude 需要 1–20 个非空关键词（每个最多 100 字）；未执行任何修改。',
   schedule_run_in_flight: '任务这次执行还没结束，频率暂时不能改；等这次执行完再改。未执行任何修改。',
   schedule_in_past: '新的一次性执行时间已经过去；请换一个将来的时间。未执行任何修改。',
-  delegated_schedule_reauthorization_required: '这是委托创建的任务，修改需要重新授权；未执行任何修改。',
   calendar_once_unsupported:
     '绑定了工作日历的任务不能改成一次性执行；请改用循环频率，或同时加 --calendar none 解绑日历。未执行任何修改。',
   schedule_precondition_update_failed:
@@ -54,67 +41,33 @@ const SCHEDULE_IPC_ERROR_TEXT: Record<string, string> = {
   schedule_run_as_invalid: '--run-as 需要本 bot 应用下的 open_id（ou_ 开头）或飞书邮箱。',
   schedule_run_as_unresolved: '无法解析 --run-as 用户的 union_id；确认 open_id 属于本 bot 应用，或邮箱对本 bot 可见。',
   schedule_run_as_not_allowed: '--run-as 用户当前不能操作本 bot（不在允许名单内），定时任务未创建。',
-  schedule_delegation_operator_denied:
-    '当前发起人不是本 bot 管理员（或不是目标群成员），不能在对话里创建定时任务；'
-    + '管理员可在 Dashboard「授权与额度」开启「允许能对话的用户为自己创建定时任务」。定时任务未创建。',
-  schedule_talker_create_disabled:
-    '创建期间本 bot 关闭了「允许能对话的用户为自己创建定时任务」；定时任务未创建。',
-  schedule_talker_identity_unresolved:
-    '无法确认发起人的飞书身份（union_id），不能为非管理员创建定时任务；请稍后重试。定时任务未创建。',
-  schedule_talker_scope_invalid:
-    '非管理员创建的定时任务只能投到当前会话（顶层或当前话题），不支持跨群、新话题、跟随话题、本地投递、'
-    + 'until-done 或通知设置。定时任务未创建。',
-  schedule_talker_root_mismatch:
-    '非管理员创建的定时任务只能绑定当前话题；请在目标话题里创建。定时任务未创建。',
-  schedule_talker_root_forbidden:
-    '顶层执行的定时任务不能再指定话题根消息。定时任务未创建。',
-  schedule_talker_operator_denied:
-    '发起人当前不能在目标群对话或已不是群成员，不能创建定时任务。定时任务未创建。',
-  schedule_talker_manage_denied:
-    '发起人当前不能在目标群对话或已不是群成员，不能管理这个定时任务；如需继续管理，请先恢复在该群的对话权限或重新入群。',
-  schedule_talker_task_limit:
-    '你在本 bot 的定时任务已达上限（启用或暂停中的都算）；请先删除不再需要的任务。定时任务未创建。',
-  schedule_assistant_owner_only:
-    '这是个人助理模式的会话，只有助理的主人（或 bot 管理员）能在这里创建定时任务。定时任务未创建。',
-  schedule_delegation_disabled:
-    '本轮不是由本 bot 管理员（真人）直接发起的（例如由其他机器人的消息触发），这类回合需要宿主授权才能创建定时任务，'
-    + '而宿主没有开启可用的授权；定时任务未创建。可由管理员本人在会话里创建；或由宿主管理员配置 '
-    + 'scheduleDelegation.botTurnFollowUpGrants（让本 bot 在机器人触发的回合里给自己建一次性跟进），'
-    + '或开启跨 Bot 委托（createEnabled，只对携带委托的那次派单回合有效）。',
-  schedule_delegation_missing:
-    '本轮不是由本 bot 管理员（真人）直接发起的，也没有携带可用的 schedule:create 委托'
-    + '（委托只对携带它的那次派单回合有效，普通 @ 消息、回报和后续回合都不带）；定时任务未创建。'
-    + '需要在这类回合给自己建跟进时，请宿主管理员配置 scheduleDelegation.botTurnFollowUpGrants。',
-  schedule_delegation_target_identity_isolation_required:
-    '本 bot 没有启用完整的 triggerUserAuth 身份隔离（也不是完整原生模式），无法保证委托或跟进任务不继承旧会话的个人凭据；'
-    + '定时任务未创建。',
-  schedule_bot_turn_follow_up_disabled:
-    '创建期间宿主撤销或关闭了本 bot 的机器人回合跟进授权；定时任务未创建。',
-  schedule_bot_turn_follow_up_scope_invalid:
-    '机器人触发的回合只能给本 bot 建一次性跟进：当前群、当前话题（或群顶层）、与会话完全相同的工作目录；'
-    + '不支持跨群、新话题、跟随话题、本地投递、个人投递、日历、until-done 或通知设置。定时任务未创建。',
-  schedule_bot_turn_follow_up_requires_once:
-    '机器人触发的回合只能建一次性跟进（例如 "in 2h" 或具体时间），不接受 cron 或 interval。定时任务未创建。',
-  schedule_bot_turn_follow_up_in_past:
-    '跟进的执行时间已经过去；请换一个将来的时间。定时任务未创建。',
-  schedule_bot_turn_follow_up_horizon_exceeded:
-    '跟进超出宿主允许的最远时间（默认 24 小时，宿主可用 botTurnFollowUpMaxDelayMinutes 调整，最多 7 天）；'
-    + '请缩短延迟。定时任务未创建。',
-  schedule_bot_turn_follow_up_identity_unresolved:
-    '无法在本 bot 应用下解析跟进授权登记的控制人身份；定时任务未创建，请稍后重试或请宿主管理员核对授权配置。',
-  schedule_bot_turn_follow_up_managed_only:
-    '本 bot 处于完整原生模式；机器人回合跟进只在受管模式（完整 triggerUserAuth 身份隔离）下可用，'
-    + '因为原生模式会把控制人发布为执行人，而跟进必须匿名执行。定时任务未创建。',
-  schedule_bot_turn_follow_up_controller_denied:
-    '跟进授权登记的控制人已不是本 bot 管理员，或不在当前群里；定时任务未创建。',
-  schedule_bot_turn_follow_up_revoked:
-    '创建期间跟进授权被修改（换了授权或控制人）；本次没有创建任务，请重新执行。',
-  schedule_bot_turn_follow_up_task_limit:
-    '本轮创建的跟进已达上限（默认每轮 1 个，删除任务不会退回额度）；定时任务未创建。',
+  schedule_task_id_conflict: '相同任务 ID 已存在但定义不同，或该任务 ID 已被删除。',
+  schedule_task_generation_changed: '任务在提交前已被其他操作修改；请重新读取后重试。',
+  schedule_task_disabled: '任务已暂停；请先恢复任务再手动执行。',
+  schedule_until_done_closed: '该 until-done 任务已经结束，不能再恢复。',
   silent_message_listener:
     '来源群已设置静默执行，不能把定时任务投到来源群；任务需要定时发往其他群时请显式指定 --chat-id。定时任务未创建。',
 };
 
+const DEPRECATED_TIERED_CODES = new Set([
+  'schedule_direct_task_limit',
+  'schedule_delegation_disabled',
+  'schedule_delegation_missing',
+  'schedule_mutation_current_human_required',
+  'schedule_self_manage_denied',
+  'schedule_talker_create_disabled',
+  'schedule_talker_manage_denied',
+  'schedule_talker_task_limit',
+  'schedule_child_one_shot_disabled',
+  'schedule_child_one_shot_parent_ineligible',
+  'schedule_bot_turn_follow_up_disabled',
+  'delegated_schedule_reauthorization_required',
+]);
+
 export function scheduleIpcErrorMessage(code: string | undefined): string | undefined {
-  return code ? SCHEDULE_IPC_ERROR_TEXT[code] : undefined;
+  if (!code) return undefined;
+  if (DEPRECATED_TIERED_CODES.has(code)) {
+    return `daemon 返回了已废弃的旧分级错误码（${code}），版本不兼容；请升级 owning daemon 后重试。`;
+  }
+  return SCHEDULE_IPC_ERROR_TEXT[code];
 }
