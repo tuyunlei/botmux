@@ -52,7 +52,10 @@ export class ScheduleTaskGenerationConflictError extends Error {
  *  Unlike the authorization-only fingerprint, this detects concurrent pause,
  *  disable, completion, active-run changes, prompt/schedule/trigger edits, and
  *  destination/directory changes inside SQLite transactions. */
-export function scheduleTaskRevisionFingerprint(task: ScheduledTask): string {
+export function scheduleTaskRevisionFingerprint(
+  task: ScheduledTask,
+  activeRunVersion?: number,
+): string {
   const claim = task.runAsClaim;
   const payload = JSON.stringify([
     task.id ?? '',
@@ -95,7 +98,8 @@ export function scheduleTaskRevisionFingerprint(task: ScheduledTask): string {
     task.ownerAccess ?? '',
     claim ? [claim.larkAppId, claim.openId, claim.unionId] : null,
   ]);
-  return `rev1:${createHash('sha256').update(payload).digest('hex')}`;
+  const digest = createHash('sha256').update(payload).digest('hex');
+  return activeRunVersion !== undefined ? `rev1:${digest}:v${activeRunVersion}` : `rev1:${digest}`;
 }
 
 /** Shared by the scheduler's early check and each store's atomic write. The
@@ -103,11 +107,17 @@ export function scheduleTaskRevisionFingerprint(task: ScheduledTask): string {
 export function assertScheduleTaskGeneration(
   task: ScheduledTask,
   expectedFingerprint: string | undefined,
+  activeRunVersion?: number,
 ): void {
   if (expectedFingerprint === undefined) return;
-  const actual = expectedFingerprint.startsWith('rev1:')
-    ? scheduleTaskRevisionFingerprint(task)
-    : scheduleTaskAuthorizationFingerprint(task);
+  let actual: string;
+  if (expectedFingerprint.startsWith('rev1:')) {
+    actual = /:v\d+$/.test(expectedFingerprint)
+      ? scheduleTaskRevisionFingerprint(task, activeRunVersion ?? 0)
+      : scheduleTaskRevisionFingerprint(task);
+  } else {
+    actual = scheduleTaskAuthorizationFingerprint(task);
+  }
   if (actual !== expectedFingerprint) {
     throw new ScheduleTaskGenerationConflictError(task.id);
   }

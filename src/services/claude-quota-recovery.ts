@@ -26,6 +26,8 @@ export interface ClaudeQuotaEpisode extends ClaudeQuotaRefusal {
   notified?: true;
   /** The one automatic attempt this reset allows has been written. */
   automaticAttempted?: true;
+  /** Login keys that already spent a recovery attempt during this episode. */
+  usedLogins?: string[];
   /** Latest written recovery attempt; a refusal after it is a new episode. */
   lastAttemptAt?: number;
   /** The owner was told that the spent automatic attempt left automatic
@@ -122,9 +124,18 @@ export function advanceClaudeQuota(
     case 'menu': {
       if (!active || active.id !== signal.episodeId || active.claim || !signal.canEscape) return current;
       const newWindow = Boolean(signal.automatic && claudeQuotaAutomaticWindowReady(active, now));
-      if (signal.automatic && active.automaticAttempted && !newWindow) return current;
-      const changed = !signal.automatic && !!(active.login && signal.login && active.login !== signal.login);
-      if (!changed && !newWindow && !claudeQuotaRetryReady(active, now)) return current;
+      if (signal.automatic) {
+        if (active.automaticAttempted && !newWindow) return current;
+        if (!newWindow && !claudeQuotaRetryReady(active, now)) return current;
+      }
+      const usedLogins = new Set([...(active.usedLogins ?? []), ...(active.login ? [active.login] : [])]);
+      const changed = !signal.automatic
+        && !!signal.login
+        && !!active.login
+        && !usedLogins.has(signal.login);
+      // Non-automatic claims strictly require a proven login change to an
+      // account that has not already been attempted in this episode.
+      if (!signal.automatic && !changed) return current;
       const baseEpisode = newWindow
         ? (() => {
             const { automaticAttempted: _a, stalledNotified: _s, ...rest } = active;
@@ -140,11 +151,16 @@ export function advanceClaudeQuota(
         } },
       };
     }
-    case 'attempted':
+    case 'attempted': {
       if (!active || active.id !== signal.episodeId || !claim
         || claim.id !== signal.claimId || claim.turnId !== signal.turnId || claim.attemptedAt) return current;
+      const nextUsedLogins = claim.changedLogin
+        ? [...new Set([...(active.usedLogins ?? []), ...(active.login ? [active.login] : []), claim.changedLogin])]
+        : active.usedLogins;
       return { active: { ...active, ...(claim.automatic ? { automaticAttempted: true } : {}),
+        ...(nextUsedLogins ? { usedLogins: nextUsedLogins } : {}),
         lastAttemptAt: signal.at, claim: { ...claim, attemptedAt: signal.at } } };
+    }
     case 'login-recovered':
       // A new login is a reason to try, not proof that it has quota. Only a
       // Copy moves the episode to the copied native conversation.
