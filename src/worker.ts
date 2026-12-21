@@ -137,7 +137,7 @@ import {
  *   6. On 'close', kills CLI and exits
  *   7. On 'restart', kills CLI and re-spawns with --resume
  */
-import { claudeQuotaRetryReady, isClaudeQuotaRejection, type ClaudeQuotaEpisode, type ClaudeQuotaRecovery, type ClaudeQuotaSignal } from './services/claude-quota-recovery.js';
+import { claudeQuotaAutomaticWindowReady, claudeQuotaRetryReady, isClaudeQuotaRejection, type ClaudeQuotaEpisode, type ClaudeQuotaRecovery, type ClaudeQuotaSignal } from './services/claude-quota-recovery.js';
 import { selectInputTransport, submitCliInput, type InputTransport, type InputTransportBinding } from './adapters/cli/input-transport.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { accessSync, chmodSync, mkdirSync, writeFileSync, unlinkSync, rmdirSync, existsSync, statSync, lstatSync, readdirSync, readlinkSync, readFileSync, realpathSync, watch as fsWatch, constants as fsConstants, type FSWatcher } from 'node:fs';
@@ -19595,11 +19595,36 @@ function discardUnwrittenScheduledInput(item: PendingCliInput): void {
 
 function coalescePendingScheduledInputs(pending: PendingCliInput[] = pendingMessages): void {
   const dropped = coalesceAutomaticScheduledInputs(pending);
+  if (dropped.length === 0) return;
+  const retainedRunKeys = new Set(
+    pending.map(item => {
+      const taskId = automaticScheduledInputTask(item);
+      return taskId ? `${taskId}\0${item.scheduledRun?.runId ?? item.turnId ?? ''}\0${item.dispatchAttempt ?? ''}` : undefined;
+    }).filter((k): k is string => k !== undefined),
+  );
+  const retainedRecoveryIds = new Set(
+    pending.flatMap(item => item.unsentInputRecovery?.ids ?? []),
+  );
   const restored = dropped.filter(item => restoredUnsentInputs.delete(item));
   const path = unsentInputJournalPath();
-  const recoveryIds = new Set(restored.flatMap(item => item.unsentInputRecovery?.ids ?? []));
+  const recoveryIds = new Set(
+    restored
+      .flatMap(item => item.unsentInputRecovery?.ids ?? [])
+      .filter(id => !retainedRecoveryIds.has(id)),
+  );
   if (path && recoveryIds.size > 0) removeTakenUnsentInputs(path, recoveryIds);
-  for (const item of dropped) discardUnwrittenScheduledInput(item);
+  for (const item of dropped) {
+    const taskId = automaticScheduledInputTask(item);
+    const runKey = taskId ? `${taskId}\0${item.scheduledRun?.runId ?? item.turnId ?? ''}\0${item.dispatchAttempt ?? ''}` : undefined;
+    if (runKey && retainedRunKeys.has(runKey)) {
+      // Duplicate copy collapsed onto the retained first entry: never emit
+      // `turn_input_rejected` for a turnId that is still queued to execute.
+      if (heldScheduledWrite?.item === item) heldScheduledWrite = undefined;
+      discardRestoredUnsentInput(item);
+      continue;
+    }
+    discardUnwrittenScheduledInput(item);
+  }
 }
 
 function discardScheduledBacklogForStop(): void {
@@ -36276,12 +36301,16 @@ function claudeQuotaHeadInput(): PendingCliInput | undefined {
   return pendingMessages.find(item => !(typeof claudeQuotaInputRecalled === 'function' && claudeQuotaInputRecalled(item)));
 }
 
-/** Single-turn model: strict FIFO recovery on the queue head after quota reset
- *  (no human line-jumping ahead of earlier queued items). */
+/** Single-turn model: decouple per-reset automatic recovery from real login
+ *  change probes. Both strictly target the current valid FIFO queue head. */
 function claudeQuotaRecoveryInput(episode: ClaudeQuotaEpisode, now: number): { input: PendingCliInput; automatic: boolean } | undefined {
   const head = claudeQuotaHeadInput();
-  if (!head?.turnId || episode.automaticAttempted || !claudeQuotaRetryReady(episode, now)) return undefined;
-  return { input: head, automatic: true };
+  if (!head?.turnId) return undefined;
+  const automaticWindowReady = (typeof claudeQuotaAutomaticWindowReady === 'function' && claudeQuotaAutomaticWindowReady(episode, now));
+  if ((!episode.automaticAttempted && claudeQuotaRetryReady(episode, now)) || automaticWindowReady) {
+    return { input: head, automatic: true };
+  }
+  return { input: head, automatic: false };
 }
 
 function claudeQuotaCanWrite(item: PendingCliInput): boolean {
@@ -36435,21 +36464,20 @@ function requestClaudeQuotaRecovery(screen: ReturnType<typeof parseClaudeOwnerSc
   const now = Date.now();
   const ready = claudeQuotaRetryReady(episode, now);
   const choice = claudeQuotaRecoveryInput(episode, now);
-  if (!choice) {
-    // The automatic attempt is spent without a result and nobody is waiting:
-    // the owner is told once, now, that a message continues the queue, even
-    // when nothing is queued yet (later scheduled runs will wait too).
-    if (!ready || !episode.automaticAttempted || episode.stalledNotified) return;
-    // The attempt is still running in a CLI that survived the daemon restart:
-    // its answer retires the episode, an error or interrupt brings it back here.
-    if (claudeQuotaSurvivingCli && bridgeJsonlPath && claudeTranscriptLatestTurnState(bridgeJsonlPath) === 'open') return;
-    if (ownerChooserNotices?.episode !== episode.id) ownerChooserNotices = { episode: episode.id, sent: new Set() };
-    if (ownerChooserNotices.sent.has('stalled')) return;
-    ownerChooserNotices.sent.add('stalled');
-    const turnId = pendingMessages[0]?.turnId ?? lastWrittenCliInput?.turnId ?? currentBotmuxTurnId;
-    sendClaudeQuota({ kind: 'stalled', episodeId: episode.id, ...(turnId ? { inputTurnId: turnId } : {}) }, turnId);
-    return;
+  const nextWindowReady = typeof claudeQuotaAutomaticWindowReady === 'function' && claudeQuotaAutomaticWindowReady(episode, now);
+  if ((!choice || (!choice.automatic && ready)) && ready && episode.automaticAttempted && !episode.stalledNotified && !nextWindowReady) {
+    // The automatic attempt is spent without a result: report stalled once
+    // while still permitting a login-change probe below if a queue head waits.
+    if (!(claudeQuotaSurvivingCli && bridgeJsonlPath && claudeTranscriptLatestTurnState(bridgeJsonlPath) === 'open')) {
+      if (ownerChooserNotices?.episode !== episode.id) ownerChooserNotices = { episode: episode.id, sent: new Set() };
+      if (!ownerChooserNotices.sent.has('stalled')) {
+        ownerChooserNotices.sent.add('stalled');
+        const turnId = pendingMessages[0]?.turnId ?? lastWrittenCliInput?.turnId ?? currentBotmuxTurnId;
+        sendClaudeQuota({ kind: 'stalled', episodeId: episode.id, ...(turnId ? { inputTurnId: turnId } : {}) }, turnId);
+      }
+    }
   }
+  if (!choice) return;
   const canEscape = screen?.kind !== 'rate_limit_menu' || screen.canEscape !== false;
   const generation = cliSpawnGeneration;
   const webInput = webTerminalInputGeneration;
@@ -36471,7 +36499,7 @@ function requestClaudeQuotaRecovery(screen: ReturnType<typeof parseClaudeOwnerSc
       ...(choice.automatic ? { automatic: true as const } : {}),
       login: login?.key, canEscape }, choice.input.turnId);
   };
-  if (ready || choice.automatic) { ask(); return; }
+  if (choice.automatic) { ask(); return; }
   const unverified = (): void => noteClaudeQuotaOnce('identity', choice.input, t('worker.claude_quota_identity_unverified',
     { cliName: cliName(), retryLabel: episode.limit.retryLabel }));
   if (!ownerChooserLoginProbe) { unverified(); return; }
@@ -44447,8 +44475,7 @@ function adapterPromptMaySteer(item: PendingCliInput | undefined): boolean {
   if (item.content.trimStart().startsWith('/')) return false;
   if (!runtimePtyInputPolicy().supportsTypeAhead) return false;
   if (activeTurnAuthority.snapshot()?.started !== true) return false;
-  if (typeof backgroundAuthorityHold !== 'undefined'
-    && (backgroundAuthorityHold.isIdleWaiting() || backgroundAuthorityHold.isWakeActive())) return false;
+  if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isIdleWaiting()) return false;
   if (directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead()) return false;
   if (currentTurnHasFinalEvidence()) return false;
   if (typeof currentInputDeliveryQuarantine === 'function' && currentInputDeliveryQuarantine()) return false;
@@ -45173,11 +45200,13 @@ async function flushPending(): Promise<void> {
   // Do not fold another message into a turn whose only start signal is a host
   // write. Real start evidence restores the adapter's ordinary type-ahead path.
   if (typeof currentUnstartedDeferredClaudePtyReady === 'function' && currentUnstartedDeferredClaudePtyReady()) return;
-  // Hold incoming writes while a background wake-up micro-turn is actively
-  // running so another message cannot type-ahead/fold into principal A's wake.
-  if (typeof backgroundAuthorityHold !== 'undefined' && (backgroundAuthorityHold.isWakeActive()
-    || (serialClaude && (backgroundAuthorityHold.phase() === 'WAKE_PENDING'
-      || backgroundTaskTracker.hasQueuedTaskWake())))) {
+  // Hold incoming writes while a background wake-up is pending or active,
+  // unless active-turn steer explicitly admits this input into the running wake.
+  if (typeof backgroundAuthorityHold !== 'undefined'
+    && !activeSteerAdmits(head)
+    && (backgroundAuthorityHold.isWakeActive()
+      || (serialClaude && (backgroundAuthorityHold.phase() === 'WAKE_PENDING'
+        || backgroundTaskTracker.hasQueuedTaskWake())))) {
     log(`Holding CLI input head=${headTurnId} reason=background-wake`);
     return;
   }

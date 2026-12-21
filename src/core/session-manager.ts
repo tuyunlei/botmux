@@ -40,7 +40,9 @@ import { groupContextEpoch, groupContextForPrompt } from '../services/group-cont
 import { isNonBackgroundCommand } from '../services/group-context.js';
 import { freezeGroupContextForTurn, groupContextConversationForSession, turnGroupBackgroundRequest } from '../services/group-context-runtime.js';
 import {
+  bindActiveTaskRunAnchor,
   bindRuntimeTaskRootMessageId,
+  clearActiveTaskRunAnchor,
   completeRuntimeTaskRootSession,
   getRuntimeTask,
   getScheduleAuthorityRecord,
@@ -7237,6 +7239,15 @@ export async function executeScheduledTask(
             requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger,
             ...(authority ? { replayAuthorityKey: scheduledAuthorityAdmissionKey(authority) } : {}) });
           sessionStore.updateSession(existing.session);
+          bindActiveTaskRunAnchor({
+            appId: larkAppId,
+            taskId: task.id,
+            chatId: task.chatId,
+            rootMessageId: existing.scope === 'thread' ? (existing.session.rootMessageId ?? anchor) : null,
+            runId: runtime.runId,
+            sessionId: existing.session.sessionId,
+            workerGeneration: existing.workerGeneration ?? 0,
+          });
         }
         ensureSessionWhiteboard(existing);
         if (existing.session.deferredScheduleRun
@@ -7266,10 +7277,12 @@ export async function executeScheduledTask(
         // A refused fire must not displace the previous input or the button
         // it owns. Live dispatch and its cold fallback share this admission.
         if (!(await persistDispatch(existing))) {
+          if (runtime?.runId) clearActiveTaskRunAnchor(larkAppId, task.id, runtime.runId);
           if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
           return 'deferred';
         }
         if (activeSessions.get(key) !== existing || existing.session.status !== 'active') {
+          if (runtime?.runId) clearActiveTaskRunAnchor(larkAppId, task.id, runtime.runId);
           throw new Error(`scheduled continuation lost active session ${existing.session.sessionId}`);
         }
         // Check before replacing activity, route and replay input. Carry only a
@@ -7322,6 +7335,7 @@ export async function executeScheduledTask(
           }
         }
         if (activeSessions.get(key) !== existing || existing.session.status !== 'active') {
+          if (runtime?.runId) clearActiveTaskRunAnchor(larkAppId, task.id, runtime.runId);
           if (silent) disarmSilentScheduledTurn(existing, scheduledTurnId);
           throw new Error(`scheduled continuation lost active session ${existing.session.sessionId}`);
         }
@@ -7330,6 +7344,7 @@ export async function executeScheduledTask(
             noteTurnDispatched(existing, scheduledTurnId);
           }
         } catch (err) {
+          if (runtime?.runId) clearActiveTaskRunAnchor(larkAppId, task.id, runtime.runId);
           if (silent) disarmSilentScheduledTurn(existing, scheduledTurnId);
           throw err;
         }
@@ -7456,6 +7471,17 @@ export async function executeScheduledTask(
         (winner ? ` to ${winner.session.sessionId}` : ''),
       );
     }
+    if (runtime?.runId) {
+      bindActiveTaskRunAnchor({
+        appId: larkAppId,
+        taskId: task.id,
+        chatId: executionChatId,
+        rootMessageId: deferredFreshTopic ? null : (runtimeScope === 'thread' ? anchor : null),
+        runId: runtime.runId,
+        sessionId: session.sessionId,
+        workerGeneration: ds.workerGeneration ?? 0,
+      });
+    }
     // Build synchronously after every await and registration so live bot config
     // cannot drift between hook-mode preflight and forkWorker.
     const liveScheduledBot = getBot(larkAppId);
@@ -7482,6 +7508,7 @@ export async function executeScheduledTask(
       if (!(await persistDispatch(ds))) {
         // Authorization refused before any external effect: roll back the new
         // placeholder completely so this anchor can be created cleanly later.
+        if (runtime?.runId) clearActiveTaskRunAnchor(larkAppId, task.id, runtime.runId);
         if (activeSessions.get(key) === ds) activeSessions.delete(key);
         if (silent) disarmRefusedSilentScheduledTurn(ds, scheduledTurnId);
         await closeSession(session.sessionId);
@@ -7489,6 +7516,7 @@ export async function executeScheduledTask(
       }
       if (forkWorker(ds, prompt, scheduledTurnId)) noteTurnDispatched(ds, scheduledTurnId);
     } catch (err) {
+      if (runtime?.runId) clearActiveTaskRunAnchor(larkAppId, task.id, runtime.runId);
       if (silent) disarmSilentScheduledTurn(ds, scheduledTurnId);
       await releaseStartRefusedForMissingDir(ds, err);
       throw err;

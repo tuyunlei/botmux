@@ -141,14 +141,6 @@ export function canonicalScheduleInput(t: {
   ownerAccess?: 'talk';
   untilDone?: Pick<ScheduleUntilDone, 'deadline' | 'retryMinutes'>;
   notify?: readonly ScheduleNotifyEvent[];
-  messageTrigger?: {
-    chatId: string;
-    senderIds: readonly string[];
-    maxPerHour?: number;
-    maxPerDay?: number;
-    includeKeywords?: readonly string[];
-    excludeKeywords?: readonly string[];
-  };
 }): unknown {
   const targets = normalizeScheduleChatTargets({ chatId: t.chatId, chatIds: t.chatIds });
   return {
@@ -211,6 +203,27 @@ export function canonicalScheduleInput(t: {
       ? { deadline: t.untilDone.deadline, retryMinutes: t.untilDone.retryMinutes }
       : undefined,
     notify: t.notify?.length ? [...t.notify] : undefined,
+  };
+}
+
+/** Extended v2 canonical schedule definition (versioned separately from v1
+ *  `canonical_hash` so v1 databases with `messageTrigger` upgrade and roll back
+ *  without throwing `schedule_authority_canonical_mismatch`). */
+export function canonicalScheduleInputV2(
+  t: Parameters<typeof canonicalScheduleInput>[0] & {
+    messageTrigger?: {
+      chatId: string;
+      senderIds: readonly string[];
+      maxPerHour?: number;
+      maxPerDay?: number;
+      includeKeywords?: readonly string[];
+      excludeKeywords?: readonly string[];
+    };
+  },
+): unknown {
+  const base = canonicalScheduleInput(t) as Record<string, unknown>;
+  return {
+    ...base,
     messageTrigger: t.messageTrigger
       ? {
           chatId: t.messageTrigger.chatId,
@@ -222,6 +235,36 @@ export function canonicalScheduleInput(t: {
         }
       : undefined,
   };
+}
+
+/** True when `schedule` is a relative duration expression whose resolved
+ *  `parsed.runAt` shifts as wall-clock time advances between retries. */
+export function isRelativeScheduleExpression(schedule: string): boolean {
+  const s = schedule.trim();
+  return /^\d+\s*(?:分钟后|小时后)$/.test(s) || /^\d+[smhd]$/i.test(s);
+}
+
+/** Canonical request input used for create-idempotency replay checks: freezes
+ *  raw relative duration intent (omitting volatile `parsed.runAt`), while
+ *  preserving absolute times and all other caller-controlled fields. */
+export function canonicalScheduleRequestInput(
+  t: Parameters<typeof canonicalScheduleInputV2>[0],
+): unknown {
+  const base = canonicalScheduleInputV2(t) as Record<string, unknown>;
+  if (t.parsed?.kind === 'once' && isRelativeScheduleExpression(t.schedule)) {
+    const parsed = base.parsed as Record<string, unknown> | undefined;
+    if (parsed) {
+      return {
+        ...base,
+        parsed: {
+          kind: parsed.kind,
+          minutes: parsed.minutes,
+          expr: parsed.expr,
+        },
+      };
+    }
+  }
+  return base;
 }
 
 export interface ScheduleChatTargets {
@@ -999,8 +1042,8 @@ export function createTask(input: {
     if (params.id) {
       const existing = working.get(params.id);
       if (existing) {
-        const existingHash = computeInputHash(canonicalScheduleInput(existing));
-        const incomingHash = computeInputHash(canonicalScheduleInput(params));
+        const existingHash = computeInputHash(canonicalScheduleRequestInput(existing));
+        const incomingHash = computeInputHash(canonicalScheduleRequestInput(params));
         if (existingHash === incomingHash) {
           // create-or-return-identical: same id + same canonical input → no-op.
           // Do NOT mutate `enabled`, `nextRunAt`, `lastRunAt` etc — those are

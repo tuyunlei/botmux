@@ -698,6 +698,7 @@ describe('pending schedule host input admission', () => {
       discardTriggerStreamingCard: vi.fn(), takePurgeClickRollback: () => undefined,
       rejectDocCommentTurnBeforeAdmission: vi.fn(), rejectOrdinaryImDelivery: vi.fn(async () => {}),
       observeUnwrittenScheduledReplayRejection: vi.fn(() => true),
+      clearActiveTaskRunAnchor: vi.fn(),
     };
     const receive = loadWorkerPoolMessageHandlers(['turn_input_rejected'], scope, true);
     scope.observeUnwrittenScheduledReplayRejection.mockReturnValueOnce(false);
