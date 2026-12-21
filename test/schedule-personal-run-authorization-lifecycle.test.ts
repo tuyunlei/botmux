@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { config } from '../src/config.js';
 import { ScheduleAuthorityStore, scheduleAuthorityDbPath } from '../src/services/schedule-authority-store.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
-import { readProcessStartIdentity, readLinuxBootIdentity } from '../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity, readLinuxBootIdentity } from '../src/utils/process-identity.js';
+import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import { backgroundAuthorityKey } from '../src/core/background-execution-policy.js';
 import { updateSchedulePersonalRunAuthorization } from '../src/core/schedule-personal-run-authorization.js';
 import { resolveBytedcliAuthority, type BytedcliAuthorityDependencies } from '../src/core/bytedcli-broker-authority.js';
@@ -49,7 +50,7 @@ function api(resolveActor: () => Promise<any>) { return { appId: APP, record: (i
   snapshot: (id: string) => store.personalRunAuthorization(APP, id), update: (id: string, input: any) => store.setPersonalRunAuthorization(APP, id, input),
   policy: () => policy as any, resolveActor }; }
 function broker(wait = Promise.resolve()) {
-  const procStart = readProcessStartIdentity(process.pid)!;
+  const procStart = readAttestedProcessStartIdentity(process.pid)!;
   const turn = 'schedule:review01:12345678-1234-1234-1234-123456789abc';
   const ds: any = { session: { sessionId: 's-review', status: 'active', backendType: 'pty' }, larkAppId: APP,
     chatId: 'oc_review', workerGeneration: 7, worker: { pid: process.pid, killed: false },
@@ -147,11 +148,11 @@ describe('independent persistence and timing attacks', () => {
     reopen(); expect(snapshot()).toEqual(before); expect(store.getRecord(APP, 'review01')!.task.prompt).toBe('query');
     db.exec('DROP TRIGGER task_fault;'); db.close();
   });
-  it('does not resurrect a live background root on revoke/re-grant or pause/resume after restart', () => {
+  it.runIf(process.platform === 'linux')('does not resurrect a live background root on revoke/re-grant or pause/resume after restart', () => {
     change(true);
     const t = store.getRecord(APP, 'review01')!.task;
     store.registerBackgroundExecution({ id: '12345678-1234-1234-1234-123456789abc', appId: APP, sessionId: 's-bg', taskId: t.id,
-      turnId: 'schedule:review01:12345678-1234-1234-1234-123456789abc', root: { pid: process.pid, procStart: readProcessStartIdentity(process.pid)! },
+      turnId: 'schedule:review01:12345678-1234-1234-1234-123456789abc', root: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid)! },
       bootId: readLinuxBootIdentity()!, uid: process.getuid!(), openId: ACTOR.openId, unionId: ACTOR.unionId, authEpoch: 0,
       authorityKey: backgroundAuthorityKey(t), credentialPolicyKey: 'policy', expiresAt: Date.now() + 3600_000 });
     expect(store.backgroundExecutions(APP, 's-bg')).toHaveLength(1); change(false); change(true); reopen();
@@ -226,10 +227,23 @@ describe('independent persistence and timing attacks', () => {
       source: { kind: 'inline', script: "printf '1'" } });
     const delegated = { ...task(), id: 'delegated01', workingDir: root,
       ownerOpenId: undefined, ownerUnionId: undefined, preconditionRef: staged.preconditionRef };
-    const committed = store.commitDelegated({ appId: APP, grantId: 'grant-toggle', requestHash: 'request-toggle',
-      task: delegated, control: { openId: ACTOR.openId, unionId: ACTOR.unionId },
-      sourceMessageId: 'om_toggle', sourceSessionId: 's-toggle', targetTurnId: 'turn-toggle', targetGeneration: 1, maxTasksPerTurn: 1 });
-    expect(committed).toMatchObject({ ok: true });
+    // Seed a legacy v1 delegated row directly in SQLite (the write chain was removed).
+    const db = openDatabaseSyncOrThrow(scheduleAuthorityDbPath(root));
+    try {
+      db.prepare(`INSERT INTO schedule_authority_tasks
+        (schema_version, app_id, task_id, kind, state, task_json, canonical_hash,
+         root_repair_provenance, control_open_id, control_union_id, run_scopes_json,
+         self_manage, grant_id, request_hash, source_message_id, source_session_id,
+         target_turn_id, target_generation, created_at, updated_at)
+        VALUES (1, ?, ?, 'delegated', 'active', ?, ?, 'authority', ?, ?, '[]', 0, ?, ?, ?, ?, ?, 1, ?, ?)`)
+        .run(
+          APP, delegated.id, JSON.stringify(delegated),
+          computeInputHash(scheduleStore.canonicalScheduleInput(delegated)),
+          ACTOR.openId, ACTOR.unionId, 'grant-toggle', 'request-toggle',
+          'om_toggle', 's-toggle', 'turn-toggle',
+          delegated.createdAt, delegated.createdAt,
+        );
+    } finally { db.close(); }
     activateSchedulePrecondition(delegated, APP);
     for (const enabled of [true, false]) {
       expect(updateTaskWithOptionalPrecondition('delegated01', {}, APP,

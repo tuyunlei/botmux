@@ -1,18 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { authorizeScheduleTaskManagement } from '../src/core/schedule-management-authority.js';
+import { sessionKey } from '../src/core/types.js';
+import { assertTaskScope } from '../src/core/schedule-session-scope.js';
+import { isSchedulePrivateDelivery } from '../src/core/schedule-result-targets.js';
 import {
   ScheduleTaskGenerationConflictError,
-  scheduleTaskAuthorizationFingerprint,
+  scheduleTaskRevisionFingerprint,
 } from '../src/core/schedule-task-generation.js';
-import type { ScheduleOperateContext } from '../src/core/schedule-management-authority.js';
 import type { ScheduledTask } from '../src/types.js';
 
 const APP = 'cli_schedule_command_auth';
 const CHAT = 'oc_target';
 const CREATOR = { openId: 'ou_creator', unionId: 'on_creator' };
 
+// 源码结构护栏(K4)：handleScheduleCommand 未独立导出，沿用真实函数抽取验证单模型 slash 作用域与 CAS 行为。
 const source = ts.createSourceFile(
   'command-handler.ts',
   readFileSync('src/core/command-handler.ts', 'utf8'),
@@ -26,42 +28,52 @@ const code = ts.transpileModule(handler.getText(source) + '\n return handleSched
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 }).outputText;
 
-function task(): ScheduledTask {
+function task(overrides: Partial<ScheduledTask> = {}): ScheduledTask {
   return {
     id: 'task1',
     name: 'test',
     schedule: 'every hour',
     parsed: {} as ScheduledTask['parsed'],
     prompt: 'test',
-    workingDir: '/tmp',
+    workingDir: process.cwd(),
     chatId: CHAT,
     larkAppId: APP,
     ownerOpenId: CREATOR.openId,
     ownerUnionId: CREATOR.unionId,
     enabled: true,
+    scope: 'chat',
+    executionPosition: 'top-level',
     createdAt: '2026-12-13T00:00:00.000Z',
+    ...overrides,
   } as ScheduledTask;
 }
 
 interface HarnessOptions {
   task?: ScheduledTask | null;
-  canOperate?: () => boolean;
-  canTalk?: () => boolean;
-  members?: string[];
-  talkerEnabled?: boolean;
+  appId?: string;
+  rootId?: string;
+  chatId?: string;
+  sessionScope?: 'chat' | 'thread';
+  chatType?: 'group' | 'p2p';
   senderOpenId?: string;
   senderUnionId?: string;
   botSender?: { openId?: string; unionId?: string; appId?: string };
-  canOperateBotSender?: () => boolean;
-  listMembers?: () => Promise<readonly string[]>;
-  operateContext?: ScheduleOperateContext;
   removeThrowsConflict?: boolean;
+  existingDir?: boolean;
 }
 
 function runCommand(args: string, options: HarnessOptions = {}) {
   const reply = vi.fn(async () => undefined);
+  const appId = options.appId ?? APP;
+  const rootId = options.rootId ?? 'om_root';
+  const chatId = options.chatId ?? CHAT;
+  const resolvedTask = options.task === undefined ? task() : options.task;
   const scheduler = {
-    getRuntimeTask: vi.fn(() => options.task === undefined ? task() : options.task),
+    getRuntimeTask: vi.fn((id: string, requestedAppId?: string) => {
+      if (!resolvedTask || resolvedTask.id !== id) return undefined;
+      if (requestedAppId && resolvedTask.larkAppId && resolvedTask.larkAppId !== requestedAppId) return undefined;
+      return resolvedTask;
+    }),
     removeTask: vi.fn((id: string) => {
       if (options.removeThrowsConflict) throw new ScheduleTaskGenerationConflictError(id);
       return true;
@@ -70,25 +82,28 @@ function runCommand(args: string, options: HarnessOptions = {}) {
     disableTask: vi.fn(() => true),
     runTaskNow: vi.fn(() => true),
   };
-  const canOperateBotSender = vi.fn(options.canOperateBotSender ?? (() => false));
+  const activeSessions = new Map<string, unknown>();
+  if (appId) {
+    activeSessions.set(sessionKey(rootId, appId), {
+      session: { sessionId: 's-slash', chatId, rootMessageId: rootId, scope: options.sessionScope ?? 'chat' },
+      larkAppId: appId,
+      chatId,
+      chatType: options.chatType ?? 'group',
+      scope: options.sessionScope ?? 'chat',
+    });
+  }
   const scope = {
     scheduler,
+    sessionKey,
+    assertTaskScope,
+    isSchedulePrivateDelivery,
+    existsSync: options.existingDir === undefined ? existsSync : () => options.existingDir!,
+    scheduleTaskRevisionFingerprint,
+    ScheduleTaskGenerationConflictError,
     t: (key: string) => key,
     localeForBot: () => 'zh',
     scheduleTimeZone: () => 'Asia/Shanghai',
     getBot: () => ({ config: {} }),
-    authorizeScheduleTaskManagement,
-    scheduleTaskAuthorizationFingerprint,
-    ScheduleTaskGenerationConflictError,
-    effectiveTalkerSchedulePolicy: (policy: { enabled: boolean }) => policy,
-    talkerSchedulePolicy: () => ({ enabled: options.talkerEnabled === true, maxTasksPerUser: 5 }),
-    isAssistantOwnerOfChat: () => false,
-    canOperate: vi.fn(options.canOperate ?? (() => false)),
-    canOperateBotSender,
-    canTalk: vi.fn(options.canTalk ?? (() => true)),
-    listChatMemberOpenIds: vi.fn(
-      options.listMembers ?? (async () => options.members ?? [CREATOR.openId]),
-    ),
   };
   const handlerFactory = new Function('scope', `with(scope){${code}}`) as (
     scope: Record<string, unknown>,
@@ -97,34 +112,26 @@ function runCommand(args: string, options: HarnessOptions = {}) {
     rootId: string,
     chatId: string,
     deps: unknown,
-    appId: string,
+    appId?: string,
     openId?: string,
     unionId?: string,
     managementBot?: { openId?: string; unionId?: string; appId?: string },
-    operateContext?: ScheduleOperateContext,
   ) => Promise<void>;
   const handlerFn = handlerFactory(scope);
-  const senderOpenId = Object.prototype.hasOwnProperty.call(options, 'senderOpenId')
-    ? options.senderOpenId
-    : CREATOR.openId;
-  const senderUnionId = Object.prototype.hasOwnProperty.call(options, 'senderUnionId')
-    ? options.senderUnionId
-    : CREATOR.unionId;
   const promise = handlerFn(
     args,
-    'om_root',
-    CHAT,
-    { activeSessions: new Map(), sessionReply: reply },
-    APP,
-    senderOpenId,
-    senderUnionId,
+    rootId,
+    chatId,
+    { activeSessions, sessionReply: reply },
+    appId,
+    options.senderOpenId,
+    options.senderUnionId,
     options.botSender,
-    options.operateContext,
   );
-  return { promise, reply, scheduler, scope, canOperateBotSender };
+  return { promise, reply, scheduler, scope };
 }
 
-describe('handleScheduleCommand task-level management gate', () => {
+describe('handleScheduleCommand single-turn scope gate', () => {
   it.each([
     ['remove task1', 'removeTask'],
     ['删除 task1', 'removeTask'],
@@ -134,22 +141,39 @@ describe('handleScheduleCommand task-level management gate', () => {
     ['禁用 task1', 'disableTask'],
     ['run task1', 'runTaskNow'],
     ['执行 task1', 'runTaskNow'],
-  ] as const)('allows the task creator for %s', async (args, method) => {
-    const h = runCommand(args);
+  ] as const)('allows same-scope %s regardless of sender identity', async (args, method) => {
+    const h = runCommand(args, { senderOpenId: 'ou_other', senderUnionId: 'on_other' });
     await h.promise;
     expect(h.scheduler[method]).toHaveBeenCalledOnce();
+    expect(h.scheduler[method]).toHaveBeenCalledWith('task1', expect.stringMatching(/^rev1:/));
     expect(h.reply).toHaveBeenCalledOnce();
   });
 
-  it('allows another bot operator without target membership', async () => {
-    const h = runCommand('remove task1', {
-      senderOpenId: 'ou_operator',
-      senderUnionId: 'on_operator',
-      canOperate: () => true,
-      members: [],
+  it('allows same-scope management when sender identity is absent or a bot', async () => {
+    const hNoSender = runCommand('remove task1', { senderOpenId: undefined, senderUnionId: undefined });
+    await hNoSender.promise;
+    expect(hNoSender.scheduler.removeTask).toHaveBeenCalledOnce();
+
+    const hBot = runCommand('disable task1', {
+      senderOpenId: undefined,
+      senderUnionId: undefined,
+      botSender: { openId: 'ou_peer_bot', unionId: 'on_peer_bot', appId: 'cli_peer' },
     });
-    await h.promise;
-    expect(h.scheduler.removeTask).toHaveBeenCalledOnce();
+    await hBot.promise;
+    expect(hBot.scheduler.disableTask).toHaveBeenCalledOnce();
+  });
+
+  it('allows a thread session to manage its own topic task and hides other topics', async () => {
+    const ownTopic = task({ scope: 'thread', executionPosition: 'topic', rootMessageId: 'om_root' });
+    const hOwn = runCommand('remove task1', { sessionScope: 'thread', rootId: 'om_root', task: ownTopic });
+    await hOwn.promise;
+    expect(hOwn.scheduler.removeTask).toHaveBeenCalledOnce();
+
+    const otherTopic = task({ scope: 'thread', executionPosition: 'topic', rootMessageId: 'om_other_root' });
+    const hOther = runCommand('remove task1', { sessionScope: 'thread', rootId: 'om_root', task: otherTopic });
+    await hOther.promise;
+    expect(hOther.scheduler.removeTask).not.toHaveBeenCalled();
+    expect(hOther.reply).toHaveBeenCalledWith('om_root', 'schedule.not_found', undefined, APP);
   });
 
   it.each([
@@ -157,19 +181,21 @@ describe('handleScheduleCommand task-level management gate', () => {
     ['enable task1'],
     ['disable task1'],
     ['run task1'],
-  ])('blocks a non-member from %s before touching the scheduler', async command => {
-    const h = runCommand(command, { members: ['ou_other'] });
+  ])('blocks cross-chat access for %s before touching the scheduler', async command => {
+    const h = runCommand(command, { task: task({ chatId: 'oc_other_chat' }) });
     await h.promise;
     expect(h.scheduler.removeTask).not.toHaveBeenCalled();
     expect(h.scheduler.enableTask).not.toHaveBeenCalled();
     expect(h.scheduler.disableTask).not.toHaveBeenCalled();
     expect(h.scheduler.runTaskNow).not.toHaveBeenCalled();
-    expect(h.reply).toHaveBeenCalledWith(
-      'om_root',
-      'schedule.management_forbidden',
-      undefined,
-      APP,
-    );
+    expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.not_found', undefined, APP);
+  });
+
+  it('blocks cross-app tasks before touching the scheduler', async () => {
+    const h = runCommand('remove task1', { task: task({ larkAppId: 'cli_other_app' }) });
+    await h.promise;
+    expect(h.scheduler.removeTask).not.toHaveBeenCalled();
+    expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.not_found', undefined, APP);
   });
 
   it('returns not found when the task has already disappeared', async () => {
@@ -179,130 +205,35 @@ describe('handleScheduleCommand task-level management gate', () => {
     expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.not_found', undefined, APP);
   });
 
-  it('denies an identity-less talk-only bot before touching the scheduler', async () => {
-    const bot = { openId: 'ou_external_bot', unionId: 'on_external_bot', appId: 'cli_external' };
-    const h = runCommand('remove task1', {
-      senderOpenId: undefined,
-      senderUnionId: undefined,
-      botSender: bot,
-      canOperateBotSender: () => false,
-    });
-    await h.promise;
-    expect(h.canOperateBotSender).toHaveBeenCalledWith(APP, CHAT, bot.openId, bot.unionId, bot.appId);
-    expect(h.scheduler.removeTask).not.toHaveBeenCalled();
-    expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.management_forbidden', undefined, APP);
-  });
-
-  it('allows an operate-trusted bot to manage tasks without a human identity', async () => {
-    const bot = { openId: 'ou_sibling_bot', unionId: 'on_sibling_bot', appId: 'cli_sibling' };
-    const h = runCommand('remove task1', {
-      senderOpenId: undefined,
-      senderUnionId: undefined,
-      botSender: bot,
-      canOperateBotSender: () => true,
-    });
-    await h.promise;
-    expect(h.scheduler.removeTask).toHaveBeenCalledOnce();
-  });
-
-  it('fails closed when a non-human caller carries no bot identity at all', async () => {
-    const h = runCommand('remove task1', { senderOpenId: undefined, senderUnionId: undefined });
+  it('fails closed when larkAppId is missing', async () => {
+    const h = runCommand('remove task1', { appId: '' });
     await h.promise;
     expect(h.scheduler.removeTask).not.toHaveBeenCalled();
-    expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.management_forbidden', undefined, APP);
+    expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.management_forbidden', undefined, '');
   });
 
-  it('does not forward the raw member union into the human operate predicate', async () => {
-    // Regression for the new-topic cross-ref peer case: the raw union is the
-    // member leg, never a bot-trust operate credential. The production adapter
-    // must call canOperate with an undefined bot-locked union (matching the
-    // outer gate's teamTrustUnionId for non-stamped senders).
-    const h = runCommand('remove task1', { senderUnionId: CREATOR.unionId });
-    await h.promise;
-    expect(h.scope.canOperate).toHaveBeenCalledWith(APP, CHAT, CREATOR.openId, undefined);
+  it('allows safe cleanup when workingDir is missing but denies run', async () => {
+    const missingTask = task({ workingDir: '/nonexistent/dir' });
+    const hRemove = runCommand('remove task1', { task: missingTask, existingDir: false });
+    await hRemove.promise;
+    expect(hRemove.scheduler.removeTask).toHaveBeenCalledOnce();
+
+    const hPause = runCommand('disable task1', { task: missingTask, existingDir: false });
+    await hPause.promise;
+    expect(hPause.scheduler.disableTask).toHaveBeenCalledOnce();
+
+    const hRun = runCommand('run task1', { task: missingTask, existingDir: false });
+    await hRun.promise;
+    expect(hRun.scheduler.runTaskNow).not.toHaveBeenCalled();
+    expect(hRun.reply).toHaveBeenCalledWith('om_root', 'schedule.management_forbidden', undefined, APP);
   });
 
-  it('does not mutate when ownership changes during the membership wait', async () => {
-    const mutable = task();
-    let releaseMembers: (members: readonly string[]) => void = () => {};
-    const members = new Promise<readonly string[]>(resolve => { releaseMembers = resolve; });
-    const h = runCommand('disable task1', {
-      task: mutable,
-      listMembers: () => members,
-    });
-    await vi.waitFor(() => expect(h.scope.listChatMemberOpenIds).toHaveBeenCalled());
-    // Ownership transfers while the member query is in flight.
-    mutable.ownerOpenId = 'ou_bob';
-    mutable.ownerUnionId = 'on_bob';
-    releaseMembers([CREATOR.openId]);
+  it('denies cross-chat result delivery targets before mutating', async () => {
+    const leaky = task({ resultDelivery: { users: [], chats: ['oc_foreign'] } });
+    const h = runCommand('disable task1', { task: leaky });
     await h.promise;
     expect(h.scheduler.disableTask).not.toHaveBeenCalled();
-    expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.management_forbidden', undefined, APP);
-  });
-
-  it('passes an authorization fingerprint to the mutator for ownership access', async () => {
-    const h = runCommand('remove task1');
-    await h.promise;
-    expect(h.scheduler.removeTask).toHaveBeenCalledWith('task1', expect.any(String));
-  });
-
-  it('passes no generation fingerprint for role/bot-operator access', async () => {
-    const h = runCommand('remove task1', { canOperate: () => true, members: [] });
-    await h.promise;
-    expect(h.scheduler.removeTask).toHaveBeenCalledWith('task1', undefined);
-  });
-
-  it('honors the thread entry operate context for a cross-ref team peer', async () => {
-    // Thread gate treats isForeignBot peers as botSender with their learned union.
-    const peerUnion = 'on_crossref_peer';
-    const h = runCommand('remove task1', {
-      senderOpenId: 'ou_peer',
-      senderUnionId: peerUnion,
-      canOperateBotSender: () => true,
-      operateContext: { botSender: true, openId: 'ou_peer', trustUnionId: peerUnion, trustAppId: undefined },
-    });
-    await h.promise;
-    expect(h.canOperateBotSender).toHaveBeenCalledWith(APP, CHAT, 'ou_peer', peerUnion, undefined);
-    expect(h.scheduler.removeTask).toHaveBeenCalledOnce();
-  });
-
-  it('uses the gate openId for a thread peer whose sender_type is missing or unknown', async () => {
-    const peerUnion = 'on_crossref_peer';
-    const h = runCommand('remove task1', {
-      // handleCommand's human-owner arguments are absent for this sender type.
-      senderOpenId: undefined,
-      senderUnionId: undefined,
-      canOperateBotSender: () => true,
-      operateContext: { botSender: true, openId: 'ou_peer', trustUnionId: peerUnion, trustAppId: undefined },
-    });
-    await h.promise;
-    expect(h.canOperateBotSender).toHaveBeenCalledWith(APP, CHAT, 'ou_peer', peerUnion, undefined);
-    expect(h.scheduler.removeTask).toHaveBeenCalledOnce();
-  });
-
-  it('keeps the new-topic cross-ref peer on the narrowed non-operate leg', async () => {
-    const h = runCommand('remove task1', {
-      senderOpenId: 'ou_peer',
-      senderUnionId: 'on_crossref_peer',
-      canOperate: () => false,
-      operateContext: { botSender: false, openId: 'ou_peer', trustUnionId: undefined, trustAppId: undefined },
-    });
-    await h.promise;
-    expect(h.scope.canOperate).toHaveBeenCalledWith(APP, CHAT, 'ou_peer', undefined);
-    expect(h.scheduler.removeTask).not.toHaveBeenCalled();
-  });
-
-  it('does not use a new-topic gate openId as a bot management identity', async () => {
-    const h = runCommand('remove task1', {
-      senderOpenId: undefined,
-      senderUnionId: undefined,
-      canOperateBotSender: () => true,
-      operateContext: { botSender: false, openId: 'ou_peer', trustUnionId: undefined, trustAppId: undefined },
-    });
-    await h.promise;
-    expect(h.canOperateBotSender).not.toHaveBeenCalled();
-    expect(h.scheduler.removeTask).not.toHaveBeenCalled();
-    expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.management_forbidden', undefined, APP);
+    expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.not_found', undefined, APP);
   });
 
   it('replies with the conflict message when the CAS mutator rejects the generation', async () => {

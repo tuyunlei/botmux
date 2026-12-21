@@ -731,9 +731,57 @@ export function scheduledWorkingDirSwapReason(task: ScheduledTask): string | und
 }
 
 function project(task: ScheduledTask): ScheduledTask {
-  try { scheduleStore.projectAuthoritativeTask(task, task.larkAppId); }
-  catch (error) { logger.warn(`[scheduler] failed to refresh projection for ${task.id}: ${error}`); }
+  const appId = authorityAppId(task.larkAppId);
+  try {
+    scheduleStore.projectAuthoritativeTask(task, task.larkAppId);
+    if (appId && authorityStore?.isInitialized(appId)) {
+      try { authorityStore.completePendingSidecar(appId, task.id, 'projection_upsert'); } catch { /* non-fatal */ }
+    }
+  } catch (error) {
+    logger.warn(`[scheduler] failed to refresh projection for ${task.id}: ${error}`);
+    if (appId && authorityStore?.isInitialized(appId)) {
+      try { authorityStore.enqueuePendingSidecar(appId, task.id, 'projection_upsert', task, error); } catch { /* non-fatal */ }
+    }
+  }
   return task;
+}
+
+export function bindActiveTaskRunAnchor(input: {
+  appId: string;
+  taskId: string;
+  chatId: string;
+  rootMessageId: string | null;
+  runId: string;
+  sessionId?: string | null;
+  workerGeneration?: number | null;
+  expectedVersion?: number;
+}): boolean {
+  const effectiveAppId = authorityAppId(input.appId);
+  if (!effectiveAppId || !authorityStore?.isInitialized(effectiveAppId)) return false;
+  return authorityStore.bindActiveRunAnchor({ ...input, appId: effectiveAppId });
+}
+
+export function clearActiveTaskRunAnchor(appId: string | undefined, taskId: string, runId?: string): void {
+  const effectiveAppId = authorityAppId(appId);
+  if (!effectiveAppId || !authorityStore?.isInitialized(effectiveAppId)) return;
+  try { authorityStore.clearActiveRunAnchor(effectiveAppId, taskId, runId); }
+  catch (error) { logger.warn(`[scheduler] failed to clear active run anchor for ${taskId}: ${error}`); }
+}
+
+export function reconcileActiveRunAnchors(
+  appId: string | undefined,
+  isRunActive: (entry: { taskId: string; runId: string; sessionId?: string | null; workerGeneration?: number | null }) => boolean,
+): number {
+  const effectiveAppId = authorityAppId(appId);
+  if (!effectiveAppId || !authorityStore?.isInitialized(effectiveAppId)) return 0;
+  let cleared = 0;
+  for (const entry of authorityStore.listActiveRunAnchors(effectiveAppId)) {
+    if (!isRunActive(entry)) {
+      authorityStore.clearActiveRunAnchor(effectiveAppId, entry.taskId, entry.runId);
+      cleared++;
+    }
+  }
+  return cleared;
 }
 
 function mutateRuntimeTask(
@@ -921,29 +969,33 @@ function createExecutionContext(
   return { runId: randomUUID(), trigger, startedAt };
 }
 
-function cleanupRemovedTaskPrecondition(task: ScheduledTask): void {
+function cleanupRemovedTaskPrecondition(task: ScheduledTask): boolean {
   const appId = task.larkAppId ?? scheduleStore.getScheduleScope();
-  if (!appId) return;
+  if (!appId) return true;
   try {
     removeSchedulePrecondition(appId, task.id);
+    return true;
   } catch (error) {
     logger.warn(
       `[scheduler] Failed to remove protected precondition for deleted task ${task.id}: `
       + `${error instanceof Error ? error.message : String(error)}`,
     );
+    return false;
   }
 }
 
-function cleanupRemovedTaskRunLogs(task: ScheduledTask): void {
+function cleanupRemovedTaskRunLogs(task: ScheduledTask): boolean {
   const appId = task.larkAppId ?? scheduleStore.getScheduleScope();
-  if (!appId) return;
+  if (!appId) return true;
   try {
     removeScheduleRunLogs(task.id, appId);
+    return true;
   } catch (error) {
     logger.warn(
       `[scheduler] Failed to remove execution logs for deleted task ${task.id}: `
       + `${error instanceof Error ? error.message : String(error)}`,
     );
+    return false;
   }
 }
 
@@ -952,13 +1004,74 @@ let removedObserver: ((task: ScheduledTask) => void) | undefined;
 /** Registers the one observer told about every removed task, including tasks a finished run removed. */
 export function setScheduleRemovedObserver(observer: typeof removedObserver): void { removedObserver = observer; }
 
-function cleanupRemovedTaskSidecars(task: ScheduledTask): void {
-  cleanupRemovedTaskPrecondition(task);
-  cleanupRemovedTaskRunLogs(task);
+function cleanupRemovedTaskSidecars(task: ScheduledTask): boolean {
+  const preconditionOk = cleanupRemovedTaskPrecondition(task);
+  const logsOk = cleanupRemovedTaskRunLogs(task);
+  let observerOk = true;
   try {
     removedObserver?.(task);
   } catch (error) {
+    observerOk = false;
     logger.warn(`[scheduler] removal observer failed for task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const allOk = preconditionOk && logsOk && observerOk;
+  const appId = authorityAppId(task.larkAppId);
+  if (appId && authorityStore?.isInitialized(appId)) {
+    try {
+      if (allOk) authorityStore.completePendingSidecar(appId, task.id, 'revoke_cleanup');
+      else authorityStore.recordPendingSidecarFailure(appId, task.id, 'revoke_cleanup', 'sidecar_cleanup_incomplete');
+    } catch { /* non-fatal */ }
+  }
+  return allOk;
+}
+
+/** Idempotently drain durable projection/cleanup sidecars recorded alongside
+ *  authoritative schedule commits (called on remove retry, tick, and startup). */
+export function flushPendingSidecars(appId?: string, taskId?: string): void {
+  const effectiveAppId = authorityAppId(appId);
+  if (!effectiveAppId || !authorityStore?.isInitialized(effectiveAppId)) return;
+  let pending;
+  try {
+    pending = authorityStore.listPendingSidecars(effectiveAppId, taskId);
+  } catch (error) {
+    logger.warn(`[scheduler] failed to list pending sidecars for ${effectiveAppId}: ${error}`);
+    return;
+  }
+  for (const item of pending) {
+    try {
+      if (item.kind === 'projection_remove') {
+        const current = authorityStore.getRecord(effectiveAppId, item.taskId);
+        if (current && current.state !== 'revoked') {
+          authorityStore.completePendingSidecar(effectiveAppId, item.taskId, item.kind);
+          continue;
+        }
+        scheduleStore.removeAuthoritativeTaskProjection(item.taskId, effectiveAppId);
+        authorityStore.completePendingSidecar(effectiveAppId, item.taskId, item.kind);
+      } else if (item.kind === 'projection_upsert') {
+        const current = authorityStore.getRecord(effectiveAppId, item.taskId);
+        if (!current || current.state === 'revoked') {
+          authorityStore.completePendingSidecar(effectiveAppId, item.taskId, item.kind);
+          continue;
+        }
+        scheduleStore.projectAuthoritativeTask(current.task, effectiveAppId);
+        authorityStore.completePendingSidecar(effectiveAppId, item.taskId, item.kind);
+      } else if (item.kind === 'revoke_cleanup') {
+        const current = authorityStore.getRecord(effectiveAppId, item.taskId);
+        const snapshot = item.task ?? current?.task;
+        if (!snapshot) {
+          authorityStore.completePendingSidecar(effectiveAppId, item.taskId, item.kind);
+          continue;
+        }
+        if (current && current.state !== 'revoked') {
+          authorityStore.completePendingSidecar(effectiveAppId, item.taskId, item.kind);
+          continue;
+        }
+        cleanupRemovedTaskSidecars(snapshot);
+      }
+    } catch (error) {
+      logger.warn(`[scheduler] pending sidecar ${item.kind} retry failed for ${item.taskId}: ${error}`);
+      try { authorityStore.recordPendingSidecarFailure(effectiveAppId, item.taskId, item.kind, error); } catch { /* non-fatal */ }
+    }
   }
 }
 
@@ -989,6 +1102,7 @@ function markRuntimeSkipped(
     }, appId);
   }
   if (before) publishDurableSettlement(before, runId, 'skipped');
+  clearActiveTaskRunAnchor(appId ?? before?.larkAppId, id, runId);
   notifyAfterSettle(before, id);
 }
 
@@ -1177,6 +1291,12 @@ function markRuntimeRun(
     return settleUntilDoneRun(settled, { success, runId, nowMs: Date.now() });
   }, options.appId);
   publishDurableSettlement(before, runId, success ? 'ok' : 'error');
+  if (!success && runId !== undefined) {
+    const afterFailure = runtimeTask(id, options.appId ?? before.larkAppId);
+    if (afterFailure?.lastStatus !== 'deferred') {
+      clearActiveTaskRunAnchor(options.appId ?? before.larkAppId, id, runId);
+    }
+  }
   notifyAfterSettle(before, id);
   return result;
 }
@@ -2526,6 +2646,7 @@ function keepCronPlan(task: ScheduledTask, { timezone, mode }: CronRealignContex
 async function tick(): Promise<void> {
   retryPendingDurableSettlements();
   for (const retry of pendingNativeSettlements.values()) retry();
+  flushPendingSidecars();
   let tasks = runtimeTasks();
   const now = Date.now();
 
@@ -3446,7 +3567,13 @@ export function resolveTaskExecutionPosition(
 
 export function removeTask(id: string, expectedFingerprint?: string, audit?: ScheduleMutationAuditEntry): boolean {
   const task = runtimeTask(id);
-  if (!task) return false;
+  if (!task) {
+    const fallbackAppId = authorityAppId(undefined);
+    if (fallbackAppId && authorityStore?.isInitialized(fallbackAppId)) {
+      flushPendingSidecars(fallbackAppId, id);
+    }
+    return false;
+  }
   assertScheduleTaskGeneration(task, expectedFingerprint);
   const appId = authorityAppId(task.larkAppId);
   const useAuthority = !!(appId && authorityStore?.isInitialized(appId));
@@ -3461,15 +3588,20 @@ export function removeTask(id: string, expectedFingerprint?: string, audit?: Sch
   if (removed && appId && authorityStore?.isInitialized(appId)) {
     try {
       scheduleStore.removeAuthoritativeTaskProjection(id, appId);
+      try { authorityStore.completePendingSidecar(appId, id, 'projection_remove'); } catch { /* non-fatal */ }
     } catch (error) {
-      if (!task.nativeGroupRevision) throw error;
-      // The gateway has already committed the tombstone. A damaged projection
-      // must not prevent history cleanup or keep an in-flight callback alive.
-      logger.warn(`[scheduler] Cannot remove stale projection of task ${id}`);
+      // The authoritative tombstone and pending sidecar rows are already
+      // committed atomically. Never let a JSON projection error block
+      // precondition/log/observer cleanup or hide the revocation; retries,
+      // periodic ticks, and startup repair drain the pending row idempotently.
+      logger.warn(`[scheduler] Cannot remove stale projection of task ${id}: ${error instanceof Error ? error.message : String(error)}`);
+      try { authorityStore.recordPendingSidecarFailure(appId, id, 'projection_remove', error); } catch { /* non-fatal */ }
     }
   }
   if (removed) {
     cleanupRemovedTaskSidecars(task);
+  } else if (useAuthority && appId) {
+    flushPendingSidecars(appId, id);
   }
   return removed;
 }
@@ -3527,6 +3659,7 @@ export function disableTask(id: string, expectedFingerprint?: string, audit?: Sc
   }
   mutateRuntimeTask(id, current => ({ ...current,
     enabled: false, disabledReason: 'manual', manualRunRequested: undefined, manualRunAuthorization: undefined }), undefined, expectedFingerprint, audit);
+  clearActiveTaskRunAnchor(task.larkAppId, id);
   if (task.deferredRun) cancelParkedRunForOperator(task, task.deferredRun.runId);
   return true;
 }
@@ -4358,6 +4491,9 @@ export function updateTask(
       triggerPatch = { messageTrigger: nextTrigger, messageTriggerState: kept };
     }
     return { ...current, ...patch, ...triggerPatch, ...creatorPatch,
+      ...(current.manualRunRequested && patch.schedule !== undefined
+        ? { manualRunRequested: true, nextRunAt: current.nextRunAt }
+        : {}),
       ...(options.nativeGroupRevision
         ? { nativeGroupRevision: options.nativeGroupRevision, nativeControlRevision: randomUUID() } : {}) };
   }, undefined, options.expectedFingerprint, options.audit)) {

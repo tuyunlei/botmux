@@ -107,20 +107,25 @@ export function parseSubmission(value: unknown): Submission {
  */
 export function startDeliveryPlan(
   delivery: StartDelivery | undefined,
-  sessionExecution: boolean | { phase: 'idle' | 'waiting' | 'running'; appendable: boolean } | undefined,
-): { queueAfterActiveTurn: boolean; receipt?: 'appended' | 'started' } {
+  sessionExecution: boolean | { phase: 'idle' | 'waiting' | 'running'; appendable: boolean; executionKey?: string } | undefined,
+): { queueAfterActiveTurn: boolean; receipt?: 'started'; expectedExecutionKey?: string } {
   if (delivery !== 'append') return { queueAfterActiveTurn: true };
   if (sessionExecution === undefined) return { queueAfterActiveTurn: true, receipt: 'started' };
   if (typeof sessionExecution === 'boolean') {
+    // Admission is separate from native consumption: never claim `appended`
+    // before the worker confirms `native_input_consumed` / `steer_accepted`.
     return sessionExecution
-      ? { queueAfterActiveTurn: false, receipt: 'appended' }
+      ? { queueAfterActiveTurn: false }
       : { queueAfterActiveTurn: true, receipt: 'started' };
   }
   if (sessionExecution.phase === 'running') {
-    // Only advertise `appended` when the active execution is genuinely appendable;
-    // otherwise queue cleanly without claiming native append succeeded.
+    // Only request live append when the execution is appendable, binding the
+    // plan to its execution key. Omit `receipt` until native consumption confirms.
     return sessionExecution.appendable
-      ? { queueAfterActiveTurn: false, receipt: 'appended' }
+      ? {
+          queueAfterActiveTurn: false,
+          ...(sessionExecution.executionKey ? { expectedExecutionKey: sessionExecution.executionKey } : {}),
+        }
       : { queueAfterActiveTurn: true };
   }
   return { queueAfterActiveTurn: true, receipt: 'started' };
