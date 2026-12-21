@@ -856,7 +856,8 @@ import {
 } from './core/final-output-delivery-drain.js';
 import { createProductionDraftLaunchDeps, createProductionWorkflowDraftService, installWorkflowDraftService } from './core/workflow-draft-daemon.js';
 import { AbortDeadlineError, hasExactSafeJsonKeys, ipcRoute, isTrustedHostIpcRequest, JsonBodyTooLargeError, jsonRes, readJsonBody, runWithAbortDeadline, setBotName, setLarkAppId, setDecisionBoardService, setSuperAgentService, setProjectCardRuntimeObserver, startIpcServer, setBotRenamer, setBotAvatarChanger, setBotDescriptionManager, armCoreOnlyReadinessGate, setCoreOnlyReady, setSupervisorShutdownHandler, setCrossPrincipalInterruptionDisableHandler, setDurableSessionLifecycleHandler, setDurableSessionListHandler, setDurableSessionSendHandler, setInternalTaskControlHandler, setInternalTaskReportHandler, setInternalTaskAuthorityResolver, resolveRegisteredInternalTaskAuthority, setCardClickTurnPoster, productionWorkflowDraftClarifier, productionWorkflowDraftProjects, productionWorkflowDraftSessionBinder, sessionCliIpcAuth, type DurableSessionSendRequest, type DurableSessionSendResult } from './core/dashboard-ipc-server.js';
-import { assertSelfContinueTurnCurrent, admitSelfContinueTurn, SelfContinueAdmissionController, normalizeSelfContinueKey, resolveSelfContinueDeliveryTarget } from './core/self-continue-budget.js';
+import { assertSelfContinueTurnCurrent, admitSelfContinueTurn, SelfContinueAdmissionController, normalizeSelfContinueKey, resolveSelfContinueDispatchTarget, SelfContinuePreWriteError } from './core/self-continue-budget.js';
+import { bindTurnCausalActivityKey, resolveSessionCausalActivityKey } from './core/schedule-follow-active.js';
 import {
   SUPERAGENT_ROUTER_CALLBACK_ROUTE,
   SUPERAGENT_WORKER_DELIVER_ROUTE,
@@ -4792,6 +4793,17 @@ async function promoteMaterializedTaskPositionSession(
       // live registration. reconcileDeferredTopicBinding already set
       // rootMessageId + aliases on the session.
       scheduler.bindRuntimeTaskRootMessageId(run.taskId, rootMessageId, larkAppId, 'task-materialize');
+      if (run.runId) {
+        scheduler.bindActiveTaskRunAnchor({
+          appId: larkAppId,
+          taskId: run.taskId,
+          chatId: ds.chatId,
+          rootMessageId,
+          runId: run.runId,
+          sessionId: ds.session.sessionId,
+          workerGeneration: ds.workerGeneration ?? 0,
+        });
+      }
       ds.session.deferredScheduleRun = undefined;
       ds.session.scope = 'thread';
       ds.scope = 'thread';
@@ -4939,6 +4951,16 @@ function scheduleDeferredScheduleSettlement(
               `[scheduler] Task-position promotion failed session=${sessionId.slice(0, 8)}: `
               + `${err instanceof Error ? err.message : String(err)}`,
             );
+          });
+        } else if (ds.session.deferredScheduleRun?.runId) {
+          scheduler.bindActiveTaskRunAnchor({
+            appId: ds.larkAppId,
+            taskId: ds.session.deferredScheduleRun.taskId,
+            chatId: ds.chatId,
+            rootMessageId: result.rootMessageId,
+            runId: ds.session.deferredScheduleRun.runId,
+            sessionId: ds.session.sessionId,
+            workerGeneration: ds.workerGeneration ?? 0,
           });
         }
         return;
@@ -13742,11 +13764,25 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
     if (resolved.mode !== 'session') {
       return jsonRes(res, 400, { ok: false, error: 'invalid_schedule_mutation' });
     }
+    const allRecords = scheduleAuthorityStore.listRecords(appId);
+    const bySession = allRecords.filter(record =>
+      record.scopeBinding?.activeRunId
+      && record.scopeBinding.activeRunSessionId === resolved.authority.sessionId
+      && record.scopeBinding.activeRunChatId === resolved.sessionScope.chatId
+      && (!resolved.sessionScope.rootMessageId
+        || record.scopeBinding.activeRunRootMessageId === null
+        || record.scopeBinding.activeRunRootMessageId === undefined
+        || record.scopeBinding.activeRunRootMessageId === resolved.sessionScope.rootMessageId),
+    );
     const selfFromTurn = parseScheduledTurnId(resolved.authority.turnId);
-    if (selfFromTurn) {
+    if (bySession.length === 1) {
+      id = bySession[0]!.task.id;
+    } else if (bySession.length > 1) {
+      return jsonRes(res, 400, { ok: false, error: 'schedule_self_ambiguous' });
+    } else if (selfFromTurn) {
       id = selfFromTurn;
     } else {
-      const candidates = scheduleAuthorityStore.listRecords(appId).filter(record =>
+      const candidates = allRecords.filter(record =>
         record.scopeBinding?.activeRunId
         && record.scopeBinding.activeRunChatId === resolved.sessionScope.chatId
         && (!resolved.sessionScope.rootMessageId
@@ -13774,6 +13810,7 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
   }
 
   if (action === 'remove' && authority.state === 'revoked') {
+    scheduler.flushPendingSidecars(appId, id);
     return jsonRes(res, 200, { ok: true, replay: true });
   }
   if (authority.state === 'revoked') {
@@ -15285,34 +15322,45 @@ ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, para
   if (!ds) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
   const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
   if (!prompt || prompt.length > 2000) return jsonRes(res, 400, { ok: false, error: 'invalid_prompt' });
-  const target = resolveSelfContinueDeliveryTarget(ds);
+  const target = resolveSelfContinueDispatchTarget(ds, activeSessions);
   if (!target.ok) return jsonRes(res, 409, { ok: false, error: target.error });
   const admission = admitSelfContinueTurn(ds, body);
   if (!admission.ok) return jsonRes(res, 409, { ok: false, error: admission.error });
   const idempotencyKey = normalizeSelfContinueKey(body.idempotencyKey);
   const { turnId: activeTurnId } = admission.snapshot;
+  const originCausalKey = resolveSessionCausalActivityKey(ds.session, ds.larkAppId, activeTurnId);
   try {
     const admitted = await selfContinueAdmissions.admit({
       sessionId: ds.session.sessionId,
       ...(idempotencyKey ? { idempotencyKey } : {}),
       freshTurnId: `self:${randomUUID()}`,
       now: Date.now(),
-      deliver: turnId => withBotTurnAdmission(ds.larkAppId, () => deliverOwnerBatchTurn({
-        larkAppId: ds.larkAppId,
-        chatId: target.chatId,
-        turnId,
-        prompt,
-        announcement: { texts: [], images: [] },
-        attachments: [],
-        sessionTitle: 'self-continue',
-        expectedSessionId: ds.session.sessionId,
-        ...(target.threadRootId ? { threadRootId: target.threadRootId } : {}),
-        silent: true,
-        queueAfterActiveTurn: true,
-      }, activeSessions, refreshCliVersion, {
-        prepareTurnIdentity: (session, id) => prepareTurnCliIdentity(session, id),
-        assertTurnAdmission: session => assertSelfContinueTurnCurrent(session, activeSessions, admission.snapshot),
-      })),
+      deliver: async turnId => {
+        bindTurnCausalActivityKey(ds.session, turnId, originCausalKey);
+        if (target.mode === 'direct_worker') {
+          try { assertSelfContinueTurnCurrent(ds, activeSessions, admission.snapshot); }
+          catch (err) { throw new SelfContinuePreWriteError(err instanceof Error ? err.message : String(err)); }
+          const accepted = sendWorkerInput(ds, prompt, turnId, { queueAfterActiveTurn: true });
+          if (!accepted) throw new SelfContinuePreWriteError('no_writable_session');
+          return { sessionId: ds.session.sessionId, created: false };
+        }
+        return withBotTurnAdmission(ds.larkAppId, () => deliverOwnerBatchTurn({
+          larkAppId: ds.larkAppId,
+          chatId: target.chatId,
+          turnId,
+          prompt,
+          announcement: { texts: [], images: [] },
+          attachments: [],
+          sessionTitle: 'self-continue',
+          expectedSessionId: ds.session.sessionId,
+          ...(target.threadRootId ? { threadRootId: target.threadRootId } : {}),
+          silent: true,
+          queueAfterActiveTurn: true,
+        }, activeSessions, refreshCliVersion, {
+          prepareTurnIdentity: (session, id) => prepareTurnCliIdentity(session, id),
+          assertTurnAdmission: session => assertSelfContinueTurnCurrent(session, activeSessions, admission.snapshot),
+        }));
+      },
     });
     if (!admitted.ok) {
       return jsonRes(res, 429, { ok: false, error: 'self_continue_budget_exceeded', retryAfterMs: admitted.retryAfterMs });
@@ -28869,6 +28917,8 @@ setOpeningRouteRelease(releaseOpeningRouteAfterFork);
  * queues behind that opening instead of being refused. */
 export function pluginProposalTriggerOptions(id: string, start: {
   queueAfterActiveTurn?: boolean;
+  expectedExecutionKey?: string;
+  resolveTarget?: () => DaemonSession | undefined;
   delegatedMessage: NonNullable<TriggerSessionInternalOptions['delegatedMessage']>;
   feishuInputFragments?: TriggerSessionInternalOptions['feishuInputFragments'];
   delegatedMessageCaller?: TrustedCaller;
@@ -28880,7 +28930,15 @@ export function pluginProposalTriggerOptions(id: string, start: {
     delegatedMessage: start.delegatedMessage,
     ...(start.delegatedMessageCaller ? { delegatedMessageCaller: start.delegatedMessageCaller } : {}),
     ...(start.feishuInputFragments ? { feishuInputFragments: start.feishuInputFragments } : {}),
-    validateBeforeDispatch: () => { if (!start.authorized()) throw new Error('event_proposal_grant_revoked'); },
+    validateBeforeDispatch: () => {
+      if (!start.authorized()) throw new Error('event_proposal_grant_revoked');
+      if (start.expectedExecutionKey) {
+        const currentExec = activeExecution(start.resolveTarget?.());
+        if (!currentExec || !currentExec.appendable || currentExec.executionKey !== start.expectedExecutionKey) {
+          throw new Error('event_proposal_execution_changed');
+        }
+      }
+    },
   };
 }
 
@@ -41357,6 +41415,18 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       scheduler.repairAuthoritativePreconditionBindings(cfg.larkAppId, authoritativeTasks);
     }
     scheduleStore.replaceAuthoritativeProjection(authoritativeTasks, cfg.larkAppId);
+    scheduler.flushPendingSidecars(cfg.larkAppId);
+    scheduler.reconcileActiveRunAnchors(cfg.larkAppId, entry => {
+      if (!entry.sessionId) return false;
+      const live = findActiveBySessionId(entry.sessionId);
+      if (!live || live.session.status !== 'active') return false;
+      const outstanding = live.session.scheduledRunOutstanding;
+      const runs = live.session.scheduledRuns;
+      if (outstanding && runs) {
+        return Object.keys(outstanding).some(turnId => runs[turnId]?.taskId === entry.taskId && runs[turnId]?.runId === entry.runId);
+      }
+      return live.session.scheduledRun?.taskId === entry.taskId && live.session.scheduledRun?.runId === entry.runId;
+    });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     logger.error(
@@ -44162,10 +44232,18 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         ready: () => sessionsRestored,
         hasReactionTarget: event => !!reactionProposalTarget(event, cfg.larkAppId, activeSessions),
         canStart: (event, options) => {
-          if (event.scope.kind !== 'chat' || event.actor?.kind !== 'user' || !event.actor.openId) return false;
+          if (event.scope.kind !== 'chat' || !event.actor) return false;
           const actor = event.actor;
           const self = actor.appId === cfg.larkAppId || (!!actor.openId && actor.openId === getBot(cfg.larkAppId).botOpenId);
           if (self) return false;
+          if (actor.kind === 'app') {
+            if (!actor.appId && !actor.openId) return false;
+            if (event.addressing?.repliesTo?.pluginTurn) return false;
+            const botTalk = evaluateBotTalk(cfg.larkAppId, event.scope.id, actor.openId ?? '', actor.unionId, actor.appId);
+            if (botTalk.reason === 'blocked') return false;
+            return options?.untrusted === true || botTalk.allowed;
+          }
+          if (actor.kind !== 'user' || !actor.openId) return false;
           // Who may make the bot act is checked here, where a turn starts,
           // not where a message is judged. Blocked senders never start one.
           if (evaluateTalk(cfg.larkAppId, event.scope.id, actor.openId).reason === 'blocked') return false;
@@ -44212,6 +44290,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             ...(quiet ? { options: { suppressFinalOutput: true } } : {}),
           }, { larkAppId: cfg.larkAppId, activeSessions }, pluginProposalTriggerOptions(id, {
             queueAfterActiveTurn: plan.queueAfterActiveTurn,
+            ...(plan.expectedExecutionKey ? { expectedExecutionKey: plan.expectedExecutionKey } : {}),
+            resolveTarget: () => route?.session ?? (sessionId ? findActiveBySessionId(sessionId) : undefined),
             delegatedMessage: route?.delegatedMessage
               ?? { messageId, replyRootId: sourceRoot ?? messageId, quoteOnly: !sourceRoot },
             ...(plugin === 'group-router-events' ? { feishuInputFragments: intent.inputFragments ?? [{ text: intent.input }] } : {}),

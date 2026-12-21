@@ -1,5 +1,5 @@
 import { codexAppRootCanReceiveSteer, codexAppSteerFields } from '../utils/codex-app-steerable.js';
-import { followActiveTaskCausalKey, recordAcceptedSessionActivity } from './schedule-follow-active.js';
+import { followActiveTaskCausalKey, recordAcceptedSessionActivity, resolveSessionCausalActivityKey } from './schedule-follow-active.js';
 import { recordInternalWorkerOutputException } from '../services/internal-task-output-policy.js';
 import { hasInternalTaskWorkerSession } from '../services/internal-task-transport.js';
 import { InternalParentWaitStore } from './internal-parent-wait.js';
@@ -261,6 +261,9 @@ import { MarginalAdmissionRescue } from './admission-reclaim.js';
 import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER, type WorkerStderrRing } from './worker-stderr-ring.js';
 import * as sessionStore from '../services/session-store.js';
+import { clearActiveTaskRunAnchor } from './scheduler.js';
+import { proposalIdFromTurnId } from './plugins/events/proposal-contract.js';
+import { hasProposalStore, ProposalStore } from './plugins/events/proposal-store.js';
 import { recordInternalNativeClose } from './internal-task-native-close.js';
 import { nativeStatusRelayProcessRetired, nativeStatusRelayWitnessMatchesTarget } from './native-status-relay-witness.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
@@ -22887,14 +22890,13 @@ export function sendWorkerSessionInput(
   };
   const admitted = () => {
     if ((message.type === 'message' || message.type === 'raw_input') && message.turnId) {
-      const admittedTaskId = parseScheduledTurnId(message.turnId);
-      const activityKey = admittedTaskId
-        ? followActiveTaskCausalKey({ larkAppId: ds.larkAppId, id: admittedTaskId })
-        : '';
-      recordAcceptedSessionActivity(ds.session, activityKey);
+      const attempt = message.type === 'message' ? message.dispatchAttempt : undefined;
+      const receiptKey = `${ds.session.sessionId}\0${message.turnId}\0${attempt ?? ''}`;
+      const activityKey = resolveSessionCausalActivityKey(ds.session, ds.larkAppId, message.turnId);
+      recordAcceptedSessionActivity(ds.session, activityKey, undefined, receiptKey);
       if (typeof publishTurnLifecycle === 'function') {
         publishTurnLifecycle(ds, 'admitted', {
-          turnId: message.turnId, dispatchAttempt: message.type === 'message' ? message.dispatchAttempt : undefined,
+          turnId: message.turnId, dispatchAttempt: attempt,
         });
       }
     }
@@ -26371,7 +26373,12 @@ function settleScheduledRunBinding(ds: DaemonSession, turnId: string, dispatchAt
   if (dispatchAttempt !== undefined && highWater?.turnId === turnId
     && dispatchAttempt < highWater.dispatchAttempt) return;
   if (!ds.session.scheduledRunOutstanding?.[turnId] || beforeSettle?.() === false) return;
+  const settledRun = ds.session.scheduledRuns?.[turnId]
+    ?? (ds.session.scheduledRun?.turnId === turnId ? ds.session.scheduledRun : undefined);
   if (!settleScheduledSessionRun(ds.session, turnId)) return;
+  if (settledRun?.taskId && settledRun.runId) {
+    clearActiveTaskRunAnchor(ds.larkAppId, settledRun.taskId, settledRun.runId);
+  }
   try { sessionStore.updateSession(ds.session); }
   catch (error) { logger.warn(`[${tag(ds)}] Failed to persist scheduled run binding settlement: ${String(error)}`); }
 }
@@ -26387,9 +26394,9 @@ function recordAdmittedOrdinaryUserTurn(
   opts: { beginRecovery: boolean; dispatchAttempt?: number; input?: OrdinaryTurnRetryInput },
 ): void {
   publishTurnLifecycle(ds, 'admitted', { turnId, dispatchAttempt: opts.dispatchAttempt });
-  const admittedTaskId = parseScheduledTurnId(turnId);
-  const activityKey = admittedTaskId ? followActiveTaskCausalKey({ larkAppId: ds.larkAppId, id: admittedTaskId }) : '';
-  recordAcceptedSessionActivity(ds.session, activityKey);
+  const receiptKey = `${ds.session.sessionId}\0${turnId}\0${opts.dispatchAttempt ?? ''}`;
+  const activityKey = resolveSessionCausalActivityKey(ds.session, ds.larkAppId, turnId);
+  recordAcceptedSessionActivity(ds.session, activityKey, undefined, receiptKey);
   const priorRecoveryStatus = ds.session.ordinaryTurnRecovery?.status;
   const priorReadonlyStatus = ds.session.readonlyTaskContinuation?.status;
   if (ds.preparingInteractiveTurn && ds.preparingInteractiveTurn.turnId !== turnId) {
@@ -37032,6 +37039,18 @@ function setupWorkerHandlers(
         // Native proof upgrades the phase, but a submitted turn is still owned
         // work until its terminal: reclaim must wait for that boundary too.
         if (msg.absorbedIntoTurnId && msg.absorbedIntoTurnId !== msg.turnId) {
+          const proposalId = proposalIdFromTurnId(msg.turnId);
+          if (proposalId && hasProposalStore(config.session.dataDir, ds.larkAppId)) {
+            let pStore: ProposalStore | undefined;
+            try {
+              pStore = new ProposalStore(config.session.dataDir, ds.larkAppId);
+              pStore.confirmDelivery(proposalId, 'appended', { hostTurnId: msg.absorbedIntoTurnId });
+            } catch (error) {
+              logger.warn(`[${t}] Failed to confirm proposal append receipt for ${proposalId}: ${String(error)}`);
+            } finally {
+              try { pStore?.close(); } catch { /* ignore */ }
+            }
+          }
           const hasCrossChat = !!(ds.session.turnReplyContexts?.[msg.turnId]?.crossChatOrigin
             || ds.session.replyTargets?.[msg.turnId]?.crossChatOrigin);
           // 原生网关（企微/钉钉/riff）的 http-virtual 会话按 IM 路由创建：一个
@@ -43538,6 +43557,20 @@ function setupWorkerHandlers(
         reconcileFoldedOrSteeredStartingCard(msg.turnId, undefined, { requireNotCapturing: false });
         if (observeDelivery(ds, msg)) publishWaitingStateChange(ds);
         ds.pendingWaitPromises?.get(msg.turnId)?.start?.();
+        {
+          const proposalId = proposalIdFromTurnId(msg.turnId);
+          if (proposalId && hasProposalStore(config.session.dataDir, ds.larkAppId)) {
+            let pStore: ProposalStore | undefined;
+            try {
+              pStore = new ProposalStore(config.session.dataDir, ds.larkAppId);
+              pStore.confirmDelivery(proposalId, 'appended', { hostTurnId: msg.appTurnId });
+            } catch (error) {
+              logger.warn(`[${t}] Failed to confirm proposal steer receipt for ${proposalId}: ${String(error)}`);
+            } finally {
+              try { pStore?.close(); } catch { /* ignore */ }
+            }
+          }
+        }
         logger.info(
           `[${t}] Codex App steer accepted `
           + `appTurn=${msg.appTurnId.slice(0, 12)} replyTurn=${msg.turnId.slice(0, 12)}`,

@@ -116,6 +116,7 @@ function harness(opts: {
     enableTask: vi.fn(() => true),
     runTaskNow: vi.fn(() => true),
     completeTask: vi.fn((): { ok: boolean; replay?: boolean; error?: string } => ({ ok: true })),
+    flushPendingSidecars: vi.fn(),
   };
   const applyManagedScheduleUpdate = vi.fn((_id: string, _appId: string, updates: Record<string, unknown>) => ({
     ok: true,
