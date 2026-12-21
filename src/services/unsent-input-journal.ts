@@ -29,7 +29,7 @@ import { mkdirSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { isJsonObject, readJsonFileSoft } from '../utils/json-file.js';
-import type { PendingCliInput } from '../utils/pending-input-queue.js';
+import { automaticScheduledInputTask, type PendingCliInput } from '../utils/pending-input-queue.js';
 
 /** Same bound as the pending-turn journal (BRIDGE_TURN_RESTORE_MAX_AGE_MS): a
  *  message from a day ago typed into a conversation that has moved on is
@@ -215,8 +215,19 @@ export function takeUnsentInputs(
   rmSync(takenPath(path), { force: true });
   const saved = readUnsentInputFile(path) ?? [];
   const savedKeys = new Set(saved.flatMap(entry => entry.keys));
-  const unconfirmed = stale?.filter(entry => !entry.ids.every(id => savedKeys.has(id)))
+  const rawUnconfirmed = stale?.filter(entry => !entry.ids.every(id => savedKeys.has(id)))
     .map(entry => entry.input) ?? [];
+  // Deduplicate logical automatic scheduled entries in unconfirmed crash reports
+  // even when an earlier `.taken` compaction failed (e.g. ENOSPC).
+  const seenScheduledRunKeys = new Set<string>();
+  const unconfirmed = rawUnconfirmed.filter(item => {
+    const taskId = automaticScheduledInputTask(item);
+    if (!taskId) return true;
+    const runKey = `${taskId}\0${item.scheduledRun?.runId ?? item.turnId ?? ''}\0${item.dispatchAttempt ?? ''}`;
+    if (seenScheduledRunKeys.has(runKey)) return false;
+    seenScheduledRunKeys.add(runKey);
+    return true;
+  });
   const nowMs = opts.nowMs ?? Date.now();
   const maxAgeMs = opts.maxAgeMs ?? UNSENT_INPUT_MAX_AGE_MS;
   const fresh = saved.filter(entry => nowMs - entry.savedAtMs <= maxAgeMs);
