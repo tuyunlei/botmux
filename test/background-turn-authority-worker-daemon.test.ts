@@ -2305,7 +2305,7 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
     expect(h.hold.isIdleWaiting()).toBe(true);
     expect(h.authority.snapshot()?.turnId).toBe('om_turn_a');
 
-    const { automaticScheduledInputTask, pendingInputAllowsTypeAhead, promoteInteractiveInputPastSchedules, shouldStopPendingBatch } = await import('../src/utils/pending-input-queue.js');
+    const { automaticScheduledInputTask, pendingInputAllowsTypeAhead, shouldStopPendingBatch } = await import('../src/utils/pending-input-queue.js');
     const { parseScheduledTurnId } = await import('../src/core/scheduled-turn-provenance.js');
     const written: string[] = [];
     let flushRef: (() => Promise<void>) | undefined;
@@ -2322,7 +2322,6 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
       runtimePtyInputPolicy: () => ({ supportsTypeAhead: true, allowBackToBackWrites: true }),
       automaticScheduledInputTask,
       pendingInputAllowsTypeAhead,
-      promoteInteractiveInputPastSchedules,
       shouldStopPendingBatch,
       parseScheduledTurnId,
       directRpcTurnBlocksTypeAhead: () => false,
@@ -2548,7 +2547,7 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
     await h.drainIpc();
     expect(h.hold.isWakeActive()).toBe(true);
 
-    const { pendingInputAllowsTypeAhead, promoteInteractiveInputPastSchedules, shouldStopPendingBatch } = await import('../src/utils/pending-input-queue.js');
+    const { pendingInputAllowsTypeAhead, shouldStopPendingBatch } = await import('../src/utils/pending-input-queue.js');
     const written: string[] = [];
     Object.assign(h.env, {
       backend: { isAlive: () => true },
@@ -2563,7 +2562,6 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
       codexBridgeFallbackActive: () => false,
       runtimePtyInputPolicy: () => ({ supportsTypeAhead: true, allowBackToBackWrites: true }),
       pendingInputAllowsTypeAhead,
-      promoteInteractiveInputPastSchedules,
       shouldStopPendingBatch,
       directRpcTurnBlocksTypeAhead: () => false,
       programStatusBlockedHoldsTypeAhead: () => false,

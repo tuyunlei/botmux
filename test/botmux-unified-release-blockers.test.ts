@@ -40,7 +40,7 @@ import { LarkTurnRecall, isRecallTurnId, recalledLarkInput } from '../src/servic
 import * as sessionStore from '../src/services/session-store.js';
 import type { ScheduledTask, WorkerToDaemon } from '../src/types.js';
 import { hasClaudeOwnerComposer, mayShowClaudeOwnerChooser, parseClaudeOwnerScreen } from '../src/utils/claude-account-owner-chooser.js';
-import { pendingInputMayFlush, promoteQuotaGrantPastHeldInputs } from '../src/utils/pending-input-queue.js';
+import { pendingInputMayFlush } from '../src/utils/pending-input-queue.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 
@@ -122,7 +122,6 @@ function createQuotaRecallWorkerHarness(opts: {
   scope.parseClaudeOwnerScreen = parseClaudeOwnerScreen;
   scope.hasClaudeOwnerComposer = hasClaudeOwnerComposer;
   scope.mayShowClaudeOwnerChooser = mayShowClaudeOwnerChooser;
-  scope.promoteQuotaGrant = promoteQuotaGrantPastHeldInputs;
   scope.randomUUID = randomUUID;
   scope.randomBytes = randomBytes;
   scope.createHash = createHash;
@@ -199,10 +198,8 @@ function createQuotaRecallWorkerHarness(opts: {
     'claudeRecallDraftFingerprint',
     'claudeRecallAttempt',
     'claudeQuotaBlocksAutomatic',
-    'isClaudeOrdinaryImPrompt',
     'claudeQuotaInputRecalled',
-    'claudeQuotaNewestHumanTurnId',
-    'claudeQuotaHumanInput',
+    'claudeQuotaHeadInput',
     'claudeQuotaRecoveryInput',
     'claudeQuotaCanWrite',
     'automaticInputHeldByQuota',
@@ -437,9 +434,10 @@ describe('B2: recalled inputs are dropped before quota hold and skipped by recov
     h.store.stage({ chatId: 'oc_review', messageId: 'om_m2', sessionId: h.scope.sessionId, turnId: 'om_m2' });
     h.store.recall('oc_review', 'om_m1');
 
-    expect(h.scope.claudeQuotaHumanInput()).toBe(m2);
-    expect(h.scope.claudeQuotaNewestHumanTurnId()).toBe('om_m2');
-    expect(h.scope.claudeQuotaRecoveryInput(episode, now)).toEqual({ input: m2, automatic: false });
+    expect(h.scope.claudeQuotaHeadInput()).toBe(m2);
+    // Single-turn model: no human bypass before reset; m2 is tried automatically once retryAtMs arrives.
+    expect(h.scope.claudeQuotaRecoveryInput(episode, now)).toBeUndefined();
+    expect(h.scope.claudeQuotaRecoveryInput(episode, now + 60_000)).toEqual({ input: m2, automatic: true });
 
     await h.flush();
 
@@ -477,7 +475,9 @@ describe('B3: absorbed reply treats Router proposals and native IM messages iden
     expect(nativeRoute).toEqual({ replyRoute: 'thread:om_root', needsReply: true, replySourceMessageId: 'om_native' });
     expect(routerRoute).toEqual({ replyRoute: 'thread:om_root', needsReply: true, replySourceMessageId: 'om_router_msg' });
     expect(quietRoute).toEqual({ replyRoute: SILENT_REPLY_ROUTE });
-    expect(internalRoute.needsReply).toBeUndefined();
+    // Single-turn model: any non-silent turn with a visible destination gets needsReply even without om_ sourceMessageId.
+    expect(internalRoute.needsReply).toBe(true);
+    expect(internalRoute.replySourceMessageId).toBeUndefined();
 
     expect(allowsAbsorbedMemberReply(ds, { sessionId: 'sid_1', turnId: 'trg_router_1', absorbedHost: { turnId: 'trg_quiet_1' } })).toBe(true);
     expect(allowsAbsorbedMemberReply(ds, { sessionId: 'sid_1', turnId: 'trg_quiet_1', absorbedHost: { turnId: 'trg_host' } })).toBe(false);
@@ -550,7 +550,7 @@ describe('B3: absorbed reply treats Router proposals and native IM messages iden
     expect(scope.absorbedFollowUpRecalled(pendingMessages[0])).toBe(true);
   });
 
-  it('recognizes IM-backed delegated human turns via replySourceMessageId in isClaudeOrdinaryImPrompt while rejecting bots and schedules', () => {
+  it('selects the strict FIFO non-recalled head in claudeQuotaHeadInput regardless of sender or turn prefix', () => {
     const now = Date.now();
     const episode: ClaudeQuotaEpisode = {
       id: 'ep-3c', nativeId: 'native-1', at: now - 10_000, login: 'acct-a',
@@ -569,10 +569,7 @@ describe('B3: absorbed reply treats Router proposals and native IM messages iden
     h.scope.rememberTurnReplyRoute({
       turnId: 'trg_bot_im', replyRoute: 'thread:om_root', needsReply: true, replySourceMessageId: 'om_bot_im',
     });
-    expect(h.scope.isClaudeOrdinaryImPrompt(delegatedHuman)).toBe(true);
-    expect(h.scope.isClaudeOrdinaryImPrompt(botTurn)).toBe(false);
-    expect(h.scope.claudeQuotaHumanInput()).toBe(delegatedHuman);
-    expect(h.scope.claudeQuotaNewestHumanTurnId()).toBe('trg_human_im');
+    expect(h.scope.claudeQuotaHeadInput()).toBe(scheduleTurn);
   });
 });
 
@@ -792,8 +789,8 @@ describe('Joint regression: quota × recall × Router absorbed reply × disabled
     h.store.recall('oc_review', 'om_recalled_h');
     h.store.recall('oc_review', 'om_router_joint');
 
-    // Step A: Recovery selection skips both recalled items and selects vetoedHuman.
-    expect(h.scope.claudeQuotaRecoveryInput(episode, now)).toEqual({ input: vetoedHuman, automatic: false });
+    // Step A: Recovery selection skips both recalled items and selects vetoedHuman (strict FIFO, automatic reset try).
+    expect(h.scope.claudeQuotaRecoveryInput(episode, now)).toEqual({ input: vetoedHuman, automatic: true });
 
     // Step B: Flush during quota hold immediately cancels both recalled items without touching CLI.
     await h.flush();
