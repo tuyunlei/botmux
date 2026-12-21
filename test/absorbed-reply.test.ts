@@ -126,8 +126,8 @@ describe('workerReplyRouteFor', () => {
     const member = workerReplyRouteFor(ds, MEMBER);
     expect(member).toEqual({ replyRoute: 'thread:om_root', needsReply: true, replySourceMessageId: MEMBER });
     expect(workerReplyRouteFor(ds, 'om_elsewhere').replyRoute).toBe('thread:om_other_root');
-    // A schedule or other internal turn is not itself an input someone waits on.
-    expect(workerReplyRouteFor(ds, 'trg_loud').needsReply).toBeUndefined();
+    // Single-turn model: any non-silent turn with a frozen visible reply route needs an answer.
+    expect(workerReplyRouteFor(ds, 'trg_loud').needsReply).toBe(true);
     expect(workerReplyRouteFor(ds, undefined)).toEqual({});
   });
   it('treats Router proposals with sourceMessageId the same as native IM turns, unless silent', () => {
@@ -163,14 +163,18 @@ describe('workerReplyRouteFor', () => {
 describe('allowsAbsorbedMemberReply', () => {
   const output = (extra: Record<string, unknown> = {}) =>
     ({ sessionId: 'sid_1', turnId: MEMBER, absorbedHost: { turnId: 'trg_internal' }, ...extra });
-  it('publishes only an IM input of this session absorbed by another turn', () => {
+  it('publishes any non-silent turn of this session with a known visible destination absorbed by another turn', () => {
     const ds = daemonSession();
     expect(allowsAbsorbedMemberReply(ds, output())).toBe(true);
     expect(allowsAbsorbedMemberReply(ds, output({ absorbedHost: undefined }))).toBe(false);
     expect(allowsAbsorbedMemberReply(ds, output({ absorbedHost: { turnId: MEMBER } }))).toBe(false);
     expect(allowsAbsorbedMemberReply(ds, output({ sessionId: 'sid_other' }))).toBe(false);
-    expect(allowsAbsorbedMemberReply(ds, output({ turnId: 'om_unbound' }))).toBe(false);
-    expect(allowsAbsorbedMemberReply(ds, output({ turnId: 'trg_schedule' }))).toBe(false);
+    // Known session thread root is a valid visible destination even without a per-turn record.
+    expect(allowsAbsorbedMemberReply(ds, output({ turnId: 'om_unbound' }))).toBe(true);
+    expect(allowsAbsorbedMemberReply(ds, output({ turnId: 'trg_schedule' }))).toBe(true);
+    // Silent turns are never published.
+    recordTriggerFailureSuppression(ds, 'trg_schedule_silent');
+    expect(allowsAbsorbedMemberReply(ds, output({ turnId: 'trg_schedule_silent' }))).toBe(false);
   });
 });
 

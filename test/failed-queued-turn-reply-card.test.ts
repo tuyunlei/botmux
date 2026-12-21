@@ -244,7 +244,7 @@ describe('Issue #3925: pure absorption, card rendering, store, and recovery rule
       hostHasExplicitFinal: false,
       settledByHostFinal: false,
       hostAndMemberFailed: true,
-    })).toBeUndefined();
+    })).toBe('host_execution');
   });
 
   it('renders queued-unprocessed notice on failed/ambiguous unified reply cards (zh/en) and omits it on single-turn or completed cards', () => {
@@ -1019,6 +1019,7 @@ describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlemen
         sessionId: `sid_3925_${Math.random().toString(36).slice(2, 8)}`,
         status: 'active',
         cliId: 'claude-code',
+        rootMessageId: 'om_m1',
         workingDir: dir,
         workerGeneration: 1,
         turnReplyContexts: {},

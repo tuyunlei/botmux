@@ -10,7 +10,6 @@
 import type { CodexAppDeliverySink } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { isHttpVirtualSession } from './types.js';
-import { isQuoteMessageId } from './absorbed-reply-route.js';
 import { parseReplyMessageTarget } from './reply-message.js';
 import { replyTargetKey, type SessionReplyTarget } from './reply-target.js';
 import { isDutyTurn, isDutyOwnerTurn } from '../utils/duty-turn.js';
@@ -349,8 +348,6 @@ export function sameChatReplyDestination(
   memberTurnId: string,
   options: { hostDispatchAttempt?: number; memberDispatchAttempt?: number } = {},
 ): boolean {
-  if (ds.scope === 'thread') return true;
-  if (isHttpVirtualSession(ds.chatId ?? ds.session?.chatId)) return true;
   const hostSink = resolveTurnDeliverySink(ds, hostTurnId, options.hostDispatchAttempt);
   const memberSink = resolveTurnDeliverySink(ds, memberTurnId, options.memberDispatchAttempt);
   const sinkCompatible = (a: CodexAppDeliverySink | 'unknown', b: CodexAppDeliverySink | 'unknown'): boolean => {
@@ -370,6 +367,17 @@ export function sameChatReplyDestination(
   if (!sinkCompatible(hostSink, memberSink)) return false;
   const hostProgramOnly = hostSink !== 'lark' && hostSink !== 'unknown';
   const memberProgramOnly = memberSink !== 'lark' && memberSink !== 'unknown';
+  const hostCtx = ds.session.turnReplyContexts?.[hostTurnId];
+  const memberCtx = ds.session.turnReplyContexts?.[memberTurnId];
+  const hostTarget = parseReplyMessageTarget(hostCtx?.target);
+  const memberTarget = parseReplyMessageTarget(memberCtx?.target);
+  if (hostCtx || memberCtx) {
+    if (!hostTarget || !memberTarget) return false;
+    if (hostCtx?.crossChatOrigin?.sourceChatId !== memberCtx?.crossChatOrigin?.sourceChatId) return false;
+    return replyTargetKey(hostTarget) === replyTargetKey(memberTarget);
+  }
+  if (isHttpVirtualSession(ds.chatId ?? ds.session?.chatId)) return true;
+  if (ds.scope === 'thread' && !hostProgramOnly && !memberProgramOnly) return true;
   const host = resolveTurnDestination(ds, hostTurnId);
   const member = resolveTurnDestination(ds, memberTurnId);
   if (host.kind === 'invalid' || member.kind === 'invalid') return false;
@@ -464,15 +472,6 @@ export function resolveAbsorbedTurnCoverage(
 ): AbsorbedTurnCoverage | undefined {
   if (!input.hostTurnId || input.hostTurnId === input.turnId) return undefined;
   if (input.hasOwnFinal && input.ownFinalDelivered !== true) return undefined;
-  // Non-Lark / local / scheduled hosts have no Lark IM reply destination and may
-  // suppress output/failure terminals; never fold a real Lark turn into them.
-  // Loud IM-backed turns (native `om_` or delegated Router proposals with a
-  // daemon-verified `om_` `hostReplySourceMessageId`) are treated symmetrically.
-  const hostHasLarkReplyTarget = input.hostTurnId.startsWith('om_')
-    || (typeof input.hostReplySourceMessageId === 'string' && isQuoteMessageId(input.hostReplySourceMessageId));
-  if (input.hostIsLocal === true || !hostHasLarkReplyTarget) return undefined;
-  if (input.turnDispatchAttempt !== undefined || input.hostDispatchAttempt !== undefined) return undefined;
-  if (input.turnId.startsWith('schedule:') || input.turnId.startsWith('wf:')) return undefined;
   if (input.crossPrincipalMismatch) return undefined;
   // Positive own-final delivery settles the member, not the host's remaining
   // work. Keep all host/attempt/XPI guards above: this is not permission to
