@@ -25,6 +25,7 @@ describe('adopted-pane serial continuation boundary', () => {
     const item = {
       content: 'task B result',
       turnId: 'om_reply_b',
+      queueAfterActiveTurn: true,
       trustedCaller: {
         requestUserOpenId: 'ou_reply_bot', requestLarkAppId: 'app', senderType: 'bot' as const,
         taskContinuation: {
@@ -70,7 +71,9 @@ describe('adopted-pane serial continuation boundary', () => {
     };
     const admit = loadWorkerFunction<(item: any) => Promise<void>>('admitAdoptMessage', scope);
 
-    await admit({ content: 'unverified follow-up', turnId: 'om_followup_b' });
+    // Single-turn model: serial queuing follows explicit queueAfterActiveTurn,
+    // never missing-caller heuristics.
+    await admit({ content: 'queued follow-up', turnId: 'om_followup_b', queueAfterActiveTurn: true });
 
     expect(writeDirect).not.toHaveBeenCalled();
     expect(pendingAdoptMessages).toHaveLength(1);

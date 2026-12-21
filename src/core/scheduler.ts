@@ -4651,7 +4651,7 @@ export function updateTask(
       triggerPatch = { messageTrigger: nextTrigger, messageTriggerState: kept };
     }
     return { ...current, ...patch, ...triggerPatch, ...creatorPatch,
-      ...(current.manualRunRequested && patch.schedule !== undefined
+      ...(current.manualRunRequested && patch.schedule !== undefined && !current.calendar && !patch.calendar
         ? { manualRunRequested: true, nextRunAt: current.nextRunAt }
         : {}),
       ...(options.nativeGroupRevision

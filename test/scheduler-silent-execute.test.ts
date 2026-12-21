@@ -1496,10 +1496,10 @@ describe('executeScheduledTask — follow-active landing', () => {
     expect(active.get(sessionKey(ROOT, APP))).toBeTruthy();
   });
 
-  it('a bot-only landing point yields to the topic where a human is: fires there and persists it', async () => {
+  it('keeps causal activity independent of legacy lastHumanMessageAt when selecting follow-active landing', async () => {
     findActiveThreadSessionsByChatMock.mockImplementation(() => [
-      { ...humanHeld(ROOT), lastHumanMessageAt: undefined },
-      humanHeld('om_human_topic'),
+      { ...humanHeld(ROOT), lastHumanMessageAt: undefined, lastAcceptedActivityAt: '2026-01-01T10:00:00.000Z' },
+      { ...humanHeld('om_human_topic'), lastAcceptedActivityAt: '2026-01-01T09:00:00.000Z' },
     ]);
     const active = new Map<string, DaemonSession>();
     await executeScheduledTask(baseTask({
@@ -1507,10 +1507,9 @@ describe('executeScheduledTask — follow-active landing', () => {
       creatorChatId: CHAT, creatorRootMessageId: ROOT,
     }), active, refreshCliVersion);
 
-    expect(active.get(sessionKey('om_human_topic', APP))).toBeTruthy();
-    expect(active.get(sessionKey(ROOT, APP))).toBeUndefined();
-    expect(replyMessageMock.mock.calls.map(c => c[1])).toEqual(['om_human_topic']);
-    expect(scheduleStoreUpdateTaskMock).toHaveBeenCalledWith('task0001', { rootMessageId: 'om_human_topic' }, APP);
+    expect(active.get(sessionKey(ROOT, APP))).toBeTruthy();
+    expect(active.get(sessionKey('om_human_topic', APP))).toBeUndefined();
+    expect(replyMessageMock.mock.calls.map(c => c[1])).toEqual([ROOT]);
   });
 });
 
@@ -3583,7 +3582,7 @@ describe('executeScheduledTaskWithPrecondition + executeScheduledTask — cross-
       scope: 'thread',
       status: 'active',
       createdAt: '2026-01-01T00:00:00.000Z',
-      lastHumanMessageAt: '2026-01-01T09:00:00.000Z',
+      recentActivities: [{ key: '', at: '2026-01-01T09:00:00.000Z', seq: 1 }],
     }]);
     const active = new Map<string, DaemonSession>();
 
