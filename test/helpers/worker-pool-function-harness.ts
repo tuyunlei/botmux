@@ -55,6 +55,7 @@ import { resolveStaleWindowLaunchModel } from '../../src/core/card-runtime-ident
 import { cancelQuotaFallbackChainSwitch } from '../../src/core/quota-fallback-switch-cancel.js';
 import { noteNextStepDirectSubmit } from '../../src/core/reply-card-turn-ownership.js';
 import { checkFinalOnlyRouterDelivery } from '../../src/core/superagent/final-delivery-guard.js';
+import { recordAcceptedSessionActivity, resolveSessionCausalActivityKey } from '../../src/core/schedule-follow-active.js';
 
 /** deliverFinalOutput's protected final gate reads `config.session.dataDir` and
  * constructs ProtectedResultStore. Sliced closures do not load module imports,
@@ -282,6 +283,8 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // fallback switch; source-sliced closures erase the import, so wire the real
   // binding (it no-ops on fixtures without an in-flight switch).
   if (key === 'cancelQuotaFallbackChainSwitch') return cancelQuotaFallbackChainSwitch;
+  if (key === 'resolveSessionCausalActivityKey') return resolveSessionCausalActivityKey;
+  if (key === 'recordAcceptedSessionActivity') return recordAcceptedSessionActivity;
   if (key === 'pendingOrdinaryImDeliveries') return scope.pendingOrdinaryImDeliveries ??= new Map();
   if (key === 'primarySuspendPendingByBot') return scope.primarySuspendPendingByBot ??= new Map();
   if (key === 'workerCommittedTurnIds') return scope.workerCommittedTurnIds ??= new WeakMap();
