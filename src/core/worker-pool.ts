@@ -261,7 +261,7 @@ import { MarginalAdmissionRescue } from './admission-reclaim.js';
 import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER, type WorkerStderrRing } from './worker-stderr-ring.js';
 import * as sessionStore from '../services/session-store.js';
-import { bindActiveTaskRunAnchor, clearActiveTaskRunAnchor } from './scheduler.js';
+import { bindActiveTaskRunAnchor, clearActiveTaskRunAnchor, getScheduleAuthorityRecord } from './scheduler.js';
 import { proposalIdFromTurnId } from './plugins/events/proposal-contract.js';
 import { hasProposalStore, ProposalStore } from './plugins/events/proposal-store.js';
 import { recordInternalNativeClose } from './internal-task-native-close.js';
@@ -27682,6 +27682,14 @@ function sendWorkerInputUnmetered(
     /** Queue behind a running turn instead of folding into it (type-ahead):
      *  the input must start as a turn of its own. */
     queueAfterActiveTurn?: true;
+    /** Expected active host execution tuple for an append proposal; carried into
+     *  the worker queue so active-turn steer re-verifies right before writing. */
+    expectedHostExecution?: {
+      sessionId?: string;
+      workerGeneration?: number;
+      turnId?: string;
+      dispatchAttempt?: number;
+    };
     /** Set only by the inbound IM path: the message's sender is a foreign bot.
      *  Bot→bot input queues behind a running turn (shouldQueueAfterActiveTurn)
      *  unless that bot asked to steer (`botSteerRequested`). */
@@ -27984,6 +27992,7 @@ function sendWorkerInputUnmetered(
     // separate principal and must reach the worker as an independent turn,
     // even while the experimental cross-principal gate is disabled.
     ...(explicitSerialInput || activeTurnQueue ? { queueAfterActiveTurn: true as const } : {}),
+    ...(opts.expectedHostExecution ? { expectedHostExecution: opts.expectedHostExecution } : {}),
     ...(foreignBotInput ? { foreignBotInput: true as const } : {}),
     ...(steeredBotInput ? { steeredBotInput: true as const } : {}),
     ...(vcMeetingImTurnOrigin
@@ -32102,8 +32111,9 @@ function forkWorkerPrepared(
   bindPreparedGroupContextWorker(ds, initAttributionTurnId, workerGeneration);
   const deferredRun = ds.session.deferredScheduleRun;
   if (deferredRun?.runId && workerGeneration > 0) {
+    let bound = false;
     try {
-      bindActiveTaskRunAnchor({
+      bound = bindActiveTaskRunAnchor({
         appId: ds.larkAppId,
         taskId: deferredRun.taskId,
         chatId: ds.chatId,
@@ -32114,8 +32124,19 @@ function forkWorkerPrepared(
         expectedRunId: deferredRun.runId,
         expectedSessionId: ds.session.sessionId,
         expectedGeneration: workerGeneration - 1,
+        ...(deferredRun.allowPausedManual ? { allowPausedManual: true } : {}),
       });
-    } catch { /* non-fatal; materialization checks exact anchor generation again */ }
+    } catch (error) {
+      logger.warn(`[${t}] Failed to upgrade deferred schedule run anchor for ${deferredRun.taskId}: ${String(error)}`);
+      throw error;
+    }
+    if (!bound && getScheduleAuthorityRecord(deferredRun.taskId, ds.larkAppId)) {
+      logger.warn(
+        `[${t}] Deferred schedule run anchor upgrade rejected for task=${deferredRun.taskId} `
+        + `run=${deferredRun.runId} session=${ds.session.sessionId.slice(0, 8)} gen=${workerGeneration}`,
+      );
+      throw new Error('deferred_schedule_anchor_upgrade_rejected');
+    }
   }
   onWorkerGenerationReserved?.(workerGeneration);
   if (initAttributionTurnId?.startsWith('om_')) {

@@ -171,6 +171,19 @@ export interface TriggerSessionInternalOptions {
   beforeDispatch?: (
     context: { sessionId: string; workerGeneration: number },
   ) => void | { dispatchAttempt: number };
+  /** Invoked synchronously once target session, worker generation, turnId, and
+   *  own dispatchAttempt are fixed and before the input is handed to the worker. */
+  onDispatchPrepared?: (
+    context: { sessionId: string; workerGeneration: number; turnId: string; dispatchAttempt?: number },
+  ) => void;
+  /** Expected active host execution tuple for an append proposal; carried into
+   *  the worker queue so active-turn steer re-verifies right before writing. */
+  expectedHostExecution?: {
+    sessionId?: string;
+    workerGeneration?: number;
+    turnId?: string;
+    dispatchAttempt?: number;
+  };
   /** Suppress daemon-rendered final_output while preserving turn_terminal.
    *  Used by analysis-only meeting consumers; explicit user IM turns do not
    *  set it. */
@@ -1521,7 +1534,6 @@ async function dispatchSessionTurn(
     internal?.validateBeforeDispatch?.();
     // Freeze each admitted turn before the worker can send or produce output.
     prepareTriggerPresentation(target, !ownerActor);
-    if (!stableTurnId || !internal?.beforeDispatch) return undefined;
     const currentWorkerGeneration = Math.max(
       target.workerGeneration ?? 0,
       target.session.workerGeneration ?? 0,
@@ -1529,12 +1541,25 @@ async function dispatchSessionTurn(
     const workerGeneration = willFork
       ? currentWorkerGeneration + 1
       : Math.max(currentWorkerGeneration, 1);
-    const prepared = internal.beforeDispatch({ sessionId: target.session.sessionId, workerGeneration });
-    if (!prepared) return undefined;
-    if (!Number.isSafeInteger(prepared.dispatchAttempt) || prepared.dispatchAttempt < 1) {
-      throw new Error('beforeDispatch returned an invalid dispatchAttempt');
+    let dispatchAttempt: number | undefined;
+    if (stableTurnId && internal?.beforeDispatch) {
+      const prepared = internal.beforeDispatch({ sessionId: target.session.sessionId, workerGeneration });
+      if (prepared) {
+        if (!Number.isSafeInteger(prepared.dispatchAttempt) || prepared.dispatchAttempt < 1) {
+          throw new Error('beforeDispatch returned an invalid dispatchAttempt');
+        }
+        dispatchAttempt = prepared.dispatchAttempt;
+      }
     }
-    return prepared.dispatchAttempt;
+    if (stableTurnId && internal?.onDispatchPrepared) {
+      internal.onDispatchPrepared({
+        sessionId: target.session.sessionId,
+        workerGeneration,
+        turnId: stableTurnId,
+        ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      });
+    }
+    return dispatchAttempt;
   };
   const armFinalOutputSuppression = (target: DaemonSession, dispatchAttempt: number | undefined): void => {
     if (!stableTurnId || internal?.suppressFinalOutput !== true) return;
@@ -2572,6 +2597,7 @@ async function dispatchSessionTurn(
                   ? { queueAfterActiveTurn: true as const } : {}),
                 ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
                 ...(steerRequested ? { codexAppSteerable: true as const } : {}),
+                ...(internal?.expectedHostExecution ? { expectedHostExecution: internal.expectedHostExecution } : {}),
               });
               if (!accepted) throw new Error('worker refused trigger input before acceptance');
               recordAcceptedInput();
@@ -2626,6 +2652,7 @@ async function dispatchSessionTurn(
             // dormant-fork branch rides atMostOnce on the fork init instead.
             ...(turnLease ? { atMostOnce: true } : {}),
             ...(steerRequested ? { codexAppSteerable: true as const } : {}),
+            ...(internal?.expectedHostExecution ? { expectedHostExecution: internal.expectedHostExecution } : {}),
           });
         } catch (err) {
           abortSharedTopicDispatch();
@@ -2689,6 +2716,7 @@ async function dispatchSessionTurn(
           ...(internal?.atMostOnce ? { atMostOnce: true } : {}),
           ...(steerRequested ? { codexAppSteerable: true as const } : {}),
           ...(internal?.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
+          ...(internal?.expectedHostExecution ? { expectedHostExecution: internal.expectedHostExecution } : {}),
         });
       } catch (err) {
         abortSharedTopicDispatch();

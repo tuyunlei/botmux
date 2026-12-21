@@ -1089,11 +1089,23 @@ describe('round-3 adversarial regression suite', () => {
     });
     store1.close();
 
-    // Inject intermediate 8-column effects schema, verify lossless migration back to 7 columns + baseline positional insert.
+    // Inject intermediate 8-column effects schema AND intermediate composite pending_delivery_confirmations(id, tuple_key),
+    // verify lossless migration back to 7-column effects + legacy single-key pending_delivery_confirmations(id PK) + tuple table.
     const raw = openDatabaseSyncOrThrow(dbPath);
     raw.exec('ALTER TABLE effects ADD COLUMN expected_execution TEXT;');
     raw.prepare("INSERT INTO effects VALUES('legacy8','plug','{}','{}','running',NULL,?,?)")
       .run(now, JSON.stringify({ sessionId: 'sess_m', workerGeneration: 2, turnId: 'host_m', dispatchAttempt: 4 }));
+    raw.exec(`
+      DROP TABLE pending_delivery_confirmations;
+      CREATE TABLE pending_delivery_confirmations (
+        id TEXT NOT NULL,
+        tuple_key TEXT NOT NULL,
+        delivery TEXT NOT NULL CHECK(delivery IN ('appended','started')),
+        extra TEXT,
+        created INTEGER NOT NULL,
+        PRIMARY KEY(id, tuple_key)
+      );
+    `);
     raw.prepare('INSERT INTO pending_delivery_confirmations(id,tuple_key,delivery,extra,created) VALUES(?,?,?,?,?)')
       .run('legacy8', '["appended","sess_m","2","host_m","4"]', 'appended',
         JSON.stringify({ sessionId: 'sess_m', workerGeneration: '2', hostTurnId: 'host_m', dispatchAttempt: '4' }), now);
@@ -1108,6 +1120,11 @@ describe('round-3 adversarial regression suite', () => {
         // Exact baseline 1b3edc6ac positional 7-value insert succeeds.
         expect(() => checkDb.prepare("INSERT INTO effects VALUES('b7','plug','{}','{}','queued',NULL,?)").run(now)).not.toThrow();
         checkDb.prepare("DELETE FROM effects WHERE id='b7'").run();
+        // Exact parent b83adc04f single-key ON CONFLICT(id) insert into pending_delivery_confirmations succeeds.
+        expect(() => checkDb.prepare(
+          "INSERT INTO pending_delivery_confirmations(id,delivery,extra,created) VALUES('p1','appended',?,?) ON CONFLICT(id) DO UPDATE SET delivery=excluded.delivery,extra=excluded.extra,created=excluded.created",
+        ).run(JSON.stringify({ sessionId: 'sess_m', workerGeneration: '2', hostTurnId: 'host_m', dispatchAttempt: '4' }), now)).not.toThrow();
+        checkDb.prepare("DELETE FROM pending_delivery_confirmations WHERE id='p1'").run();
       } finally {
         checkDb.close();
       }
@@ -1182,6 +1199,105 @@ describe('round-3 adversarial regression suite', () => {
         eventId: evOv.id,
         proposal: { kind: 'start', key: 'ov', target: { sessionId: 'sess_r' }, input: 'msg', delivery: 'append' },
       }], now)[0]?.details).toMatchObject({ delivery: 'appended', hostTurnId: 'old', dispatchAttempt: '4' });
+
+      // #05-C: independent start strictly uses `self` identity and never inherits host dispatchAttempt.
+      const evSelf = mkEv('c', 'om_self');
+      store.beginNative('om_self', chat, now);
+      store.settleNative('om_self', 'eligible', now, 0, now);
+      store.permit('plug', evSelf, now);
+      const sf = submitProposals(store, 'plug', [{
+        eventId: evSelf.id,
+        proposal: { kind: 'start', key: 'sf', target: { sessionId: 'sess_r' }, input: 'msg', delivery: 'append' },
+      }], now)[0]!;
+      expect(store.beginEffect(sf.id)).toBe(true);
+      store.recordExpectedExecution(sf.id, {
+        host: { sessionId: 'sess_r', workerGeneration: 2, turnId: 'host_4', dispatchAttempt: 4 },
+        self: { sessionId: 'sess_r', workerGeneration: 2, turnId: `trg_proposal_${sf.id}` },
+      });
+      // Host's attempt 4 must NOT satisfy independent `started` confirmation.
+      store.confirmDelivery(sf.id, 'started', {
+        sessionId: 'sess_r', workerGeneration: '2', hostTurnId: `trg_proposal_${sf.id}`, dispatchAttempt: '4',
+      });
+      // Proposal's own confirmation (no dispatchAttempt) reconciles on recover().
+      store.confirmDelivery(sf.id, 'started', {
+        sessionId: 'sess_r', workerGeneration: '2', hostTurnId: `trg_proposal_${sf.id}`,
+      });
+      store.recover();
+      expect(submitProposals(store, 'plug', [{
+        eventId: evSelf.id,
+        proposal: { kind: 'start', key: 'sf', target: { sessionId: 'sess_r' }, input: 'msg', delivery: 'append' },
+      }], now)[0]).toMatchObject({ state: 'accepted', details: { delivery: 'started', hostTurnId: `trg_proposal_${sf.id}` } });
+
+      // #05-C: fresh start without persisted `self` stays `unknown` across restart recovery.
+      const evNoSelf = mkEv('d', 'om_noself');
+      store.beginNative('om_noself', chat, now);
+      store.settleNative('om_noself', 'eligible', now, 0, now);
+      store.permit('plug', evNoSelf, now);
+      const ns = submitProposals(store, 'plug', [{
+        eventId: evNoSelf.id,
+        proposal: { kind: 'start', key: 'ns', target: {}, input: 'fresh' },
+      }], now)[0]!;
+      expect(store.beginEffect(ns.id)).toBe(true);
+      store.confirmDelivery(ns.id, 'started', {
+        sessionId: 'sess_new', workerGeneration: '1', hostTurnId: `trg_proposal_${ns.id}`,
+      });
+      store.recover();
+      expect(submitProposals(store, 'plug', [{
+        eventId: evNoSelf.id,
+        proposal: { kind: 'start', key: 'ns', target: {}, input: 'fresh' },
+      }], now)[0]?.state).toBe('unknown');
+
+      // #05-B: final worker steer gate refuses to write when active host switched from `old` to `next`.
+      const auth = {
+        snapshot: () => ({ turnId: 'next', dispatchAttempt: 4, started: true }),
+      };
+      const adapterMaySteer = loadWorkerFunction<(item: any) => boolean>('adapterPromptMaySteer', {
+        usesAdapterActiveTurnSteer: () => true,
+        currentBotmuxTurnId: 'next',
+        currentBotmuxDispatchAttempt: 4,
+        sessionId: 'sess_r',
+        activeTurnAuthority: auth,
+        inputForcesSerialTurn: () => false,
+        isDutyTurn: () => false,
+        privateTurnBlocksSuccessor: () => false,
+        runtimePtyInputPolicy: () => ({ supportsTypeAhead: true }),
+        backgroundAuthorityHold: { isIdleWaiting: () => false },
+        directRpcTurnBlocksTypeAhead: () => false,
+        programStatusBlockedHoldsTypeAhead: () => false,
+        currentTurnHasFinalEvidence: () => false,
+        currentInputDeliveryQuarantine: () => false,
+        cliAdapter: { screenAcceptsActiveTurnSteer: () => true },
+        backend: { captureCurrentScreen: () => 'idle' },
+      });
+      expect(adapterMaySteer({
+        turnId: 'trg_proposal_sw',
+        content: 'one more',
+        expectedHostExecution: { sessionId: 'sess_r', workerGeneration: 2, turnId: 'old', dispatchAttempt: 4 },
+      })).toBe(false);
+      auth.snapshot = () => ({ turnId: 'old', dispatchAttempt: 4, started: true });
+      const adapterMaySteerSame = loadWorkerFunction<(item: any) => boolean>('adapterPromptMaySteer', {
+        usesAdapterActiveTurnSteer: () => true,
+        currentBotmuxTurnId: 'old',
+        currentBotmuxDispatchAttempt: 4,
+        sessionId: 'sess_r',
+        activeTurnAuthority: auth,
+        inputForcesSerialTurn: () => false,
+        isDutyTurn: () => false,
+        privateTurnBlocksSuccessor: () => false,
+        runtimePtyInputPolicy: () => ({ supportsTypeAhead: true }),
+        backgroundAuthorityHold: { isIdleWaiting: () => false },
+        directRpcTurnBlocksTypeAhead: () => false,
+        programStatusBlockedHoldsTypeAhead: () => false,
+        currentTurnHasFinalEvidence: () => false,
+        currentInputDeliveryQuarantine: () => false,
+        cliAdapter: { screenAcceptsActiveTurnSteer: () => true },
+        backend: { captureCurrentScreen: () => 'idle' },
+      });
+      expect(adapterMaySteerSame({
+        turnId: 'trg_proposal_sw',
+        content: 'one more',
+        expectedHostExecution: { sessionId: 'sess_r', workerGeneration: 2, turnId: 'old', dispatchAttempt: 4 },
+      })).toBe(true);
     } finally {
       store.close();
     }
@@ -1263,6 +1379,103 @@ describe('round-3 adversarial regression suite', () => {
       scheduler.removeTask(task4.id);
       await new Promise(r => setImmediate(r));
       expect(store.listPendingSidecars(appId, task4.id).map(s => s.kind)).toEqual(['removed_observer']);
+
+      // #01 (r4): parent DB with v1_pending_upgrade=1 and NULL snapshot columns clears clean bookkeeping
+      // and revoked rows (so cleanup proceeds), while isolating rows whose definition changed.
+      const taskBookkeep = makeTask({ id: 'a1000005', larkAppId: appId, chatId: 'oc_g', prompt: 'orig' });
+      const taskChanged = makeTask({ id: 'a1000006', larkAppId: appId, chatId: 'oc_g', prompt: 'orig' });
+      const taskRevoked = makeTask({ id: 'a1000007', larkAppId: appId, chatId: 'oc_g', prompt: 'orig' });
+      store.createDirect(taskBookkeep);
+      store.createDirect(taskChanged);
+      store.createDirect(taskRevoked);
+      const revTs = '2026-12-21T02:00:00.000Z';
+      const origV2Hashes = new Map<string, string>();
+      const preDb = openDatabaseSyncOrThrow(join(dir, 'schedule-authority.sqlite'));
+      try {
+        for (const tid of [taskBookkeep.id, taskChanged.id, taskRevoked.id]) {
+          const r = preDb.prepare('SELECT canonical_hash FROM schedule_task_definition_hashes WHERE app_id=? AND task_id=?')
+            .get(appId, tid) as { canonical_hash: string };
+          origV2Hashes.set(tid, r.canonical_hash);
+        }
+      } finally {
+        preDb.close();
+      }
+      store.updateTask(appId, taskBookkeep.id, cur => ({ ...cur, lastStatus: 'ok' }));
+      store.updateTask(appId, taskChanged.id, cur => ({ ...cur, prompt: 'changed_without_snapshot' }));
+      store.revoke(appId, taskRevoked.id);
+      const legacyDb = openDatabaseSyncOrThrow(join(dir, 'schedule-authority.sqlite'));
+      try {
+        legacyDb.exec('DROP TRIGGER IF EXISTS schedule_authority_tasks_v1_write_marker;');
+        for (const tid of [taskBookkeep.id, taskChanged.id, taskRevoked.id]) {
+          legacyDb.prepare(`
+            UPDATE schedule_task_definition_hashes
+            SET canonical_hash=?, v1_pending_upgrade=1, pending_v1_task_json=NULL, pending_v1_hash=NULL, pending_v1_updated_at=NULL
+            WHERE app_id=? AND task_id=?
+          `).run(origV2Hashes.get(tid)!, appId, tid);
+        }
+        // #04 (r4): cross-version NULL idempotency_key backfills to parent `${appId}:${taskId}:${updatedAt}` format.
+        legacyDb.prepare(`
+          INSERT OR REPLACE INTO schedule_pending_sidecars
+            (app_id, task_id, kind, payload_json, attempts, last_error, idempotency_key, updated_at)
+          VALUES (?, ?, 'removed_observer', ?, 0, NULL, NULL, ?)
+        `).run(appId, taskRevoked.id, JSON.stringify(taskRevoked), revTs);
+      } finally {
+        legacyDb.close();
+      }
+      const reopened = ScheduleAuthorityStore.open(dir);
+      try {
+        scheduler.setScheduleAuthorityStore(reopened);
+        expect(reopened.getRecord(appId, taskBookkeep.id)?.task.lastStatus).toBe('ok');
+        expect(() => reopened.getRecord(appId, taskChanged.id)).toThrow('schedule_authority_canonical_mismatch');
+        expect(reopened.getRecord(appId, taskRevoked.id)?.state).toBe('revoked');
+        const seenLegacyKeys = new Set<string>();
+        let appliedCount = 0;
+        const receiver = async (_task: unknown, meta?: { idempotencyKey?: string }) => {
+          const key = meta?.idempotencyKey ?? '';
+          if (!seenLegacyKeys.has(key)) {
+            seenLegacyKeys.add(key);
+            appliedCount++;
+          }
+          return true;
+        };
+        await receiver(taskRevoked, { idempotencyKey: `${appId}:${taskRevoked.id}:${revTs}` });
+        scheduler.setScheduleRemovedObserver(receiver);
+        scheduler.flushPendingSidecars(appId, taskRevoked.id);
+        await new Promise(r => setImmediate(r));
+        expect([...seenLegacyKeys]).toEqual([`${appId}:${taskRevoked.id}:${revTs}`]);
+        expect(appliedCount).toBe(1);
+        expect(reopened.listPendingSidecars(appId, taskRevoked.id)).toEqual([]);
+
+        // #02 (r4): paused task with matching manualRunAuthorization upgrades gen 0->1 only with allowPausedManual.
+        const pausedTask = makeTask({ id: 'a1000008', larkAppId: appId, chatId: 'oc_g', enabled: false, executionPosition: 'task', rootMessageId: undefined });
+        reopened.createDirect(pausedTask);
+        reopened.updateTask(appId, pausedTask.id, cur => ({
+          ...cur,
+          enabled: false,
+          manualRunAuthorization: { runId: 'run-manual-1', grantedAt: revTs },
+        }));
+        expect(scheduler.bindActiveTaskRunAnchor({
+          appId, taskId: pausedTask.id, chatId: 'oc_g', rootMessageId: null,
+          runId: 'run-manual-1', sessionId: 's_manual', workerGeneration: 0,
+          allowPausedManual: true,
+        })).toBe(true);
+        expect(scheduler.bindActiveTaskRunAnchor({
+          appId, taskId: pausedTask.id, chatId: 'oc_g', rootMessageId: null,
+          runId: 'run-manual-1', sessionId: 's_manual', workerGeneration: 1,
+          expectedRunId: 'run-manual-1', expectedSessionId: 's_manual', expectedGeneration: 0,
+        })).toBe(false);
+        expect(reopened.getScopeBinding(appId, pausedTask.id)?.activeRunGeneration).toBe(0);
+        expect(scheduler.bindActiveTaskRunAnchor({
+          appId, taskId: pausedTask.id, chatId: 'oc_g', rootMessageId: null,
+          runId: 'run-manual-1', sessionId: 's_manual', workerGeneration: 1,
+          expectedRunId: 'run-manual-1', expectedSessionId: 's_manual', expectedGeneration: 0,
+          allowPausedManual: true,
+        })).toBe(true);
+        expect(reopened.getScopeBinding(appId, pausedTask.id)?.activeRunGeneration).toBe(1);
+      } finally {
+        reopened.close();
+        scheduler.setScheduleAuthorityStore(store);
+      }
     } finally {
       scheduler.setScheduleRemovedObserver(undefined);
       scheduler.setScheduleAuthorityStore(null);
@@ -1283,6 +1496,39 @@ describe('round-3 adversarial regression suite', () => {
     q = advanceClaudeQuota(q, { kind: 'attempted', episodeId: 'ep_r3', claimId: 'r2', turnId: 'b', at: t299 + 1 }, t299 + 1);
     q = advanceClaudeQuota(q, { kind: 'released', episodeId: 'ep_r3', claimId: 'r2' }, t299 + 2);
     expect(claudeQuotaAutomaticWindowReady(q!.active!, 100_010 + 300 * 60_000)).toBe(true);
+
+    // #07 (r4): upgraded legacy episode missing lastAutomaticAttemptAt falls back to lastAttemptAt
+    // so a 299m attempt does NOT re-grant at 300m, even after a later non-automatic login attempt.
+    const t0 = 5_000;
+    const t299Leg = t0 + 299 * 60_000;
+    const t300Leg = t0 + 300 * 60_000;
+    const legacyState = {
+      active: {
+        id: 'ep_leg',
+        at: 1_000,
+        login: 'A',
+        limit: { retryAtMs: t0, retryReady: false, kind: 'usage' as const },
+        automaticAttempted: true as const,
+        lastAttemptAt: t299Leg,
+      },
+    };
+    expect(claudeQuotaAutomaticWindowReady(legacyState.active, t300Leg)).toBe(false);
+    expect(advanceClaudeQuota(
+      advanceClaudeQuota(legacyState, { kind: 'observe' }, t300Leg),
+      { kind: 'menu', episodeId: 'ep_leg', requestId: 'r_leg', inputTurnId: 'next', automatic: true, canEscape: true },
+      t300Leg,
+    )?.active?.claim).toBeUndefined();
+    const afterNonAutoMenu = advanceClaudeQuota(
+      legacyState,
+      { kind: 'menu', episodeId: 'ep_leg', requestId: 'r_swap', inputTurnId: 'swap', login: 'B', canEscape: true },
+      t300Leg,
+    );
+    const afterNonAutoAttempt = advanceClaudeQuota(
+      afterNonAutoMenu,
+      { kind: 'attempted', episodeId: 'ep_leg', claimId: 'r_swap', turnId: 'swap', at: t300Leg + 1 },
+      t300Leg + 1,
+    );
+    expect(afterNonAutoAttempt?.active?.lastAutomaticAttemptAt).toBe(t299Leg);
 
     // #09: 65 distinct ordinary inputs survive restart and block replay; 1,025 unsettled tasks block replay.
     const dir = makeTempDir('bmx-r3-follow-');

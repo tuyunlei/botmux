@@ -390,7 +390,7 @@ function splitLegacyRevokeCleanupRows(db: DatabaseSyncLike, appId?: string, task
   if (!legacy || Number(legacy.n ?? 0) === 0) return 0;
   for (const step of ['precondition_cleanup', 'log_cleanup', 'removed_observer'] as const) {
     const idempExpr = step === 'removed_observer'
-      ? `COALESCE(idempotency_key, app_id || ':' || task_id || ':revoked:' || updated_at)`
+      ? `COALESCE(idempotency_key, app_id || ':' || task_id || ':' || updated_at)`
       : `NULL`;
     db.prepare(`
       INSERT OR IGNORE INTO schedule_pending_sidecars
@@ -430,7 +430,7 @@ function migratePendingSidecars(db: DatabaseSyncLike): void {
     `);
     for (const step of ['precondition_cleanup', 'log_cleanup', 'removed_observer'] as const) {
       const idempExpr = step === 'removed_observer'
-        ? `COALESCE(${idempCol}, app_id || ':' || task_id || ':revoked:' || updated_at)`
+        ? `COALESCE(${idempCol}, app_id || ':' || task_id || ':' || updated_at)`
         : 'NULL';
       db.exec(`
         INSERT OR IGNORE INTO ${replacement} (app_id, task_id, kind, payload_json, attempts, last_error, idempotency_key, updated_at)
@@ -452,7 +452,7 @@ function migratePendingSidecars(db: DatabaseSyncLike): void {
   splitLegacyRevokeCleanupRows(db);
   db.exec(`
     UPDATE schedule_pending_sidecars
-    SET idempotency_key = app_id || ':' || task_id || ':revoked:' || updated_at
+    SET idempotency_key = app_id || ':' || task_id || ':' || updated_at
     WHERE kind = 'removed_observer' AND idempotency_key IS NULL;
   `);
 }
@@ -639,6 +639,59 @@ export class ScheduleAuthorityStore {
       if (!defHashColumns.has('pending_v1_updated_at')) {
         db.exec('ALTER TABLE schedule_task_definition_hashes ADD COLUMN pending_v1_updated_at TEXT;');
       }
+      // Legacy v1_pending_upgrade=1 rows created before the 3 snapshot columns existed
+      // have all three columns NULL. Safely clear ONLY rows whose v1 hash is valid AND
+      // whose v2 definition hash still matches exactly (pure bookkeeping or revoked).
+      const nullSnapshotPendingRows = db.prepare(`
+        SELECT t.app_id, t.task_id, t.task_json, t.canonical_hash, t.updated_at, h.canonical_version, h.canonical_hash AS v2_hash
+        FROM schedule_task_definition_hashes h
+        JOIN schedule_authority_tasks t ON t.app_id = h.app_id AND t.task_id = h.task_id
+        WHERE h.v1_pending_upgrade = 1
+          AND h.pending_v1_task_json IS NULL
+          AND h.pending_v1_hash IS NULL
+          AND h.pending_v1_updated_at IS NULL
+      `).all() as Array<{
+        app_id: unknown;
+        task_id: unknown;
+        task_json: unknown;
+        canonical_hash: unknown;
+        updated_at: unknown;
+        canonical_version: unknown;
+        v2_hash: unknown;
+      }>;
+      if (nullSnapshotPendingRows.length > 0) {
+        const clearPending = db.prepare(`
+          UPDATE schedule_task_definition_hashes
+          SET base_v1_hash = ?,
+              base_v1_updated_at = ?,
+              v1_pending_upgrade = 0,
+              updated_at = ?
+          WHERE app_id = ? AND task_id = ?
+            AND v1_pending_upgrade = 1
+            AND pending_v1_task_json IS NULL
+            AND pending_v1_hash IS NULL
+            AND pending_v1_updated_at IS NULL
+            AND canonical_version = 2
+            AND canonical_hash = ?
+        `);
+        const upgradeNow = new Date().toISOString();
+        for (const pending of nullSnapshotPendingRows) {
+          if (pending.canonical_version !== 2) continue;
+          const pAppId = String(pending.app_id);
+          const pTaskId = String(pending.task_id);
+          try {
+            const parsed = parseTask(pending.task_json, pAppId);
+            const v1Hash = String(pending.canonical_hash);
+            if (v1Hash !== taskHash(parsed)) continue;
+            const currentV2 = taskHashV2(parsed);
+            if (String(pending.v2_hash) !== currentV2) continue;
+            const pUpdatedAt = typeof pending.updated_at === 'string' ? pending.updated_at : upgradeNow;
+            clearPending.run(v1Hash, pUpdatedAt, upgradeNow, pAppId, pTaskId, currentV2);
+          } catch {
+            // Leave unverified legacy rows flagged so single-row isolation catches them.
+          }
+        }
+      }
       // Compatibility rollback fence: v1 updateTask always sets updated_at in its
       // UPDATE statement (including messageTrigger-only edits), whereas raw
       // task_json tampering does not. Freeze NEW.task_json / NEW.canonical_hash /
@@ -809,50 +862,77 @@ export class ScheduleAuthorityStore {
         this.upsertDefinitionHashV2(appId, taskId, rowV1Hash, currentHashV2, rowUpdatedAt, new Date().toISOString());
       }
     } else if (v2HashRow.v1_pending_upgrade === 1) {
-      // Controlled rollback write: accept ONLY when the row still matches the
-      // exact snapshot frozen by the AFTER UPDATE OF updated_at trigger.
-      const pendingJson = typeof v2HashRow.pending_v1_task_json === 'string' ? v2HashRow.pending_v1_task_json : undefined;
-      const pendingHash = typeof v2HashRow.pending_v1_hash === 'string' ? v2HashRow.pending_v1_hash : undefined;
-      const pendingUpdated = typeof v2HashRow.pending_v1_updated_at === 'string' ? v2HashRow.pending_v1_updated_at : undefined;
-      if (!pendingJson || !pendingHash || rowTaskJson !== pendingJson || rowV1Hash !== pendingHash
-        || (pendingUpdated !== undefined && rowUpdatedAt !== pendingUpdated)) {
-        throw new Error('schedule_authority_canonical_mismatch');
-      }
-      if (row.state !== 'revoked') {
+      // Controlled rollback write: accept when frozen snapshot matches the exact
+      // row written by the trigger. For legacy pre-snapshot rows (all 3 snapshot
+      // columns NULL), clear ONLY when v1 hash is intact and v2 definition hash
+      // is unchanged (pure bookkeeping or revocation); never copy current JSON into
+      // the snapshot columns or accept unverified definition changes.
+      const hasAnySnapshot = v2HashRow.pending_v1_task_json !== null && v2HashRow.pending_v1_task_json !== undefined
+        || v2HashRow.pending_v1_hash !== null && v2HashRow.pending_v1_hash !== undefined
+        || v2HashRow.pending_v1_updated_at !== null && v2HashRow.pending_v1_updated_at !== undefined;
+      if (!hasAnySnapshot) {
+        if (v2HashRow.canonical_version !== 2 || String(v2HashRow.canonical_hash) !== currentHashV2) {
+          throw new Error('schedule_authority_canonical_mismatch');
+        }
         const upgradeNow = new Date().toISOString();
-        const result = this.db.prepare(`
+        this.db.prepare(`
           UPDATE schedule_task_definition_hashes
-          SET canonical_version = 2,
-              base_v1_hash = ?,
+          SET base_v1_hash = ?,
               base_v1_updated_at = ?,
-              canonical_hash = ?,
               v1_pending_upgrade = 0,
-              pending_v1_task_json = NULL,
-              pending_v1_hash = NULL,
-              pending_v1_updated_at = NULL,
               updated_at = ?
           WHERE app_id = ? AND task_id = ?
             AND v1_pending_upgrade = 1
-            AND pending_v1_task_json = ?
-            AND pending_v1_hash = ?
-            AND EXISTS (
-              SELECT 1 FROM schedule_authority_tasks
-              WHERE app_id = ? AND task_id = ?
-                AND task_json = ? AND canonical_hash = ? AND updated_at = ?
-            )
-        `).run(
-          rowV1Hash, rowUpdatedAt, currentHashV2, upgradeNow,
-          appId, taskId, pendingJson, pendingHash,
-          appId, taskId, rowTaskJson, rowV1Hash, rowUpdatedAt,
-        );
-        if (Number(result.changes) !== 1) {
-          const check = this.db.prepare(`
-            SELECT canonical_version, canonical_hash, v1_pending_upgrade
-            FROM schedule_task_definition_hashes WHERE app_id = ? AND task_id = ?
-          `).get(appId, taskId) as { canonical_version?: unknown; canonical_hash?: unknown; v1_pending_upgrade?: unknown } | undefined;
-          if (!check || check.v1_pending_upgrade !== 0 || check.canonical_version !== 2
-            || String(check.canonical_hash) !== currentHashV2) {
-            throw new Error('schedule_authority_canonical_mismatch');
+            AND pending_v1_task_json IS NULL
+            AND pending_v1_hash IS NULL
+            AND pending_v1_updated_at IS NULL
+            AND canonical_version = 2
+            AND canonical_hash = ?
+        `).run(rowV1Hash, rowUpdatedAt, upgradeNow, appId, taskId, currentHashV2);
+      } else {
+        const pendingJson = typeof v2HashRow.pending_v1_task_json === 'string' ? v2HashRow.pending_v1_task_json : undefined;
+        const pendingHash = typeof v2HashRow.pending_v1_hash === 'string' ? v2HashRow.pending_v1_hash : undefined;
+        const pendingUpdated = typeof v2HashRow.pending_v1_updated_at === 'string' ? v2HashRow.pending_v1_updated_at : undefined;
+        if (!pendingJson || !pendingHash || rowTaskJson !== pendingJson || rowV1Hash !== pendingHash
+          || (pendingUpdated !== undefined && rowUpdatedAt !== pendingUpdated)) {
+          throw new Error('schedule_authority_canonical_mismatch');
+        }
+        if (row.state !== 'revoked') {
+          const upgradeNow = new Date().toISOString();
+          const result = this.db.prepare(`
+            UPDATE schedule_task_definition_hashes
+            SET canonical_version = 2,
+                base_v1_hash = ?,
+                base_v1_updated_at = ?,
+                canonical_hash = ?,
+                v1_pending_upgrade = 0,
+                pending_v1_task_json = NULL,
+                pending_v1_hash = NULL,
+                pending_v1_updated_at = NULL,
+                updated_at = ?
+            WHERE app_id = ? AND task_id = ?
+              AND v1_pending_upgrade = 1
+              AND pending_v1_task_json = ?
+              AND pending_v1_hash = ?
+              AND EXISTS (
+                SELECT 1 FROM schedule_authority_tasks
+                WHERE app_id = ? AND task_id = ?
+                  AND task_json = ? AND canonical_hash = ? AND updated_at = ?
+              )
+          `).run(
+            rowV1Hash, rowUpdatedAt, currentHashV2, upgradeNow,
+            appId, taskId, pendingJson, pendingHash,
+            appId, taskId, rowTaskJson, rowV1Hash, rowUpdatedAt,
+          );
+          if (Number(result.changes) !== 1) {
+            const check = this.db.prepare(`
+              SELECT canonical_version, canonical_hash, v1_pending_upgrade
+              FROM schedule_task_definition_hashes WHERE app_id = ? AND task_id = ?
+            `).get(appId, taskId) as { canonical_version?: unknown; canonical_hash?: unknown; v1_pending_upgrade?: unknown } | undefined;
+            if (!check || check.v1_pending_upgrade !== 0 || check.canonical_version !== 2
+              || String(check.canonical_hash) !== currentHashV2) {
+              throw new Error('schedule_authority_canonical_mismatch');
+            }
           }
         }
       }
