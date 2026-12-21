@@ -93,8 +93,8 @@ describe('host-only schedule authority store', () => {
     // This hash is the baseline wire format: both recipient arrays were legal.
     const hash = computeInputHash({ ...canonicalScheduleInput(original), resultDelivery: legacy });
     const raw = new DatabaseSync(scheduleAuthorityDbPath(dataDir));
-    try { raw.prepare('UPDATE schedule_authority_tasks SET task_json = ?, canonical_hash = ? WHERE app_id = ? AND task_id = ?')
-      .run(JSON.stringify(mixed), hash, APP, mixed.id); } finally { raw.close(); }
+    try { raw.prepare('UPDATE schedule_authority_tasks SET task_json = ?, canonical_hash = ?, updated_at = ? WHERE app_id = ? AND task_id = ?')
+      .run(JSON.stringify(mixed), hash, '2026-12-21T00:00:01.000Z', APP, mixed.id); } finally { raw.close(); }
     expect(() => store.getRecord(APP, mixed.id)).not.toThrow();
     expect(store.listTasks(APP).map(t => t.id).sort()).toEqual(['mixedold', 'ordinary']);
     expect(() => store.updateTask(APP, mixed.id, current => ({ ...current, lastStatus: 'error' }))).not.toThrow();
