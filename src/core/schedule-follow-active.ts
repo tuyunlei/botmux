@@ -4,26 +4,23 @@
 // re-resolved at every fire. Order of resolution:
 //
 //   1. The topic it last landed in (task.rootMessageId; the creation topic
-//      until the first fire) is still OPEN — some bot holds an active session
-//      under that root — AND a human has spoken in it: fire there. A person
-//      who keeps a topic open keeps receiving there; nothing moves, even if
-//      they spoke somewhere else more recently.
-//   2. Otherwise fire into the topic in this chat where a HUMAN most recently
-//      spoke. Only human input counts (Session.lastHumanMessageAt), never
-//      lastMessageAt — a sentinel firing every 30 minutes would otherwise
-//      keep its own topic "active" forever and follow itself. The lookup spans
-//      every bot's session store: where the person is, is a property of the
-//      person, not of the bot.
-//   3. No open topic with human activity anywhere — but the last landing point
-//      is still open (bot-only: e.g. the fresh topic this task opened itself,
-//      or sessions created before lastHumanMessageAt existed): stay there.
-//      Opening another topic would not bring the task closer to anyone.
+//      until the first fire) is still OPEN — this app holds an active session
+//      under that root — AND has accepted activity outside this task's own
+//      causal chain: fire there (`retained`).
+//   2. Otherwise fire into the open topic in this chat (same app) with the
+//      most recent accepted activity outside this task's own causal chain
+//      (`active`). Causal chains are tracked via `recentActivities` /
+//      `turnCausalKeys` so a task's own fires and continuations never pin or
+//      attract itself.
+//   3. No open topic with independent activity anywhere — but the last landing
+//      point is still open (even if only this task has been active there):
+//      stay there (`kept`).
 //   4. Nothing open at all: open a fresh top-level topic for this fire (same
-//      as `--new-topic`), and remember it as the new landing point.
+//      as `--new-topic`), and remember it as the new landing point (`fresh`).
 //
-// Step 1 deliberately requires human activity: a topic held open only by the
-// task's own session must not pin the task (that is why step 3 sits AFTER
-// step 2 — a bot-only landing point yields to any topic where a person is).
+// Step 1 deliberately requires independent activity: a topic held open only by
+// the task's own causal chain must not pin the task (that is why step 3 sits
+// AFTER step 2).
 //
 // Whatever step resolves becomes task.rootMessageId, so "the topic it last
 // landed in" is always a real place the task has written to.
@@ -38,6 +35,7 @@ export interface AcceptedActivityEntry {
   key: string;
   at: string;
   seq?: number;
+  receiptKey?: string;
 }
 
 export type FollowActiveCandidate = Pick<Session, 'chatId' | 'rootMessageId' | 'scope' | 'lastHumanMessageAt'> & {
@@ -46,6 +44,7 @@ export type FollowActiveCandidate = Pick<Session, 'chatId' | 'rootMessageId' | '
 };
 
 const MAX_ACCEPTED_ACTIVITY_RECEIPTS = 64;
+const MAX_TOTAL_ACTIVITY_RECEIPTS = 1024;
 const MAX_TURN_CAUSAL_KEYS = 32;
 
 export function followActiveTaskCausalKey(task: Pick<ScheduledTask, 'larkAppId' | 'id'>): string {
@@ -69,6 +68,39 @@ export function bindTurnCausalActivityKey(
     if (oldest !== undefined) delete map[oldest];
   }
   session.turnCausalKeys = map;
+}
+
+/** Provisionally bind a derived turn's causal key and return a rollback closure
+ *  that undoes ONLY this reservation on confirmed pre-write failure without
+ *  permanently evicting earlier accepted bindings. */
+export function reserveTurnCausalActivityKey(
+  session: Pick<Session, 'turnCausalKeys'>,
+  turnId: string,
+  causalKey: string,
+): () => void {
+  if (!turnId) return () => {};
+  const before = session.turnCausalKeys ? { ...session.turnCausalKeys } : undefined;
+  const hadPrevious = before !== undefined && Object.prototype.hasOwnProperty.call(before, turnId);
+  const previousValue = hadPrevious ? before![turnId] : undefined;
+  bindTurnCausalActivityKey(session, turnId, causalKey);
+  const after = session.turnCausalKeys ?? {};
+  const evicted: Array<[string, string]> = before
+    ? Object.entries(before).filter(([k]) => !Object.prototype.hasOwnProperty.call(after, k))
+    : [];
+  let rolledBack = false;
+  return () => {
+    if (rolledBack) return;
+    rolledBack = true;
+    const current: Record<string, string> = { ...(session.turnCausalKeys ?? {}) };
+    if (hadPrevious && previousValue !== undefined) current[turnId] = previousValue;
+    else delete current[turnId];
+    for (const [evictedKey, evictedVal] of evicted) {
+      if (!Object.prototype.hasOwnProperty.call(current, evictedKey)) {
+        current[evictedKey] = evictedVal;
+      }
+    }
+    session.turnCausalKeys = current;
+  };
 }
 
 /** Resolve the causal chain key (`<appId>:<taskId>` or `''`) from durable
@@ -95,9 +127,14 @@ export function resolveSessionCausalActivityKey(
 
 /** Update a session's bounded (max 2 distinct causal keys) activity tracker when
  *  a real input is accepted. Deduplicates by `(session, turn, attempt)` receipt
- *  so replays and dual admission hooks never bump `seq` or refresh `at`. */
+ *  so replays and dual admission hooks never bump `seq` or refresh `at`.
+ *  Unsettled turns and non-flooding causal keys are protected from eviction by
+ *  high-volume repeated task activity. */
 export function recordAcceptedSessionActivity(
-  session: Pick<Session, 'recentActivities' | 'lastAcceptedActivitySeq' | 'acceptedActivityReceipts'>,
+  session: Pick<
+    Session,
+    'recentActivities' | 'lastAcceptedActivitySeq' | 'acceptedActivityReceipts' | 'acceptedActivityReceiptMeta' | 'scheduledRunOutstanding'
+  >,
   key: string,
   atIso: string = new Date().toISOString(),
   receiptKey?: string,
@@ -106,14 +143,69 @@ export function recordAcceptedSessionActivity(
     const receipts = session.acceptedActivityReceipts ?? [];
     if (receipts.includes(receiptKey)) return false;
     const nextReceipts = [...receipts, receiptKey];
-    session.acceptedActivityReceipts = nextReceipts.length > MAX_ACCEPTED_ACTIVITY_RECEIPTS
-      ? nextReceipts.slice(nextReceipts.length - MAX_ACCEPTED_ACTIVITY_RECEIPTS)
-      : nextReceipts;
+    const nextMeta: Record<string, { key: string; at: string }> = {
+      ...(session.acceptedActivityReceiptMeta ?? {}),
+      [receiptKey]: { key, at: atIso },
+    };
+    if (nextReceipts.length > MAX_ACCEPTED_ACTIVITY_RECEIPTS) {
+      const protectedReceipts = new Set<string>();
+      for (const entry of session.recentActivities ?? []) {
+        if (entry?.receiptKey) protectedReceipts.add(entry.receiptKey);
+      }
+      const outstanding = session.scheduledRunOutstanding ?? {};
+      const countsByKey = new Map<string, number>();
+      for (const r of nextReceipts) {
+        const rk = nextMeta[r]?.key ?? '';
+        countsByKey.set(rk, (countsByKey.get(rk) ?? 0) + 1);
+      }
+      const isOutstandingReceipt = (r: string): boolean => {
+        const parts = r.split('\0');
+        return parts.length >= 2 && outstanding[parts[1]!] === true;
+      };
+      // First trim only flooding keys (more than MAX_ACCEPTED_ACTIVITY_RECEIPTS
+      // entries for the same causal key), skipping protected entries.
+      for (let i = 0; i < nextReceipts.length && (countsByKey.get(nextMeta[nextReceipts[i]!]?.key ?? '') ?? 0) > MAX_ACCEPTED_ACTIVITY_RECEIPTS;) {
+        const r = nextReceipts[i]!;
+        const rk = nextMeta[r]?.key ?? '';
+        if (protectedReceipts.has(r) || isOutstandingReceipt(r)) {
+          i++;
+          continue;
+        }
+        nextReceipts.splice(i, 1);
+        delete nextMeta[r];
+        countsByKey.set(rk, (countsByKey.get(rk) ?? 1) - 1);
+      }
+      // Enforce the overall safety cap if multiple keys together exceed it.
+      while (nextReceipts.length > MAX_TOTAL_ACTIVITY_RECEIPTS) {
+        const dropIdx = nextReceipts.findIndex(r => !protectedReceipts.has(r) && !isOutstandingReceipt(r));
+        const idx = dropIdx >= 0 ? dropIdx : 0;
+        const [dropped] = nextReceipts.splice(idx, 1);
+        if (dropped) delete nextMeta[dropped];
+      }
+      // Trim the same flooding key across the whole list if it stayed over cap
+      // after index 0 had protected receipts.
+      for (const [k, count] of countsByKey.entries()) {
+        let remaining = count;
+        if (remaining <= MAX_ACCEPTED_ACTIVITY_RECEIPTS) continue;
+        for (let i = 0; i < nextReceipts.length && remaining > MAX_ACCEPTED_ACTIVITY_RECEIPTS;) {
+          const r = nextReceipts[i]!;
+          if ((nextMeta[r]?.key ?? '') !== k || protectedReceipts.has(r) || isOutstandingReceipt(r)) {
+            i++;
+            continue;
+          }
+          nextReceipts.splice(i, 1);
+          delete nextMeta[r];
+          remaining--;
+        }
+      }
+    }
+    session.acceptedActivityReceipts = nextReceipts;
+    session.acceptedActivityReceiptMeta = nextMeta;
   }
   const nextSeq = (session.lastAcceptedActivitySeq ?? 0) + 1;
   session.lastAcceptedActivitySeq = nextSeq;
   const kept = (session.recentActivities ?? []).filter(entry => entry.key !== key);
-  kept.push({ key, at: atIso, seq: nextSeq });
+  kept.push({ key, at: atIso, seq: nextSeq, ...(receiptKey ? { receiptKey } : {}) });
   kept.sort((a, b) => {
     const dt = Date.parse(b.at) - Date.parse(a.at);
     return dt !== 0 ? dt : (b.seq ?? 0) - (a.seq ?? 0);

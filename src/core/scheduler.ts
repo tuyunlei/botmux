@@ -755,6 +755,11 @@ export function bindActiveTaskRunAnchor(input: {
   sessionId?: string | null;
   workerGeneration?: number | null;
   expectedVersion?: number;
+  expectedRunId?: string;
+  expectedSessionId?: string | null;
+  expectedGeneration?: number | null;
+  replaceExistingRun?: boolean;
+  allowPausedManual?: boolean;
 }): boolean {
   const effectiveAppId = authorityAppId(input.appId);
   if (!effectiveAppId || !authorityStore?.isInitialized(effectiveAppId)) return false;
@@ -999,30 +1004,122 @@ function cleanupRemovedTaskRunLogs(task: ScheduledTask): boolean {
   }
 }
 
-let removedObserver: ((task: ScheduledTask) => void) | undefined;
+export type ScheduleRemovedObserverResult =
+  | boolean
+  | void
+  | { ok: boolean }
+  | Promise<boolean | void | { ok: boolean }>;
+
+let removedObserver: ((task: ScheduledTask, meta?: { appId?: string; idempotencyKey?: string }) => ScheduleRemovedObserverResult) | undefined;
+const inFlightRemovedObservers = new Set<string>();
 
 /** Registers the one observer told about every removed task, including tasks a finished run removed. */
 export function setScheduleRemovedObserver(observer: typeof removedObserver): void { removedObserver = observer; }
 
-function cleanupRemovedTaskSidecars(task: ScheduledTask): boolean {
-  const preconditionOk = cleanupRemovedTaskPrecondition(task);
-  const logsOk = cleanupRemovedTaskRunLogs(task);
-  let observerOk = true;
-  try {
-    removedObserver?.(task);
-  } catch (error) {
-    observerOk = false;
-    logger.warn(`[scheduler] removal observer failed for task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+function isObserverAckOk(result: unknown): boolean {
+  if (result === false) return false;
+  if (result && typeof result === 'object' && 'ok' in result && (result as { ok?: unknown }).ok === false) {
+    return false;
   }
-  const allOk = preconditionOk && logsOk && observerOk;
-  const appId = authorityAppId(task.larkAppId);
-  if (appId && authorityStore?.isInitialized(appId)) {
+  return true;
+}
+
+function runPreconditionCleanupStep(task: ScheduledTask, appId: string | undefined, useAuthority: boolean): boolean {
+  const ok = cleanupRemovedTaskPrecondition(task);
+  if (appId && useAuthority) {
     try {
-      if (allOk) authorityStore.completePendingSidecar(appId, task.id, 'revoke_cleanup');
-      else authorityStore.recordPendingSidecarFailure(appId, task.id, 'revoke_cleanup', 'sidecar_cleanup_incomplete');
+      if (ok) authorityStore!.completePendingSidecar(appId, task.id, 'precondition_cleanup');
+      else authorityStore!.recordPendingSidecarFailure(appId, task.id, 'precondition_cleanup', 'precondition_cleanup_failed');
     } catch { /* non-fatal */ }
   }
-  return allOk;
+  return ok;
+}
+
+function runLogCleanupStep(task: ScheduledTask, appId: string | undefined, useAuthority: boolean): boolean {
+  const ok = cleanupRemovedTaskRunLogs(task);
+  if (appId && useAuthority) {
+    try {
+      if (ok) authorityStore!.completePendingSidecar(appId, task.id, 'log_cleanup');
+      else authorityStore!.recordPendingSidecarFailure(appId, task.id, 'log_cleanup', 'log_cleanup_failed');
+    } catch { /* non-fatal */ }
+  }
+  return ok;
+}
+
+function runRemovedObserverStep(
+  task: ScheduledTask,
+  appId: string | undefined,
+  useAuthority: boolean,
+  updatedAt?: string,
+): boolean {
+  if (!removedObserver) {
+    // Keep removed_observer durable until an observer is registered so startup
+    // cannot silently drop hosted revocation notices before registration.
+    return false;
+  }
+  const key = `${appId ?? ''}\0${task.id}`;
+  if (inFlightRemovedObservers.has(key)) return false;
+  const idempotencyKey = `${appId ?? ''}:${task.id}:${updatedAt ?? 'revoked'}`;
+  let result: ScheduleRemovedObserverResult;
+  try {
+    result = removedObserver(task, { appId, idempotencyKey });
+  } catch (error) {
+    logger.warn(`[scheduler] removal observer failed for task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+    if (appId && useAuthority) {
+      try { authorityStore!.recordPendingSidecarFailure(appId, task.id, 'removed_observer', error); } catch { /* non-fatal */ }
+    }
+    return false;
+  }
+  if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+    inFlightRemovedObservers.add(key);
+    void Promise.resolve(result).then(
+      resolved => {
+        if (isObserverAckOk(resolved)) {
+          if (appId && useAuthority) {
+            try { authorityStore!.completePendingSidecar(appId, task.id, 'removed_observer'); } catch { /* non-fatal */ }
+          }
+        } else {
+          logger.warn(`[scheduler] removal observer returned unconfirmed for task ${task.id}`);
+          if (appId && useAuthority) {
+            try { authorityStore!.recordPendingSidecarFailure(appId, task.id, 'removed_observer', 'observer_not_confirmed'); } catch { /* non-fatal */ }
+          }
+        }
+      },
+      error => {
+        logger.warn(`[scheduler] removal observer failed for task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+        if (appId && useAuthority) {
+          try { authorityStore!.recordPendingSidecarFailure(appId, task.id, 'removed_observer', error); } catch { /* non-fatal */ }
+        }
+      },
+    ).finally(() => {
+      inFlightRemovedObservers.delete(key);
+    });
+    return false;
+  }
+  const ok = isObserverAckOk(result);
+  if (appId && useAuthority) {
+    try {
+      if (ok) authorityStore!.completePendingSidecar(appId, task.id, 'removed_observer');
+      else authorityStore!.recordPendingSidecarFailure(appId, task.id, 'removed_observer', 'observer_not_confirmed');
+    } catch { /* non-fatal */ }
+  }
+  return ok;
+}
+
+function cleanupRemovedTaskSidecars(task: ScheduledTask): boolean {
+  const appId = authorityAppId(task.larkAppId);
+  const useAuthority = !!(appId && authorityStore?.isInitialized(appId));
+  const preconditionOk = runPreconditionCleanupStep(task, appId, useAuthority);
+  const logsOk = runLogCleanupStep(task, appId, useAuthority);
+  let observerUpdatedAt: string | undefined;
+  if (appId && useAuthority) {
+    try {
+      observerUpdatedAt = authorityStore!.listPendingSidecars(appId, task.id)
+        .find(item => item.kind === 'removed_observer')?.updatedAt;
+    } catch { /* non-fatal */ }
+  }
+  const observerOk = runRemovedObserverStep(task, appId, useAuthority, observerUpdatedAt);
+  return preconditionOk && logsOk && observerOk;
 }
 
 /** Idempotently drain durable projection/cleanup sidecars recorded alongside
@@ -1055,7 +1152,7 @@ export function flushPendingSidecars(appId?: string, taskId?: string): void {
         }
         scheduleStore.projectAuthoritativeTask(current.task, effectiveAppId);
         authorityStore.completePendingSidecar(effectiveAppId, item.taskId, item.kind);
-      } else if (item.kind === 'revoke_cleanup') {
+      } else if (item.kind === 'precondition_cleanup' || item.kind === 'log_cleanup' || item.kind === 'removed_observer' || item.kind === 'revoke_cleanup') {
         const current = authorityStore.getRecord(effectiveAppId, item.taskId);
         const snapshot = item.task ?? current?.task;
         if (!snapshot) {
@@ -1066,7 +1163,15 @@ export function flushPendingSidecars(appId?: string, taskId?: string): void {
           authorityStore.completePendingSidecar(effectiveAppId, item.taskId, item.kind);
           continue;
         }
-        cleanupRemovedTaskSidecars(snapshot);
+        if (item.kind === 'precondition_cleanup') {
+          runPreconditionCleanupStep(snapshot, effectiveAppId, true);
+        } else if (item.kind === 'log_cleanup') {
+          runLogCleanupStep(snapshot, effectiveAppId, true);
+        } else if (item.kind === 'removed_observer') {
+          runRemovedObserverStep(snapshot, effectiveAppId, true, item.updatedAt);
+        } else if (cleanupRemovedTaskSidecars(snapshot)) {
+          authorityStore.completePendingSidecar(effectiveAppId, item.taskId, item.kind);
+        }
       }
     } catch (error) {
       logger.warn(`[scheduler] pending sidecar ${item.kind} retry failed for ${item.taskId}: ${error}`);
@@ -1076,7 +1181,20 @@ export function flushPendingSidecars(appId?: string, taskId?: string): void {
 }
 
 function cleanupIfTaskWasAutoRemoved(task: ScheduledTask): void {
-  if (!runtimeTask(task.id, task.larkAppId)) cleanupRemovedTaskSidecars(task);
+  if (!runtimeTask(task.id, task.larkAppId)) {
+    const appId = authorityAppId(task.larkAppId);
+    if (appId && authorityStore?.isInitialized(appId)) {
+      const pending = authorityStore.listPendingSidecars(appId, task.id);
+      if (pending.length === 0) {
+        for (const kind of ['precondition_cleanup', 'log_cleanup', 'removed_observer'] as const) {
+          try { authorityStore.enqueuePendingSidecar(appId, task.id, kind, task); } catch { /* non-fatal */ }
+        }
+      }
+      flushPendingSidecars(appId, task.id);
+      return;
+    }
+    cleanupRemovedTaskSidecars(task);
+  }
 }
 
 function markRuntimeSkipped(
@@ -2221,7 +2339,7 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   }
 
   // N分钟后
-  m = s.match(/^(\d+)\s*分钟后\s*(.*)/);
+  m = s.match(scheduleStore.RELATIVE_ZH_DURATION_MINUTES_RE);
   if (m) {
     const min = parseInt(m[1]);
     const runAt = new Date(Date.now() + min * 60_000).toISOString();
@@ -2229,7 +2347,7 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   }
 
   // N小时后
-  m = s.match(/^(\d+)\s*小时后\s*(.*)/);
+  m = s.match(scheduleStore.RELATIVE_ZH_DURATION_HOURS_RE);
   if (m) {
     const h = parseInt(m[1]);
     const runAt = new Date(Date.now() + h * 3600_000).toISOString();
@@ -2275,16 +2393,15 @@ function validatedCronPS(expr: string, display: string): ParsedSchedule | null {
  *   - Cron expression: "0 9 * * *" (5 space-separated fields)
  *   - ISO timestamp: "2026-05-01T10:00:00" (one-shot at time)
  */
-export function parseSchedule(input: string): ParsedSchedule {
+export function parseScheduleWithKind(input: string): { parsed: ParsedSchedule; relative: boolean } {
   const s = input.trim();
   if (!s) throw new Error('empty schedule');
 
   // Chinese NL (match only the schedule portion — prompt is separate)
   const zh = parseChineseSchedule(s);
-  if (zh && !zh.rest.trim()) return zh.parsed;
-  if (zh && zh.rest.trim()) {
-    // Caller passed "每日17:50" without prompt — rest should be empty for bare parse
-    return zh.parsed;
+  if (zh) {
+    const relative = zh.parsed.kind === 'once' && scheduleStore.isRelativeScheduleExpression(s);
+    return { parsed: zh.parsed, relative };
   }
 
   // "every Xm/h/d"
@@ -2299,7 +2416,7 @@ export function parseSchedule(input: string): ParsedSchedule {
     if (!Number.isFinite(minutes) || Number.isNaN(new Date(Date.now() + minutes * 60_000).getTime())) {
       throw new Error(`invalid schedule '${input}': interval is too large to compute a future run`);
     }
-    return { kind: 'interval', minutes, display: `every ${minutes}m` };
+    return { parsed: { kind: 'interval', minutes, display: `every ${minutes}m` }, relative: false };
   }
 
   // Cron (5 fields, all cron chars)
@@ -2310,7 +2427,7 @@ export function parseSchedule(input: string): ParsedSchedule {
       if (!job.nextRun()) {
         throw new Error('expression never produces a future run');
       }
-      return { kind: 'cron', expr: s, display: s };
+      return { parsed: { kind: 'cron', expr: s, display: s }, relative: false };
     } catch (err: any) {
       throw new Error(`invalid cron expression '${s}': ${err.message}`);
     }
@@ -2324,19 +2441,23 @@ export function parseSchedule(input: string): ParsedSchedule {
   if (/^\d{4}-\d{2}-\d{2}(T| |$)/.test(s)) {
     const dt = new Date(s);
     if (!isNaN(dt.getTime())) {
-      return { kind: 'once', runAt: dt.toISOString(), display: `once at ${dt.toLocaleString('zh-CN', { timeZone: scheduleTimeZone() })}` };
+      return { parsed: { kind: 'once', runAt: dt.toISOString(), display: `once at ${dt.toLocaleString('zh-CN', { timeZone: scheduleTimeZone() })}` }, relative: false };
     }
   }
 
-  // English duration "30m" / "2h" / "1d"
-  m = s.match(/^(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/i);
+  // English duration "30m" / "30 min" / "2 hours" / "1 day"
+  m = s.match(scheduleStore.RELATIVE_EN_DURATION_RE);
   if (m) {
     const minutes = durationToMinutes(m[1], m[2]);
     const runAt = new Date(Date.now() + minutes * 60_000).toISOString();
-    return { kind: 'once', runAt, display: `once in ${s}` };
+    return { parsed: { kind: 'once', runAt, display: `once in ${s}` }, relative: true };
   }
 
   throw new Error(`invalid schedule '${input}'. Use '30m' / 'every 2h' / '0 9 * * *' / '2026-05-01T10:00' / 每日17:50`);
+}
+
+export function parseSchedule(input: string): ParsedSchedule {
+  return parseScheduleWithKind(input).parsed;
 }
 
 function durationToMinutes(numStr: string, unit: string): number {
@@ -3405,7 +3526,7 @@ export function addTaskWithReplay(
         chatIds: params.chatIds,
       });
   assertScheduleChatTargetLimit(targets.chatIds ?? [targets.chatId]);
-  const parsed = params.parsed ?? parseSchedule(params.schedule);
+  const parsed = params.parsed ?? parseScheduleWithKind(params.schedule).parsed;
   if (resultDelivery && (targets.chatIds?.length ?? 1) > 1) throw new Error('schedule_result_requires_single_execution_chat');
   if (resultDelivery && params.deliver === 'local') throw new Error('schedule_result_local_conflict');
   const calendar = normalizeCalendarBinding(params.calendar);
@@ -3565,6 +3686,12 @@ export function resolveTaskExecutionPosition(
   return task.rootMessageId ? 'topic' : 'top-level';
 }
 
+function taskActiveRunVersion(appId: string | undefined, taskId: string): number {
+  const effectiveAppId = authorityAppId(appId);
+  if (!effectiveAppId || !authorityStore?.isInitialized(effectiveAppId)) return 0;
+  return authorityStore.getScopeBinding(effectiveAppId, taskId)?.activeRunVersion ?? 0;
+}
+
 export function removeTask(id: string, expectedFingerprint?: string, audit?: ScheduleMutationAuditEntry): boolean {
   const task = runtimeTask(id);
   if (!task) {
@@ -3574,8 +3701,8 @@ export function removeTask(id: string, expectedFingerprint?: string, audit?: Sch
     }
     return false;
   }
-  assertScheduleTaskGeneration(task, expectedFingerprint);
   const appId = authorityAppId(task.larkAppId);
+  assertScheduleTaskGeneration(task, expectedFingerprint, taskActiveRunVersion(appId, id));
   const useAuthority = !!(appId && authorityStore?.isInitialized(appId));
   const removed = useAuthority
     ? (expectedFingerprint === undefined && audit === undefined
@@ -3615,7 +3742,7 @@ function resumePlan(task: ScheduledTask) {
 export function enableTask(id: string, expectedFingerprint?: string, audit?: ScheduleMutationAuditEntry): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
-  assertScheduleTaskGeneration(task, expectedFingerprint);
+  assertScheduleTaskGeneration(task, expectedFingerprint, taskActiveRunVersion(task.larkAppId, id));
   // A finished (done / expired) until-done task is closed for good.
   if (isUntilDoneClosed(task)) return false;
   if (durableScheduleGate && finiteRepeatTimes(task)
@@ -3649,7 +3776,7 @@ export function enableTask(id: string, expectedFingerprint?: string, audit?: Sch
 export function disableTask(id: string, expectedFingerprint?: string, audit?: ScheduleMutationAuditEntry): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
-  assertScheduleTaskGeneration(task, expectedFingerprint);
+  assertScheduleTaskGeneration(task, expectedFingerprint, taskActiveRunVersion(task.larkAppId, id));
   if (!authorityStore) {
     const updates = { enabled: false as const, disabledReason: 'manual' as const, manualRunRequested: undefined };
     if (expectedFingerprint === undefined) scheduleStore.updateTask(id, updates);
@@ -3667,7 +3794,7 @@ export function disableTask(id: string, expectedFingerprint?: string, audit?: Sc
 export function runTaskNow(id: string, expectedFingerprint?: string, audit?: ScheduleMutationAuditEntry): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
-  assertScheduleTaskGeneration(task, expectedFingerprint);
+  assertScheduleTaskGeneration(task, expectedFingerprint, taskActiveRunVersion(task.larkAppId, id));
   if (task.lastStatus === 'running') return false;
   // Ask the owning daemon to execute ASAP by advancing nextRunAt.  Its tick
   // (< 30s) will pick it up.  Previously we invoked executeCallback inline,

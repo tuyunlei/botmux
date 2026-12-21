@@ -311,7 +311,7 @@ import {
   type InterruptedWork,
 } from './services/restart-interruption.js';
 import { revalidateRestoredTaskContinuation } from './core/task-continuation-caller.js';
-import { appendUnsentInputs, removeTakenUnsentInputs, isPlainCliInput, isUnsentInputReplayable, saveUnsentInputs, settleTakenUnsentInputs, takeUnsentInputs } from './services/unsent-input-journal.js';
+import { appendUnsentInputs, coalesceTakenUnsentInputs, removeTakenUnsentInputs, isPlainCliInput, isUnsentInputReplayable, saveUnsentInputs, settleTakenUnsentInputs, takeUnsentInputs } from './services/unsent-input-journal.js';
 import { UniversalOutputHandoff } from './services/universal-output-handoff.js';
 import { WorkerOutputJournal } from './services/worker-output-journal.js';
 import { WorkerFinalOutputHandoff, canHandoffFinalOutput, FINAL_OUTPUT_HANDOFF_MAX_PENDING } from './services/final-output-handoff.js';
@@ -20767,25 +20767,42 @@ function discardUnwrittenScheduledInput(item: PendingCliInput): void {
 }
 
 function coalescePendingScheduledInputs(pending: PendingCliInput[] = pendingMessages): void {
+  const keptByRunKey = new Map<string, PendingCliInput>();
+  for (const item of pending) {
+    const taskId = automaticScheduledInputTask(item);
+    if (!taskId) continue;
+    const runKey = `${taskId}\0${item.scheduledRun?.runId ?? item.turnId ?? ''}\0${item.dispatchAttempt ?? ''}`;
+    if (!keptByRunKey.has(runKey)) keptByRunKey.set(runKey, item);
+  }
   const dropped = coalesceAutomaticScheduledInputs(pending);
   if (dropped.length === 0) return;
-  const retainedRunKeys = new Set(
-    pending.map(item => {
-      const taskId = automaticScheduledInputTask(item);
-      return taskId ? `${taskId}\0${item.scheduledRun?.runId ?? item.turnId ?? ''}\0${item.dispatchAttempt ?? ''}` : undefined;
-    }).filter((k): k is string => k !== undefined),
-  );
+  const retainedRunKeys = new Set(keptByRunKey.keys());
   const retainedRecoveryIds = new Set(
     pending.flatMap(item => item.unsentInputRecovery?.ids ?? []),
   );
-  const restored = dropped.filter(item => restoredUnsentInputs.delete(item));
+  const restoredDropped: PendingCliInput[] = [];
+  for (const item of dropped) {
+    if (!restoredUnsentInputs.delete(item)) continue;
+    restoredDropped.push(item);
+    const taskId = automaticScheduledInputTask(item);
+    const runKey = taskId ? `${taskId}\0${item.scheduledRun?.runId ?? item.turnId ?? ''}\0${item.dispatchAttempt ?? ''}` : undefined;
+    const kept = runKey ? keptByRunKey.get(runKey) : undefined;
+    if (kept && kept !== item) {
+      // Transfer restored-journal tracking to the surviving first entry so
+      // writing `kept` later settles the coalesced `.taken` evidence.
+      restoredUnsentInputs.add(kept);
+    }
+  }
   const path = unsentInputJournalPath();
   const recoveryIds = new Set(
-    restored
+    restoredDropped
       .flatMap(item => item.unsentInputRecovery?.ids ?? [])
       .filter(id => !retainedRecoveryIds.has(id)),
   );
   if (path && recoveryIds.size > 0) removeTakenUnsentInputs(path, recoveryIds);
+  if (path && typeof coalesceTakenUnsentInputs === 'function') {
+    coalesceTakenUnsentInputs(path, pending);
+  }
   for (const item of dropped) {
     const taskId = automaticScheduledInputTask(item);
     const runKey = taskId ? `${taskId}\0${item.scheduledRun?.runId ?? item.turnId ?? ''}\0${item.dispatchAttempt ?? ''}` : undefined;
@@ -38686,8 +38703,8 @@ function requestClaudeQuotaRecovery(screen: ReturnType<typeof parseClaudeOwnerSc
     if (ownerChooserProbeChild?.exitCode === null && claudeQuotaHeadInput()?.turnId !== ownerChooserProbeIntent) unverified();
     return;
   }
-  if (probed?.key === key) return;
   const wait = probed ? probed.at + OWNER_CHOOSER_PROBE_INTERVAL_MS - now : 0;
+  if (probed?.key === key && wait > 0) return;
   if (wait > 0) {
     if (!ownerChooserProbeTimer) {
       ownerChooserProbeTimer = setTimeout(() => {
@@ -47220,6 +47237,8 @@ function replayingClaudeSteer(item?: PendingCliInput): ManagedClaudeSteerReceipt
 
 function claudePromptMaySteer(item: PendingCliInput): boolean {
   return !!item.turnId && !!currentBotmuxTurnId && item.turnId !== currentBotmuxTurnId
+    && !item.queueAfterActiveTurn
+    && !(typeof inputForcesSerialTurn === 'function' && inputForcesSerialTurn(item))
     && !item.absorbedReplyFollowUp
     && !isDutyTurn(item.turnId) && !privateTurnBlocksSuccessor(item.turnId)
     && !item.content.trimStart().startsWith('/') && lastInitConfig?.claudeSteer !== false
@@ -47247,6 +47266,8 @@ function usesAdapterActiveTurnSteer(): boolean {
 function adapterPromptMaySteer(item: PendingCliInput | undefined): boolean {
   if (!usesAdapterActiveTurnSteer()) return false;
   if (!item?.turnId || !currentBotmuxTurnId || item.turnId === currentBotmuxTurnId) return false;
+  if (item.queueAfterActiveTurn) return false;
+  if (typeof inputForcesSerialTurn === 'function' && inputForcesSerialTurn(item)) return false;
   if (item.absorbedReplyFollowUp) return false;
   if (isDutyTurn(item.turnId) || isDutyTurn(currentBotmuxTurnId) || privateTurnBlocksSuccessor(item.turnId)) return false;
   if (item.content.trimStart().startsWith('/')) return false;
@@ -47559,7 +47580,8 @@ function claudeForegroundComposerVerified(allowOwnedDraft = false, allowBusy = f
 function claudeForegroundHold(allowOwnedDraft = false, steer = false, requireDraft = false,
   readyAfterRetiredProcess = false): string | undefined {
   if (backgroundTaskTracker.hasQueuedTaskWake()
-    || backgroundAuthorityHold.phase() === 'WAKE_PENDING' || backgroundAuthorityHold.isWakeActive()) return 'background-wake';
+    || backgroundAuthorityHold.phase() === 'WAKE_PENDING'
+    || (!steer && backgroundAuthorityHold.isWakeActive())) return 'background-wake';
   if (!steer && !readyAfterRetiredProcess && !backgroundTaskTracker.canStartForegroundTurn()) return 'foreground-turn-open';
   if ((idleDetector?.programStatusBlock?.() ?? null) !== null || tuiPromptBlocking) return 'prompt-blocked';
   if (queuedTypeAheadTurns.some(turn => turn.inputConsumed !== true
@@ -52133,7 +52155,6 @@ function sendToPty(
     ...((queueAfterActiveTurn || (traexAutoModelRuntimeEligible()
       && traexAutoModelController?.capacityCurrentlyBlocking()))
       ? { queueAfterActiveTurn: true } : {}),
-    ...(opts.foreignBotInput ? { foreignBotInput: true } : {}),
     ...(opts.steeredBotInput ? { steeredBotInput: true } : {}),
     ...(opts.replyTurnId ? { replyTurnId: opts.replyTurnId } : {}),
     ...(opts.codexAppDispatchId ? { codexAppDispatchId: opts.codexAppDispatchId } : {}),
@@ -73342,7 +73363,6 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             ...(msg.plainTextPlacement && !msg.failedTurnRewind && !msg.purgeToolImages && !msg.purgeUndersizedImages
               ? { plainTextPlacement: msg.plainTextPlacement } : {}),
             ...(effectiveQueueAfterActiveTurn ? { queueAfterActiveTurn: true } : {}),
-            ...(msg.foreignBotInput ? { foreignBotInput: true } : {}),
             ...(msg.steeredBotInput ? { steeredBotInput: true } : {}),
             codexAppInput,
             ...(msg.localImages?.length ? { localImages: msg.localImages } : {}),
