@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resolveBytedcliAuthority, type BytedcliAuthorityDependencies } from '../src/core/bytedcli-broker-authority.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
-import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
 import { rememberLarkToolDelegation, clearLarkToolDelegations } from '../src/core/lark-tool-delegation.js';
 import { parseBytedcliOperationPolicy } from '../src/core/bytedcli-operation-policy-config.js';
 import { bindMessageListenerExecution } from '../src/services/message-listener-identity.js';
@@ -13,9 +13,9 @@ const dataDir='/tmp/bytedcli-authority-test';
 afterEach(()=>clearLarkToolDelegations(dataDir,'s-authority'));
 function setup(){
   const ds:any={session:{sessionId:'s-authority',status:'active',backendType:'pty'},larkAppId:'cli_authority',chatId:'oc_authority',workerGeneration:7,
-    worker:{pid:process.pid,killed:false},localProcessAttestation:{backendType:'pty',workerGeneration:7,cliPid:process.pid,cliProcStart:readProcessStartIdentity(process.pid)},
+    worker:{pid:process.pid,killed:false},localProcessAttestation:{backendType:'pty',workerGeneration:7,cliPid:process.pid,cliProcStart:readAttestedProcessStartIdentity(process.pid)},
     managedTurnOrigin:{capability:'ca'.repeat(32),turnId:'arrival-B',identityTurnId:'executing-A',
-      trustedCaller:{senderType:'user',requestUserOpenId:'ou_A'},callerOpenId:'ou_A',preexistingProcessIdentities:[`${process.pid}:${readProcessStartIdentity(process.pid)}`]}};
+      trustedCaller:{senderType:'user',requestUserOpenId:'ou_A'},callerOpenId:'ou_A',preexistingProcessIdentities:[`${process.pid}:${readAttestedProcessStartIdentity(process.pid)}`]}};
   let policy:any={enabled:true,tools:['bytedcli'],bytecloudExecution:'read-machine-write-actor',credentialSource:'local'};
   let allowed=true,contained=true,epoch=0,binding='binding-A',identities=0;
   const deps:BytedcliAuthorityDependencies={daemonBootId:'boot',dataDir,findSession:id=>id==='s-authority'?ds:undefined,
@@ -27,7 +27,7 @@ function setup(){
 }
 const read=parseBytedcliOperation(['codebase','repo','list']);
 const write=parseBytedcliOperation(['codebase','mr','create','--repo','ns/repo','--head','feature','--base','master','--title','demo']);
-const resolve=(f:ReturnType<typeof setup>,op=read)=>resolveBytedcliAuthority(f.deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},op);
+const resolve=(f:ReturnType<typeof setup>,op=read)=>resolveBytedcliAuthority(f.deps,'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},op);
 
 describe('message listener creator authority', () => {
   function listenerSetup(senderType: 'user' | 'bot' = 'bot') {
@@ -43,7 +43,7 @@ describe('message listener creator authority', () => {
       identity: async (_app, id) => { requested.push(id); return { openId: id, type: 'user', email: `${id}@example.test` }; },
     };
     const authorize = (operation = write) => resolveBytedcliAuthority(deps, 's-authority',
-      { pid: process.pid, procStart: readProcessStartIdentity(process.pid)! }, operation);
+      { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid)! }, operation);
     return { ...f, deps, requested, authorize, getListener: () => listener, changeListener: (next: any) => { listener = next; } };
   }
 
@@ -140,13 +140,13 @@ describe('frozen peer business authority',()=>{
     const deps={...f.deps,internalAuthority:()=>authority,internalSourcePolicy:()=>({enabled:false,tools:[],credentialSource:'local' as const}),
       identity:async(app:string,id:string)=>{requested.push([app,id]);return{openId:id,type:'user' as const,email:'original@example.test'};}};
     for(const op of [read,write]) {
-      const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},op);
+      const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},op);
       expect(result).toMatchObject({ok:true,authority:{executionIdentity:'actor',actor:{credentialOpenId:'ou_original',verifiedEmail:'original@example.test'}}});
       if(result.ok){expect(result.authority.personalAuthOpenId).toBeUndefined();expect(await result.authority.recheck()).toBeUndefined();}
     }
     expect(requested).toEqual([['source-app','ou_original'],['source-app','ou_original']]);
     authority={schema:INTERNAL_TASK_AUTHORITY_SCHEMA,status:'blocked',reason:'inactive'};
-    expect(await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},write)).toMatchObject({ok:false,errorCode:'execution_unverified'});
+    expect(await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},write)).toMatchObject({ok:false,errorCode:'execution_unverified'});
   });
   it('keeps a verified internal origin usable when a stale listener marker has no binding',async()=>{
     const f=setup();f.change('acl');
@@ -156,7 +156,7 @@ describe('frozen peer business authority',()=>{
       origin:{appId:'source-app',userOpenId:'ou_original',userUnionId:'on_original',sessionId:'source-session',turnId:'om_original',chatId:'oc_original'},purpose:'execute',liveness:'active',expiresAt:Date.now()+60_000};
     const deps={...f.deps,internalAuthority:()=>authority,internalSourcePolicy:()=>({enabled:false,tools:[],credentialSource:'local' as const}),
       identity:async(_app:string,id:string)=>{return{openId:id,type:'user' as const,email:'original@example.test'};}};
-    const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},write);
+    const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},write);
     expect(result).toMatchObject({ok:true,authority:{executionIdentity:'actor',actor:{credentialOpenId:'ou_original'}}});
     if(result.ok)expect(await result.authority.recheck()).toBeUndefined();
   });
@@ -165,7 +165,7 @@ describe('frozen peer business authority',()=>{
     f.ds.managedTurnOrigin.trustedCaller = { senderType: 'bot' };
     rememberLarkToolDelegation(dataDir, 's-authority', 'executing-A', { targetOpenId: 'ou_target', credentialOpenId: 'ou_source', unionId: 'on_broker_person', tools: ['bytedcli'], dispatchRoot: 'root' });
     let personEpoch = 0;
-    const result = await resolveBytedcliAuthority({ ...f.deps, authEpoch: key => key === 'on_broker_person' ? personEpoch : 0 }, 's-authority', { pid: process.pid, procStart: readProcessStartIdentity(process.pid)! }, write);
+    const result = await resolveBytedcliAuthority({ ...f.deps, authEpoch: key => key === 'on_broker_person' ? personEpoch : 0 }, 's-authority', { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid)! }, write);
     expect(result.ok).toBe(true);
     personEpoch++;
     if (result.ok) expect(await result.authority.recheck()).toBe('authorization_revoked');
@@ -199,7 +199,7 @@ describe('frozen peer business authority',()=>{
     expect(await resolve(f,push)).toMatchObject({ok:false,errorCode:'git_host_required'});
     let policy={...f.deps.policy(f.ds)!,gitHost:'code.example.com'};
     const deps={...f.deps,policy:()=>policy};
-    const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},push);
+    const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},push);
     expect(result).toMatchObject({ok:true,authority:{gitHost:'code.example.com',executionIdentity:'actor'}});
     policy={...policy,gitHost:'another.example.com'};
     if(result.ok)expect(await result.authority.recheck()).toBe('policy_changed');
@@ -261,7 +261,7 @@ it('authorizes an explicit host schedule actor and fences task edits',async()=>{
   let record:any={kind:'direct',state:'active',selfManage:false,runScopes:['bytedcli'],credentialOpenId:'ou_A',
     task:{id:'ab12',enabled:true,larkAppId:'cli_authority',chatId:'oc_authority',ownerOpenId:'ou_A',ownerUnionId:'on_creator',prompt:'do business'}};
   const deps={...f.deps,schedule:()=>record};
-  const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},write);
+  const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},write);
   expect(result.ok).toBe(true);if(!result.ok)return;
   expect(result.authority.actor?.credentialOpenId).toBe('ou_A');record={...record,runScopes:[]};
   expect(await result.authority.recheck()).toBe('delegation_revoked');
@@ -270,7 +270,7 @@ it('rejects a schedule projection without host authority and missing run scope',
   const f=setup();const turn='schedule:ab12:12345678-1234-1234-1234-123456789abc';f.ds.managedTurnOrigin.turnId=turn;f.ds.managedTurnOrigin.identityTurnId=turn;
   expect(await resolve(f,write)).toMatchObject({errorCode:'permission_denied'});
   const record:any={kind:'direct',state:'active',selfManage:false,runScopes:[],credentialOpenId:'ou_A',task:{id:'ab12',enabled:true,larkAppId:'cli_authority',chatId:'oc_authority',ownerOpenId:'ou_A',ownerUnionId:'on_creator'}};
-  expect(await resolveBytedcliAuthority({...f.deps,schedule:()=>record},'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},write)).toMatchObject({errorCode:'actor_required'});
+  expect(await resolveBytedcliAuthority({...f.deps,schedule:()=>record},'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},write)).toMatchObject({errorCode:'actor_required'});
 });
 it('accepts a daemon-authenticated explicit runAs human',async()=>{
   const f=setup();f.ds.managedTurnOrigin.identityTurnId='trg_runas_123';
@@ -286,11 +286,11 @@ it('does not promote an explicit callerless origin through old human registry da
 it('allows host-authorized ownerless scheduled shared reads while fencing task lifetime and chat',async()=>{
  const f=setup();const turn='schedule:ab12:12345678-1234-1234-1234-123456789abc';f.ds.managedTurnOrigin.turnId=turn;f.ds.managedTurnOrigin.identityTurnId=turn;f.ds.managedTurnOrigin.trustedCaller=null;
  let record:any={kind:'direct',state:'active',selfManage:false,runScopes:[],task:{id:'ab12',enabled:true,larkAppId:'cli_authority',chatId:'oc_authority',prompt:'shared read'}};
- const deps={...f.deps,schedule:()=>record};const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},read);
+ const deps={...f.deps,schedule:()=>record};const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},read);
  expect(result.ok).toBe(true);expect(f.identities()).toBe(0);if(!result.ok)return;
  record={...record,state:'revoked'};expect(await result.authority.recheck()).toBe('delegation_revoked');
  record={...record,state:'active',task:{...record.task,chatId:'oc_foreign'}};
- expect(await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},read)).toMatchObject({errorCode:'permission_denied'});
+ expect(await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},read)).toMatchObject({errorCode:'permission_denied'});
 });
 
 it.each(['status','userinfo','login','logout'])('auth %s requires verified direct personal authority and fences revocation',async action=>{
@@ -315,7 +315,7 @@ it.each([
  const f=setup(),seen:Array<string|undefined>=[];
  const deps:BytedcliAuthorityDependencies={...f.deps,botConfig:()=>({larkAppId:f.ds.larkAppId,larkTransport:transport}),
   bindingKey:(platformUrl?:string)=>{seen.push(platformUrl);return 'selected-binding';}};
- const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},write);
+ const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},write);
  expect(result.ok).toBe(true);if(!result.ok)return;
  expect(await result.authority.recheck()).toBeUndefined();
  expect(seen.length).toBeGreaterThan(0);expect(seen.every(url=>url===expected)).toBe(true);
@@ -328,7 +328,7 @@ describe('configured business execution identity', () => {
   return {...f.deps,policy:()=>policy};
  };
  it('verifies actor-read and binds its identity while retaining the audited read effect', async () => {
-  const f=setup(); const result=await resolveBytedcliAuthority(actorRead(f),'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},read);
+  const f=setup(); const result=await resolveBytedcliAuthority(actorRead(f),'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},read);
   expect(read.effect).toBe('read'); expect(result.ok).toBe(true); if(!result.ok)return;
   expect(result.authority).toMatchObject({executionIdentity:'actor',actor:{credentialOpenId:'ou_A',verifiedEmail:'a@example.com'}});
   expect(Buffer.byteLength(result.authority.policyFingerprint)).toBeLessThanOrEqual(256); expect(f.identities()).toBe(1);
@@ -336,20 +336,20 @@ describe('configured business execution identity', () => {
  });
  it.each(['bot','callerless','owner'])('refuses %s actor-read before personal identity lookup',async kind=>{
   const f=setup(); if(kind==='owner')f.ds.managedTurnOrigin.identityTurnId='trg_owner_123';else f.ds.managedTurnOrigin.trustedCaller=kind==='bot'?{senderType:'bot'}:null;
-  expect(await resolveBytedcliAuthority(actorRead(f),'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},read)).toMatchObject({errorCode:'actor_required'});
+  expect(await resolveBytedcliAuthority(actorRead(f),'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},read)).toMatchObject({errorCode:'actor_required'});
   expect(f.identities()).toBe(0);
  });
  it('refuses global/Bot deny and invalid global state before actor/provider lookup',async()=>{
   for(const global of [false,true]){const f=setup();const denied=configured({'codebase.repo.list':'deny'});
    const deps={...f.deps,policy:()=>({...f.deps.policy(f.ds)!,...(global?{}:{bytedcliOperationPolicy:denied})}),...(global?{operationPolicy:()=>({revision:'global',policy:denied})}:{})};
-   expect(await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},read)).toMatchObject({errorCode:'operation_disabled'});expect(f.identities()).toBe(0);
+   expect(await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},read)).toMatchObject({errorCode:'operation_disabled'});expect(f.identities()).toBe(0);
   }
-  const f=setup();expect(await resolveBytedcliAuthority({...f.deps,operationPolicy:()=>({revision:'invalid',errorCode:'operation_policy_invalid' as const})},'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},read)).toMatchObject({errorCode:'operation_policy_invalid'});
+  const f=setup();expect(await resolveBytedcliAuthority({...f.deps,operationPolicy:()=>({revision:'invalid',errorCode:'operation_policy_invalid' as const})},'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},read)).toMatchObject({errorCode:'operation_policy_invalid'});
  });
  it('keeps ownerless schedule machine-read but requires personal run scope for actor-read',async()=>{
   const f=setup();const turn='schedule:ab12:12345678-1234-1234-1234-123456789abc';f.ds.managedTurnOrigin.turnId=turn;f.ds.managedTurnOrigin.identityTurnId=turn;f.ds.managedTurnOrigin.trustedCaller=null;
   const record:any={kind:'direct',state:'active',selfManage:false,runScopes:[],task:{id:'ab12',enabled:true,larkAppId:'cli_authority',chatId:'oc_authority',prompt:'read'}};
-  const peer={pid:process.pid,procStart:readProcessStartIdentity(process.pid)!};
+  const peer={pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!};
   expect((await resolveBytedcliAuthority({...f.deps,schedule:()=>record},'s-authority',peer,read)).ok).toBe(true);
   expect(await resolveBytedcliAuthority({...actorRead(f),schedule:()=>record},'s-authority',peer,read)).toMatchObject({errorCode:'permission_denied'});
   record.task.ownerOpenId='ou_A';record.task.ownerUnionId='on_creator';record.credentialOpenId='ou_A';
@@ -363,7 +363,7 @@ describe('configured business execution identity', () => {
   f.ds.chatId=chatId;
   const record:any={kind:'direct',state:'active',selfManage:false,runScopes:[],task:{id:'ab12',enabled:true,
    larkAppId:'cli_authority',chatId:'schedule-private',executionPosition:position,prompt:'read',resultDelivery:{users:['ou_recipient'],chats:[]}}};
-  const deps={...f.deps,schedule:()=>record},peer={pid:process.pid,procStart:readProcessStartIdentity(process.pid)!};
+  const deps={...f.deps,schedule:()=>record},peer={pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!};
   const admitted=await resolveBytedcliAuthority(deps,'s-authority',peer,read);
   expect(admitted).toMatchObject({ok:true,authority:{executionIdentity:'machine'}});
   expect(f.identities()).toBe(0);
@@ -381,17 +381,17 @@ describe('configured business execution identity', () => {
  });
  it('does not invoke host policy in disabled/legacy modes',async()=>{
   const f=setup();let calls=0;const deps={...f.deps,policy:()=>({...f.deps.policy(f.ds)!,bytecloudExecution:'actor' as const}),operationPolicy:()=>{calls++;throw new Error('must stay dormant');}};
-  expect(await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},read)).toMatchObject({errorCode:'broker_disabled'});expect(calls).toBe(0);
+  expect(await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},read)).toMatchObject({errorCode:'broker_disabled'});expect(calls).toBe(0);
  });
  it('uses personal scoped delegation for actor-read and fences a policy edit during contact lookup',async()=>{
   const f=setup();f.ds.managedTurnOrigin.trustedCaller={senderType:'bot'};
   rememberLarkToolDelegation(dataDir,'s-authority','executing-A',{targetOpenId:'ou_target',credentialOpenId:'ou_source',unionId:'on_human',tools:['bytedcli'],dispatchRoot:'root'});
-  const delegated=await resolveBytedcliAuthority(actorRead(f),'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},read);
+  const delegated=await resolveBytedcliAuthority(actorRead(f),'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},read);
   expect(delegated.ok).toBe(true);if(delegated.ok)expect(delegated.authority).toMatchObject({executionIdentity:'actor',actor:{credentialOpenId:'ou_source',unionId:'on_human'}});
   clearLarkToolDelegations(dataDir,'s-authority');f.ds.managedTurnOrigin.trustedCaller={senderType:'user',requestUserOpenId:'ou_A'};
   let revision='first',entered!:()=>void,release!:()=>void;const ready=new Promise<void>(r=>entered=r),gate=new Promise<void>(r=>release=r);
   const deps={...actorRead(f),operationPolicy:()=>({revision}),identity:async(_app:string,id:string)=>{entered();await gate;return {openId:id,type:'user' as const,email:'a@example.com'};}};
-  const pending=resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},read);await ready;revision='next';release();
+  const pending=resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readAttestedProcessStartIdentity(process.pid)!},read);await ready;revision='next';release();
   expect(await pending).toMatchObject({errorCode:'policy_changed'});
  });
 });
