@@ -61,14 +61,14 @@ describe('schedule IPC routes under authRequired without the host secret', () =>
     ]) {
       const res = await post(SCHEDULE_DELEGATED_ADD_ROUTE, body);
       expect(res.status).toBe(403);
-      expect(await res.json()).toEqual({ ok: false, error: 'schedule_delegation_origin_unproven' });
+      expect(await res.json()).toEqual({ ok: false, error: 'schedule_daemon_unbound', detail: 'daemon app id is unbound' });
     }
 
     const mutateRes = await post(SCHEDULE_MANAGED_MUTATE_ROUTE, {
       sessionId: SESSION_ID, action: 'pause', id: 'a1b2c3d4',
     });
     expect(mutateRes.status).toBe(403);
-    expect(await mutateRes.json()).toEqual({ ok: false, error: 'schedule_mutation_origin_unproven' });
+    expect(await mutateRes.json()).toEqual({ ok: false, error: 'schedule_daemon_unbound', detail: 'daemon app id is unbound' });
 
     expect((await post('/api/schedules', {})).status).toBe(401);
   });
