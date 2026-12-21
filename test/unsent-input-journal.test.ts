@@ -155,13 +155,15 @@ it('leaves predecessor input bytes unclaimed during capacity observation and ava
   expect(restore({ cliId: 'claude-code' })).toEqual(inputs);
 });
 
-it('compacts 341 legacy scheduled inputs at worker restore and never resurrects discarded inputs after another restart', () => {
+it('preserves distinct scheduled ticks on restore and deduplicates exact duplicate run/attempt deliveries', () => {
   const path = join(dir, 'restore341.unsent.json');
   const taskId = 'a1b2c3d4';
-  const inputs = Array.from({ length: 341 }, (_, n) => ({
+  const distinct = Array.from({ length: 5 }, (_, n) => ({
     turnId: `schedule:${taskId}:${n.toString(16).padStart(8, '0')}-1234-1234-1234-123456789abc`,
     content: `complete input envelope ${n}`, queueAfterActiveTurn: true as const,
   }));
+  const duplicate = { ...distinct[2]!, content: 'duplicate delivery of tick 2' };
+  const inputs = [...distinct, duplicate];
   saveUnsentInputs(path, inputs);
   const sent: any[] = [];
   const pendingMessages: any[] = [];
@@ -170,11 +172,20 @@ it('compacts 341 legacy scheduled inputs at worker restore and never resurrects 
     settleTakenUnsentInputs, log: () => {}, send: (msg: any) => sent.push(msg), t: (x: string) => x,
   };
   const restored = loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', scope)({ cliId: 'codex' });
-  expect(restored).toEqual([inputs[340]]);
-  expect(scope.restoredUnsentInputs.size).toBe(1);
-  expect(sent.filter(x => x.type === 'turn_input_rejected')).toHaveLength(340);
+  expect(restored.map((item: any) => item.turnId)).toEqual([
+    distinct[0]!.turnId,
+    distinct[1]!.turnId,
+    distinct[3]!.turnId,
+    distinct[4]!.turnId,
+    distinct[2]!.turnId,
+  ]);
+  expect(restored[4].content).toBe('duplicate delivery of tick 2');
+  expect(scope.restoredUnsentInputs.size).toBe(5);
+  expect(sent.filter(x => x.type === 'turn_input_rejected')).toHaveLength(1);
   const afterCrash = takeUnsentInputs(path);
-  expect(afterCrash).toEqual({ inputs: [], expired: [], unconfirmed: [inputs[340]] });
+  expect(afterCrash.inputs).toEqual([]);
+  expect(afterCrash.expired).toEqual([]);
+  expect(afterCrash.unconfirmed).toHaveLength(5);
   expect(takeUnsentInputs(path)).toEqual({ inputs: [], expired: [], unconfirmed: [] });
 });
 
