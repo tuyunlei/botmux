@@ -6,7 +6,9 @@ import {
   isHostOnlyMode,
   projectSessionScope,
   requireSessionAuthority,
+  sameLiveExecutionOrigin,
   SessionAuthorityError,
+  type SessionAuthorityPeerAttestation,
   type SessionAuthorityRegistry,
 } from './core/session-authority.js';
 import {
@@ -13071,10 +13073,10 @@ function resolveScheduleAuditSourceMessageId(ds: DaemonSession, turnId: string):
   return msgId;
 }
 
-function resolveDaemonScheduleSession(
+async function resolveDaemonScheduleSession(
   req: import('node:http').IncomingMessage,
   body: Record<string, unknown> | undefined,
-): { mode: 'host' } | { mode: 'session'; authority: import('./core/session-authority.js').SessionAuthority; ds: DaemonSession; sessionScope: SessionScope } {
+): Promise<{ mode: 'host' } | { mode: 'session'; authority: import('./core/session-authority.js').SessionAuthority; ds: DaemonSession; sessionScope: SessionScope }> {
   const bodySessionId = typeof body?.sessionId === 'string' && body.sessionId.length > 0 ? body.sessionId : undefined;
   const originClaim = readScheduleOriginClaimFromBody(body);
   const trustedHost = isTrustedHostIpcRequest(req);
@@ -13100,6 +13102,61 @@ function resolveDaemonScheduleSession(
   if (!selfDaemonLarkAppId) {
     throw new SessionAuthorityError(403, 'schedule_daemon_unbound', 'daemon app id is unbound');
   }
+  // Non-isolated sessions (no BOTMUX_ORIGIN_CHANNEL_ID / BOTMUX_SEND_RELAY) do
+  // not materialize a rotating capability file. Prove membership in the exact
+  // live execution via OS-kernel loopback peer lineage instead — matching
+  // SECRETARY_V2_ROUTE — while refusing fallback whenever an explicit claim was
+  // supplied or the session is channel-bound.
+  let peerAttestation: SessionAuthorityPeerAttestation | undefined;
+  if (!originClaim && bodySessionId) {
+    const candidate = findActiveBySessionId(bodySessionId);
+    const frozenOrigin = candidate?.managedTurnOrigin ? { ...candidate.managedTurnOrigin } : undefined;
+    if (candidate
+      && candidate.session.sessionId === bodySessionId
+      && candidate.session.status === 'active'
+      && candidate.larkAppId === selfDaemonLarkAppId
+      && !candidate.session.vcMeetingReceiver
+      && candidate.worker
+      && typeof candidate.workerGeneration === 'number'
+      && frozenOrigin?.capability
+      && frozenOrigin.turnId
+      && !frozenOrigin.originChannelId) {
+      const frozenWorker = candidate.worker;
+      const frozenWorkerGeneration = candidate.workerGeneration;
+      const peer = await resolveLoopbackPeerProcesses({
+        remoteAddress: req.socket?.remoteAddress,
+        remotePort: req.socket?.remotePort,
+        localPort: req.socket?.localPort,
+      });
+      if (findActiveBySessionId(bodySessionId) !== candidate
+        || candidate.worker !== frozenWorker
+        || candidate.workerGeneration !== frozenWorkerGeneration
+        || !sameLiveExecutionOrigin(candidate.managedTurnOrigin, frozenOrigin)) {
+        throw new SessionAuthorityError(409, 'session_execution_stale', 'live execution changed during lineage verification');
+      }
+      const attested = peer.ok
+        ? attestCurrentExecutionLoopbackPeer({
+            sessionId: bodySessionId,
+            peer: peer.peer,
+            findSession: findActiveBySessionId,
+          })
+        : null;
+      if (attested
+        && attested.ds === candidate
+        && attested.generation === frozenWorkerGeneration
+        && attested.capability === frozenOrigin.capability
+        && attested.turnId === frozenOrigin.turnId
+        && attested.dispatchAttempt === frozenOrigin.dispatchAttempt) {
+        peerAttestation = {
+          sessionId: bodySessionId,
+          workerGeneration: attested.generation,
+          capability: attested.capability,
+          turnId: attested.turnId,
+          ...(attested.dispatchAttempt !== undefined ? { dispatchAttempt: attested.dispatchAttempt } : {}),
+        };
+      }
+    }
+  }
   const authority = requireSessionAuthority(
     {
       bodySessionId,
@@ -13108,6 +13165,7 @@ function resolveDaemonScheduleSession(
       allowReceiver: false,
       hasManagedContextClue: hasClue,
       originClaim,
+      peerAttestation,
     },
     daemonSessionAuthorityRegistry,
     { appId: selfDaemonLarkAppId },
@@ -13151,7 +13209,7 @@ ipcRoute('POST', SCHEDULE_LIST_ROUTE, async (req, res) => {
   try { body = await readJsonBody(req, 16 * 1024); }
   catch { return jsonRes(res, 400, { ok: false, error: 'invalid_schedule_request' }); }
   let resolved;
-  try { resolved = resolveDaemonScheduleSession(req, body); }
+  try { resolved = await resolveDaemonScheduleSession(req, body); }
   catch (error) { return sendAuthorityError(res, error); }
   if (!scheduleAuthorityStore) {
     return jsonRes(res, 503, { ok: false, error: 'schedule_authority_store_unavailable' });
@@ -13192,7 +13250,7 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
     return jsonRes(res, 403, { ok: false, error: 'schedule_session_tool_host_required' });
   }
   let resolved;
-  try { resolved = resolveDaemonScheduleSession(req, body); }
+  try { resolved = await resolveDaemonScheduleSession(req, body); }
   catch (error) { return sendAuthorityError(res, error); }
   if (!scheduleAuthorityStore) {
     return jsonRes(res, 503, { ok: false, error: 'schedule_authority_store_unavailable' });
@@ -13655,7 +13713,7 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
     return jsonRes(res, 403, { ok: false, error: 'schedule_session_tool_host_required' });
   }
   let resolved;
-  try { resolved = resolveDaemonScheduleSession(req, body); }
+  try { resolved = await resolveDaemonScheduleSession(req, body); }
   catch (error) { return sendAuthorityError(res, error); }
   const action = body?.action;
   if (!['update', 'remove', 'pause', 'resume', 'run', 'done'].includes(action)) {

@@ -31,6 +31,14 @@ export interface SessionAuthorityOriginClaim {
   readonly workerGeneration?: number;
 }
 
+export interface SessionAuthorityPeerAttestation {
+  readonly sessionId: string;
+  readonly workerGeneration: number;
+  readonly capability: string;
+  readonly turnId: string;
+  readonly dispatchAttempt?: number;
+}
+
 export interface SessionAuthorityRequest {
   readonly pathSessionId?: string;
   readonly bodySessionId?: string;
@@ -42,6 +50,23 @@ export interface SessionAuthorityRequest {
   readonly allowReceiver?: boolean;
   readonly hasManagedContextClue?: boolean;
   readonly originClaim?: SessionAuthorityOriginClaim;
+  /**
+   * Daemon-verified loopback peer-lineage attestation for non-isolated host
+   * sessions that have no rotating capability transport file. Used ONLY when
+   * `originClaim` is completely absent and `live.originChannelId` is unset.
+   */
+  readonly peerAttestation?: SessionAuthorityPeerAttestation;
+}
+
+export function sameLiveExecutionOrigin(
+  a: { capability?: string; turnId?: string; dispatchAttempt?: number; originChannelId?: string } | undefined,
+  b: { capability?: string; turnId?: string; dispatchAttempt?: number; originChannelId?: string } | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return a.capability === b.capability
+    && a.turnId === b.turnId
+    && a.dispatchAttempt === b.dispatchAttempt
+    && a.originChannelId === b.originChannelId;
 }
 
 export interface SessionAuthorityBot {
@@ -360,40 +385,66 @@ export function requireSessionAuthority(
   if (live.dispatchAttempt !== undefined && !isValidAttempt(live.dispatchAttempt)) {
     throw new SessionAuthorityError(409, 'session_execution_stale', 'live dispatchAttempt is invalid');
   }
-  if (!claim?.capability || !isCleanId(claim.capability)) {
-    throw new SessionAuthorityError(403, 'origin_unproven', 'missing rotating capability');
-  }
-  if (!claim.turnId || !isCleanId(claim.turnId)) {
-    throw new SessionAuthorityError(403, 'origin_unproven', 'missing execution turnId');
-  }
-
-  // Always pass trustedHost=false whenever a sessionId is present (§1.1 #3).
-  const liveOrigin: VcMeetingLiveManagedOrigin = {
-    capability: live.capability,
-    turnId: live.turnId,
-    dispatchAttempt: live.dispatchAttempt,
-  };
-  const ipcAuth = authorizeSessionScopedIpc({
-    trustedHost: false,
-    sessionExists: true,
-    receiverSession: Boolean(ds.session.vcMeetingReceiver),
-    allowReceiver: Boolean(request.allowReceiver),
-    sessionId,
-    liveOrigin,
-    claimedCapability: claim.capability,
-    claimedTurnId: claim.turnId,
-    claimedDispatchAttempt: claim.dispatchAttempt,
-  });
-  if (!ipcAuth.ok) {
-    if (ipcAuth.error === 'managed_action_required') {
+  const hasOriginClaim = claim !== undefined && (
+    claim.capability !== undefined
+    || claim.turnId !== undefined
+    || claim.dispatchAttempt !== undefined
+    || claim.workerGeneration !== undefined
+  );
+  if (!hasOriginClaim) {
+    if (ds.session.vcMeetingReceiver && !request.allowReceiver) {
       throw new SessionAuthorityError(403, 'managed_action_required', 'receiver session cannot run this action');
     }
-    throw new SessionAuthorityError(409, 'session_execution_stale', 'origin capability does not match live execution');
-  }
+    const peer = request.peerAttestation;
+    if (!peer) {
+      throw new SessionAuthorityError(403, 'origin_unproven', 'missing rotating capability');
+    }
+    if (live.originChannelId) {
+      throw new SessionAuthorityError(403, 'origin_unproven', 'channel-bound session requires rotating capability');
+    }
+    if (peer.sessionId !== sessionId
+      || peer.workerGeneration !== workerGeneration
+      || peer.capability !== live.capability
+      || peer.turnId !== live.turnId
+      || peer.dispatchAttempt !== live.dispatchAttempt) {
+      throw new SessionAuthorityError(409, 'session_execution_stale', 'peer execution tuple mismatch');
+    }
+  } else {
+    if (!claim.capability || !isCleanId(claim.capability)) {
+      throw new SessionAuthorityError(403, 'origin_unproven', 'missing rotating capability');
+    }
+    if (!claim.turnId || !isCleanId(claim.turnId)) {
+      throw new SessionAuthorityError(403, 'origin_unproven', 'missing execution turnId');
+    }
 
-  // authorizeSessionScopedIpc only compares capability; verify exact tuple too.
-  if (claim.turnId !== live.turnId || claim.dispatchAttempt !== live.dispatchAttempt) {
-    throw new SessionAuthorityError(409, 'session_execution_stale', 'execution tuple mismatch');
+    // Always pass trustedHost=false whenever a sessionId is present (§1.1 #3).
+    const liveOrigin: VcMeetingLiveManagedOrigin = {
+      capability: live.capability,
+      turnId: live.turnId,
+      dispatchAttempt: live.dispatchAttempt,
+    };
+    const ipcAuth = authorizeSessionScopedIpc({
+      trustedHost: false,
+      sessionExists: true,
+      receiverSession: Boolean(ds.session.vcMeetingReceiver),
+      allowReceiver: Boolean(request.allowReceiver),
+      sessionId,
+      liveOrigin,
+      claimedCapability: claim.capability,
+      claimedTurnId: claim.turnId,
+      claimedDispatchAttempt: claim.dispatchAttempt,
+    });
+    if (!ipcAuth.ok) {
+      if (ipcAuth.error === 'managed_action_required') {
+        throw new SessionAuthorityError(403, 'managed_action_required', 'receiver session cannot run this action');
+      }
+      throw new SessionAuthorityError(409, 'session_execution_stale', 'origin capability does not match live execution');
+    }
+
+    // authorizeSessionScopedIpc only compares capability; verify exact tuple too.
+    if (claim.turnId !== live.turnId || claim.dispatchAttempt !== live.dispatchAttempt) {
+      throw new SessionAuthorityError(409, 'session_execution_stale', 'execution tuple mismatch');
+    }
   }
   if (isCapabilityRevoked(ds, workerGeneration, live.capability, live.turnId, live.dispatchAttempt)) {
     throw new SessionAuthorityError(409, 'session_execution_stale', 'execution capability revoked');

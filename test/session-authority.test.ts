@@ -204,6 +204,78 @@ describe('session-authority', () => {
     })).toBe(false);
   });
 
+  it('accepts daemon-verified peerAttestation only when originClaim is absent and session is non-channel-bound', () => {
+    const { registry, ds } = makeSession();
+    const peer = {
+      sessionId: 'sess-1',
+      workerGeneration: 3,
+      capability: 'cap-live-1',
+      turnId: 'turn-live-1',
+      dispatchAttempt: 2,
+    };
+
+    const auth = requireSessionAuthority(
+      { pathSessionId: 'sess-1', peerAttestation: peer },
+      registry,
+      { appId: 'cli_bot_a' },
+    );
+    expect(auth.turnId).toBe('turn-live-1');
+    expect(() => assertSessionCurrent(auth)).not.toThrow();
+
+    // Missing both originClaim and peerAttestation still fails closed.
+    expect(() => requireSessionAuthority(
+      { pathSessionId: 'sess-1' },
+      registry,
+      { appId: 'cli_bot_a' },
+    )).toThrowError(expect.objectContaining({ status: 403, code: 'origin_unproven' }));
+
+    // Explicit wrong/stale originClaim never falls back to peerAttestation.
+    expect(() => requireSessionAuthority(
+      { pathSessionId: 'sess-1', originClaim: { capability: 'wrong', turnId: 'turn-live-1', dispatchAttempt: 2 }, peerAttestation: peer },
+      registry,
+      { appId: 'cli_bot_a' },
+    )).toThrowError(expect.objectContaining({ status: 409, code: 'session_execution_stale' }));
+
+    // Tuple mismatch in peerAttestation fails closed.
+    expect(() => requireSessionAuthority(
+      { pathSessionId: 'sess-1', peerAttestation: { ...peer, turnId: 'turn-other' } },
+      registry,
+      { appId: 'cli_bot_a' },
+    )).toThrowError(expect.objectContaining({ status: 409, code: 'session_execution_stale' }));
+
+    // Channel-bound (isolated) sessions refuse peerAttestation fallback.
+    const isolated = makeSession({
+      managedTurnOrigin: {
+        capability: 'cap-live-1',
+        turnId: 'turn-live-1',
+        dispatchAttempt: 2,
+        originChannelId: 'a'.repeat(64),
+      },
+    });
+    expect(() => requireSessionAuthority(
+      { pathSessionId: 'sess-1', peerAttestation: peer },
+      isolated.registry,
+      { appId: 'cli_bot_a' },
+    )).toThrowError(expect.objectContaining({ status: 403, code: 'origin_unproven' }));
+
+    // Receiver sessions refuse peerAttestation when allowReceiver is false.
+    const receiver = makeSession();
+    (receiver.ds.session as any).vcMeetingReceiver = { meetingId: 'm1' };
+    expect(() => requireSessionAuthority(
+      { pathSessionId: 'sess-1', peerAttestation: peer },
+      receiver.registry,
+      { appId: 'cli_bot_a' },
+    )).toThrowError(expect.objectContaining({ status: 403, code: 'managed_action_required' }));
+
+    // Revoked capability still rejects peerAttestation.
+    ds.revokedManagedOriginCapabilities = { workerGeneration: 3, tokens: new Set(['cap-live-1']) };
+    expect(() => requireSessionAuthority(
+      { pathSessionId: 'sess-1', peerAttestation: peer },
+      registry,
+      { appId: 'cli_bot_a' },
+    )).toThrowError(expect.objectContaining({ status: 409, code: 'session_execution_stale' }));
+  });
+
   it('computes activeExecution without looking at activeInteractiveTurn', () => {
     const idleWithLegacyInteractive = makeSession({
       managedTurnOrigin: undefined,
