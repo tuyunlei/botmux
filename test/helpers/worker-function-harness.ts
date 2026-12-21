@@ -34,7 +34,7 @@ import { codexAppResumeAppliesPinnedEffort } from '../../src/services/codex-reas
 import { createUsageLimitTracker } from '../../src/utils/usage-limit-tracker.js';
 import { REPLY_DELIVERY_ENV } from '../../src/services/send-completion-hint.js';
 import { prefixRestartNote, restartNoteMayPrefix } from '../../src/services/restart-interruption.js';
-import { automaticScheduledInputTask, coalesceAutomaticScheduledInputs, heldBotInputAllowsTypeAhead, isHeldBotInput, promoteInteractiveInputPastQuotaSchedules, promoteQuotaGrantPastHeldInputs, scheduledRecoveryInputTask } from '../../src/utils/pending-input-queue.js';
+import { automaticScheduledInputTask, coalesceAutomaticScheduledInputs, heldBotInputAllowsTypeAhead, isHeldBotInput, scheduledRecoveryInputTask } from '../../src/utils/pending-input-queue.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { isCriticalInterruptKey } from '../../src/adapters/backend/critical-control-key.js';
 import { revalidateRestoredTaskContinuation } from '../../src/core/task-continuation-caller.js';
@@ -394,11 +394,9 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'missingBackendRecovery') return (scope.missingBackendRecovery ??= { dispose() {} });
   if (key === 'automaticScheduledInputTask') return automaticScheduledInputTask;
   if (key === 'scheduledRecoveryInputTask') return scheduledRecoveryInputTask;
-  if (key === 'promoteInteractiveInputPastQuotaSchedules') return promoteInteractiveInputPastQuotaSchedules;
-  if (key === 'promoteQuotaGrantPastHeldInputs') return promoteQuotaGrantPastHeldInputs;
   if (key === 'prefixRestartNote') return prefixRestartNote;
   if (key === 'restartNoteMayPrefix') return restartNoteMayPrefix;
-  if (['promoteQuotaGrant', 'prefixRestartNoteInPlace', 'stripRestartNoteInPlace', 'rekeyQueuedInputContent'].includes(String(key))) {
+  if (['prefixRestartNoteInPlace', 'rekeyQueuedInputContent'].includes(String(key))) {
     return loadWorkerFunction(String(key), scope);
   }
   if (key === 'isHeldBotInput') return isHeldBotInput;

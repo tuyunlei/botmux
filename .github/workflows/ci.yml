@@ -231,6 +231,9 @@ jobs:
       - if: steps.binary-gate.outputs.docs_only != 'true'
         run: bun run build
       - if: steps.binary-gate.outputs.docs_only != 'true'
+        name: Verify single-turn human parity guard and replay matrix
+        run: bun run test test/human-parity-guard.test.ts test/session-turn-parity.test.ts
+      - if: steps.binary-gate.outputs.docs_only != 'true'
         run: bun run workflow-core:test
       - if: steps.binary-gate.outputs.docs_only != 'true'
         run: bun run native-gateway-sdk:test
