@@ -29,14 +29,17 @@ const chatEvent = (type: string, chat: string) => ({
 export function canPropose(observer: EventObserver, event: Omit<EventV1, 'seq'>): boolean {
   const reaction = event.providerType === REACTION_CREATED;
   const human = event.actor?.kind === 'user' && !!event.actor.openId;
-  // Preserve the action guard for bot-to-bot replies. Starts require a human
-  // regardless of the parent message's origin.
+  const admittedApp = event.actor?.kind === 'app'
+    && !!(event.actor.appId || event.actor.openId)
+    && !event.addressing?.repliesTo?.pluginTurn;
+  const eligibleActor = human || admittedApp;
+  // Preserve the action guard for bot-to-bot replies to plugin turns.
   if (event.actor?.kind === 'app' && event.addressing?.repliesTo?.pluginTurn) return false;
   if (event.provenance !== 'live' || (!reaction && event.correlation?.proposalId) || event.scope.kind !== 'chat'
     || observer.proposeTypes?.has(event.providerType) !== true || !eventAllows(observer.grant, 'observe', event)
-    || !PROPOSAL_CAPABILITIES.some(capability => (capability !== 'turn.start' || human)
+    || !PROPOSAL_CAPABILITIES.some(capability => (capability !== 'turn.start' || eligibleActor)
       && eventAllows(observer.grant, capability, event))) return false;
-  // Reaction starts require a live human, a host-selected location and
+  // Reaction starts still require a live human, a host-selected location and
   // continued permission to observe removals.
   if (!reaction) return true;
   return human && !!event.occurredAt && event.reactionTargetMode === 'location'
@@ -57,8 +60,10 @@ export function canPropose(observer: EventObserver, event: Omit<EventV1, 'seq'>)
 export function delegableFor(
   grant: PluginGrant, event: Omit<EventV1, 'seq'>, native: Pick<NativeRow, 'state' | 'reason' | 'talk'> | undefined,
 ): boolean {
-  if (native?.state !== 'eligible' || event.actor?.kind !== 'user' || !event.actor.openId
-    || native.talk === 'blocked') return false;
+  const hasActor = (event.actor?.kind === 'user' && !!event.actor.openId)
+    || (event.actor?.kind === 'app' && !!(event.actor.appId || event.actor.openId));
+  if (native?.state !== 'eligible' || !hasActor || native.talk === 'blocked') return false;
+  if (event.actor?.kind === 'app' && event.addressing?.repliesTo?.pluginTurn) return false;
   if (native.reason === 'mentions_other' && !eventAllows(grant, 'turn.start.mentions_other', event)) return false;
   const trusted = native.reason !== 'sender_not_allowed' && native.talk !== 'denied';
   return trusted || eventAllows(grant, 'turn.start.untrusted', event);
@@ -198,10 +203,13 @@ function startSource(
   job: Job, observers: EventObserver[], grant: EventObserver, store: ProposalStore,
 ) {
   const { plugin, event, proposal } = job;
+  const hasActor = (event.actor?.kind === 'user' && !!event.actor.openId)
+    || (event.actor?.kind === 'app' && !!(event.actor.appId || event.actor.openId)
+      && !event.addressing?.repliesTo?.pluginTurn);
   if (event.scope.kind !== 'chat' || event.source.kind !== 'feishu' || event.subject?.kind !== 'message'
     || ![MESSAGE_RECEIVED, 'im.message.updated_v1'].includes(event.providerType)
     || event.nativeDisposition !== 'eligible' || proposal.kind !== 'start'
-    || event.actor?.kind !== 'user' || !event.actor.openId) return;
+    || !hasActor) return;
   const chat = event.scope.id;
   const proposers = startProposers(observers, chat);
   if (proposers.length !== 1 || proposers[0]?.pluginId !== plugin) return;

@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import type { ScheduledTask } from '../types.js';
 import type { TriggerUserAuthTool } from './trigger-user-auth.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
-import { canonicalScheduleInput } from './schedule-store.js';
+import { canonicalScheduleInput, canonicalScheduleInputV2, canonicalScheduleRequestInput } from './schedule-store.js';
 import { normalizeScheduleResultDelivery } from '../core/schedule-result-targets.js';
 import { absorbLegacyFailureStats } from './schedule-until-done.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
@@ -21,6 +21,7 @@ import { isManualScheduledTurn } from '../core/scheduled-turn-provenance.js';
 import { cleanupBackgroundJobHome } from './bytedcli-home.js';
 import { isAutoCompletedSchedule } from './schedule-until-done.js';
 import { scheduledTaskRunAs } from '../core/schedule-run-as.js';
+import { isTalkerScheduledTask } from '../core/schedule-talker.js';
 import { isSchedulePersonalRunAuthorizationRevision, schedulePersonalRunAuthorizationTaskKey, type SchedulePersonalRunAuthorizationSnapshot,
   type SchedulePersonalRunAuthorizationUpdate, type SchedulePersonalRunActor } from '../core/schedule-personal-run-authorization.js';
 import { reserveManagedDirectories } from './managed-directory-retention.js';
@@ -41,7 +42,21 @@ export interface ScheduleTaskScopeBinding {
   activeRunChatId?: string | null;
   activeRunRootMessageId?: string | null;
   activeRunId?: string | null;
+  activeRunSessionId?: string | null;
+  activeRunGeneration?: number | null;
   activeRunVersion: number;
+}
+
+export type SchedulePendingSidecarKind = 'projection_upsert' | 'projection_remove' | 'revoke_cleanup';
+
+export interface SchedulePendingSidecar {
+  appId: string;
+  taskId: string;
+  kind: SchedulePendingSidecarKind;
+  task?: ScheduledTask;
+  attempts: number;
+  lastError?: string;
+  updatedAt: string;
 }
 
 export interface ScheduleMutationAuditEntry {
@@ -163,6 +178,14 @@ export function __setScheduleAuthorityBeforeCommitTestHook(hook?: () => void): v
 
 function taskHash(task: ScheduledTask): string {
   return computeInputHash(canonicalScheduleInput(task));
+}
+
+function taskHashV2(task: ScheduledTask): string {
+  return computeInputHash(canonicalScheduleInputV2(task));
+}
+
+function taskRequestHash(task: ScheduledTask): string {
+  return computeInputHash(canonicalScheduleRequestInput(task));
 }
 
 function stateFor(task: ScheduledTask): ScheduleAuthorityState {
@@ -407,9 +430,37 @@ export class ScheduleAuthorityStore {
           active_run_chat_id TEXT,
           active_run_root_message_id TEXT,
           active_run_id TEXT,
+          active_run_session_id TEXT,
+          active_run_generation INTEGER,
           active_run_version INTEGER NOT NULL DEFAULT 0,
           updated_at TEXT NOT NULL,
           PRIMARY KEY (app_id, task_id)
+        );
+        CREATE TABLE IF NOT EXISTS schedule_task_definition_hashes (
+          app_id TEXT NOT NULL,
+          task_id TEXT NOT NULL,
+          canonical_version INTEGER NOT NULL CHECK(canonical_version >= 2),
+          base_v1_hash TEXT,
+          canonical_hash TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (app_id, task_id)
+        );
+        CREATE TABLE IF NOT EXISTS schedule_create_request_definitions (
+          app_id TEXT NOT NULL,
+          task_id TEXT NOT NULL,
+          request_hash TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (app_id, task_id)
+        );
+        CREATE TABLE IF NOT EXISTS schedule_pending_sidecars (
+          app_id TEXT NOT NULL,
+          task_id TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK(kind IN ('projection_upsert','projection_remove','revoke_cleanup')),
+          payload_json TEXT,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (app_id, task_id, kind)
         );
         CREATE TABLE IF NOT EXISTS schedule_revoked_delegation_versions (
           app_id TEXT NOT NULL,
@@ -433,6 +484,21 @@ export class ScheduleAuthorityStore {
           created_at TEXT NOT NULL
         );
       `);
+      const scopeColumns = new Set((db.prepare('PRAGMA table_info(schedule_task_scopes)').all() as Array<{
+        name?: unknown;
+      }>).flatMap(row => typeof row.name === 'string' ? [row.name] : []));
+      if (!scopeColumns.has('active_run_session_id')) {
+        db.exec('ALTER TABLE schedule_task_scopes ADD COLUMN active_run_session_id TEXT;');
+      }
+      if (!scopeColumns.has('active_run_generation')) {
+        db.exec('ALTER TABLE schedule_task_scopes ADD COLUMN active_run_generation INTEGER;');
+      }
+      const defHashColumns = new Set((db.prepare('PRAGMA table_info(schedule_task_definition_hashes)').all() as Array<{
+        name?: unknown;
+      }>).flatMap(row => typeof row.name === 'string' ? [row.name] : []));
+      if (!defHashColumns.has('base_v1_hash')) {
+        db.exec('ALTER TABLE schedule_task_definition_hashes ADD COLUMN base_v1_hash TEXT;');
+      }
       db.exec('COMMIT;');
       return new ScheduleAuthorityStore(db);
     } catch (error) {
@@ -535,6 +601,20 @@ export class ScheduleAuthorityStore {
     if (String(row.canonical_hash) !== taskHash(task)) {
       throw new Error('schedule_authority_canonical_mismatch');
     }
+    const v2HashRow = this.db.prepare(`
+      SELECT canonical_version, base_v1_hash, canonical_hash FROM schedule_task_definition_hashes
+      WHERE app_id = ? AND task_id = ?
+    `).get(appId, taskId) as { canonical_version?: unknown; base_v1_hash?: unknown; canonical_hash?: unknown } | undefined;
+    if (v2HashRow) {
+      const sameV1Base = typeof v2HashRow.base_v1_hash !== 'string'
+        || String(row.canonical_hash) === v2HashRow.base_v1_hash;
+      // Only enforce the v2 digest while canonical_hash still matches the v1
+      // hash written alongside it: if a v1 writer updated both task_json and
+      // canonical_hash cleanly, treat the row as a re-upgraded v1 record.
+      if (sameV1Base && (v2HashRow.canonical_version !== 2 || String(v2HashRow.canonical_hash) !== taskHashV2(task))) {
+        throw new Error('schedule_authority_canonical_mismatch');
+      }
+    }
     const scopeBinding = this.getScopeBinding(appId, taskId);
     const delegationInvalidated = this.isDelegationInvalidated(appId, taskId);
     const record: ScheduleAuthorityRecord = {
@@ -574,7 +654,7 @@ export class ScheduleAuthorityStore {
         record.personalRunAuthorizationRevision = grant.revision;
         record.personalRunAuthorizationStoredEnabled = grant.enabled;
         const runAs = scheduledTaskRunAs(task, appId);
-        if (grant.enabled && record.state !== 'revoked'
+        if (grant.enabled && record.state !== 'revoked' && !isTalkerScheduledTask(task)
           && grant.taskKey === schedulePersonalRunAuthorizationTaskKey(task)
           && runAs?.larkAppId === appId && runAs.unionId === grant.unionId
           && runAs.openId === grant.openId) {
@@ -589,7 +669,8 @@ export class ScheduleAuthorityStore {
   getScopeBinding(appId: string, taskId: string): ScheduleTaskScopeBinding | undefined {
     const row = this.db.prepare(`
       SELECT installation_key, tenant_key, space_key, management_scope, fixed_root_message_id,
-             active_run_chat_id, active_run_root_message_id, active_run_id, active_run_version
+             active_run_chat_id, active_run_root_message_id, active_run_id,
+             active_run_session_id, active_run_generation, active_run_version
       FROM schedule_task_scopes WHERE app_id = ? AND task_id = ?
     `).get(appId, taskId) as Record<string, unknown> | undefined;
     if (!row) return;
@@ -602,8 +683,95 @@ export class ScheduleAuthorityStore {
       activeRunChatId: typeof row.active_run_chat_id === 'string' ? row.active_run_chat_id : null,
       activeRunRootMessageId: typeof row.active_run_root_message_id === 'string' ? row.active_run_root_message_id : null,
       activeRunId: typeof row.active_run_id === 'string' ? row.active_run_id : null,
+      activeRunSessionId: typeof row.active_run_session_id === 'string' ? row.active_run_session_id : null,
+      activeRunGeneration: typeof row.active_run_generation === 'number' ? row.active_run_generation : null,
       activeRunVersion: Number(row.active_run_version ?? 0),
     };
+  }
+
+  private upsertDefinitionHashV2(appId: string, taskId: string, baseV1Hash: string, hashV2: string, now: string): void {
+    this.db.prepare(`
+      INSERT INTO schedule_task_definition_hashes (app_id, task_id, canonical_version, base_v1_hash, canonical_hash, updated_at)
+      VALUES (?, ?, 2, ?, ?, ?)
+      ON CONFLICT(app_id, task_id) DO UPDATE SET
+        canonical_version = 2,
+        base_v1_hash = excluded.base_v1_hash,
+        canonical_hash = excluded.canonical_hash,
+        updated_at = excluded.updated_at
+    `).run(appId, taskId, baseV1Hash, hashV2, now);
+  }
+
+  private enqueuePendingSidecarInTx(
+    appId: string,
+    taskId: string,
+    kind: SchedulePendingSidecarKind,
+    task: ScheduledTask | undefined,
+    now: string,
+    lastError?: string,
+  ): void {
+    this.db.prepare(`
+      INSERT INTO schedule_pending_sidecars (app_id, task_id, kind, payload_json, attempts, last_error, updated_at)
+      VALUES (?, ?, ?, ?, 0, ?, ?)
+      ON CONFLICT(app_id, task_id, kind) DO UPDATE SET
+        payload_json = COALESCE(excluded.payload_json, schedule_pending_sidecars.payload_json),
+        last_error = COALESCE(excluded.last_error, schedule_pending_sidecars.last_error),
+        updated_at = excluded.updated_at
+    `).run(appId, taskId, kind, task ? JSON.stringify(task) : null, lastError ?? null, now);
+  }
+
+  enqueuePendingSidecar(
+    appId: string,
+    taskId: string,
+    kind: SchedulePendingSidecarKind,
+    task?: ScheduledTask,
+    lastError?: unknown,
+  ): void {
+    const errText = lastError === undefined ? undefined : (lastError instanceof Error ? lastError.message : String(lastError));
+    this.enqueuePendingSidecarInTx(appId, taskId, kind, task, new Date().toISOString(), errText);
+  }
+
+  recordPendingSidecarFailure(appId: string, taskId: string, kind: SchedulePendingSidecarKind, error: unknown): void {
+    const errText = error instanceof Error ? error.message : String(error);
+    this.db.prepare(`
+      UPDATE schedule_pending_sidecars
+      SET attempts = attempts + 1, last_error = ?, updated_at = ?
+      WHERE app_id = ? AND task_id = ? AND kind = ?
+    `).run(errText, new Date().toISOString(), appId, taskId, kind);
+  }
+
+  completePendingSidecar(appId: string, taskId: string, kind: SchedulePendingSidecarKind): void {
+    this.db.prepare(`
+      DELETE FROM schedule_pending_sidecars WHERE app_id = ? AND task_id = ? AND kind = ?
+    `).run(appId, taskId, kind);
+  }
+
+  listPendingSidecars(appId: string, taskId?: string): SchedulePendingSidecar[] {
+    const rows = (taskId
+      ? this.db.prepare(`
+          SELECT app_id, task_id, kind, payload_json, attempts, last_error, updated_at
+          FROM schedule_pending_sidecars WHERE app_id = ? AND task_id = ?
+          ORDER BY updated_at ASC, kind ASC
+        `).all(appId, taskId)
+      : this.db.prepare(`
+          SELECT app_id, task_id, kind, payload_json, attempts, last_error, updated_at
+          FROM schedule_pending_sidecars WHERE app_id = ?
+          ORDER BY updated_at ASC, kind ASC
+        `).all(appId)) as Array<Record<string, unknown>>;
+    return rows.map(row => {
+      let task: ScheduledTask | undefined;
+      if (typeof row.payload_json === 'string' && row.payload_json) {
+        try { task = parseTask(row.payload_json, appId); } catch { /* leave undefined */ }
+      }
+      return {
+        appId: String(row.app_id),
+        taskId: String(row.task_id),
+        kind: String(row.kind) as SchedulePendingSidecarKind,
+        ...(task ? { task } : {}),
+        attempts: Number(row.attempts ?? 0),
+        ...(typeof row.last_error === 'string' ? { lastError: row.last_error } : {}),
+        updatedAt: String(row.updated_at),
+      };
+    });
   }
 
   isDelegationInvalidated(appId: string, taskId: string): boolean {
@@ -655,14 +823,41 @@ export class ScheduleAuthorityStore {
     chatId: string;
     rootMessageId: string | null;
     runId: string;
+    sessionId?: string | null;
+    workerGeneration?: number | null;
     expectedVersion?: number;
   }): boolean {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      const existing = this.getScopeBinding(input.appId, input.taskId);
+      const now = new Date().toISOString();
+      let existing = this.getScopeBinding(input.appId, input.taskId);
       if (!existing) {
+        const record = this.getRecord(input.appId, input.taskId);
+        if (!record || record.state === 'revoked') {
+          this.db.exec('COMMIT;');
+          return false;
+        }
+        const task = record.task;
+        const installationKey = input.appId;
+        const tenantKey = input.appId;
+        const spaceKey = `default:${installationKey}:${input.appId}:${task.chatId}`;
+        const managementScope: SessionScopeKind = task.chatType === 'p2p'
+          ? 'p2p'
+          : task.executionPosition === 'topic' ? 'thread' : 'chat';
+        const fixedRoot = task.executionPosition === 'topic' ? (task.rootMessageId ?? null) : null;
+        this.db.prepare(`
+          INSERT INTO schedule_task_scopes
+            (app_id, task_id, installation_key, tenant_key, space_key, management_scope, fixed_root_message_id,
+             active_run_chat_id, active_run_root_message_id, active_run_id,
+             active_run_session_id, active_run_generation, active_run_version, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        `).run(
+          input.appId, input.taskId, installationKey, tenantKey, spaceKey, managementScope, fixedRoot,
+          input.chatId, input.rootMessageId, input.runId,
+          input.sessionId ?? null, input.workerGeneration ?? null, now,
+        );
         this.db.exec('COMMIT;');
-        return false;
+        return true;
       }
       if (input.expectedVersion !== undefined && existing.activeRunVersion !== input.expectedVersion) {
         this.db.exec('ROLLBACK;');
@@ -671,9 +866,14 @@ export class ScheduleAuthorityStore {
       this.db.prepare(`
         UPDATE schedule_task_scopes
         SET active_run_chat_id = ?, active_run_root_message_id = ?, active_run_id = ?,
+            active_run_session_id = ?, active_run_generation = ?,
             active_run_version = active_run_version + 1, updated_at = ?
         WHERE app_id = ? AND task_id = ?
-      `).run(input.chatId, input.rootMessageId, input.runId, new Date().toISOString(), input.appId, input.taskId);
+      `).run(
+        input.chatId, input.rootMessageId, input.runId,
+        input.sessionId ?? null, input.workerGeneration ?? null,
+        now, input.appId, input.taskId,
+      );
       this.db.exec('COMMIT;');
       return true;
     } catch (error) {
@@ -683,21 +883,38 @@ export class ScheduleAuthorityStore {
   }
 
   clearActiveRunAnchor(appId: string, taskId: string, runId?: string): void {
+    const now = new Date().toISOString();
     if (runId !== undefined) {
       this.db.prepare(`
         UPDATE schedule_task_scopes
         SET active_run_chat_id = NULL, active_run_root_message_id = NULL, active_run_id = NULL,
+            active_run_session_id = NULL, active_run_generation = NULL,
             active_run_version = active_run_version + 1, updated_at = ?
         WHERE app_id = ? AND task_id = ? AND active_run_id = ?
-      `).run(new Date().toISOString(), appId, taskId, runId);
+      `).run(now, appId, taskId, runId);
       return;
     }
     this.db.prepare(`
       UPDATE schedule_task_scopes
       SET active_run_chat_id = NULL, active_run_root_message_id = NULL, active_run_id = NULL,
+          active_run_session_id = NULL, active_run_generation = NULL,
           active_run_version = active_run_version + 1, updated_at = ?
       WHERE app_id = ? AND task_id = ?
-    `).run(new Date().toISOString(), appId, taskId);
+    `).run(now, appId, taskId);
+  }
+
+  listActiveRunAnchors(appId: string): Array<{ taskId: string; runId: string; sessionId?: string | null; workerGeneration?: number | null }> {
+    const rows = this.db.prepare(`
+      SELECT task_id, active_run_id, active_run_session_id, active_run_generation
+      FROM schedule_task_scopes
+      WHERE app_id = ? AND active_run_id IS NOT NULL
+    `).all(appId) as Array<Record<string, unknown>>;
+    return rows.map(row => ({
+      taskId: String(row.task_id),
+      runId: String(row.active_run_id),
+      sessionId: typeof row.active_run_session_id === 'string' ? row.active_run_session_id : null,
+      workerGeneration: typeof row.active_run_generation === 'number' ? row.active_run_generation : null,
+    }));
   }
 
   private readPersonalRunAuthorization(appId: string, taskId: string): {
@@ -742,6 +959,7 @@ export class ScheduleAuthorityStore {
       }
       const actor = input.actor;
       if (input.enabled) {
+        if (isTalkerScheduledTask(record.task)) throw new Error('schedule_personal_auth_talker');
         const runAs = scheduledTaskRunAs(record.task, appId);
         if (!actor || actor.larkAppId !== appId || !/^ou_[A-Za-z0-9_-]+$/.test(actor.openId)
           || !/^on_[A-Za-z0-9_-]+$/.test(actor.unionId) || runAs?.larkAppId !== appId
@@ -850,12 +1068,21 @@ export class ScheduleAuthorityStore {
       const existing = this.getRecord(appId, task.id);
       if (existing) {
         if (existing.state === 'revoked') throw new Error('schedule_task_id_conflict');
-        if (taskHash(existing.task) !== taskHash(task)) throw new Error('schedule_task_id_conflict');
+        const incomingReqHash = taskRequestHash(task);
+        const storedReqRow = this.db.prepare(`
+          SELECT request_hash FROM schedule_create_request_definitions WHERE app_id = ? AND task_id = ?
+        `).get(appId, task.id) as { request_hash?: unknown } | undefined;
+        const matchesExact = taskHashV2(existing.task) === taskHashV2(task);
+        const matchesFrozenRelative = typeof storedReqRow?.request_hash === 'string'
+          && storedReqRow.request_hash === incomingReqHash;
+        if (!matchesExact && !matchesFrozenRelative) throw new Error('schedule_task_id_conflict');
         this.db.exec('COMMIT;');
         return { task: existing.task, replay: true };
       }
       normalizeScheduleResultDelivery(task.resultDelivery);
       const hash = taskHash(task);
+      const hashV2 = taskHashV2(task);
+      const reqHash = taskRequestHash(task);
       this.db.prepare(`
         INSERT INTO schedule_authority_tasks
           (schema_version, app_id, task_id, kind, state, task_json, canonical_hash,
@@ -869,6 +1096,12 @@ export class ScheduleAuthorityStore {
         turn?.sourceMessageId ?? null, turn?.sourceSessionId ?? null,
         now, now,
       );
+      this.upsertDefinitionHashV2(appId, task.id, hash, hashV2, now);
+      this.db.prepare(`
+        INSERT INTO schedule_create_request_definitions (app_id, task_id, request_hash, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(app_id, task_id) DO UPDATE SET request_hash = excluded.request_hash
+      `).run(appId, task.id, reqHash, now);
       const installationKey = turn?.installationKey ?? appId;
       const tenantKey = turn?.tenantKey ?? installationKey;
       const spaceKey = turn?.spaceKey ?? `default:${installationKey}:${appId}:${task.chatId}`;
@@ -883,6 +1116,7 @@ export class ScheduleAuthorityStore {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `).run(appId, task.id, installationKey, tenantKey, spaceKey, managementScope, fixedRoot, now);
       if (personalRunActor) {
+        if (isTalkerScheduledTask(task)) throw new Error('schedule_personal_auth_talker');
         const actor = personalRunActor, runAs = scheduledTaskRunAs(task, appId);
         if (actor.larkAppId !== appId || !/^ou_[A-Za-z0-9_-]+$/.test(actor.openId)
           || !/^on_[A-Za-z0-9_-]+$/.test(actor.unionId) || runAs?.larkAppId !== appId
@@ -899,7 +1133,7 @@ export class ScheduleAuthorityStore {
           (revision, app_id, task_id, action, operator_union_id, task_key, created_at)
           VALUES (?, ?, ?, 'grant', ?, ?, ?)`).run(revision, appId, task.id, actor.unionId, taskKey, now);
       }
-      this.writeMutationAudit(appId, task.id, 'create', null, hash, 'created', {
+      this.writeMutationAudit(appId, task.id, 'create', null, hashV2, 'created', {
         sessionId: turn?.sourceSessionId,
         turnId: turn?.turnId,
         dispatchAttempt: turn?.dispatchAttempt,
@@ -953,6 +1187,8 @@ export class ScheduleAuthorityStore {
 
       const beforeHash = taskHash(record.task);
       const afterHash = taskHash(next);
+      const beforeHashV2 = taskHashV2(record.task);
+      const afterHashV2 = taskHashV2(next);
       const preconditionRefChanged = next.preconditionRef !== record.task.preconditionRef;
       let pending: ScheduleRuntimeRootTransition | undefined;
       if (runtimeRootTransition) {
@@ -1001,11 +1237,10 @@ export class ScheduleAuthorityStore {
         retired = this.backgroundJobIds(appId, taskId);
       }
       const now = new Date().toISOString();
-      const definitionChanged = beforeHash !== afterHash
-        || preconditionRefChanged
-        || JSON.stringify(next.messageTrigger ?? null) !== JSON.stringify(record.task.messageTrigger ?? null);
-      if (record.kind !== 'delegated'
-        && (definitionChanged || schedulePersonalRunAuthorizationTaskKey(next) !== schedulePersonalRunAuthorizationTaskKey(record.task))) {
+      const definitionChanged = beforeHashV2 !== afterHashV2 || preconditionRefChanged;
+      const personalAuthKeyChanged = schedulePersonalRunAuthorizationTaskKey(next)
+        !== schedulePersonalRunAuthorizationTaskKey(record.task);
+      if (record.kind !== 'delegated' && personalAuthKeyChanged) {
         this.invalidatePersonalRunAuthorization(appId, taskId);
       }
       if (record.kind === 'delegated' && definitionChanged) {
@@ -1028,16 +1263,18 @@ export class ScheduleAuthorityStore {
         SET state = ?, task_json = ?, canonical_hash = ?, updated_at = ?
         WHERE app_id = ? AND task_id = ?
       `).run(state, JSON.stringify(next), afterHash, now, appId, taskId);
+      this.upsertDefinitionHashV2(appId, taskId, afterHash, afterHashV2, now);
       if (next.chatId !== record.task.chatId) {
         this.db.prepare(`
           UPDATE schedule_task_scopes
           SET active_run_chat_id = NULL, active_run_root_message_id = NULL, active_run_id = NULL,
+              active_run_session_id = NULL, active_run_generation = NULL,
               active_run_version = active_run_version + 1, updated_at = ?
           WHERE app_id = ? AND task_id = ?
         `).run(now, appId, taskId);
       }
       if (audit) {
-        this.writeMutationAudit(appId, taskId, audit.action ?? 'update', beforeHash, afterHash, 'updated', audit);
+        this.writeMutationAudit(appId, taskId, audit.action ?? 'update', beforeHashV2, afterHashV2, 'updated', audit);
       }
       // For a non-delegated task the control columns ARE its creator (captured
       // from the task at creation). Keep them in step when an edit records a
@@ -1196,12 +1433,15 @@ export class ScheduleAuthorityStore {
         this.db.prepare(`
           UPDATE schedule_task_scopes
           SET active_run_chat_id = NULL, active_run_root_message_id = NULL, active_run_id = NULL,
+              active_run_session_id = NULL, active_run_generation = NULL,
               active_run_version = active_run_version + 1, updated_at = ?
           WHERE app_id = ? AND task_id = ?
         `).run(now, appId, taskId);
+        this.enqueuePendingSidecarInTx(appId, taskId, 'projection_remove', current?.task, now);
+        this.enqueuePendingSidecarInTx(appId, taskId, 'revoke_cleanup', current?.task, now);
         if (audit) {
           this.writeMutationAudit(appId, taskId, audit.action ?? 'remove',
-            current ? taskHash(current.task) : null, null, 'revoked', audit);
+            current ? taskHashV2(current.task) : null, null, 'revoked', audit);
         }
       }
       this.db.exec('COMMIT;');
@@ -1339,6 +1579,9 @@ export class ScheduleAuthorityStore {
       if (Number(result.changes) > 0) {
         this.db.prepare('DELETE FROM schedule_personal_run_authorizations WHERE app_id=? AND task_id=?').run(appId, taskId);
         this.db.prepare('DELETE FROM schedule_task_scopes WHERE app_id=? AND task_id=?').run(appId, taskId);
+        this.db.prepare('DELETE FROM schedule_task_definition_hashes WHERE app_id=? AND task_id=?').run(appId, taskId);
+        this.db.prepare('DELETE FROM schedule_create_request_definitions WHERE app_id=? AND task_id=?').run(appId, taskId);
+        this.db.prepare('DELETE FROM schedule_pending_sidecars WHERE app_id=? AND task_id=?').run(appId, taskId);
         this.db.prepare('DELETE FROM schedule_revoked_delegation_versions WHERE app_id=? AND task_id=?').run(appId, taskId);
         this.db.prepare('DELETE FROM schedule_mutation_audit WHERE app_id=? AND task_id=?').run(appId, taskId);
         this.db.prepare('UPDATE schedule_background_executions SET revoked=1 WHERE app_id=? AND task_id=?').run(appId, taskId);

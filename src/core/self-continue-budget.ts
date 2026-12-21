@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { activeSessionKey, sessionKey, type DaemonSession } from './types.js';
 
 /** 受管自续跑的滑动窗口预算与投递目标校验。 */
@@ -69,6 +70,59 @@ export function resolveSelfContinueDeliveryTarget(ds: DaemonSession): SelfContin
     return { ok: false, error: 'unsupported_session_anchor' };
   }
   return { ok: true, chatId, ...(threadRootId ? { threadRootId } : {}) };
+}
+
+export type SelfContinueDispatchTarget =
+  | { ok: true; mode: 'lark'; chatId: string; threadRootId?: string }
+  | { ok: true; mode: 'direct_worker'; sessionId: string }
+  | { ok: false; error: 'invalid_thread_root' | 'unsupported_session_anchor' | 'no_writable_session' };
+
+function isWritableWorker(worker: DaemonSession['worker'] | undefined | null): boolean {
+  if (!worker || worker.killed) return false;
+  if (worker.connected === false) return false;
+  if (worker.exitCode !== null && worker.exitCode !== undefined) return false;
+  return true;
+}
+
+/** Resolve how a self-continue turn is delivered. Ordinary Lark sessions use
+ *  `deliverOwnerBatchTurn`; special registered sessions (adopt, private lane,
+ *  deferred schedule root, synthetic doc/HTTP/headless addresses) deliver
+ *  directly to their own live registered worker without ever falling back to
+ *  group chat or spawning a new session. */
+export function resolveSelfContinueDispatchTarget(
+  ds: DaemonSession,
+  activeSessions: ReadonlyMap<string, DaemonSession>,
+): SelfContinueDispatchTarget {
+  const larkTarget = resolveSelfContinueDeliveryTarget(ds);
+  if (larkTarget.ok) {
+    return { ok: true, mode: 'lark', chatId: larkTarget.chatId, ...(larkTarget.threadRootId ? { threadRootId: larkTarget.threadRootId } : {}) };
+  }
+  const key = activeSessionKey(ds);
+  if (ds.session.status === 'active'
+    && activeSessions.get(key) === ds
+    && isWritableWorker(ds.worker)) {
+    return { ok: true, mode: 'direct_worker', sessionId: ds.session.sessionId };
+  }
+  return { ok: false, error: 'no_writable_session' };
+}
+
+/** Confirmed pre-write failure: safe to refund this reservation's budget slot. */
+export class SelfContinuePreWriteError extends Error {
+  readonly confirmedNotWritten = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'SelfContinuePreWriteError';
+  }
+}
+
+/** Ambiguous delivery failure after a write may have occurred: keep the
+ *  budget reservation and idempotency tombstone so retries cannot double-write. */
+export class SelfContinueOutcomeUnknownError extends Error {
+  readonly outcomeUnknown = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'SelfContinueOutcomeUnknownError';
+  }
 }
 
 export interface SelfContinueTurnSnapshot {
@@ -149,12 +203,15 @@ type KeyedEntry = {
   sessionId: string;
   pending: Promise<SelfContinueDelivered>;
   value?: SelfContinueDelivered;
+  unknown?: true;
   expiresAt?: number;
 };
 
-/** 会话内 keyed 去重 + 成功结果回放；预算只由真正的新请求消耗。 */
+type BudgetReservation = { id: string; at: number };
+
+/** 会话内 keyed 去重 + 成功结果回放；预算只由真正的新请求消耗，确认未写入的失败按唯一预留 ID 退还。 */
 export class SelfContinueAdmissionController {
-  private readonly budgets = new Map<string, SelfContinueBudget>();
+  private readonly budgets = new Map<string, BudgetReservation[]>();
   private readonly keyed = new Map<string, KeyedEntry>();
   private readonly isSessionActive: (sessionId: string) => boolean;
   private readonly now: () => number;
@@ -173,6 +230,12 @@ export class SelfContinueAdmissionController {
     this.now = opts.now ?? (() => Date.now());
   }
 
+  private recentReservations(sessionId: string, now: number): BudgetReservation[] {
+    return (this.budgets.get(sessionId) ?? [])
+      .filter(entry => Number.isFinite(entry.at) && now - entry.at < SELF_CONTINUE_WINDOW_MS)
+      .sort((a, b) => a.at - b.at);
+  }
+
   async admit(args: {
     sessionId: string;
     idempotencyKey?: string;
@@ -186,14 +249,22 @@ export class SelfContinueAdmissionController {
     if (keyedId) {
       const existing = this.keyed.get(keyedId);
       if (existing) {
+        if (existing.unknown) {
+          throw new SelfContinueOutcomeUnknownError('self_continue_outcome_unknown');
+        }
         // 并发等待同一次 delivery；已完成的响应丢失重试直接回放。两者都不再计预算。
         const delivered = existing.value ?? await existing.pending;
         return { ok: true, replayed: true, delivered };
       }
     }
 
-    const budget = admitSelfContinue(this.budgets.get(args.sessionId), args.now);
-    if (!budget.ok) return budget;
+    const activeReservations = this.recentReservations(args.sessionId, args.now);
+    if (activeReservations.length >= SELF_CONTINUE_MAX_PER_WINDOW) {
+      return {
+        ok: false,
+        retryAfterMs: Math.max(1, activeReservations[0]!.at + SELF_CONTINUE_WINDOW_MS - args.now),
+      };
+    }
     if (keyedId) {
       // 只有确定准入新请求后才允许淘汰其它完成项；预算拒绝绝不能改变幂等状态。
       // 若全是 pending 则明确拒绝，不让挂起 delivery 使 Map 无界增长；此拒绝不计预算。
@@ -203,8 +274,9 @@ export class SelfContinueAdmissionController {
         this.keyed.delete(oldestCompleted);
       }
     }
+    const reservationId = randomUUID();
     this.budgets.delete(args.sessionId);
-    this.budgets.set(args.sessionId, budget.budget);
+    this.budgets.set(args.sessionId, [...activeReservations, { id: reservationId, at: args.now }]);
 
     const turnId = key ? `self:${key}` : args.freshTurnId;
     // 先建立 entry，再从 microtask 调 delivery：同键并发不可能穿透到第二次投递。
@@ -221,20 +293,36 @@ export class SelfContinueAdmissionController {
       this.trim();
       return { ok: true, replayed: false, delivered };
     } catch (error) {
-      // 明确的 delivery 失败允许稍后用同键重试；已经等待中的并发调用仍共享本次失败。
+      const isUnknown = error instanceof SelfContinueOutcomeUnknownError
+        || (typeof error === 'object' && error !== null && (error as { outcomeUnknown?: unknown }).outcomeUnknown === true);
+      if (isUnknown) {
+        // Outcome unknown: retain both the reservation and the idempotency record
+        // so later retries must reconcile instead of writing a duplicate turn.
+        entry.unknown = true;
+        entry.expiresAt = this.now() + SELF_CONTINUE_WINDOW_MS;
+        throw error;
+      }
+      // Confirmed pre-write failure: refund ONLY this reservation by its unique ID
+      // and allow a later retry with the same key.
+      const current = this.budgets.get(args.sessionId);
+      if (current) {
+        const remaining = current.filter(item => item.id !== reservationId);
+        if (remaining.length > 0) this.budgets.set(args.sessionId, remaining);
+        else this.budgets.delete(args.sessionId);
+      }
       if (keyedId && this.keyed.get(keyedId) === entry) this.keyed.delete(keyedId);
       throw error;
     }
   }
 
   private prune(now: number): void {
-    for (const [sessionId, budget] of this.budgets) {
-      const admittedAt = recentAdmissions(budget, now, SELF_CONTINUE_WINDOW_MS);
-      if (!this.isSessionActive(sessionId) || admittedAt.length === 0) this.budgets.delete(sessionId);
-      else this.budgets.set(sessionId, { admittedAt });
+    for (const [sessionId] of this.budgets) {
+      const active = this.recentReservations(sessionId, now);
+      if (!this.isSessionActive(sessionId) || active.length === 0) this.budgets.delete(sessionId);
+      else this.budgets.set(sessionId, active);
     }
     for (const [key, entry] of this.keyed) {
-      if ((!entry.value && entry.expiresAt === undefined)
+      if ((!entry.value && !entry.unknown && entry.expiresAt === undefined)
         || (this.isSessionActive(entry.sessionId) && (entry.expiresAt ?? Infinity) > now)) continue;
       this.keyed.delete(key);
     }
