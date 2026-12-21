@@ -9924,7 +9924,13 @@ function flushSteerReceipt(turnId: string): void {
       // Non-head batch members update the card without another chat acknowledgement.
       if (dispatchId) send({ type: 'steer_progress', ...identity, dispatchId, phase: 'accepted' });
     } else {
-      send({ type: 'steer_accepted', ...identity, ...(dispatchId ? { dispatchId } : {}) });
+      const appDispatchAttempt = codexAppTurnDispatchQueue.findByTurnId(appTurnId)?.dispatchAttempt;
+      send({
+        type: 'steer_accepted',
+        ...identity,
+        ...(dispatchId ? { dispatchId } : {}),
+        ...(appDispatchAttempt !== undefined ? { appDispatchAttempt } : {}),
+      });
     }
   } else if (dispatchId) {
     send({ type: 'steer_progress', ...identity, dispatchId, phase: result });
@@ -20876,9 +20882,13 @@ function coalescePendingScheduledInputs(pending: PendingCliInput[] = pendingMess
       .flatMap(item => item.unsentInputRecovery?.ids ?? [])
       .filter(id => !retainedRecoveryIds.has(id)),
   );
-  if (path && recoveryIds.size > 0) removeTakenUnsentInputs(path, recoveryIds);
+  if (path && recoveryIds.size > 0) {
+    try { removeTakenUnsentInputs(path, recoveryIds); }
+    catch (err) { log(`Failed to prune .taken unsent journal after coalescing: ${err instanceof Error ? err.message : String(err)}`); }
+  }
   if (path && typeof coalesceTakenUnsentInputs === 'function') {
-    coalesceTakenUnsentInputs(path, pending);
+    try { coalesceTakenUnsentInputs(path, pending); }
+    catch (err) { log(`Failed to compact .taken unsent journal after coalescing (keeping in-memory batch): ${err instanceof Error ? err.message : String(err)}`); }
   }
   for (const item of dropped) {
     const taskId = automaticScheduledInputTask(item);
@@ -41181,6 +41191,8 @@ async function handleTrustedCodexAppMarker(
       type: 'steer_accepted',
       appTurnId: hostTurnId,
       turnId: steeredTurnId,
+      ...(resolvedHostAttempt !== undefined ? { appDispatchAttempt: resolvedHostAttempt } : {}),
+      ...(resolvedSteeredAttempt !== undefined ? { dispatchAttempt: resolvedSteeredAttempt } : {}),
     });
     return true;
   }
