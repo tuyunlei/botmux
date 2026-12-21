@@ -11,7 +11,7 @@ import { seedPersistedSessionRows } from './session-store-disk.js';
 import { readRequestBodyJson } from './read-request-body.js';
 import { managedOriginCapabilityPath, replaceManagedOriginCapabilityFile } from '../../src/core/managed-origin-capability.js';
 import { MANAGED_ORIGIN_PROOF_DOMAIN, writeManagedOriginAttestationProof, type ManagedOriginAttestation } from '../../src/core/managed-origin-attestation.js';
-import { SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE } from '../../src/core/dispatch-user-delegation.js';
+import { SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_LIST_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE } from '../../src/core/dispatch-user-delegation.js';
 
 
 export const app = 'cli_schedule';
@@ -192,6 +192,28 @@ export function setupScheduleCliUpdateTests() {
         res.statusCode = 403;
         return res.end(JSON.stringify({ ok: false, error: refuseWith }));
       }
+      if (req.url === SCHEDULE_LIST_ROUTE) {
+        if (proof.larkAppId !== app) {
+          res.statusCode = 403;
+          return res.end(JSON.stringify({ ok: false, error: 'schedule creator bot does not match the session' }));
+        }
+        let rows: Record<string, Record<string, unknown>>;
+        try {
+          rows = f.read();
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException)?.code;
+          if (code === 'ENOENT') {
+            return res.end(JSON.stringify({ ok: true, tasks: [], total: 0 }));
+          }
+          res.statusCode = 503;
+          return res.end(JSON.stringify({ ok: false, error: 'schedule_authority_store_unavailable', detail: `读不到定时任务列表（${code ?? (error as Error)?.message ?? 'unknown'}）。` }));
+        }
+        const all = Object.values(rows);
+        const visible = all.filter(t => t.chatId === 'oc_chat');
+        const filter = typeof request.chatId === 'string' && request.chatId.trim() ? request.chatId.trim() : undefined;
+        const filtered = filter ? visible.filter(t => t.chatId === filter) : visible;
+        return res.end(JSON.stringify({ ok: true, tasks: filtered, total: filtered.length }));
+      }
       if (req.url === SCHEDULE_DELEGATED_ADD_ROUTE) {
         if (proof.turnId !== managedTurnId) {
           res.statusCode = 409;
@@ -272,6 +294,10 @@ export function setupScheduleCliUpdateTests() {
             ...(!legacyReceipt ? { silent: updated.silent === true } : {}),
             ...(!updated.enabled && updated.disabledReason ? { disabledReason: updated.disabledReason } : {}) } }
           : { ok: true }));
+      }
+      if (typeof request.nonce !== 'string' || !/^[a-f0-9]{64}$/.test(request.nonce)) {
+        res.statusCode = 404;
+        return res.end(JSON.stringify({ ok: false, error: 'unknown_route' }));
       }
       writeManagedOriginAttestationProof({ dataDir: f.dataDir, proof: {
         ...proof, domain: MANAGED_ORIGIN_PROOF_DOMAIN, version: 1, nonce: request.nonce,

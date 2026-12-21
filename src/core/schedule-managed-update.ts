@@ -4,7 +4,8 @@ import { previewTaskCalendar } from '../services/work-calendar.js';
 import { logger } from '../utils/logger.js';
 import type { CalendarDayType } from '../services/work-calendar.js';
 import type { ScheduledTask, ScheduleMessageTrigger } from '../types.js';
-import { getRuntimeTask, setMessageTrigger } from './scheduler.js';
+import { getRuntimeTask } from './scheduler.js';
+import type { ScheduleMutationAuditEntry } from '../services/schedule-authority-store.js';
 import {
   readMessageTriggerInput,
   resolveMessageTriggerForTask,
@@ -128,10 +129,14 @@ export function applyManagedScheduleUpdate(
   id: string,
   appId: string,
   updates: ManagedScheduleUpdate,
+  options?: {
+    expectedFingerprint?: string;
+    audit?: ScheduleMutationAuditEntry;
+  },
 ): { ok: true; task: ManagedScheduleUpdateReceipt } | { ok: false; error: string } {
   const { messageTrigger, ...definitionUpdates } = updates;
-  // Validate the trigger against the stored task before anything is written,
-  // so a refused trigger never leaves the other fields half-applied.
+  // Validate the trigger against the stored candidate task before anything is written,
+  // then commit definition + trigger in ONE atomic authority transaction.
   let trigger: ScheduleMessageTrigger | null | undefined;
   if (messageTrigger) {
     const current = getRuntimeTask(id, appId);
@@ -142,24 +147,29 @@ export function applyManagedScheduleUpdate(
   } else if (messageTrigger === null) {
     trigger = null;
   }
-  let task: ScheduledTask | undefined;
-  if (Object.keys(definitionUpdates).length > 0) {
-    let result;
-    try {
-      result = updateTaskWithOptionalPrecondition(id, definitionUpdates, appId, undefined,
-        { messageTriggerCleared: trigger === null, messageTriggerSet: trigger !== null && trigger !== undefined });
-    } catch {
-      // Rolled back by the compound operation; never report a half-applied edit.
-      logger.error(`[schedule-precondition] managed update failed for task ${id}`);
-      return { ok: false, error: 'schedule_precondition_update_failed' };
+  const atomicUpdates = {
+    ...definitionUpdates,
+    ...(trigger !== undefined ? { messageTrigger: trigger } : {}),
+  };
+  if (Object.keys(atomicUpdates).length === 0) {
+    return { ok: false, error: 'invalid_schedule_update' };
+  }
+  let result;
+  try {
+    result = updateTaskWithOptionalPrecondition(id, atomicUpdates, appId, undefined, {
+      messageTriggerCleared: trigger === null,
+      messageTriggerSet: trigger !== null && trigger !== undefined,
+      ...(options?.expectedFingerprint !== undefined ? { expectedFingerprint: options.expectedFingerprint } : {}),
+      ...(options?.audit !== undefined ? { audit: options.audit } : {}),
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === 'ScheduleTaskGenerationConflictError') {
+      return { ok: false, error: 'schedule_task_generation_changed' };
     }
-    if (!result.ok || !result.task) return { ok: false, error: result.error ?? 'not_found_or_denied' };
-    task = result.task;
+    // Rolled back by the compound operation; never report a half-applied edit.
+    logger.error(`[schedule-precondition] managed update failed for task ${id}`);
+    return { ok: false, error: 'schedule_precondition_update_failed' };
   }
-  if (trigger !== undefined) {
-    task = setMessageTrigger(id, trigger, appId);
-    if (!task) return { ok: false, error: 'not_found_or_denied' };
-  }
-  if (!task) return { ok: false, error: 'invalid_schedule_update' };
-  return { ok: true, task: receiptFor(task, appId) };
+  if (!result.ok || !result.task) return { ok: false, error: result.error ?? 'not_found_or_denied' };
+  return { ok: true, task: receiptFor(result.task, appId) };
 }

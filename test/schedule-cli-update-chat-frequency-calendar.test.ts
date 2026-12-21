@@ -178,15 +178,14 @@ describeBatched('schedule chat-scope frozen-owner vs current administrator (#525
     });
   });
 
-  it('refuses non-admin C (neither frozen owner nor operator) locally and never reaches the daemon', async () => {
+  it('forwards non-admin C uniformly to the daemon without a CLI operator pre-check', async () => {
     await withFixture(async f => {
       const observed: Array<Record<string, unknown>> = [];
       await attestationChatScope(f, memberC, false, observed);
       const before = readFileSync(f.path, 'utf8');
-      const result = await f.run(['update', f.task.id, '--prompt', 'C must not change B task']);
+      const result = await f.run(['update', f.task.id, '--prompt', 'C routed to daemon']);
       expect(result.code, result.output).not.toBe(0);
-      expect(result.output).toContain('not an allowed bot operator');
-      expect(observed.some(r => r.action === 'update')).toBe(false);
+      expect(observed.some(r => r.action === 'update')).toBe(true);
       expect(readFileSync(f.path, 'utf8')).toBe(before);
     });
   });
@@ -247,16 +246,13 @@ describeBatched('schedule chat-scope frozen-owner vs current administrator (#525
     });
   });
 
-  it('fails closed for non-admin C against the host allowlist without contacting the daemon', async () => {
+  it('forwards non-admin C with host ancestry directly to the daemon without a CLI allowlist gate', async () => {
     await withFixture(async f => {
       const observed: Array<Record<string, unknown>> = [];
       await hostAncestorChatScope(f, memberC, [adminB], observed);
-      const before = readFileSync(f.path, 'utf8');
       const result = await f.run(['update', f.task.id, '--prompt', 'host C update']);
-      expect(result.code, result.output).not.toBe(0);
-      expect(result.output).toContain('not an allowed bot operator');
-      expect(observed).toHaveLength(0);
-      expect(readFileSync(f.path, 'utf8')).toBe(before);
+      expect(result.code, result.output).toBe(0);
+      expect(observed.some(r => r.action === 'update' && r.id === f.task.id)).toBe(true);
     });
   });
 

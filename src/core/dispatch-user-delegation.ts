@@ -11,6 +11,7 @@ import type { TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 export const DISPATCH_USER_DELIVERY_ROUTE = '/api/dispatch-user/deliver';
 export const SCHEDULE_DELEGATED_ADD_ROUTE = '/api/schedule/delegated-add';
 export const SCHEDULE_MANAGED_MUTATE_ROUTE = '/api/schedule/managed-mutate';
+export const SCHEDULE_LIST_ROUTE = '/api/schedule/list';
 /** `botmux send --mention <bot on this machine>`: the CLI writes the message
  *  itself, so the daemon signs the delegation in two steps around that write. */
 export const DISPATCH_USER_MENTION_PREPARE_ROUTE = '/api/dispatch-user/mention-prepare';

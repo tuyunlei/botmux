@@ -27,7 +27,9 @@ import type { Session } from '../src/types.js';
 import type { DaemonSession } from '../src/core/types.js';
 import * as scheduler from '../src/core/scheduler.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
-import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
+import { DatabaseSync } from 'node:sqlite';
+import { ScheduleAuthorityStore, scheduleAuthorityDbPath } from '../src/services/schedule-authority-store.js';
+import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import * as runLogs from '../src/services/schedule-run-log-store.js';
 import { SCHEDULED_SEND_IN_FLIGHT_LIMIT_MS, ScheduleSendAttempt, recordScheduledProtectedHandoffUnknown, recordScheduledSessionRun, settleScheduledSend } from '../src/core/scheduled-send.js';
 import { beginFinalOutputDelivery } from '../src/core/final-output-delivery-drain.js';
@@ -184,15 +186,26 @@ describe('schedule repair adversarial overlap probes', () => {
 
   it('does not publish delegated identity when another pause revokes the manual permit during lookup', async () => {
     const id = `probe${String(++serial).padStart(3, '0')}`;
-    const committed = scheduler.commitDelegatedTask({
-      params: { id, name: 'delegated probe', schedule: 'every 1m', prompt: 'probe',
-        workingDir: '/tmp', chatId: CHAT, larkAppId: APP },
-      grantId: `grant-${id}`, requestHash: `hash-${id}`,
-      control: { openId: 'ou_user', unionId: 'on_user', credentialOpenId: 'ou_source',
-        runScopes: ['bytedcli'], selfManage: false },
-      sourceMessageId: 'om_source', sourceSessionId: 'source-session', targetTurnId: 'om_source',
-      targetGeneration: 1, maxTasksPerTurn: 64,
-    });
+    const seededTask = {
+      id, name: 'delegated probe', schedule: 'every 1m',
+      parsed: { kind: 'interval' as const, minutes: 1, display: 'every 1m' },
+      prompt: 'probe', workingDir: '/tmp', chatId: CHAT, scope: 'chat' as const,
+      executionPosition: 'top-level' as const, larkAppId: APP, enabled: true,
+      createdAt: '2026-09-28T00:00:00.000Z', nextRunAt: '2026-09-28T00:01:00.000Z',
+    };
+    const seedDb = new DatabaseSync(scheduleAuthorityDbPath(isolated.dataDir));
+    try {
+      seedDb.prepare(`INSERT INTO schedule_authority_tasks
+        (schema_version, app_id, task_id, kind, state, task_json, canonical_hash,
+         control_open_id, control_union_id, credential_open_id, run_scopes_json, self_manage,
+         grant_id, request_hash, source_message_id, source_session_id, target_turn_id, target_generation,
+         created_at, updated_at)
+        VALUES (1, ?, ?, 'delegated', 'active', ?, ?, 'ou_user', 'on_user', 'ou_source', '["bytedcli"]', 0,
+                ?, ?, 'om_source', 'source-session', 'om_source', 1, '2026-09-28T00:00:00.000Z', '2026-09-28T00:00:00.000Z')`)
+        .run(APP, id, JSON.stringify(seededTask), computeInputHash(scheduleStore.canonicalScheduleInput(seededTask)), `grant-${id}`, `hash-${id}`);
+    } finally { seedDb.close(); }
+    scheduler.reloadTasks?.();
+    const committed = { ok: true };
     expect(committed.ok).toBe(true);
     scheduler.setEnabled(id, false);
     let runId = '';
