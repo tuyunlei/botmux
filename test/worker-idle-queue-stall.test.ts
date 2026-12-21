@@ -10,8 +10,6 @@ import {
   mergeQueuedCliInput,
   pendingInputAllowsTypeAhead,
   pendingInputMayFlush,
-  promoteInteractiveInputPastQuotaSchedules,
-  promoteInteractiveInputPastSchedules,
   scheduledRecoveryInputTask,
   shouldStopPendingBatch,
   visibleTurnInputAllowsTypeAhead,
@@ -67,7 +65,7 @@ function harness(cliId = 'codex') {
     shouldDeferUserFlush: () => false,
     refreshHookReviewInputHold: () => {},
     hookReviewHoldsQueuedWrite: () => false,
-    pendingInputMayFlush, pendingInputAllowsTypeAhead, promoteInteractiveInputPastSchedules, programStatusBlockHoldsTypeAhead,
+    pendingInputMayFlush, pendingInputAllowsTypeAhead, programStatusBlockHoldsTypeAhead,
 
     rpcLifecycleFailClosedOwners: new Set(),
     probeStartupBlocker: () => false,
@@ -735,28 +733,6 @@ describe('scheduled queue heads do not swallow human input', () => {
     expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
   });
 
-  it('promotes interactive human input past an ownerless scheduled turn id while still refusing non-schedule serial turns', () => {
-    const caller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
-    const ownerlessSchedule = {
-      turnId: 'schedule:3136b6d7:be8c5b17-cd82-433b-874f-32e17123755f',
-      content: 'legacy cron task',
-      queueAfterActiveTurn: true as const,
-    };
-    const human = { turnId: 'om_human', content: 'question', trustedCaller: caller };
-    const pending = [ownerlessSchedule, human];
-    expect(promoteInteractiveInputPastSchedules(pending, () => true)).toBe(true);
-    expect(pending).toEqual([human, ownerlessSchedule]);
-
-    const nonScheduleSerial = {
-      turnId: 'om_serial_other',
-      content: 'group fifo turn',
-      queueAfterActiveTurn: true as const,
-    };
-    const blocked = [nonScheduleSerial, human];
-    expect(promoteInteractiveInputPastSchedules(blocked, () => true)).toBe(false);
-    expect(blocked).toEqual([nonScheduleSerial, human]);
-  });
-
   it('does not re-kick flush from the finally clause when the drain wrote nothing', async () => {
     const h = harness();
     // The write loop dequeues nothing (a freshness hold) but, while that
@@ -781,222 +757,6 @@ describe('scheduled queue heads do not swallow human input', () => {
     await Promise.resolve();
     expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
     expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['schedule:tick', 'human-question']);
-  });
-});
-
-describe('interactive selection preserves queue boundaries', () => {
-  it('moves only the first human across a schedule prefix and keeps all other relative order', () => {
-    const h = harness();
-    const [s1, u1] = h.pendingMessages;
-    const s2 = { ...s1, turnId: 'schedule:second' };
-    const u2 = { ...u1, turnId: 'human-second' };
-    const pending = [s1, s2, u1, u2];
-    expect(promoteInteractiveInputPastSchedules(pending, () => true)).toBe(true);
-    expect(pending).toEqual([u1, s1, s2, u2]);
-    expect(promoteInteractiveInputPastSchedules(pending, () => true)).toBe(false);
-  });
-
-  it.each([
-    { dispatchAttempt: 2 }, { durablePrimaryInbox: true }, { queuedActivationToken: 'receipt' },
-    { vcMeetingImTurnOrigin: {} }, { taskContinuation: {} }, { noReplay: true },
-    { trustedCaller: { source: undefined } },
-  ])('does not cross a protected queue head: %j', flags => {
-    const h = harness(); Object.assign(h.pendingMessages[0], flags);
-    const before = [...h.pendingMessages];
-    expect(promoteInteractiveInputPastSchedules(h.pendingMessages, () => true)).toBe(false);
-    expect(h.pendingMessages).toEqual(before);
-  });
-
-  it.each([
-    { dispatchAttempt: 1 }, { durablePrimaryInbox: true }, { codexAppDispatchId: 'dispatch' },
-    { queuedActivationToken: 'receipt' }, { vcMeetingImTurnOrigin: {} },
-    { taskContinuation: {} }, { noReplay: true }, { traexAutoModelRecovery: true },
-    { traexAutoModelContinuation: {} }, { codexAppInput: {} },
-    { trustedCaller: { senderType: 'user', taskContinuation: {} } },
-    { queueAfterActiveTurn: true },
-    { trustedCaller: { senderType: 'bot' } },
-    { trustedCaller: { senderType: 'user', source: 'failed_turn_recovery' } },
-    { trustedCaller: { senderType: 'user', source: 'schedule_creator' } },
-  ])('does not promote non-interactive or serial input: %j', flags => {
-    const h = harness(); Object.assign(h.pendingMessages[1], flags);
-    const before = [...h.pendingMessages];
-    expect(promoteInteractiveInputPastSchedules(h.pendingMessages, () => true)).toBe(false);
-    expect(h.pendingMessages).toEqual(before);
-  });
-
-  it('continues past a callerless non-serial decision-board hint behind a blocked schedule to the first human', () => {
-    const h = harness();
-    const [schedule, human] = h.pendingMessages;
-    const hint = {
-      turnId: 'board:app:hint-1', content: 'decision-board hint',
-    };
-    const pending = [schedule, hint, human];
-    expect(promoteInteractiveInputPastSchedules(pending, () => true)).toBe(true);
-    expect(pending).toEqual([human, schedule, hint]);
-  });
-
-  it('keeps owner batches interactive while treating group-serial batches as barriers', () => {
-    const h = harness();
-    const [schedule, human] = h.pendingMessages;
-    const batch = { turnId: 'board:app:8', content: 'owner submitted decisions', trustedCaller: human.trustedCaller };
-    const interactive = [schedule, batch, human];
-    expect(promoteInteractiveInputPastSchedules(interactive, () => true)).toBe(true);
-    expect(interactive).toEqual([batch, schedule, human]);
-
-    const serialBatch = { ...batch, queueAfterActiveTurn: true as const };
-    const serial = [schedule, serialBatch, human];
-    expect(promoteInteractiveInputPastSchedules(serial, () => true)).toBe(false);
-    expect(serial).toEqual([schedule, serialBatch, human]);
-  });
-
-  it('never treats a hint with anomalous caller identity as a live human interruption', () => {
-    const h = harness();
-    const [schedule, human] = h.pendingMessages;
-    const impersonatingHint = {
-      turnId: 'board:app:hint-1-1', content: 'system hint', trustedCaller: human.trustedCaller,
-    };
-    const pending = [schedule, impersonatingHint, human];
-    expect(promoteInteractiveInputPastSchedules(pending, () => true)).toBe(false);
-    expect(pending).toEqual([schedule, impersonatingHint, human]);
-  });
-
-  it('does not treat a hint-shaped item carrying the steeredBot marker as a transparent notice', () => {
-    const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
-    const heldBot = {
-      turnId: 'om_held_bot', content: 'held bot', foreignBotInput: true as const,
-      queueAfterActiveTurn: true as const, trustedCaller: peerBot,
-    };
-    // Callerless hint-shaped item that anomalously carries the #4771 steer marker.
-    const anomalousHint = {
-      turnId: 'board:app:hint-1', content: 'decision-board hint', steeredBotInput: true as const,
-    };
-    const steeredBot = {
-      turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
-    };
-    const pending = [heldBot, anomalousHint, steeredBot];
-    expect(promoteInteractiveInputPastSchedules(pending, () => true, () => true, true)).toBe(false);
-    expect(pending.map((x: any) => x.turnId)).toEqual(['om_held_bot', 'board:app:hint-1', 'om_steer']);
-  });
-
-  it('fails closed on a steeredBot-marked hint-shaped item before a human candidate', () => {
-    // Human-candidate control for the P2-1 predicate: without the
-    // `!item.steeredBotInput` exclusion the marker item is skipped as a
-    // transparent hint and the human is wrongly promoted across it (the
-    // steered-candidate case above is backstopped by the crossed-hint guard).
-    const h = harness();
-    const [schedule, human] = h.pendingMessages;
-    const anomalousHint = {
-      turnId: 'board:app:hint-1', content: 'decision-board hint', steeredBotInput: true as const,
-    };
-    const pending = [schedule, anomalousHint, human];
-    expect(promoteInteractiveInputPastSchedules(pending, () => true)).toBe(false);
-    expect(pending.map((x: any) => x.turnId)).toEqual(['schedule:tick', 'board:app:hint-1', 'human-question']);
-  });
-
-  it('does not let a bot @steer candidate cross a transparent board hint in the prefix', () => {
-    const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
-    const heldBot = {
-      turnId: 'om_held_bot', content: 'held bot', foreignBotInput: true as const,
-      queueAfterActiveTurn: true as const, trustedCaller: peerBot,
-    };
-    const hint = { turnId: 'board:app:hint-1', content: 'decision-board hint' };
-    const steeredBot = {
-      turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
-    };
-    const pending = [heldBot, hint, steeredBot];
-    expect(promoteInteractiveInputPastSchedules(pending, () => true, () => true, true)).toBe(false);
-    expect(pending.map((x: any) => x.turnId)).toEqual(['om_held_bot', 'board:app:hint-1', 'om_steer']);
-  });
-
-  it('still lets a bot @steer cross a bot-only held prefix without any board hint', () => {
-    const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
-    const heldBot = {
-      turnId: 'om_held_bot', content: 'held bot', foreignBotInput: true as const,
-      queueAfterActiveTurn: true as const, trustedCaller: peerBot,
-    };
-    const steeredBot = {
-      turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
-    };
-    const pending = [heldBot, steeredBot];
-    expect(promoteInteractiveInputPastSchedules(pending, () => true, () => true, true)).toBe(true);
-    expect(pending.map((x: any) => x.turnId)).toEqual(['om_steer', 'om_held_bot']);
-  });
-
-  it('applies the same transparent-notice rule to a quota-held automatic schedule', () => {
-    const h = harness();
-    const human = h.pendingMessages[1];
-    const taskId = '3136b6d7';
-    const turnId = `schedule:${taskId}:be8c5b17-cd82-433b-874f-32e17123755f`;
-    const schedule = {
-      ...h.pendingMessages[0], turnId,
-      scheduledRun: { taskId, runId: 'run-1', turnId, trigger: 'scheduler' as const },
-    };
-    const hint = {
-      turnId: 'board:app:hint-1', content: 'decision-board hint',
-    };
-    const pending = [schedule, hint, human];
-    expect(promoteInteractiveInputPastQuotaSchedules(pending, () => true)).toBe(true);
-    expect(pending).toEqual([human, schedule, hint]);
-  });
-
-  it('does not overtake a deliverable non-serial notice already at the queue head', () => {
-    const h = harness();
-    const human = h.pendingMessages[1];
-    const hint = {
-      turnId: 'board:app:hint-1', content: 'decision-board hint',
-    };
-    const pending = [hint, human];
-    expect(promoteInteractiveInputPastSchedules(pending, () => true)).toBe(false);
-    expect(pending).toEqual([hint, human]);
-  });
-
-  it.each([
-    ['durable attempt', { dispatchAttempt: 1, durablePrimaryInbox: true }],
-    ['group serial', { queueAfterActiveTurn: true }],
-    ['continuation', { taskContinuation: { sourceTurnId: 'source' } }],
-    ['caller continuation', { trustedCaller: { senderType: 'bot', taskContinuation: { sourceTurnId: 'source' } } }],
-    ['meeting', { vcMeetingImTurnOrigin: {} }],
-    ['Codex App dispatch', { codexAppDispatchId: 'dispatch' }],
-    ['Codex App structured input', { codexAppInput: {} }],
-  ])('does not cross a %s barrier after a transparent notice', (_name, flags) => {
-    const h = harness();
-    const [schedule, human] = h.pendingMessages;
-    const hint = {
-      turnId: 'board:app:hint-1', content: 'decision-board hint',
-    };
-    const barrier = { turnId: 'om_barrier', content: 'barrier', ...flags } as any;
-    const pending = [schedule, hint, barrier, human];
-    expect(promoteInteractiveInputPastSchedules(pending, () => true, () => true)).toBe(false);
-    expect(pending).toEqual([schedule, hint, barrier, human]);
-  });
-
-  it('fails closed on a callerless legacy item instead of assuming it is a system notice', () => {
-    const h = harness();
-    const [schedule, human] = h.pendingMessages;
-    const unknown = { turnId: 'om_legacy_unknown', content: 'unknown sender' };
-    const pending = [schedule, unknown, human];
-    expect(promoteInteractiveInputPastSchedules(pending, () => true)).toBe(false);
-    expect(pending).toEqual([schedule, unknown, human]);
-  });
-
-  it('does not skip an unauthorized first human behind a notice to reach an authorized later human', () => {
-    const h = harness();
-    const [schedule, human] = h.pendingMessages;
-    const hint = {
-      turnId: 'board:app:hint-1', content: 'decision-board hint',
-    };
-    const later = { ...human, turnId: 'later-owner' };
-    const pending = [schedule, hint, human, later];
-    expect(promoteInteractiveInputPastSchedules(pending, input => input.turnId === 'later-owner')).toBe(false);
-    expect(pending).toEqual([schedule, hint, human, later]);
-  });
-
-  it('does not skip an unauthorized first human to reach an authorized later human', () => {
-    const h = harness();
-    h.pendingMessages.push({ ...h.pendingMessages[1], turnId: 'later-owner' });
-    const before = [...h.pendingMessages];
-    expect(promoteInteractiveInputPastSchedules(h.pendingMessages, input => input.turnId === 'later-owner')).toBe(false);
-    expect(h.pendingMessages).toEqual(before);
   });
 });
 
@@ -1367,44 +1127,6 @@ describe('held bot→bot input at the real worker drain', () => {
       expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
     });
 
-  it('uses the schedule gate for any prefix holding a schedule and the bot gate for a bot-only prefix', () => {
-    const h = harness();
-    const [schedule, human] = h.pendingMessages;
-    const scheduleGate = vi.fn(() => false);
-    const botGate = vi.fn(() => true);
-    for (const prefix of [[heldBot(), schedule], [schedule, heldBot()]]) {
-      const pending = [...prefix, human];
-      expect(promoteInteractiveInputPastSchedules(pending, scheduleGate, botGate)).toBe(false);
-      expect(pending).toEqual([...prefix, human]);
-    }
-    const botsOnly = [heldBot('om_b1'), heldBot('om_b2'), human];
-    expect(promoteInteractiveInputPastSchedules(botsOnly, scheduleGate, botGate)).toBe(true);
-    expect(botsOnly.map(x => x.turnId)).toEqual(['human-question', 'om_b1', 'om_b2']);
-    // Without the bot gate the prefix stays schedule-only (existing callers).
-    const legacy = [heldBot(), human];
-    expect(promoteInteractiveInputPastSchedules(legacy, () => true)).toBe(false);
-    // A group serial bot input or workflow handoff is no held bot input: as on master.
-    const serial = [serialGroupBot(), human];
-    expect(promoteInteractiveInputPastSchedules(serial, () => true, () => true)).toBe(false);
-    // A bot @steer input passes only a bot-only prefix, through the bot gate, and never a schedule.
-    const steer = { turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const,
-      trustedCaller: { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const } };
-    for (const prefix of [[heldBot(), schedule], [schedule, heldBot()], [schedule]]) {
-      const pending = [...prefix, steer];
-      expect(promoteInteractiveInputPastSchedules(pending, () => true, () => true, true)).toBe(false);
-      expect(pending).toEqual([...prefix, steer]);
-    }
-    const blocked = [heldBot(), steer];
-    expect(promoteInteractiveInputPastSchedules(blocked, scheduleGate, () => false, true)).toBe(false);
-    const steerPast = [heldBot('om_b1'), steer];
-    expect(promoteInteractiveInputPastSchedules(steerPast, scheduleGate, botGate, true)).toBe(true);
-    expect(steerPast.map(x => x.turnId)).toEqual(['om_steer', 'om_b1']);
-    // Only when the caller lets steered bots join, and only for a bot caller.
-    expect(promoteInteractiveInputPastSchedules([heldBot(), steer], scheduleGate, botGate)).toBe(false);
-    expect(promoteInteractiveInputPastSchedules([heldBot(), steer], () => true)).toBe(false);
-    const { trustedCaller: _caller, ...callerless } = steer;
-    expect(promoteInteractiveInputPastSchedules([heldBot(), callerless], scheduleGate, botGate, true)).toBe(false);
-  });
 });
 
 describe('Antigravity folded background hold with a held bot input', () => {

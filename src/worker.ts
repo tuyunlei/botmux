@@ -409,7 +409,6 @@ import {
   replaceQueuedCliInputMembers,
   pendingInputMayFlush,
   visibleTurnInputAllowsTypeAhead,
-  promoteQuotaGrantPastHeldInputs,
   isHeldBotInput,
   isQueuedScheduleRun,
   waitsForVisibleTurnOnly,
@@ -18298,42 +18297,6 @@ function prefixRestartNoteInPlace(item: PendingCliInput, note: string): void {
   const previousContent = item.content;
   Object.assign(item, prefixRestartNote(item, note));
   rekeyQueuedInputContent(item, previousContent);
-}
-
-function stripRestartNoteInPlace(item: PendingCliInput): void {
-  const original = item.restartNoteOriginalContent;
-  if (original === undefined) return;
-  const previousContent = item.content;
-  item.content = original;
-  delete item.restartNoteOriginalContent;
-  delete item.restartNote;
-  rekeyQueuedInputContent(item, previousContent);
-}
-
-/** The granted person moves to the head past the inputs this quota holds. A
- *  restart note waiting among them rides on the person's input instead:
- *  written after it, the note would describe a turn the person has already
- *  moved past. */
-function promoteQuotaGrant(queue: PendingCliInput[], turnId: string): boolean {
-  const index = queue.findIndex(input => input.turnId === turnId);
-  if (index <= 0) return false;
-  const passed = queue.slice(0, index);
-  if (!promoteQuotaGrantPastHeldInputs(queue, input => input.turnId === turnId,
-    input => !activeTurnAuthority.blocks(turnAuthorityIdentity(input)))) return false;
-  const granted = queue[0]!;
-  const note = [...passed].reverse().find(item => item.restartNote !== undefined)?.restartNote;
-  if (note !== undefined && restartNoteMayPrefix(granted)) {
-    for (const item of passed) {
-      if (item.restartNote === undefined) continue;
-      if (item.restartNoteOnly) {
-        const at = queue.indexOf(item);
-        if (at >= 0) queue.splice(at, 1);
-      } else stripRestartNoteInPlace(item);
-    }
-    prefixRestartNoteInPlace(granted, note);
-    log('Restart note moved onto the granted Claude quota input');
-  }
-  return true;
 }
 
 /** First prompt of a resumed CLI: hand it the note and post the one notice.
@@ -37774,8 +37737,7 @@ function authorizeClaudeQuotaGrant(request: NonNullable<typeof ownerChooserMenuR
   if (!menu && !(!screen && hasClaudeOwnerComposer(raw))) return false;
   if (menu && sendTermActionOnce(target, 'esc') === false) return false;
   ownerChooserPermit = { id: claim.id, turnId: claim.turnId, generation: cliSpawnGeneration, used: false };
-  // The granted person goes first: inputs in front of it are held by this quota.
-  if (pendingMessages[0]?.turnId !== claim.turnId) promoteQuotaGrant(pendingMessages, claim.turnId);
+  // Single-turn model: strict FIFO — quota grants never reorder pendingMessages.
   log(`Claude quota recovery authorized (viewportChecks=${ownerChooserViewportChecks}, menu=${menu}, automatic=${!!claim.automatic})`);
   ownerChooserViewportChecks = 0;
   if (claim.changedLogin && ownerChooserCurrentLogin?.key === claim.changedLogin) ownerChooserLastLogin = ownerChooserCurrentLogin;
