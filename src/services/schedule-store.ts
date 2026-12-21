@@ -237,11 +237,22 @@ export function canonicalScheduleInputV2(
   };
 }
 
+export const RELATIVE_ZH_DURATION_MINUTES_RE = /^(\d+)\s*分钟后\s*(.*)/;
+export const RELATIVE_ZH_DURATION_HOURS_RE = /^(\d+)\s*小时后\s*(.*)/;
+export const RELATIVE_EN_DURATION_RE = /^(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/i;
+export const RELATIVE_EN_OFFSET_RE = /^in\s+(?:(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)|an?\s+(minute|hour|day))$/i;
+
 /** True when `schedule` is a relative duration expression whose resolved
  *  `parsed.runAt` shifts as wall-clock time advances between retries. */
 export function isRelativeScheduleExpression(schedule: string): boolean {
   const s = schedule.trim();
-  return /^\d+\s*(?:分钟后|小时后)$/.test(s) || /^\d+[smhd]$/i.test(s);
+  const zhMin = s.match(RELATIVE_ZH_DURATION_MINUTES_RE);
+  if (zhMin && !zhMin[2]?.trim()) return true;
+  const zhHr = s.match(RELATIVE_ZH_DURATION_HOURS_RE);
+  if (zhHr && !zhHr[2]?.trim()) return true;
+  if (RELATIVE_EN_DURATION_RE.test(s)) return true;
+  const enOffset = s.match(RELATIVE_EN_OFFSET_RE);
+  return Boolean(enOffset && (enOffset[1] === undefined || Number.parseInt(enOffset[1], 10) > 0));
 }
 
 /** Canonical request input used for create-idempotency replay checks: freezes

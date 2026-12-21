@@ -77,10 +77,10 @@ const appMessage = (openId = 'ou_other_bot', extra: Record<string, unknown> = {}
 });
 
 it.each([
-  ['eligible', 'eligible', 'declined'],
-  ['claimed', 'claimed', 'claimed'],
-  ['prohibited', 'prohibited', 'declined'],
-] as const)('reports an app message with native state %s without granting a proposal', async (state, expected, outcome) => {
+  ['eligible', 'eligible', 'declined', true, true],
+  ['claimed', 'claimed', 'claimed', false, false],
+  ['prohibited', 'prohibited', 'declined', false, false],
+] as const)('separates observation, proposal eligibility, and start gating for a peer app message (%s)', async (state, expected, outcome, delegable, mayPropose) => {
   const { value, delivered, deliver, dir, host } = runtime();
   const disposition = value.native!.begin(message, chatId)!;
   value.tap(receive, appMessage());
@@ -92,17 +92,19 @@ it.each([
   expect(delivered[0]).toMatchObject({
     actor: { kind: 'app', openId: 'ou_other_bot' },
     nativeDisposition: expected, nativeRevision: 0,
-    native: { disposition: outcome, delegable: false, revision: 0 },
+    native: { disposition: outcome, delegable, revision: 0 },
   });
-  expect(deliver.mock.calls[0]?.[3]).toBeUndefined();
+  expect(deliver.mock.calls[0]?.[3]).toBe(mayPropose ? true : undefined);
   const store = new ProposalStore(dir, app);
   try {
     const result = submitProposals(store, pluginId, [{
       eventId: delivered[0]!.id, proposal: { kind: 'start', key: 'app-start', target: {}, input: 'app input' },
     }], now());
-    expect(result[0]?.state).toBe('denied');
-    await drainProposals(store, host, () => [observer], now);
-    expect(host.start).not.toHaveBeenCalled();
+    expect(result[0]?.state).toBe(mayPropose ? 'queued' : 'denied');
+    // Host start gate still governs whether the peer app may actually start a turn.
+    const gatedHost: ProposalHost = { ...host, canStart: () => false };
+    await drainProposals(store, gatedHost, () => [observer], now);
+    expect(gatedHost.start).not.toHaveBeenCalled();
   } finally {
     store.close();
   }
@@ -261,8 +263,9 @@ const event: EventV1 = {
   nativeDisposition: 'eligible', nativeRevision: 0, data: { messageId: message },
 };
 
-it('only gives people a start permit regardless of the replied-to turn', () => {
-  expect(canPropose(observer, event)).toBe(false);
+it('allows admitted peer apps to propose while blocking self messages and plugin-turn reply loops', () => {
+  expect(canPropose(observer, event)).toBe(true);
+  expect(canPropose(observer, { ...event, actor: { kind: 'app', appId: app } })).toBe(false);
   expect(canPropose(observer, { ...event, addressing: { mentionsBot: false, mentionsAll: false, mentioned: [],
     repliesTo: { messageId: 'om_reply', author: 'bot', pluginTurn: true } } })).toBe(false);
   // A person answering the same reply still may.
@@ -297,13 +300,14 @@ async function propose(store: ProposalStore, letter: string /* one hex digit */,
   return { started: start.mock.calls.length === 1, untrusted: (canStart.mock.calls[0] as unknown[] | undefined)?.[1] };
 }
 
-it('checks the sender at start, without talk permission only when the grant says so', async () => {
+it('checks the sender at start, keeping untrusted opt-in strictly for human senders', async () => {
   const store = startStore();
   const bot = { kind: 'app' as const, appId: 'cli_other_bot' };
-  // The untrusted grant widens talk permissions for people only.
-  expect(await propose(store, 'b', observer.grant, { reason: 'not_addressed', talk: 'allowed' }, bot)).toEqual({ started: false });
+  // Peer app is admitted with `untrusted: false` even when `turn.start.untrusted` is granted.
+  expect(await propose(store, 'b', observer.grant, { reason: 'not_addressed', talk: 'allowed' }, bot))
+    .toEqual({ started: true, untrusted: { untrusted: false } });
   expect(await propose(store, 'c', optIn('turn.start.untrusted'), { reason: 'not_addressed', talk: 'allowed' }, bot))
-    .toEqual({ started: false });
+    .toEqual({ started: true, untrusted: { untrusted: false } });
   // A person allowed to talk who addressed nobody: delegable to every grant.
   expect(await propose(store, 'd', observer.grant, { reason: 'not_addressed', talk: 'allowed' }))
     .toEqual({ started: true, untrusted: { untrusted: false } });

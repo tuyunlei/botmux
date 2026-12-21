@@ -97,38 +97,72 @@ export function parseSubmission(value: unknown): Submission {
   return { eventId, proposal };
 }
 
+/** Confirmed pre-write execution switch: the target turn changed before any
+ *  input reached the worker, so the proposal must stay queued and recompute. */
+export class ProposalExecutionChangedError extends Error {
+  readonly code = 'event_proposal_execution_changed';
+  readonly confirmedNotWritten = true;
+  constructor(message = 'event_proposal_execution_changed') {
+    super(message);
+    this.name = 'ProposalExecutionChangedError';
+  }
+}
+
+export interface ExpectedExecutionTuple {
+  sessionId?: string;
+  workerGeneration?: number;
+  turnId?: string;
+  dispatchAttempt?: number;
+  executionKey?: string;
+}
+
 /**
  * How the host delivers an accepted start. An ordinary start (and an append
  * whose session is not running a turn any more) is its own turn, queued after
  * any running one. An append to a session that is running a turn goes in as a
  * message a person sends mid-turn: the worker types it ahead into the running
  * turn or steers it in where the CLI supports that, and otherwise runs it right
- * after. The receipt names which: `appended` or `started`.
+ * after. Neither `appended` nor `started` is claimed before native confirmation.
  */
 export function startDeliveryPlan(
   delivery: StartDelivery | undefined,
-  sessionExecution: boolean | { phase: 'idle' | 'waiting' | 'running'; appendable: boolean; executionKey?: string } | undefined,
-): { queueAfterActiveTurn: boolean; receipt?: 'started'; expectedExecutionKey?: string } {
+  sessionExecution: boolean | {
+    phase: 'idle' | 'waiting' | 'running';
+    appendable: boolean;
+    executionKey?: string;
+    sessionId?: string;
+    workerGeneration?: number;
+    turnId?: string;
+    dispatchAttempt?: number;
+  } | undefined,
+): { queueAfterActiveTurn: boolean; expectedExecutionKey?: string; expectedExecution?: ExpectedExecutionTuple } {
   if (delivery !== 'append') return { queueAfterActiveTurn: true };
-  if (sessionExecution === undefined) return { queueAfterActiveTurn: true, receipt: 'started' };
+  if (sessionExecution === undefined) return { queueAfterActiveTurn: true };
   if (typeof sessionExecution === 'boolean') {
     // Admission is separate from native consumption: never claim `appended`
-    // before the worker confirms `native_input_consumed` / `steer_accepted`.
+    // or `started` before the worker confirms the native event.
     return sessionExecution
       ? { queueAfterActiveTurn: false }
-      : { queueAfterActiveTurn: true, receipt: 'started' };
+      : { queueAfterActiveTurn: true };
   }
   if (sessionExecution.phase === 'running') {
     // Only request live append when the execution is appendable, binding the
-    // plan to its execution key. Omit `receipt` until native consumption confirms.
-    return sessionExecution.appendable
-      ? {
-          queueAfterActiveTurn: false,
-          ...(sessionExecution.executionKey ? { expectedExecutionKey: sessionExecution.executionKey } : {}),
-        }
-      : { queueAfterActiveTurn: true };
+    // plan to its execution tuple. Omit any delivery receipt until confirmed.
+    if (!sessionExecution.appendable) return { queueAfterActiveTurn: true };
+    const expectedExecution: ExpectedExecutionTuple = {
+      ...(sessionExecution.sessionId ? { sessionId: sessionExecution.sessionId } : {}),
+      ...(sessionExecution.workerGeneration !== undefined ? { workerGeneration: sessionExecution.workerGeneration } : {}),
+      ...(sessionExecution.turnId ? { turnId: sessionExecution.turnId } : {}),
+      ...(sessionExecution.dispatchAttempt !== undefined ? { dispatchAttempt: sessionExecution.dispatchAttempt } : {}),
+      ...(sessionExecution.executionKey ? { executionKey: sessionExecution.executionKey } : {}),
+    };
+    return {
+      queueAfterActiveTurn: false,
+      ...(sessionExecution.executionKey ? { expectedExecutionKey: sessionExecution.executionKey } : {}),
+      ...(Object.keys(expectedExecution).length > 0 ? { expectedExecution } : {}),
+    };
   }
-  return { queueAfterActiveTurn: true, receipt: 'started' };
+  return { queueAfterActiveTurn: true };
 }
 
 /** A turn the host started for an accepted proposal carries the proposal ID
