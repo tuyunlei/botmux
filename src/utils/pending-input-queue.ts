@@ -21,6 +21,14 @@ export interface PendingCliInput {
   chatPrompt?: true;
   plainTextPlacement?: string;
   queueAfterActiveTurn?: true;
+  /** Expected active host execution tuple captured when an append proposal was
+   *  planned; verified again right before active-turn steer/write. */
+  expectedHostExecution?: {
+    sessionId?: string;
+    workerGeneration?: number;
+    turnId?: string;
+    dispatchAttempt?: number;
+  };
   /** Bot queue provenance. Followed replies still carry their own serial
    * constraint and remain excluded from isHeldBotInput. */
   foreignBotInput?: true;
