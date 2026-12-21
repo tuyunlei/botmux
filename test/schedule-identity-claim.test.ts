@@ -18,7 +18,9 @@ import { join } from 'node:path';
 import { config } from '../src/config.js';
 import * as scheduler from '../src/core/scheduler.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
-import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
+import { ScheduleAuthorityStore, scheduleAuthorityDbPath } from '../src/services/schedule-authority-store.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import {
   backfillOwnerUnionId,
   createScheduleIdentityClaims,
@@ -568,16 +570,30 @@ describe('claim card buttons', () => {
 
   it('refuses a delegated task: its identity comes from the delegation', async () => {
     const h = harness();
-    scheduler.commitDelegatedTask({
-      params: {
-        id: 'd1d2d3d4', name: 'poll', schedule: 'every 30m', prompt: 'check', workingDir: '/repo',
-        chatId: CHAT, executionPosition: 'top-level', larkAppId: APP,
-      },
-      grantId: 'grant-d1', requestHash: 'hash-d1',
-      control: { openId: ALICE.open, unionId: ALICE.union, runScopes: [], selfManage: false },
-      sourceMessageId: 'om_kickoff', sourceSessionId: 'source-session',
-      targetTurnId: 'om_kickoff', targetGeneration: 1, maxTasksPerTurn: 64,
-    });
+    // Seed a legacy v1 delegated row directly in SQLite (the write chain was removed).
+    const delegatedTask: ScheduledTask = {
+      id: 'd1d2d3d4', name: 'poll', schedule: 'every 30m',
+      parsed: { kind: 'interval', minutes: 30, display: '每 30 分钟' },
+      prompt: 'check', workingDir: '/repo', chatId: CHAT, chatType: 'group',
+      scope: 'chat', executionPosition: 'top-level', larkAppId: APP, enabled: true,
+      createdAt: '2026-10-26T00:00:00.000Z', nextRunAt: '2026-10-26T00:30:00.000Z',
+    };
+    const db = openDatabaseSyncOrThrow(scheduleAuthorityDbPath(dataDir));
+    try {
+      db.prepare(`INSERT INTO schedule_authority_tasks
+        (schema_version, app_id, task_id, kind, state, task_json, canonical_hash,
+         root_repair_provenance, control_open_id, control_union_id, run_scopes_json,
+         self_manage, grant_id, request_hash, source_message_id, source_session_id,
+         target_turn_id, target_generation, created_at, updated_at)
+        VALUES (1, ?, ?, 'delegated', 'active', ?, ?, 'authority', ?, ?, '[]', 0, ?, ?, ?, ?, ?, 1, ?, ?)`)
+        .run(
+          APP, delegatedTask.id, JSON.stringify(delegatedTask),
+          computeInputHash(scheduleStore.canonicalScheduleInput(delegatedTask)),
+          ALICE.open, ALICE.union, 'grant-d1', 'hash-d1',
+          'om_kickoff', 'source-session', 'om_kickoff',
+          delegatedTask.createdAt, delegatedTask.createdAt,
+        );
+    } finally { db.close(); }
     const result = await h.claims.handleCardAction({
       operator: { open_id: BOB.open, union_id: BOB.union },
       action: { value: { action: 'schedule_identity_claim', task_id: 'd1d2d3d4', claim_rev: '' } },

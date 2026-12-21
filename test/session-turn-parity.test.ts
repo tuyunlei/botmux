@@ -1,8 +1,16 @@
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { registerBot } from '../src/bot-registry.js';
+import { config } from '../src/config.js';
+import * as scheduler from '../src/core/scheduler.js';
+import * as scheduleStore from '../src/services/schedule-store.js';
+import { applyManagedScheduleUpdate } from '../src/core/schedule-managed-update.js';
+import { coalesceAutomaticScheduledInputs, mergeQueuedCliInput } from '../src/utils/pending-input-queue.js';
+import { ProposalStore } from '../src/core/plugins/events/proposal-store.js';
+import { startDeliveryPlan } from '../src/core/plugins/events/proposal-contract.js';
+import { canPropose, delegableFor } from '../src/core/plugins/events/proposals.js';
 import {
   activeExecution,
   assertSessionCurrent,
@@ -174,13 +182,16 @@ function makeTask(overrides: Partial<ScheduledTask> & Pick<ScheduledTask, 'id' |
   return {
     name: `task-${overrides.id}`,
     prompt: 'run daily check',
-    cronExpr: '0 9 * * *',
+    schedule: '0 * * * *',
+    parsed: { kind: 'cron', expr: '0 * * * *', display: '0 * * * *' },
+    workingDir: process.cwd(),
+    scope: 'thread',
     enabled: true,
     chatType: 'group',
     executionPosition: 'topic',
     rootMessageId: 'om_root_a',
     createdAt: '2026-12-20T00:00:00.000Z',
-    updatedAt: '2026-12-20T00:00:00.000Z',
+    nextRunAt: '2026-12-20T01:00:00.000Z',
     ...overrides,
   } as ScheduledTask;
 }
@@ -447,10 +458,21 @@ describe('four blocking incident replays', () => {
     }
   });
 
-  it('replays 12-19 cross-group handoff updating patrol in B without leaking to or altering A', () => {
+  it('replays 12-19 cross-group handoff updating patrol in B via applyManagedScheduleUpdate with real nextRunAt and tick', async () => {
+    vi.useFakeTimers();
+    const t0 = Date.parse('2026-12-20T00:00:00.000Z');
+    vi.setSystemTime(t0);
     const dataDir = makeTempDir('bmx-replay-1219-');
+    const prevDataDir = config.session.dataDir;
+    config.session.dataDir = dataDir;
     const store = ScheduleAuthorityStore.open(dataDir);
     try {
+      store.initializeApp('cli_app_a', []);
+      store.initializeApp('cli_app_b', []);
+      scheduler.setScheduleAuthorityStore(store);
+      scheduler.setOwnerFilter('cli_app_b', true);
+      scheduleStore.setScheduleScope('cli_app_b');
+
       const sharedId = '1219abcd';
       const taskA = makeTask({
         id: sharedId,
@@ -458,7 +480,9 @@ describe('four blocking incident replays', () => {
         chatId: 'oc_group_a',
         rootMessageId: 'om_root_a',
         ownerOpenId: 'ou_admin_a',
-        cronExpr: '0 * * * *',
+        schedule: '0 * * * *',
+        parsed: { kind: 'cron', expr: '0 * * * *', display: '0 * * * *' },
+        nextRunAt: '2026-12-20T01:00:00.000Z',
       });
       const taskB = makeTask({
         id: sharedId,
@@ -466,7 +490,9 @@ describe('four blocking incident replays', () => {
         chatId: 'oc_group_b',
         rootMessageId: 'om_root_b',
         ownerOpenId: 'ou_admin_b',
-        cronExpr: '0 * * * *',
+        schedule: '0 * * * *',
+        parsed: { kind: 'cron', expr: '0 * * * *', display: '0 * * * *' },
+        nextRunAt: '2026-12-20T01:00:00.000Z',
       });
       store.createDirect(taskA, {
         turnId: 'om_seed_a',
@@ -486,6 +512,7 @@ describe('four blocking incident replays', () => {
         managementScope: 'thread',
         fixedRootMessageId: 'om_root_b',
       });
+      scheduleStore.projectAuthoritativeTask(taskB, 'cli_app_b');
 
       const sessionB = makeLiveDaemonSession({
         sessionId: 'sess_b',
@@ -515,7 +542,7 @@ describe('four blocking incident replays', () => {
         targetRootMessageId: 'om_root_a',
       }, 'update')).toMatchObject({ ok: false, status: 404 });
 
-      // B updates B's patrol task and preserves B's original owner audit.
+      // B updates B's patrol task through the real managed update pipeline.
       expect(assertUpdateScope(scopeB, {
         taskId: sharedId,
         installationKey: bindingB.installationKey,
@@ -536,28 +563,33 @@ describe('four blocking incident replays', () => {
         targetRootMessageId: 'om_root_b',
       })).toEqual({ ok: true });
 
-      const updatedB = store.updateTask(
-        'cli_app_b',
-        sharedId,
-        current => ({ ...current, cronExpr: '*/15 * * * *' }),
-        undefined,
-        undefined,
-        {
-          sessionId: 'sess_b',
-          turnId: 'bridge_handoff_from_a',
-          workerGeneration: 3,
-          action: 'update',
-        },
-      )!;
-      expect(updatedB.cronExpr).toBe('*/15 * * * *');
+      const updated = applyManagedScheduleUpdate(sharedId, 'cli_app_b', { schedule: '*/15 * * * *' });
+      expect(updated.ok).toBe(true);
+      const updatedB = store.getRecord('cli_app_b', sharedId)!.task;
+      expect(updatedB.schedule).toBe('*/15 * * * *');
+      expect(updatedB.parsed.expr).toBe('*/15 * * * *');
+      expect(updatedB.nextRunAt).toBe('2026-12-20T00:15:00.000Z');
       expect(updatedB.ownerOpenId).toBe('ou_admin_b');
-      expect(store.getRecord('cli_app_a', sharedId)?.task.cronExpr).toBe('0 * * * *');
+      expect(scheduleStore.getTask(sharedId, 'cli_app_b')?.nextRunAt).toBe('2026-12-20T00:15:00.000Z');
+      expect(store.getRecord('cli_app_a', sharedId)?.task.schedule).toBe('0 * * * *');
+      expect(store.getRecord('cli_app_a', sharedId)?.task.nextRunAt).toBe('2026-12-20T01:00:00.000Z');
+
+      const executed: string[] = [];
+      scheduler.setExecuteCallback(async task => { executed.push(task.larkAppId + ':' + task.id); });
+      vi.setSystemTime(Date.parse('2026-12-20T00:15:00.001Z'));
+      await scheduler.runSchedulerTickNow();
+      expect(executed).toEqual(['cli_app_b:1219abcd']);
+      expect(store.getRecord('cli_app_b', sharedId)?.task.nextRunAt).toBe('2026-12-20T00:30:00.000Z');
     } finally {
+      scheduler.setExecuteCallback(undefined as any);
+      scheduler.setScheduleAuthorityStore(null);
       store.close();
+      config.session.dataDir = prevDataDir;
+      vi.useRealTimers();
     }
   });
 
-  it('replays 12-20/21 concurrent items with pluginsActive never coalescing or overwriting snapshots', () => {
+  it('replays 12-20/21 concurrent items with pluginsActive never coalescing, merging, or reordering FIFO', () => {
     const batches = new PrewriteBatches();
     const head = {
       turnId: 'om_item_a',
@@ -577,9 +609,33 @@ describe('four blocking incident replays', () => {
     expect(head.turnId).toBe('om_item_a');
     expect(pending[0]?.turnId).toBe('om_item_b');
     expect(batches.members('om_item_a')).toEqual([]);
+    expect(mergeQueuedCliInput([head], next, { pluginsActive: true })).toBe(false);
+
+    // Duplicate automatic scheduled delivery preserves first item's FIFO slot and merges recovery ids.
+    const dupTurnId = 'schedule:a1b2c3d4:11111111-1111-4111-8111-111111111111';
+    const dupA1 = {
+      turnId: dupTurnId,
+      content: 'sched A1',
+      queueAfterActiveTurn: true,
+      scheduledRun: { taskId: 'a1b2c3d4', runId: 'run-1', turnId: dupTurnId, trigger: 'scheduler' as const, silent: false },
+      unsentInputRecovery: { ids: ['r1'], savedAtMs: 10 },
+    };
+    const midB = { turnId: 'om_b', content: 'ordinary B' };
+    const dupA2 = {
+      turnId: dupTurnId,
+      content: 'sched A2',
+      queueAfterActiveTurn: true,
+      scheduledRun: { taskId: 'a1b2c3d4', runId: 'run-1', turnId: dupTurnId, trigger: 'scheduler' as const, silent: false },
+      unsentInputRecovery: { ids: ['r2'], savedAtMs: 20 },
+    };
+    const queue = [dupA1, midB, dupA2];
+    const dropped = coalesceAutomaticScheduledInputs(queue);
+    expect(queue.map(i => i.turnId)).toEqual([dupTurnId, 'om_b']);
+    expect(dropped).toEqual([dupA2]);
+    expect(dupA1.unsentInputRecovery).toEqual({ ids: ['r1', 'r2'], savedAtMs: 10 });
   });
 
-  it('replays Router busy append via activeExecution without activeInteractiveTurn', () => {
+  it('replays Router busy append requiring native confirmation before writing appended and admitting app proposals without loops', () => {
     const { ds } = makeLiveDaemonSession({
       turnId: 'bg_wake_append',
       workerGeneration: 7,
@@ -592,7 +648,8 @@ describe('four blocking incident replays', () => {
       },
     });
     expect(ds.activeInteractiveTurn).toBeUndefined();
-    expect(activeExecution(ds)).toMatchObject({
+    const exec = activeExecution(ds)!;
+    expect(exec).toMatchObject({
       sessionId: 'sess_parity',
       workerGeneration: 7,
       turnId: 'bg_wake_append',
@@ -600,6 +657,69 @@ describe('four blocking incident replays', () => {
       phase: 'running',
       appendable: true,
     });
+    // Plan omits `receipt` until native consumption actually confirms `appended`.
+    expect(startDeliveryPlan('append', exec)).toEqual({
+      queueAfterActiveTurn: false,
+      expectedExecutionKey: 'bg_wake_append#2',
+    });
+
+    // Confirming native consumption records `delivery: 'appended'` in ProposalStore.
+    const dataDir = makeTempDir('bmx-proposal-confirm-');
+    const pStore = new ProposalStore(dataDir, 'cli_app_a');
+    try {
+      const now = 1_795_555_000_000;
+      const ev = {
+        schemaVersion: 1 as const,
+        id: 'b'.repeat(64),
+        seq: 1,
+        source: { kind: 'feishu' as const, appId: 'cli_app_a' },
+        scope: { kind: 'chat' as const, id: 'oc_group_a' },
+        providerType: 'im.message.receive_v1',
+        kind: 'message.received' as const,
+        partition: 'oc_group_a',
+        receivedAt: now,
+        provenance: 'live' as const,
+        actor: { kind: 'app' as const, appId: 'cli_peer_app', openId: 'ou_peer_bot' },
+        subject: { kind: 'message' as const, id: 'om_peer_1' },
+        nativeDisposition: 'eligible' as const,
+        nativeRevision: 0,
+        data: { messageId: 'om_peer_1' },
+      };
+      pStore.beginNative('om_peer_1', 'oc_group_a', now);
+      pStore.settleNative('om_peer_1', 'eligible', now, 0, now);
+      pStore.permit('router', ev, now);
+      const res = pStore.enqueue('router', {
+        eventId: ev.id,
+        proposal: { kind: 'start', key: 'k1', target: { sessionId: 'sess_parity' }, input: 'hi', delivery: 'append' },
+      }, now);
+      expect(pStore.beginEffect(res.id)).toBe(true);
+      pStore.finish(res.id, 'accepted', { turnId: `trg_proposal_${res.id}`, sessionId: 'sess_parity' });
+      pStore.confirmDelivery(res.id, 'appended', { hostTurnId: 'bg_wake_append' });
+      expect(pStore.enqueue('router', {
+        eventId: ev.id,
+        proposal: { kind: 'start', key: 'k1', target: { sessionId: 'sess_parity' }, input: 'hi', delivery: 'append' },
+      }, now).details).toMatchObject({ delivery: 'appended', hostTurnId: 'bg_wake_append' });
+
+      const grant = [{
+        events: ['im.message.receive_v1'],
+        scope: { chats: ['oc_group_a'] },
+        capabilities: ['observe' as const, 'turn.start' as const, 'turn.append' as const],
+      }];
+      const observer = {
+        pluginId: 'router',
+        types: new Set(['im.message.receive_v1']),
+        proposeTypes: new Set(['im.message.receive_v1']),
+        grant,
+      };
+      expect(canPropose(observer, ev)).toBe(true);
+      expect(delegableFor(grant, ev, { state: 'eligible', reason: null, talk: 'allowed' })).toBe(true);
+      // Anti-loop guard: app reply to a pluginTurn stays rejected.
+      const loopEv = { ...ev, addressing: { repliesTo: { pluginTurn: true } } };
+      expect(canPropose(observer, loopEv)).toBe(false);
+      expect(delegableFor(grant, loopEv, { state: 'eligible', reason: null, talk: 'allowed' })).toBe(false);
+    } finally {
+      pStore.close();
+    }
 
     // Waiting-only or rotated worker generation cannot falsely report appendable execution.
     ds.activeExecutionState = {
@@ -609,6 +729,10 @@ describe('four blocking incident replays', () => {
       appendable: false,
     };
     expect(activeExecution(ds)?.appendable).toBe(false);
+    expect(startDeliveryPlan('append', activeExecution(ds))).toEqual({
+      queueAfterActiveTurn: true,
+      receipt: 'started',
+    });
 
     ds.managedTurnOrigin = undefined;
     ds.activeExecutionState = {

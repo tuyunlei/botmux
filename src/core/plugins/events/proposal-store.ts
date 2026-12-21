@@ -191,6 +191,19 @@ export class ProposalStore {
       .run(state, details ? JSON.stringify(details) : null, id);
   }
 
+  /** Record a native delivery receipt (`appended`/`started`) once the worker
+   *  confirms consumption, without overwriting earlier receipt metadata. */
+  confirmDelivery(id: string, delivery: 'appended' | 'started', extra?: Record<string, string>): void {
+    this.transaction(() => {
+      const row = this.db.prepare("SELECT details FROM effects WHERE id=? AND state='accepted'").get(id) as { details: string | null } | undefined;
+      if (!row) return;
+      const existing = row.details ? JSON.parse(row.details) as Record<string, string> : {};
+      const next = { ...existing, ...(extra ?? {}), delivery };
+      this.db.prepare("UPDATE effects SET details=? WHERE id=? AND state='accepted'")
+        .run(JSON.stringify(next), id);
+    });
+  }
+
   recover(): void {
     // An external write may have succeeded before a receipt was committed.
     // A queued command never crossed that boundary and is safe to run.
