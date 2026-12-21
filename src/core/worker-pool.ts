@@ -36347,19 +36347,29 @@ function setupWorkerHandlers(
         }
         // Native proof upgrades the phase, but a submitted turn is still owned
         // work until its terminal: reclaim must wait for that boundary too.
-        if (msg.absorbedIntoTurnId && msg.absorbedIntoTurnId !== msg.turnId) {
+        {
           const proposalId = proposalIdFromTurnId(msg.turnId);
           if (proposalId && hasProposalStore(config.session.dataDir, ds.larkAppId)) {
+            const isAppended = !!msg.absorbedIntoTurnId && msg.absorbedIntoTurnId !== msg.turnId;
             let pStore: ProposalStore | undefined;
             try {
               pStore = new ProposalStore(config.session.dataDir, ds.larkAppId);
-              pStore.confirmDelivery(proposalId, 'appended', { hostTurnId: msg.absorbedIntoTurnId });
+              pStore.confirmDelivery(proposalId, isAppended ? 'appended' : 'started', {
+                hostTurnId: isAppended ? msg.absorbedIntoTurnId! : msg.turnId,
+                sessionId: ds.session.sessionId,
+                workerGeneration: String(workerGeneration),
+                ...((isAppended ? msg.absorbedIntoDispatchAttempt : msg.dispatchAttempt) !== undefined
+                  ? { dispatchAttempt: String(isAppended ? msg.absorbedIntoDispatchAttempt : msg.dispatchAttempt) }
+                  : {}),
+              });
             } catch (error) {
-              logger.warn(`[${t}] Failed to confirm proposal append receipt for ${proposalId}: ${String(error)}`);
+              logger.warn(`[${t}] Failed to confirm proposal ${isAppended ? 'append' : 'start'} receipt for ${proposalId}: ${String(error)}`);
             } finally {
               try { pStore?.close(); } catch { /* ignore */ }
             }
           }
+        }
+        if (msg.absorbedIntoTurnId && msg.absorbedIntoTurnId !== msg.turnId) {
           const hasCrossChat = !!(ds.session.turnReplyContexts?.[msg.turnId]?.crossChatOrigin
             || ds.session.replyTargets?.[msg.turnId]?.crossChatOrigin);
           // 原生网关（企微/钉钉/riff）的 http-virtual 会话按 IM 路由创建：一个
@@ -42464,7 +42474,11 @@ function setupWorkerHandlers(
             let pStore: ProposalStore | undefined;
             try {
               pStore = new ProposalStore(config.session.dataDir, ds.larkAppId);
-              pStore.confirmDelivery(proposalId, 'appended', { hostTurnId: msg.appTurnId });
+              pStore.confirmDelivery(proposalId, 'appended', {
+                hostTurnId: msg.appTurnId,
+                sessionId: ds.session.sessionId,
+                workerGeneration: String(workerGeneration),
+              });
             } catch (error) {
               logger.warn(`[${t}] Failed to confirm proposal steer receipt for ${proposalId}: ${String(error)}`);
             } finally {

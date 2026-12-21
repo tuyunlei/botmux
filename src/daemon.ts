@@ -838,7 +838,8 @@ import {
 import { createProductionDraftLaunchDeps, createProductionWorkflowDraftService, installWorkflowDraftService } from './core/workflow-draft-daemon.js';
 import { AbortDeadlineError, hasExactSafeJsonKeys, ipcRoute, isTrustedHostIpcRequest, JsonBodyTooLargeError, jsonRes, readJsonBody, runWithAbortDeadline, setBotName, setLarkAppId, setDecisionBoardService, setSuperAgentService, setProjectCardRuntimeObserver, startIpcServer, setBotRenamer, setBotAvatarChanger, setBotDescriptionManager, armCoreOnlyReadinessGate, setCoreOnlyReady, setSupervisorShutdownHandler, setCrossPrincipalInterruptionDisableHandler, setDurableSessionLifecycleHandler, setDurableSessionListHandler, setDurableSessionSendHandler, setInternalTaskControlHandler, setInternalTaskReportHandler, setInternalTaskAuthorityResolver, resolveRegisteredInternalTaskAuthority, setCardClickTurnPoster, productionWorkflowDraftClarifier, productionWorkflowDraftProjects, productionWorkflowDraftSessionBinder, sessionCliIpcAuth, type DurableSessionSendRequest, type DurableSessionSendResult } from './core/dashboard-ipc-server.js';
 import { assertSelfContinueTurnCurrent, admitSelfContinueTurn, SelfContinueAdmissionController, normalizeSelfContinueKey, resolveSelfContinueDispatchTarget, SelfContinuePreWriteError } from './core/self-continue-budget.js';
-import { bindTurnCausalActivityKey, resolveSessionCausalActivityKey } from './core/schedule-follow-active.js';
+import { reserveTurnCausalActivityKey, resolveSessionCausalActivityKey } from './core/schedule-follow-active.js';
+import { armSilentScheduledTurn, disarmSilentScheduledTurn } from './core/silent-schedule-turns.js';
 import {
   SUPERAGENT_ROUTER_CALLBACK_ROUTE,
   SUPERAGENT_WORKER_DELIVER_ROUTE,
@@ -4765,6 +4766,9 @@ async function promoteMaterializedTaskPositionSession(
           runId: run.runId,
           sessionId: ds.session.sessionId,
           workerGeneration: ds.workerGeneration ?? 0,
+          expectedRunId: run.runId,
+          expectedSessionId: ds.session.sessionId,
+          expectedGeneration: ds.workerGeneration ?? 0,
         });
       }
       ds.session.deferredScheduleRun = undefined;
@@ -4924,6 +4928,9 @@ function scheduleDeferredScheduleSettlement(
             runId: ds.session.deferredScheduleRun.runId,
             sessionId: ds.session.sessionId,
             workerGeneration: ds.workerGeneration ?? 0,
+            expectedRunId: ds.session.deferredScheduleRun.runId,
+            expectedSessionId: ds.session.sessionId,
+            expectedGeneration: ds.workerGeneration ?? 0,
           });
         }
         return;
@@ -12984,14 +12991,22 @@ function projectDaemonTaskScope(
   const threadRootOwnership = sessionScope.scopeKind === 'chat' && pos === 'topic'
     ? resolveThreadRootOwnershipForChatSession(ds, targetRoot)
     : undefined;
-  const activeRunAnchor = binding?.activeRunId && binding.activeRunChatId
+  const anchorRunId = binding?.activeRunId
+    ?? (record.state === 'revoked' && action === 'remove' ? binding?.revokedActiveRunId : null);
+  const anchorChatId = binding?.activeRunId
+    ? binding.activeRunChatId
+    : (record.state === 'revoked' && action === 'remove' ? binding?.revokedActiveRunChatId : null);
+  const anchorRoot = binding?.activeRunId
+    ? binding.activeRunRootMessageId
+    : (record.state === 'revoked' && action === 'remove' ? binding?.revokedActiveRunRootMessageId : null);
+  const activeRunAnchor = anchorRunId && anchorChatId
     ? {
         installationKey,
         appId: task.larkAppId ?? sessionScope.appId,
-        chatId: binding.activeRunChatId,
+        chatId: anchorChatId,
         taskId: task.id,
         spaceKey,
-        rootMessageId: binding.activeRunRootMessageId ?? null,
+        rootMessageId: anchorRoot ?? null,
         active: true,
       }
     : undefined;
@@ -13639,35 +13654,35 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
     if (resolved.mode !== 'session') {
       return jsonRes(res, 400, { ok: false, error: 'invalid_schedule_mutation' });
     }
-    const allRecords = scheduleAuthorityStore.listRecords(appId);
-    const bySession = allRecords.filter(record =>
-      record.scopeBinding?.activeRunId
-      && record.scopeBinding.activeRunSessionId === resolved.authority.sessionId
-      && record.scopeBinding.activeRunChatId === resolved.sessionScope.chatId
-      && (!resolved.sessionScope.rootMessageId
-        || record.scopeBinding.activeRunRootMessageId === null
-        || record.scopeBinding.activeRunRootMessageId === undefined
-        || record.scopeBinding.activeRunRootMessageId === resolved.sessionScope.rootMessageId),
-    );
-    const selfFromTurn = parseScheduledTurnId(resolved.authority.turnId);
-    if (bySession.length === 1) {
-      id = bySession[0]!.task.id;
-    } else if (bySession.length > 1) {
+    const turnId = resolved.authority.turnId;
+    const session = resolved.ds?.session;
+    const boundRun = turnId && session?.scheduledRuns
+      ? session.scheduledRuns[turnId]
+      : undefined;
+    const outstanding = turnId && session?.scheduledRunOutstanding
+      ? session.scheduledRunOutstanding[turnId] === true
+      : undefined;
+    const activeSingleRun = !boundRun && turnId && session?.scheduledRun?.turnId === turnId
+      ? session.scheduledRun
+      : undefined;
+    const turnRun = boundRun && outstanding !== false ? boundRun : activeSingleRun;
+    const selfFromTurn = parseScheduledTurnId(turnId);
+    if (turnRun?.taskId && selfFromTurn && turnRun.taskId !== selfFromTurn) {
       return jsonRes(res, 400, { ok: false, error: 'schedule_self_ambiguous' });
-    } else if (selfFromTurn) {
-      id = selfFromTurn;
-    } else {
-      const candidates = allRecords.filter(record =>
-        record.scopeBinding?.activeRunId
-        && record.scopeBinding.activeRunChatId === resolved.sessionScope.chatId
-        && (!resolved.sessionScope.rootMessageId
-          || record.scopeBinding.activeRunRootMessageId === resolved.sessionScope.rootMessageId),
-      );
-      if (candidates.length !== 1) {
+    }
+    const candidateId = turnRun?.taskId || selfFromTurn;
+    if (!candidateId) {
+      return jsonRes(res, 400, { ok: false, error: 'schedule_self_ambiguous' });
+    }
+    const candidateRecord = scheduleAuthorityStore.getRecord(appId, candidateId);
+    if (turnRun?.runId && candidateRecord?.scopeBinding?.activeRunId) {
+      if (candidateRecord.scopeBinding.activeRunId !== turnRun.runId
+        || (candidateRecord.scopeBinding.activeRunSessionId
+          && candidateRecord.scopeBinding.activeRunSessionId !== resolved.authority.sessionId)) {
         return jsonRes(res, 400, { ok: false, error: 'schedule_self_ambiguous' });
       }
-      id = candidates[0]!.task.id;
     }
+    id = candidateId;
   }
   if (!id) return jsonRes(res, 400, { ok: false, error: 'invalid_schedule_mutation' });
 
@@ -13692,7 +13707,7 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
     return jsonRes(res, 404, { ok: false, error: 'schedule_not_found' });
   }
 
-  const expectedFingerprint = scheduleTaskRevisionFingerprint(authority.task);
+  const expectedFingerprint = scheduleTaskRevisionFingerprint(authority.task, authority.scopeBinding?.activeRunVersion ?? 0);
   const auditEntry = resolved.mode === 'session'
     ? {
         sessionId: resolved.authority.sessionId,
@@ -15211,30 +15226,56 @@ ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, para
       freshTurnId: `self:${randomUUID()}`,
       now: Date.now(),
       deliver: async turnId => {
-        bindTurnCausalActivityKey(ds.session, turnId, originCausalKey);
         if (target.mode === 'direct_worker') {
           try { assertSelfContinueTurnCurrent(ds, activeSessions, admission.snapshot); }
           catch (err) { throw new SelfContinuePreWriteError(err instanceof Error ? err.message : String(err)); }
+          const rollbackCausal = reserveTurnCausalActivityKey(ds.session, turnId, originCausalKey);
+          const originReplyCtx = ds.session.turnReplyContexts?.[activeTurnId];
+          const hadTurnReplyCtx = !!ds.session.turnReplyContexts
+            && Object.prototype.hasOwnProperty.call(ds.session.turnReplyContexts, turnId);
+          if (originReplyCtx && !hadTurnReplyCtx) {
+            ds.session.turnReplyContexts = {
+              ...(ds.session.turnReplyContexts ?? {}),
+              [turnId]: originReplyCtx,
+            };
+          }
+          armSilentScheduledTurn(ds, turnId);
           const accepted = sendWorkerInput(ds, prompt, turnId, { queueAfterActiveTurn: true });
-          if (!accepted) throw new SelfContinuePreWriteError('no_writable_session');
+          if (!accepted) {
+            disarmSilentScheduledTurn(ds, turnId);
+            if (originReplyCtx && !hadTurnReplyCtx && ds.session.turnReplyContexts) {
+              delete ds.session.turnReplyContexts[turnId];
+            }
+            rollbackCausal();
+            throw new SelfContinuePreWriteError('no_writable_session');
+          }
           return { sessionId: ds.session.sessionId, created: false };
         }
-        return withBotTurnAdmission(ds.larkAppId, () => deliverOwnerBatchTurn({
-          larkAppId: ds.larkAppId,
-          chatId: target.chatId,
-          turnId,
-          prompt,
-          announcement: { texts: [], images: [] },
-          attachments: [],
-          sessionTitle: 'self-continue',
-          expectedSessionId: ds.session.sessionId,
-          ...(target.threadRootId ? { threadRootId: target.threadRootId } : {}),
-          silent: true,
-          queueAfterActiveTurn: true,
-        }, activeSessions, refreshCliVersion, {
-          prepareTurnIdentity: (session, id) => prepareTurnCliIdentity(session, id),
-          assertTurnAdmission: session => assertSelfContinueTurnCurrent(session, activeSessions, admission.snapshot),
-        }));
+        const rollbackCausal = reserveTurnCausalActivityKey(ds.session, turnId, originCausalKey);
+        try {
+          return await withBotTurnAdmission(ds.larkAppId, () => deliverOwnerBatchTurn({
+            larkAppId: ds.larkAppId,
+            chatId: target.chatId,
+            turnId,
+            prompt,
+            announcement: { texts: [], images: [] },
+            attachments: [],
+            sessionTitle: 'self-continue',
+            expectedSessionId: ds.session.sessionId,
+            ...(target.threadRootId ? { threadRootId: target.threadRootId } : {}),
+            silent: true,
+            queueAfterActiveTurn: true,
+          }, activeSessions, refreshCliVersion, {
+            prepareTurnIdentity: (session, id) => prepareTurnCliIdentity(session, id),
+            assertTurnAdmission: session => assertSelfContinueTurnCurrent(session, activeSessions, admission.snapshot),
+          }));
+        } catch (err) {
+          if (err instanceof SelfContinuePreWriteError
+            || (typeof err === 'object' && err !== null && (err as { confirmedNotWritten?: unknown }).confirmedNotWritten === true)) {
+            rollbackCausal();
+          }
+          throw err;
+        }
       },
     });
     if (!admitted.ok) {
@@ -40787,18 +40828,6 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       scheduler.repairAuthoritativePreconditionBindings(cfg.larkAppId, authoritativeTasks);
     }
     scheduleStore.replaceAuthoritativeProjection(authoritativeTasks, cfg.larkAppId);
-    scheduler.flushPendingSidecars(cfg.larkAppId);
-    scheduler.reconcileActiveRunAnchors(cfg.larkAppId, entry => {
-      if (!entry.sessionId) return false;
-      const live = findActiveBySessionId(entry.sessionId);
-      if (!live || live.session.status !== 'active') return false;
-      const outstanding = live.session.scheduledRunOutstanding;
-      const runs = live.session.scheduledRuns;
-      if (outstanding && runs) {
-        return Object.keys(outstanding).some(turnId => runs[turnId]?.taskId === entry.taskId && runs[turnId]?.runId === entry.runId);
-      }
-      return live.session.scheduledRun?.taskId === entry.taskId && live.session.scheduledRun?.runId === entry.runId;
-    });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     logger.error(
@@ -43626,7 +43655,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           // uses `activeExecution(target)` instead of `activeInteractiveTurn`.
           const lockedTarget = route?.session ?? (sessionId ? findActiveBySessionId(sessionId) : undefined);
           if (sessionId && (!lockedTarget || lockedTarget.chatId !== chatId || lockedTarget.larkAppId !== cfg.larkAppId)) return;
-          const plan = startDeliveryPlan(intent.delivery, activeExecution(lockedTarget));
+          const lockedExec = activeExecution(lockedTarget);
+          const plan = startDeliveryPlan(intent.delivery, lockedExec);
           const currentRequester = () => verifiedProposalCaller(event, cfg.larkAppId, trusted,
             (chat, openId, unionId) => evaluateTalk(cfg.larkAppId, chat, openId, undefined, unionId, 'group').allowed);
           const delegatedMessageCaller = currentRequester();
@@ -43649,8 +43679,20 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             authorized: () => authorized(),
           }));
           if (result.ok && result.action !== 'ignored' && result.triggerId && result.target?.sessionId) {
-            return { turnId: result.triggerId, sessionId: result.target.sessionId, chatId,
-              ...(plan.receipt ? { delivery: plan.receipt } : {}) };
+            return {
+              turnId: result.triggerId,
+              sessionId: result.target.sessionId,
+              chatId,
+              ...(plan.expectedExecutionKey ? { expectedExecutionKey: plan.expectedExecutionKey } : {}),
+              ...(plan.expectedExecution?.turnId ? { expectedHostTurnId: plan.expectedExecution.turnId } : {}),
+              ...(plan.expectedExecution?.sessionId ? { expectedSessionId: plan.expectedExecution.sessionId } : {}),
+              ...(plan.expectedExecution?.workerGeneration !== undefined
+                ? { expectedWorkerGeneration: String(plan.expectedExecution.workerGeneration) }
+                : {}),
+              ...(plan.expectedExecution?.dispatchAttempt !== undefined
+                ? { expectedDispatchAttempt: String(plan.expectedExecution.dispatchAttempt) }
+                : {}),
+            };
           }
           if (result.errorCode === 'trigger_failed' || result.errorCode === 'no_output') throw new Error('event_proposal_dispatch_unconfirmed');
         },
@@ -44390,6 +44432,30 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     // reconnecting ask hook that raced the restore got retryable 503s until here.
     markSessionsRestored: () => {
       sessionsRestored = true;
+      if (scheduleAuthorityStore) {
+        scheduler.reconcileActiveRunAnchors(cfg.larkAppId, entry => {
+          if (!entry.sessionId) return false;
+          if (idempotencyQuarantinedSessionIds.has(entry.sessionId)) return true;
+          const live = findActiveBySessionId(entry.sessionId);
+          if (!live) {
+            // Defer clearing while a persisted session is still active (unknown restore state).
+            try {
+              const persisted = sessionStore.getSession(entry.sessionId);
+              if (persisted?.status === 'active') return true;
+            } catch {
+              return true;
+            }
+            return false;
+          }
+          if (live.session.status !== 'active') return false;
+          const outstanding = live.session.scheduledRunOutstanding;
+          const runs = live.session.scheduledRuns;
+          if (outstanding && runs) {
+            return Object.keys(outstanding).some(turnId => runs[turnId]?.taskId === entry.taskId && runs[turnId]?.runId === entry.runId);
+          }
+          return live.session.scheduledRun?.taskId === entry.taskId && live.session.scheduledRun?.runId === entry.runId;
+        });
+      }
       const askRecoveryTimer = setInterval(() => { void explicitAskContinuation.sweep(); }, 5000);
       askRecoveryTimer.unref();
       void explicitAskContinuation.sweep();
@@ -45259,16 +45325,29 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     })().catch(error => logger.warn(`[schedule-auth] creation precheck failed: ${error instanceof Error ? error.message : String(error)}`));
   });
 
-  scheduler.setScheduleRemovedObserver(task => {
+  scheduler.setScheduleRemovedObserver(async (task, meta) => {
     const appId = task.larkAppId ?? task.creatorLarkAppId;
     const transport = appId ? getBot(appId).config.larkTransport : undefined;
-    if (!appId || transport?.mode !== 'hosted') return;
-    void revokeHostedSchedule({ appId, scheduleId: task.id }, { platformUrl: transport.platformUrl }).then(result => {
-      if (!result.ok && result.reason !== 'not_deployed') {
-        logger.warn(`[schedule-hosted] task=${task.id} registration not revoked: ${result.reason === 'failed' ? result.detail : result.reason}`);
-      }
-    });
+    if (!appId || transport?.mode !== 'hosted') return true;
+    const result = await revokeHostedSchedule(
+      {
+        appId,
+        scheduleId: task.id,
+        ...(meta?.idempotencyKey ? { idempotencyKey: meta.idempotencyKey } : {}),
+      },
+      { platformUrl: transport.platformUrl },
+    );
+    if (!result.ok && result.reason !== 'not_deployed') {
+      logger.warn(`[schedule-hosted] task=${task.id} registration not revoked: ${result.reason === 'failed' ? result.detail : result.reason}`);
+      return false;
+    }
+    return true;
   });
+  // Replay durable sidecars only after the removal observer is registered so
+  // committed revocations never lose their hosted-revoke notification on boot.
+  if (scheduleAuthorityStore) {
+    scheduler.flushPendingSidecars(cfg.larkAppId);
+  }
 
   // Opt-in owner notifications (`schedule add --notify`); target and wording
   // are decided in schedule-until-done.ts. An unavailable transport must throw

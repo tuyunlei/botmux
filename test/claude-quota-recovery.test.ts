@@ -30,14 +30,18 @@ describe('Claude quota recovery in the daemon session record', () => {
     expect(pick()).toBe(first);
   });
 
-  it('survives a restart and permits one named human attempt after the deadline', () => {
+  it('survives a restart and permits one automatic attempt after the deadline while requiring changed login before/after', () => {
     const initial = advanceClaudeQuota(undefined, { kind: 'refused', refusal: a }, a.at);
     const restored = JSON.parse(JSON.stringify(initial));
     expect(advanceClaudeQuota(restored, { kind: 'observe' }, 2_000)).toEqual(initial);
     expect(advanceClaudeQuota(restored, menu, 4_999)).toEqual(initial);
-    const claimed = advanceClaudeQuota(restored, menu, 5_000);
-    expect(claimed?.active?.claim).toEqual({ id: 'permit-a', at: 5_000, turnId: 'human' });
-    expect(advanceClaudeQuota(claimed, { ...menu, requestId: 'second' }, 6_000)).toBe(claimed);
+    // Without automatic flag or a proven login change, non-automatic menu stays denied even past reset.
+    expect(advanceClaudeQuota(restored, menu, 5_000)).toEqual(initial);
+    expect(advanceClaudeQuota(restored, { ...menu, login: 'a' }, 5_000)).toEqual(initial);
+    const autoMenu = { ...menu, automatic: true } as const;
+    const claimed = advanceClaudeQuota(restored, autoMenu, 5_000);
+    expect(claimed?.active?.claim).toEqual({ id: 'permit-a', at: 5_000, turnId: 'human', automatic: true });
+    expect(advanceClaudeQuota(claimed, { ...autoMenu, requestId: 'second' }, 6_000)).toBe(claimed);
     expect(advanceClaudeQuota(claimed, { kind: 'answered', at: 6_100, nativeId: a.nativeId }, 6_100)).toBe(claimed);
     const attempted = advanceClaudeQuota(claimed, { kind: 'attempted', episodeId: a.id, claimId: 'permit-a', turnId: 'human', at: 6_000 }, 6_000);
     expect(advanceClaudeQuota(attempted, { kind: 'answered', at: 6_100, nativeId: a.nativeId }, 6_100))
@@ -91,8 +95,9 @@ describe('Claude quota recovery in the daemon session record', () => {
 
   it('returns unused or failed grants without leaving claim fields behind', () => {
     const initial = advanceClaudeQuota(undefined, { kind: 'refused', refusal: a }, a.at)!;
-    const claimed = advanceClaudeQuota(initial, { ...menu, runtime: 'w1:1' }, 5_000);
-    expect(claimed?.active?.claim).toEqual({ id: 'permit-a', at: 5_000, turnId: 'human', runtime: 'w1:1' });
+    const auto = { ...menu, automatic: true, runtime: 'w1:1' } as const;
+    const claimed = advanceClaudeQuota(initial, auto, 5_000);
+    expect(claimed?.active?.claim).toEqual({ id: 'permit-a', at: 5_000, turnId: 'human', runtime: 'w1:1', automatic: true });
     // The same runtime keeps it; a replacement worker or CLI generation returns it.
     expect(advanceClaudeQuota(claimed, { kind: 'observe', runtime: 'w1:1' }, 5_001)).toBe(claimed);
     expect(advanceClaudeQuota(claimed, { kind: 'observe', runtime: 'w2:1' }, 5_001)).toEqual(initial);
@@ -108,7 +113,7 @@ describe('Claude quota recovery in the daemon session record', () => {
     const attempted = advanceClaudeQuota(claimed, { kind: 'attempted', episodeId: a.id, claimId: 'permit-a', turnId: 'human', at: 5_010 }, 5_010);
     expect(advanceClaudeQuota(attempted, { kind: 'observe' }, 9_000)).toBe(attempted);
     const back = advanceClaudeQuota(attempted, { kind: 'released', episodeId: a.id, claimId: 'permit-a' }, 5_020);
-    expect(back).toEqual({ active: { ...a, lastAttemptAt: 5_010 } });
+    expect(back).toEqual({ active: { ...a, automaticAttempted: true, lastAttemptAt: 5_010 } });
     expect(advanceClaudeQuota(back, { kind: 'refused', refusal: { ...a, id: 'late', at: 5_005 } }, 5_030)).toBe(back);
     const renewed = { ...a, id: 'after-attempt', at: 5_040 };
     expect(advanceClaudeQuota(back, { kind: 'refused', refusal: renewed }, 5_040)).toEqual({ active: renewed });
@@ -124,7 +129,16 @@ describe('Claude quota recovery in the daemon session record', () => {
     expect(attempted?.active?.automaticAttempted).toBe(true);
     const failed = advanceClaudeQuota(attempted, { kind: 'released', episodeId: a.id, claimId: 'permit-a' }, 5_200);
     expect(advanceClaudeQuota(failed, { ...auto, requestId: 'again' }, 5_300)).toBe(failed);
-    expect(advanceClaudeQuota(failed, { ...menu, requestId: 'person' }, 5_300)?.active?.claim?.id).toBe('person');
+    // Same account or missing login never receives a second non-automatic claim.
+    expect(advanceClaudeQuota(failed, { ...menu, requestId: 'same-login', login: 'a' }, 5_300)).toBe(failed);
+    expect(advanceClaudeQuota(failed, { ...menu, requestId: 'no-login' }, 5_300)).toBe(failed);
+    // A proven changed login B gets one non-automatic claim, then B is deduplicated too.
+    const changedB = advanceClaudeQuota(failed, { ...menu, requestId: 'person-b', login: 'b' }, 5_300);
+    expect(changedB?.active?.claim?.id).toBe('person-b');
+    const attemptedB = advanceClaudeQuota(changedB, { kind: 'attempted', episodeId: a.id, claimId: 'person-b', turnId: 'human', at: 5_310 }, 5_310);
+    const failedB = advanceClaudeQuota(attemptedB, { kind: 'released', episodeId: a.id, claimId: 'person-b' }, 5_320);
+    expect(advanceClaudeQuota(failedB, { ...menu, requestId: 'person-b-again', login: 'b' }, 5_330)).toBe(failedB);
+    expect(advanceClaudeQuota(failedB, { ...menu, requestId: 'person-c', login: 'c' }, 5_330)?.active?.claim?.id).toBe('person-c');
     // An attempt that went back into the queue unwritten keeps its chance.
     const requeued = advanceClaudeQuota(attempted, { kind: 'released', episodeId: a.id, claimId: 'permit-a', requeued: true }, 5_200);
     expect(requeued?.active?.automaticAttempted).toBeUndefined();
@@ -139,7 +153,8 @@ describe('Claude quota recovery in the daemon session record', () => {
     const told = advanceClaudeQuota(taken, stalled, 5_400);
     expect(told?.active?.stalledNotified).toBe(true);
     expect(advanceClaudeQuota(told, stalled, 5_500)).toBe(told);
-    expect(advanceClaudeQuota(told, { ...menu, requestId: 'person' }, 5_500)?.active?.claim?.id).toBe('person');
+    expect(advanceClaudeQuota(told, { ...menu, requestId: 'person-same', login: 'a' }, 5_500)).toBe(told);
+    expect(advanceClaudeQuota(told, { ...menu, requestId: 'person', login: 'b' }, 5_500)?.active?.claim?.id).toBe('person');
   });
 
   it('opens an episode only for a refusal with quota meaning', () => {
@@ -155,7 +170,7 @@ describe('Claude quota recovery in the daemon session record', () => {
 
   it('only a refusal belonging after the actual attempt replaces the consumed claim', () => {
     const initial = advanceClaudeQuota(undefined, { kind: 'refused', refusal: a }, a.at);
-    const claimed = advanceClaudeQuota(initial, menu, 5_000);
+    const claimed = advanceClaudeQuota(initial, { ...menu, automatic: true }, 5_000);
     const second = { ...a, id: 'refusal-b', at: 5_010 };
     expect(advanceClaudeQuota(claimed, { kind: 'refused', refusal: second }, 5_010)).toBe(claimed);
     const attempted = advanceClaudeQuota(claimed, {
