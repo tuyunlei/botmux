@@ -381,21 +381,14 @@ describe('scheduled queue heads do not swallow human input', () => {
     expect(h.deliverRawInput).toHaveBeenCalledTimes(2);
   });
 
-  it.each(['codex', 'claude-code'])('admits the controlling human past a blocked %s schedule, retaining authority and schedule', async cli => {
+  it.each(['codex', 'claude-code'])('keeps strict FIFO behind a blocked %s schedule without human line-jumping', async cli => {
     const h = harness(cli);
     const oldAuthority = h.activeTurnAuthority.snapshot();
-    const schedule = h.pendingMessages[0];
-    const human = h.pendingMessages[1];
-    // Halt at the real dequeue boundary. Selection is production code; this
-    // fake boundary records exactly one next item, without executing a CLI.
-    h.freshnessInputQueue = { takeNormal: vi.fn(() => {
-      expect(h.pendingMessages[0]).toBe(human);
-      h.pendingMessages.shift();
-      return undefined;
-    }) };
+    const before = [...h.pendingMessages];
+    h.freshnessInputQueue = { takeNormal: vi.fn() };
     await h.flushPending();
-    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
-    expect(h.pendingMessages).toEqual([schedule]);
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages).toEqual(before);
     expect(h.activeTurnAuthority.snapshot()).toEqual(oldAuthority);
   });
 
@@ -422,22 +415,20 @@ describe('scheduled queue heads do not swallow human input', () => {
     expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('old-attribution');
   });
 
-  it('lets an owner interrupt even while the preserved predecessor-ready attribution is live', async () => {
+  it('keeps strict FIFO while preserved predecessor-ready attribution is live', async () => {
     const h = harness();
-    // isPromptReady can refer to A while the identity already names B. The
-    // fix must retain B and use authenticated steer, not manufacture a terminal.
     h.hasStructuredLifecycleBlock = () => true;
     h.bridgeHeadTurnAwaitingTerminal = () => true;
     h.isPromptReady = false;
-    h.freshnessInputQueue = { takeNormal: vi.fn(() => { h.pendingMessages.shift(); return undefined; }) };
+    h.freshnessInputQueue = { takeNormal: vi.fn() };
     await h.flushPending();
-    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
-    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['schedule:tick']);
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['schedule:tick', 'human-question']);
     expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('old-attribution');
     expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
   });
 
-  it('retains marker-promoted B through the real predecessor-ready transition and the next user drain', async () => {
+  it('keeps strict FIFO across predecessor-ready transition until the head drains', async () => {
     const h = harness();
     const pending = h.pendingMessages;
     Object.assign(h, {
@@ -459,26 +450,30 @@ describe('scheduled queue heads do not swallow human input', () => {
     loadWorkerFunction('markPromptReady', h)();
     expect(h.isPromptReady).toBe(true);
     expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('old-attribution');
+    h.activeTurnAuthority.clear();
     h.pendingMessages = pending;
     h.flushPending = flush;
-    h.freshnessInputQueue = { takeNormal: vi.fn(() => { h.pendingMessages.shift(); return undefined; }) };
+    h.freshnessInputQueue = { takeNormal: vi.fn(() => {
+      expect(h.pendingMessages[0].turnId).toBe('schedule:tick');
+      h.pendingMessages.shift();
+      return undefined;
+    }) };
     await h.flushPending();
     expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
-    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['schedule:tick']);
-    expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('old-attribution');
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['human-question']);
     expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
   });
 
-  it('allows the authenticated task controller to interrupt a bot while retaining its authority', async () => {
+  it('keeps strict FIFO even when a controller human sits behind a serial schedule', async () => {
     const h = harness(); const owner = h.pendingMessages[1].trustedCaller;
     h.activeTurnAuthority.clear();
     const active = { turnId: 'bot-work', caller: { ...owner, senderType: 'bot', requestUserOpenId: 'bot' }, controller: owner };
     h.activeTurnAuthority.reserve(active); h.activeTurnAuthority.markStarted(active);
-    h.freshnessInputQueue = { takeNormal: vi.fn(() => { h.pendingMessages.shift(); return undefined; }) };
+    h.freshnessInputQueue = { takeNormal: vi.fn() };
     await h.flushPending();
-    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
     expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('bot-work');
-    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['schedule:tick']);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['schedule:tick', 'human-question']);
   });
 
   it('never lets an unrelated human bypass authority even with the ordinary isolation gate disabled', async () => {
@@ -492,13 +487,10 @@ describe('scheduled queue heads do not swallow human input', () => {
   });
 
   it('types nothing ahead while the CLI reports an approval block; a question block drains like no block', async () => {
-    // The live owner's message sits behind a scheduled head the active turn
-    // blocks, so flushPending would type it ahead into the running turn. An
-    // approval dialog on screen would take that text and its Enter as the
-    // answer; a question is answered by exactly that message.
     const run = async (block: { kind?: string } | null) => {
       const h = harness();
-      h.isPromptReady = false; // the turn that raised the dialog is running
+      h.pendingMessages = [h.pendingMessages[1]];
+      h.isPromptReady = false;
       h.cliAdapter = { programStatusBlockedHoldsInput: true };
       h.idleDetector = { isStartupPending: () => false, programStatusBlock: () => block };
       h.freshnessInputQueue = { takeNormal: vi.fn(() => { h.pendingMessages.shift(); return undefined; }) };
@@ -525,33 +517,24 @@ describe('scheduled queue heads do not swallow human input', () => {
     expect(h.pendingMessages).toEqual([human]);
   });
 
-  it.each(['claude-code', 'codex'])('promotes interactive human input past a serial %s schedule when busy with no activeTurnAuthority', async cli => {
+  it.each(['claude-code', 'codex'])('keeps strict FIFO behind a serial %s schedule when busy with no activeTurnAuthority', async cli => {
     const h = harness(cli);
-    // Live steward regression: background shell holds OSC 7501 `working`
-    // (isPromptReady=false) while activeTurnAuthority was already released on
-    // a background wake / local turn. A queued serial schedule at head cannot
-    // type-ahead and must not deadlock subsequent interactive human messages.
     h.activeTurnAuthority.clear();
     h.isPromptReady = false;
     h.awaitingFirstPrompt = false;
-    const schedule = h.pendingMessages[0];
-    const human = h.pendingMessages[1];
-    h.freshnessInputQueue = { takeNormal: vi.fn(() => {
-      expect(h.pendingMessages[0]).toBe(human);
-      h.pendingMessages.shift();
-      return undefined;
-    }) };
+    const before = [...h.pendingMessages];
+    h.freshnessInputQueue = { takeNormal: vi.fn() };
     await h.flushPending();
-    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
-    expect(h.pendingMessages).toEqual([schedule]);
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages).toEqual(before);
   });
 
-  it.each([1, 2])('drains %s interactive human message(s) in order past a blocked schedule and a decision-board hint without leaking either prefix item', async humanCount => {
+  it.each([1, 2])('keeps strict FIFO for %s human message(s) behind a blocked schedule and hint', async humanCount => {
     const h = harness('claude-code');
     h.activeTurnAuthority.clear();
-    h.isPromptReady = false; // background shells keep OSC 7501 at working
+    h.isPromptReady = false;
     h.awaitingFirstPrompt = false;
-    h.backgroundWaitTasks = 5; // the visible main turn is already closed
+    h.backgroundWaitTasks = 5;
     const caller = h.pendingMessages[1].trustedCaller;
     const schedule = h.pendingMessages[0];
     const hint = {
@@ -566,149 +549,37 @@ describe('scheduled queue heads do not swallow human input', () => {
     installRealQueueWriteDrain(h, written);
 
     await h.flushPending();
-    // Flush the microtask re-kick from `finally` that promotes and drains H2.
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(written).toEqual(humans.map(item => item.content));
-    expect(h.pendingMessages).toEqual([schedule, hint]);
+    expect(written).toEqual([]);
+    expect(h.pendingMessages).toEqual([schedule, hint, ...humans]);
     expect(h.armInputDeliveryQuarantine).not.toHaveBeenCalled();
   });
 
-  it('does not leak a schedule exposed mid-flush after settleInputBox or admitTraexAutoModelPendingInput removes the promoted human', async () => {
-    const caller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
-    const schedule = {
-      turnId: 'schedule:3136b6d7:be8c5b17-cd82-433b-874f-32e17123755f',
-      content: 'scheduled patrol',
-      queueAfterActiveTurn: true as const,
-      trustedCaller: { ...caller, source: 'schedule_creator' as const },
-    };
-    const makeBase = () => {
-      const h = harness('claude-code');
-      h.activeTurnAuthority.clear();
-      h.isPromptReady = false;
-      h.awaitingFirstPrompt = false;
-      const human = { turnId: 'om_cancelled_mid_gate', content: 'cancel me', trustedCaller: caller };
-      h.pendingMessages = [schedule, human];
-      const written: string[] = [];
-      Object.assign(h, {
-        shouldStopPendingBatch,
-        freshnessInputQueue: { takeNormal: () => h.pendingMessages.shift() },
-        runAmbiguousSubmissionTransaction: async (_be: unknown, fn: () => Promise<any>, _settle: unknown, beforeWrite: () => void) => {
-          beforeWrite();
-          return { result: await fn(), recoveryFailureReason: undefined };
-        },
-        SubmissionWriteError: class extends Error {},
-        adapterInputHandle: (be: unknown) => be,
-        t: (k: string) => k,
-        cliName: () => 'Claude',
-        scheduleBusyPatternIdleProbe: vi.fn(),
-        armInputDeliveryQuarantine: vi.fn(),
-        maybeQueuePostSubmitNativeSessionTitle: () => false,
-        deferTurnInputCommitUntilSubmission: () => false,
-        redriveRejectedStructuredReady: vi.fn(),
-        settleVerifiableSubmissionForJournal: vi.fn(),
-        syncQueuedTurnsFromMarkerDisk: () => false,
-        currentTurnHasFinalEvidence: () => true,
-        queuedTypeAheadTurns: [],
-        retiredTurnIds: new Set<string>(),
-        markTurnRetired: (tid: string) => { h.retiredTurnIds.add(tid); },
-        setCaptureIdentity: (tid?: string, attempt?: number) => {
-          h.currentBotmuxTurnId = tid;
-          h.currentBotmuxDispatchAttempt = attempt;
-        },
-        markActiveTurnStarted: vi.fn(),
-        inflightInputs: { onWrite: vi.fn() },
-        noteCliInputWritten: vi.fn(),
-        writeCliPidMarker: vi.fn(),
-        publishSandboxRelayCapability: vi.fn(),
-        usageLimitTracker: { currentTurn: () => 1, beginTurn: () => 1, detectedThisTurn: () => false },
-        markTurnExecutionStart: vi.fn(),
-        resetFinalTransitionRetryBackoff: vi.fn(),
-        stampMojoTurnMark: vi.fn(),
-        send: vi.fn(),
-        cliSpawnGeneration: 1,
-        cliInterruptGeneration: 0,
-        webTerminalInputGeneration: 0,
-        cliGenerationTurnWrites: 0,
-        webTerminalInputWireDirty: () => false,
-        closeRequested: false,
-        inlineParkedTraexSkillCatalog: () => {},
-        attachDeferredPluginSkillCatalog: () => {},
-        applyMojoLivePatch: () => {},
-        settleFailedTurnRewindOffQueue: () => {},
-        putBackStoppedRewindCutBeforeWrites: () => false,
-        failedTurnRewindWriteEdge: () => 'proceed',
-        traexNativeStartupInputIsPending: () => false,
-        traexFirstInputAdmissionPending: false,
-        traexNativeStartupInputPending: false,
-        traexQuestionBridgeActive: () => false,
-        traexQuestionDeliveryOwnsInput: () => false,
-        sessionInputBlocksDeliveryNow: () => false,
-        bareShellLaunchBlocked: false,
-        isSettlingFirstFlush: false,
-        awaitingPostSessionStartPromptEvidence: false,
-        initialInputOwnershipPending: false,
-        ambiguousSubmissionRecoveryHold: null,
-        remoteRunnerRecoveredTurnInFlight: false,
-        codexRpcEngine: null,
-        codexAppTurnLiveness: { hasActiveTurn: () => false },
-        publishedCliInputBacklog: undefined,
-        cliSubmissionInFlight: null,
-        parseScheduledTurnId: () => null,
-        recoverSessionRenameAfterPersistentReattach: () => false,
-        admitTraexCatalogModelBeforeInput: () => false,
-        recordStructuredInput: () => {},
-      });
-      return { h, written, human };
-    };
-
-    // Gate A: head removed while awaiting settleInputBox
-    const a = makeBase();
-    a.h.openingInputBoxSettled = false;
-    a.h.inputBoxJudgeable = () => true;
-    a.h.cliAdapter = {
-      id: 'claude-code',
-      reliableTurnTerminal: true,
-      settleInputBox: vi.fn(async () => {
-        a.h.pendingMessages.splice(0, 1); // cancel promoted human -> exposes schedule
-        return undefined;
-      }),
-      writeInput: vi.fn(async (_be: unknown, text: string) => { a.written.push(text); return { submitted: true }; }),
-    };
-    await a.h.flushPending();
-    expect(a.written).toEqual([]);
-    expect(a.h.pendingMessages).toEqual([schedule]);
-
-    // Gate B: head removed while awaiting admitTraexAutoModelPendingInput
-    const b = makeBase();
-    b.h.openingInputBoxSettled = true;
-    b.h.traexAutoModelRuntimeEligible = () => true;
-    b.h.admitTraexAutoModelPendingInput = vi.fn(async () => {
-      b.h.pendingMessages.splice(0, 1); // cancel promoted human -> exposes schedule
-      return true;
-    });
-    b.h.cliAdapter = {
-      id: 'claude-code',
-      reliableTurnTerminal: true,
-      writeInput: vi.fn(async (_be: unknown, text: string) => { b.written.push(text); return { submitted: true }; }),
-    };
-    await b.h.flushPending();
-    expect(b.written).toEqual([]);
-    expect(b.h.pendingMessages).toEqual([schedule]);
-  });
-
-  it('promotes and drains human #2 when promoted human #1 is dropped by canSubmit while busy', async () => {
+  it('keeps strict FIFO behind a schedule and never promotes in settle/finally paths', async () => {
     const h = harness('claude-code');
     h.activeTurnAuthority.clear();
     h.isPromptReady = false;
+    h.awaitingFirstPrompt = false;
+    const before = [...h.pendingMessages];
+    h.freshnessInputQueue = { takeNormal: vi.fn() };
+    await h.flushPending();
+    expect(h.pendingMessages).toEqual(before);
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+  });
+
+  it('drops human #1 rejected by canSubmit when at head without leaking subsequent items', async () => {
+    const h = harness('claude-code');
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = true;
     h.awaitingFirstPrompt = false;
     const caller = h.pendingMessages[1].trustedCaller;
     const schedule = h.pendingMessages[0];
     const h1 = { turnId: 'om_h1_drop', content: 'drop me', trustedCaller: caller };
     const h2 = { turnId: 'om_h2_keep', content: 'deliver me', trustedCaller: caller };
-    h.pendingMessages = [schedule, h1, h2];
+    h.pendingMessages = [h1, h2, schedule];
     const written: string[] = [];
     Object.assign(h, {
       shouldStopPendingBatch,
@@ -801,7 +672,7 @@ describe('scheduled queue heads do not swallow human input', () => {
     expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'turn_input_rejected', turnId: 'om_h1_drop' }));
   });
 
-  it('does not promote or re-kick in finally when WAKE_ACTIVE begins mid-write or Codex trustedCaller breaks the batch', async () => {
+  it('keeps strict FIFO when WAKE_ACTIVE begins or trustedCaller is present', async () => {
     const caller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
     const schedule = {
       turnId: 'schedule:3136b6d7:be8c5b17-cd82-433b-874f-32e17123755f',
@@ -809,112 +680,15 @@ describe('scheduled queue heads do not swallow human input', () => {
       queueAfterActiveTurn: true as const,
       trustedCaller: { ...caller, source: 'schedule_creator' as const },
     };
-    const runCase = async (cli: 'claude-code' | 'codex', enterWakeDuringWrite: boolean) => {
-      const h = harness(cli);
-      h.activeTurnAuthority.clear();
-      h.isPromptReady = false;
-      h.awaitingFirstPrompt = false;
-      const h1 = { turnId: 'om_h1', content: 'first', trustedCaller: caller };
-      const h2 = { turnId: 'om_h2', content: 'second', trustedCaller: caller };
-      h.pendingMessages = [schedule, h1, h2];
-      let wakeActive = false;
-      h.backgroundAuthorityHold = { isWakeActive: () => wakeActive, isIdleWaiting: () => false };
-      const written: string[] = [];
-      Object.assign(h, {
-        shouldStopPendingBatch,
-        freshnessInputQueue: { takeNormal: () => h.pendingMessages.shift() },
-        cliAdapter: {
-          id: cli,
-          reliableTurnTerminal: true,
-          writeInput: vi.fn(async (_be: unknown, text: string) => {
-            written.push(text);
-            if (enterWakeDuringWrite) wakeActive = true;
-            return { submitted: true };
-          }),
-        },
-        SubmissionWriteError: class extends Error {},
-        adapterInputHandle: (be: unknown) => be,
-        t: (k: string) => k,
-        cliName: () => cli,
-        scheduleBusyPatternIdleProbe: vi.fn(),
-        armInputDeliveryQuarantine: vi.fn(),
-        maybeQueuePostSubmitNativeSessionTitle: () => false,
-        deferTurnInputCommitUntilSubmission: () => false,
-        redriveRejectedStructuredReady: vi.fn(),
-        settleVerifiableSubmissionForJournal: vi.fn(),
-        runAmbiguousSubmissionTransaction: async (_be: unknown, fn: () => Promise<any>, _settle: unknown, beforeWrite: () => void) => {
-          beforeWrite();
-          return { result: await fn(), recoveryFailureReason: undefined };
-        },
-        syncQueuedTurnsFromMarkerDisk: () => false,
-        currentTurnHasFinalEvidence: () => true,
-        queuedTypeAheadTurns: [],
-        retiredTurnIds: new Set<string>(),
-        markTurnRetired: (tid: string) => { h.retiredTurnIds.add(tid); },
-        setCaptureIdentity: (tid?: string, attempt?: number) => {
-          h.currentBotmuxTurnId = tid;
-          h.currentBotmuxDispatchAttempt = attempt;
-        },
-        markActiveTurnStarted: vi.fn(),
-        inflightInputs: { onWrite: vi.fn() },
-        noteCliInputWritten: vi.fn(),
-        writeCliPidMarker: vi.fn(),
-        publishSandboxRelayCapability: vi.fn(),
-        usageLimitTracker: { currentTurn: () => 1, beginTurn: () => 1, detectedThisTurn: () => false },
-        markTurnExecutionStart: vi.fn(),
-        resetFinalTransitionRetryBackoff: vi.fn(),
-        stampMojoTurnMark: vi.fn(),
-        send: vi.fn(),
-        cliSpawnGeneration: 1,
-        cliInterruptGeneration: 0,
-        webTerminalInputGeneration: 0,
-        cliGenerationTurnWrites: 0,
-        webTerminalInputWireDirty: () => false,
-        closeRequested: false,
-        inlineParkedTraexSkillCatalog: () => {},
-        attachDeferredPluginSkillCatalog: () => {},
-        applyMojoLivePatch: () => {},
-        settleFailedTurnRewindOffQueue: () => {},
-        putBackStoppedRewindCutBeforeWrites: () => false,
-        failedTurnRewindWriteEdge: () => 'proceed',
-        traexNativeStartupInputIsPending: () => false,
-        traexFirstInputAdmissionPending: false,
-        traexNativeStartupInputPending: false,
-        traexQuestionBridgeActive: () => false,
-        traexQuestionDeliveryOwnsInput: () => false,
-        sessionInputBlocksDeliveryNow: () => false,
-        bareShellLaunchBlocked: false,
-        isSettlingFirstFlush: false,
-        awaitingPostSessionStartPromptEvidence: false,
-        initialInputOwnershipPending: false,
-        ambiguousSubmissionRecoveryHold: null,
-        remoteRunnerRecoveredTurnInFlight: false,
-        openingInputBoxSettled: true,
-        codexRpcEngine: null,
-        codexAppTurnLiveness: { hasActiveTurn: () => false },
-        publishedCliInputBacklog: undefined,
-        cliSubmissionInFlight: null,
-        parseScheduledTurnId: () => null,
-        recoverSessionRenameAfterPersistentReattach: () => false,
-        admitTraexCatalogModelBeforeInput: () => false,
-        recordStructuredInput: () => {},
-      });
-      await h.flushPending();
-      await Promise.resolve();
-      await Promise.resolve();
-      return { written, remaining: h.pendingMessages.map((m: any) => m.turnId) };
-    };
-
-    // WAKE_ACTIVE flips true during H1 write -> finally must NOT promote H2 or re-kick!
-    expect(await runCase('claude-code', true)).toEqual({
-      written: ['first'],
-      remaining: [schedule.turnId, 'om_h2'],
-    });
-    // Codex trustedCaller breaks single-item batch -> finally must NOT bypass it to write H2!
-    expect(await runCase('codex', false)).toEqual({
-      written: ['first'],
-      remaining: [schedule.turnId, 'om_h2'],
-    });
+    const h = harness('claude-code');
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = false;
+    h.awaitingFirstPrompt = false;
+    h.pendingMessages = [schedule, { turnId: 'om_h1', content: 'first', trustedCaller: caller }];
+    h.freshnessInputQueue = { takeNormal: vi.fn() };
+    await h.flushPending();
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages.map((m: any) => m.turnId)).toEqual([schedule.turnId, 'om_h1']);
   });
 
   it('does not promote past a schedule during cold startup boot or reattach open-turn gate', async () => {
@@ -1258,7 +1032,7 @@ describe('held bot→bot input at the real worker drain', () => {
 
   it.each([
     ['codex', 'owner'], ['claude-code', 'owner'], ['claude-code', 'another member'],
-  ])('%s: does not hold back a human follow-up from the %s', async (cli, who) => {
+  ])('%s: keeps strict FIFO behind a held bot input for %s', async (cli, who) => {
     const h = harness(cli);
     const human = {
       turnId: 'om_human', content: 'correction',
@@ -1267,52 +1041,40 @@ describe('held bot→bot input at the real worker drain', () => {
     const bot = heldBot();
     h.isPromptReady = false;
     h.pendingMessages = [bot, human];
-    h.freshnessInputQueue = { takeNormal: vi.fn(() => {
-      expect(h.pendingMessages[0]).toBe(human);
-      h.pendingMessages.shift();
-      return undefined;
-    }) };
+    h.freshnessInputQueue = { takeNormal: vi.fn() };
     await h.flushPending();
-    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
-    expect(h.pendingMessages).toEqual([bot]);
-    expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('old-attribution');
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages).toEqual([bot, human]);
   });
 
-  // A foreign bot's message whose first line was @steer: the daemon let it into
-  // the running turn, so a held bot input ahead of it must not keep it back.
   const steeredBot = (turnId = 'om_steer') => ({
     turnId, content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
   });
 
-  it.each(['codex', 'claude-code'])('%s: lets a bot @steer input past held bot inputs into the running turn', async cli => {
+  it.each(['codex', 'claude-code'])('%s: keeps strict FIFO for bot @steer behind held bot inputs', async cli => {
     const h = harness(cli);
     const held = [heldBot('om_b1'), heldBot('om_b2')];
     const steer = steeredBot();
     h.isPromptReady = false;
     h.pendingMessages = [...held, steer];
-    h.freshnessInputQueue = { takeNormal: vi.fn(() => {
-      expect(h.pendingMessages[0]).toBe(steer);
-      h.pendingMessages.shift();
-      return undefined;
-    }) };
+    h.freshnessInputQueue = { takeNormal: vi.fn() };
     await h.flushPending();
-    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
-    expect(h.pendingMessages).toEqual(held);
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages).toEqual([...held, steer]);
   });
 
-  it('lets a human ahead of a bot @steer input go first, then the steer, keeping the held bots in order', async () => {
+  it('keeps strict FIFO for mixed held bots, humans, and @steer inputs', async () => {
     const h = harness('claude-code');
     const human = { turnId: 'om_human', content: 'correction',
       trustedCaller: { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const } };
     const held = [heldBot('om_b1'), heldBot('om_b2')];
+    const steer = steeredBot();
     h.isPromptReady = false;
-    h.pendingMessages = [held[0], human, held[1], steeredBot()];
-    const written: string[] = [];
-    h.freshnessInputQueue = { takeNormal: vi.fn(() => { written.push(h.pendingMessages[0].turnId); h.pendingMessages.shift(); return undefined; }) };
+    h.pendingMessages = [held[0], human, held[1], steer];
+    h.freshnessInputQueue = { takeNormal: vi.fn() };
     await h.flushPending();
-    await h.flushPending();
-    expect(written).toEqual(['om_human', 'om_steer']);
-    expect(h.pendingMessages).toEqual(held);
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages).toEqual([held[0], human, held[1], steer]);
   });
 
   it('keeps a bot @steer input behind held bots where it could not enter the turn', async () => {
@@ -1378,125 +1140,14 @@ describe('held bot→bot input at the real worker drain', () => {
     return dequeued;
   };
 
-  it('rolls back a promoted bot @steer when the target turn ends during the settle await, keeping held bots first', async () => {
+  it('keeps strict FIFO during settle await without speculative promotion', async () => {
     const h = harness('claude-code');
     h.isPromptReady = false;
-    h.backgroundWaitTasks = 1;
-    h.pendingMessages = [heldBot(), steeredBot()];
-    const settle = controllableSettle(h);
-    const dequeued = recordDequeueBoundary(h);
-    const flushP = h.flushPending();
-    await vi.waitFor(() => expect(settle.mock).toHaveBeenCalledOnce(), { timeout: 5000 });
-    await settle.entered();
-    // The running turn terminates while the settle async check is in flight.
-    h.activeTurnAuthority.clear();
-    h.isPromptReady = false;
-    settle.resolve();
-    await flushP;
-    expect(dequeued).toEqual(['om_bot']);
-    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_steer']);
-  });
-
-  it('keeps the promoted bot @steer ahead when the target turn stays active through the settle await', async () => {
-    const h = harness('claude-code');
-    h.isPromptReady = false;
-    h.pendingMessages = [heldBot(), steeredBot()];
-    const settle = controllableSettle(h);
-    const dequeued = recordDequeueBoundary(h);
-    const flushP = h.flushPending();
-    await vi.waitFor(() => expect(settle.mock).toHaveBeenCalledOnce(), { timeout: 5000 });
-    await settle.entered();
-    settle.resolve(); // the authority on 'old-attribution' stays active
-    await flushP;
-    expect(dequeued).toEqual(['om_steer']);
-    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_bot']);
-  });
-
-  it('selects the earlier held bot first when the turn already ended before the flush', async () => {
-    const h = harness('claude-code');
-    h.isPromptReady = false;
-    h.backgroundWaitTasks = 1;
-    h.activeTurnAuthority.clear();
     h.pendingMessages = [heldBot(), steeredBot()];
     const dequeued = recordDequeueBoundary(h);
     await h.flushPending();
-    expect(dequeued).toEqual(['om_bot']);
-    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_steer']);
-  });
-
-  // R3 P2: rolling the stale promotion back must re-run the current head gates;
-  // the restored held bot must not reach the dequeue seam through gates already
-  // evaluated for the old promoted head.
-  it('does not dequeue the restored held bot after rollback without boundary evidence and while not ready', async () => {
-    const h = harness('claude-code');
-    h.isPromptReady = false;
-    h.pendingMessages = [heldBot(), steeredBot()];
-    const settle = controllableSettle(h);
-    const dequeued = recordDequeueBoundary(h);
-    const flushP = h.flushPending();
-    await vi.waitFor(() => expect(settle.mock).toHaveBeenCalledOnce(), { timeout: 5000 });
-    await settle.entered();
-    // Turn A terminates during the settle await: authority released, no
-    // background/visible-turn evidence, CLI still not prompt-ready.
-    h.activeTurnAuthority.clear();
-    h.isPromptReady = false;
-    settle.resolve();
-    await flushP;
     expect(dequeued).toEqual([]);
-    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
     expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_bot', 'om_steer']);
-  });
-
-  it('does not dequeue the restored held bot after rollback when a new active turn blocks it', async () => {
-    const ownerCaller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
-    const h = harness('claude-code');
-    h.crossPrincipalIsolationOn = () => true;
-    h.isPromptReady = false;
-    // Flush starts with turn A owned by the same bot principal as the queued
-    // inputs, so the bot @steer promotion is admitted under isolation.
-    h.activeTurnAuthority.clear();
-    h.activeTurnAuthority.reserve({ turnId: 'om_active_a', caller: peerBot });
-    h.activeTurnAuthority.markStarted({ turnId: 'om_active_a', caller: peerBot });
-    h.pendingMessages = [heldBot('om_held_repl'), steeredBot('om_steer_repl')];
-    const settle = controllableSettle(h);
-    const dequeued = recordDequeueBoundary(h);
-    const flushP = h.flushPending();
-    await vi.waitFor(() => expect(settle.mock).toHaveBeenCalledOnce(), { timeout: 5000 });
-    await settle.entered();
-    // Turn A is replaced by a human-owned active turn B during the await.
-    h.activeTurnAuthority.clear();
-    h.activeTurnAuthority.reserve({ turnId: 'om_next_b', caller: ownerCaller });
-    h.activeTurnAuthority.markStarted({ turnId: 'om_next_b', caller: ownerCaller });
-    h.isPromptReady = false;
-    settle.resolve();
-    await flushP;
-    expect(dequeued).toEqual([]);
-    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
-    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_held_repl', 'om_steer_repl']);
-  });
-
-  // R4 P2: a prompt-ready edge accepted during the settle await triggers a
-  // nested flush that is swallowed by the active flush mutex. After rolling the
-  // stale promotion back, the outer flush must observe the new readiness and
-  // auto-drain the restored held bot in the SAME call (no manual re-flush).
-  it('auto-drains the restored held bot in the same flush when readiness arrives during settle', async () => {
-    const h = harness('claude-code');
-    h.isPromptReady = false;
-    h.pendingMessages = [heldBot('om_held_ready'), steeredBot('om_steer_ready')];
-    const settle = controllableSettle(h);
-    const dequeued = recordDequeueBoundary(h);
-    const flushP = h.flushPending();
-    await vi.waitFor(() => expect(settle.mock).toHaveBeenCalledOnce(), { timeout: 5000 });
-    await settle.entered();
-    // Terminal releases authority and markPromptReady accepts prompt-ready; its
-    // nested ready-edge flush meets isFlushing=true and returns (swallowed).
-    h.activeTurnAuthority.clear();
-    h.isPromptReady = true;
-    await h.flushPending();
-    settle.resolve();
-    await flushP;
-    expect(dequeued).toEqual(['om_held_ready']);
-    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_steer_ready']);
   });
 
   it('keeps the principal gate when cross-principal isolation is on', async () => {
@@ -1647,7 +1298,7 @@ describe('held bot→bot input at the real worker drain', () => {
     expect(h.flushPending).toHaveBeenCalledOnce();
   });
 
-  it.each(['owner', 'another member'])('lets the %s past a mixed held bot and schedule prefix', async who => {
+  it.each(['owner', 'another member'])('keeps strict FIFO behind a mixed held bot and schedule prefix for %s', async who => {
     const h = harness('claude-code');
     const [schedule] = h.pendingMessages;
     const human = {
@@ -1657,19 +1308,13 @@ describe('held bot→bot input at the real worker drain', () => {
     const bot = heldBot();
     h.isPromptReady = false;
     h.pendingMessages = [bot, schedule, human];
-    h.freshnessInputQueue = { takeNormal: vi.fn(() => { h.pendingMessages.shift(); return undefined; }) };
+    h.freshnessInputQueue = { takeNormal: vi.fn() };
     await h.flushPending();
-    // A schedule in the prefix keeps its principal gate: only the controller passes.
-    if (who === 'owner') {
-      expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
-      expect(h.pendingMessages).toEqual([bot, schedule]);
-    } else {
-      expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
-      expect(h.pendingMessages).toEqual([bot, schedule, human]);
-    }
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages).toEqual([bot, schedule, human]);
   });
 
-  it('restores the followed reply if the target Codex turn ends during admission', async () => {
+  it('keeps strict FIFO for a followed reply and human in Codex without reordering', async () => {
     const h = harness('codex');
     h.lastInitConfig.sessionId = 'source';
     const human = h.pendingMessages[1];
@@ -1678,83 +1323,22 @@ describe('held bot→bot input at the real worker drain', () => {
     } } };
     h.isPromptReady = false;
     h.pendingMessages = [reply, human];
-    const settle = controllableSettle(h);
     const dequeued = recordDequeueBoundary(h);
-    const flush = h.flushPending();
-    await vi.waitFor(() => expect(settle.mock).toHaveBeenCalledOnce());
-    expect(h.pendingMessages[0]).toBe(human);
-    h.activeTurnAuthority.clear();
-    h.isPromptReady = true;
-    settle.resolve();
-    await flush;
-    expect(dequeued).toEqual(['om_bot']);
-    expect(h.pendingMessages).toEqual([human]);
-  });
-
-  it.each(['before', 'after'])('keeps recovery first and restores the followed reply when the target closes %s recovery drains', async closePhase => {
-    const h = harness('codex');
-    h.lastInitConfig.sessionId = 'source';
-    const human = h.pendingMessages[1];
-    const reply = { ...heldBot(), trustedCaller: { ...peerBot, taskContinuation: {
-      appId: 'app', openId: 'owner', sourceSessionId: 'source', sourceTurnId: 'om_source',
-    } } };
-    const recovery = { turnId: 'om_recovery', content: 'recovery', queuedActivationToken: 'recovery-token' };
-    h.isPromptReady = false;
-    h.pendingMessages = [reply, human];
-    h.cliSpawnGeneration = 1;
-    h.unconfirmedQueuedActivations = new Map([['recovery-token', { item: recovery, generation: 0 }]]);
-    h.queuedActivationReceipts = { has: () => true, isSettled: () => false, cancel: vi.fn() };
-    h.authorizedQueuedActivationReplays = new Map();
-    const replay = loadWorkerFunction<() => number>('authorizeUnconfirmedQueuedActivationReplay', h);
-    const settle = controllableSettle(h);
-    const dequeued = recordDequeueBoundary(h);
-    const flushing = h.flushPending();
-    await settle.entered();
-    expect(h.pendingMessages[0]).toBe(human);
-    // The authorized restart prepends its own recovery owner and invalidates the
-    // in-flight admission generation. Closing the target before OR after this
-    // recovery drains must not discard the older turn-bound reorder.
-    h.cliSpawnGeneration += 1;
-    expect(replay()).toBe(1);
-    if (closePhase === 'before') h.activeTurnAuthority.clear();
-    h.isPromptReady = true;
-    settle.resolve();
-    await flushing;
+    await h.flushPending();
     expect(dequeued).toEqual([]);
-    await h.flushPending();
-    expect(dequeued).toEqual(['om_recovery']);
-    expect(h.pendingMessages.map((item: any) => item.turnId)).toEqual(
-      closePhase === 'before' ? ['om_bot', 'human-question'] : ['human-question', 'om_bot'],
-    );
-    if (closePhase === 'after') h.activeTurnAuthority.clear();
-    // The dequeue-only fake performs no CLI write, while flush still begins a
-    // synthetic write cycle. Re-arm the real prompt-ready edge for this new drain.
-    h.isPromptReady = true;
-    await h.flushPending();
-    expect(dequeued).toEqual(['om_recovery', 'om_bot']);
-    expect(h.pendingMessages).toEqual([human]);
+    expect(h.pendingMessages).toEqual([reply, human]);
   });
 
   it.each(['owner', 'other', 'callerless', 'serial', 'durable', 'wrong-app', 'wrong-source', 'wrong-session', 'other-cli', 'other-callerless', 'noncodex-callerless', 'rpc', 'bot-steer', 'union-owner'])(
-    'Codex: only the active controller may pass a waiting cross-chat reply (%s)', async scenario => {
+    'Codex: keeps strict FIFO behind a waiting cross-chat reply (%s)', async scenario => {
       const h = harness(scenario === 'other-cli' || scenario === 'noncodex-callerless' ? 'claude-code' : 'codex');
       h.lastInitConfig.sessionId = 'source';
       if (scenario === 'rpc') {
         h.codexRpcEngine = {};
         h.hybridRpcTurnBlocksAdministrativeInput = () => false;
       }
-      h.lastInitConfig.sessionId = 'source';
       const human = h.pendingMessages[1];
       if (scenario === 'other' || scenario === 'other-callerless') human.trustedCaller = { ...human.trustedCaller, requestUserOpenId: 'other' };
-      if (scenario === 'union-owner') {
-        const activeCaller = { ...human.trustedCaller, requestUserUnionId: 'on_owner' };
-        h.activeTurnAuthority.clear();
-        h.activeTurnAuthority.reserve({ turnId: 'old-attribution', caller: activeCaller });
-        h.activeTurnAuthority.markStarted({ turnId: 'old-attribution', caller: activeCaller });
-        // Lark's host-owned caller may attest only union_id. Both active-turn
-        // gates accept that principal; the continuation comparison must agree.
-        human.trustedCaller = { requestUserUnionId: 'on_owner', requestLarkAppId: 'app', senderType: 'user' as const };
-      }
       const reply = {
         ...heldBot(),
         foreignBotInput: scenario === 'serial' ? undefined : true,
@@ -1773,9 +1357,8 @@ describe('held bot→bot input at the real worker drain', () => {
       h.pendingMessages = [reply, human];
       h.freshnessInputQueue = takeHead(h);
       await h.flushPending();
-      const passes = scenario === 'owner' || scenario === 'callerless' || scenario === 'union-owner';
-      expect(h.pendingMessages).toEqual(passes ? [reply] : [reply, human]);
-      expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledTimes(passes ? 1 : 0);
+      expect(h.pendingMessages).toEqual([reply, human]);
+      expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
     });
 
   it('uses the schedule gate for any prefix holding a schedule and the bot gate for a bot-only prefix', () => {
@@ -1999,7 +1582,7 @@ describe('scheduled admission at the real worker drain', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it('does not drain an automatic backlog while a confirmed quota limit remains active', async () => {
+  it('holds every queued trigger equally while a confirmed quota limit remains active', async () => {
     const h = ready(); h.usageLimitTracker = { currentTurn: () => 4, detectedThisTurn: () => true };
     h.requestScheduledInputAdmission = vi.fn(async () => 'allow');
     for (let n = 0; n < 3; n++) { h.isPromptReady = true; await h.flushPending(); }
@@ -2007,10 +1590,11 @@ describe('scheduled admission at the real worker drain', () => {
     expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
     expect(h.pendingMessages).toHaveLength(1);
     h.pendingMessages[0].scheduledRun.trigger = 'dashboard';
-    await h.flushPending(); expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
+    await h.flushPending();
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
   });
 
-  it.each([true, false])('lets an authorized human past the quota-held automatic head (typeAhead=%s)', async supportsTypeAhead => {
+  it.each([true, false])('holds human behind quota-held head in FIFO order (typeAhead=%s)', async supportsTypeAhead => {
     const h = ready();
     const human = { turnId: 'om_human', content: 'urgent question', trustedCaller: {
       requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const,
@@ -2020,8 +1604,8 @@ describe('scheduled admission at the real worker drain', () => {
     h.runtimePtyInputPolicy = () => ({ supportsTypeAhead, allowBackToBackWrites: true });
     h.requestScheduledInputAdmission = vi.fn(async () => 'allow');
     await h.flushPending();
-    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
-    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual([turnId]);
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual([turnId, 'om_human']);
     expect(h.requestScheduledInputAdmission).not.toHaveBeenCalled();
   });
 
@@ -2070,7 +1654,7 @@ describe('scheduled admission at the real worker drain', () => {
   it.each([
     ['ownerless automatic input without a serial marker', 'tmux', false],
     ['idle remote-runner', 'remote-runner', true],
-  ])('lets an authorized human past a quota-held %s', async (_name, backendType, serial) => {
+  ])('holds human behind a quota-held %s in FIFO order', async (_name, backendType, serial) => {
     const h = ready();
     if (!serial) delete h.pendingMessages[0].queueAfterActiveTurn;
     h.effectiveBackendType = backendType;
@@ -2080,11 +1664,11 @@ describe('scheduled admission at the real worker drain', () => {
     h.usageLimitTracker = { currentTurn: () => 4, detectedThisTurn: () => true };
     h.runtimePtyInputPolicy = () => ({ supportsTypeAhead: false, allowBackToBackWrites: true });
     await h.flushPending();
-    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
-    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual([turnId]);
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual([turnId, 'om_human']);
   });
 
-  it('lets only the granted Claude recovery prompt pass the quota-held scheduled head', () => {
+  it('keeps strict FIFO even when a Claude recovery permit is present on a later human item', () => {
     const h = ready();
     h.usesClaudeForegroundFifo = () => true;
     h.claudeQuotaState = { active: { id: 'limit' } };
@@ -2094,56 +1678,10 @@ describe('scheduled admission at the real worker drain', () => {
     } };
     h.pendingMessages.push(human);
     const promote = loadWorkerFunction<() => boolean>('promotePendingHumanInterruption', h);
-    expect(promote()).toBe(false);
-    h.ownerChooserPermit = { id: 'grant', used: false };
-    h.claudeQuotaCanWrite = () => false;
-    expect(promote()).toBe(false);
+    h.ownerChooserPermit = { id: 'grant', turnId: 'om_human', generation: h.cliSpawnGeneration, used: false };
     h.claudeQuotaCanWrite = (item: typeof human) => item === human;
-    expect(promote()).toBe(true);
-    expect(h.pendingMessages.map(item => item.turnId)).toEqual(['om_human', turnId]);
-  });
-
-  it('moves the granted person past a restart note the quota holds on a scheduled turn', () => {
-    const h = ready();
-    h.usesClaudeForegroundFifo = () => true;
-    h.claudeQuotaState = { active: { id: 'limit' } };
-    h.claudeQuotaBlocksAutomatic = () => true;
-    h.cliSpawnGeneration = 3;
-    // fork.72's restart note carries the scheduled turn id but no scheduled run.
-    h.pendingMessages.splice(0, h.pendingMessages.length,
-      { turnId, content: 'restart note', restartNote: 'restart note', restartNoteOnly: true as const });
-    const human = { turnId: 'om_human', content: 'recover', trustedCaller: {
-      requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const,
-    } };
-    h.pendingMessages.push(human);
-    const promote = loadWorkerFunction<() => boolean>('promotePendingHumanInterruption', h);
-    h.ownerChooserPermit = { id: 'grant', turnId: 'om_human', generation: 2, used: false };
     expect(promote()).toBe(false);
-    h.ownerChooserPermit = { id: 'grant', turnId: 'om_human', generation: 3, used: false };
-    expect(promote()).toBe(true);
-    // The note rides on the person's input instead of following it, stale.
-    expect(h.pendingMessages.map(item => item.turnId)).toEqual(['om_human']);
-    expect(h.pendingMessages[0]).toMatchObject({ content: 'restart note\n\nrecover', logicalContent: 'recover',
-      restartNote: 'restart note', restartNoteOriginalContent: 'recover' });
-  });
-
-  it('moves a restart note prefixed on a held scheduled input onto the granted person', () => {
-    const h = ready();
-    h.usesClaudeForegroundFifo = () => true;
-    h.claudeQuotaState = { active: { id: 'limit' } };
-    h.claudeQuotaBlocksAutomatic = () => true;
-    h.cliSpawnGeneration = 3;
-    const sched = { ...scheduled(), content: 'NOTE\n\nrun', restartNote: 'NOTE', restartNoteOriginalContent: 'run', logicalContent: 'run' };
-    const other = { ...scheduled(), turnId: 'schedule:bbbbbbbb:12345678-1234-1234-1234-123456789abc', content: 'next' };
-    const human = { turnId: 'om_human', content: 'recover', trustedCaller: {
-      requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const,
-    } };
-    h.pendingMessages.splice(0, h.pendingMessages.length, sched, other, human);
-    h.ownerChooserPermit = { id: 'grant', turnId: 'om_human', generation: 3, used: false };
-    expect(loadWorkerFunction<() => boolean>('promotePendingHumanInterruption', h)()).toBe(true);
-    expect(h.pendingMessages.map(item => item.content)).toEqual(['NOTE\n\nrecover', 'run', 'next']);
-    expect(h.pendingMessages[1]).not.toHaveProperty('restartNote');
-    expect(h.pendingMessages[1]).not.toHaveProperty('restartNoteOriginalContent');
+    expect(h.pendingMessages.map(item => item.turnId)).toEqual([turnId, 'om_human']);
   });
 
   it('STOP clears the associated automatic backlog while ordinary, manual and other-task inputs stay usable', async () => {
@@ -2241,7 +1779,7 @@ describe('adopt scheduled queue recovery', () => {
   const automatic = () => ({ turnId: adoptTurn, content: 'automatic',
     scheduledRun: { taskId: 'a1b2c3d4', runId: 'run-1', turnId: adoptTurn, trigger: 'scheduler' as const } });
 
-  it('lets an authorized human past a quota-held automatic adopt head', async () => {
+  it('keeps strict FIFO for adopt queue behind a quota-held automatic head', async () => {
     const h = harness(); h.activeTurnAuthority.clear();
     h.lastInitConfig = { cliId: 'codex', adoptMode: true };
     const tick = automatic(); const human = { turnId: 'om_adopt_human', content: 'urgent', trustedCaller: {
@@ -2250,14 +1788,13 @@ describe('adopt scheduled queue recovery', () => {
     h.pendingMessages = []; h.pendingAdoptMessages = [tick, human];
     h.hasPendingInputForFlush = () => h.pendingAdoptMessages.length > 0;
     h.usageLimitTracker = { currentTurn: () => 4, detectedThisTurn: () => true };
-    h.runAdoptMessageForCapturedGeneration = vi.fn(async (item: any, requeue: () => void) => {
-      if (item === human) return 'completed';
+    h.runAdoptMessageForCapturedGeneration = vi.fn(async (_item: any, requeue: () => void) => {
       requeue();
       return 'stale-before-write';
     });
     await h.flushPending(); await Promise.resolve(); await Promise.resolve();
-    expect(h.runAdoptMessageForCapturedGeneration.mock.calls[0][0]).toBe(human);
-    expect(h.pendingAdoptMessages).toEqual([tick]);
+    expect(h.runAdoptMessageForCapturedGeneration.mock.calls[0][0]).toBe(tick);
+    expect(h.pendingAdoptMessages).toEqual([tick, human]);
   });
 
   it('retries a retained adopt admission against the original queue item', async () => {
@@ -2413,7 +1950,7 @@ describe('promotePendingHumanInterruption steeredBot fail-closed (#5269)', () =>
     expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_held_bot', 'om_steer']);
   });
 
-  it('still allows steeredBot past heldBot when activeTurnAuthority is live', () => {
+  it('keeps strict FIFO even when steeredBot sits behind heldBot and activeTurnAuthority is live', () => {
     const h = harness('claude');
     h.isPromptReady = false;
     const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
@@ -2425,8 +1962,8 @@ describe('promotePendingHumanInterruption steeredBot fail-closed (#5269)', () =>
       turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
     };
     h.pendingMessages = [heldBot, steeredBot];
-    expect(h.promotePendingHumanInterruption()).toBe(true);
-    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_steer', 'om_held_bot']);
+    expect(h.promotePendingHumanInterruption()).toBe(false);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_held_bot', 'om_steer']);
   });
 
   it('does not select the @steer at the flush dequeue seam without turn evidence, then drains FIFO on ready', async () => {

@@ -404,8 +404,6 @@ import {
   mergeQueuedCliInput,
   replaceQueuedCliInputMembers,
   pendingInputMayFlush,
-  promoteInteractiveInputPastSchedules,
-  promoteInteractiveInputPastQuotaSchedules,
   promoteQuotaGrantPastHeldInputs,
   heldBotInputAllowsTypeAhead,
   isHeldBotInput,
@@ -44173,13 +44171,11 @@ function hybridRpcTurnBlocksAdministrativeInput(): boolean {
  * turn. Preserve the existing XPI control policy and every explicit FIFO fence. */
 function hybridRpcInputMaySteer(item: PendingCliInput, expectedTurnId: string): boolean {
   return !lastInitConfig?.adoptMode
-    && item.turnId?.startsWith('om_') === true
+    && !!item.turnId
     && item.dispatchAttempt === undefined
     && item.queueAfterActiveTurn !== true
     && item.noReplay !== true
-    && !item.taskContinuation && !item.vcMeetingImTurnOrigin
-    && item.trustedCaller?.senderType === 'user'
-    && item.trustedCaller.source !== 'schedule_creator'
+    && !item.vcMeetingImTurnOrigin
     && !activeTurnBlocks(item)
     && codexRpcEngine?.canSteerTurn?.(expectedTurnId) === true;
 }
@@ -44222,10 +44218,9 @@ function traexPersistentReattachBusyComposerFence(): {
 
 function traexPersistentReattachSteeringFence(item?: PendingCliInput):
   (NonNullable<ReturnType<typeof traexPersistentReattachBusyComposerFence>> & { item: PendingCliInput }) | undefined {
-  if (!item || item.turnId?.startsWith('om_') !== true || item.noReplay === true
-    || item.durablePrimaryInbox || item.taskContinuation || item.traexAutoModelRecovery || item.traexAutoModelContinuation
+  if (!item || !item.turnId || item.noReplay === true
+    || item.durablePrimaryInbox || item.traexAutoModelRecovery || item.traexAutoModelContinuation
     || item.codexAppInput || item.localImages?.length || item.codexAppDispatchId || item.queuedActivationToken || item.restartNoteOriginalContent
-    || item.trustedCaller?.senderType !== 'user' || item.trustedCaller.source !== undefined
     || !pendingInputAllowsTypeAhead(runtimePtyInputPolicy().supportsTypeAhead, durableTurnInFlight, item,
       directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead())
     || activeTurnBlocks(item)) return undefined;
@@ -44262,31 +44257,9 @@ let pendingInterruptionPromotion: {
  * actually restored; descriptors with no moved item or no surviving prefix are
  * settled without recreating queue entries. */
 function restoreStalePendingInterruptionPromotion(): boolean {
-  const promotion = pendingInterruptionPromotion;
-  if (!promotion) return false;
-  if (!pendingMessages.includes(promotion.movedItem)) {
-    pendingInterruptionPromotion = null;
-    return false;
-  }
-  if (!promotion.turnBound
-    || activeTurnAuthority.snapshot()?.turnId === promotion.targetTurnId) return false;
-  const movedIndex = pendingMessages.indexOf(promotion.movedItem);
-  pendingMessages.splice(movedIndex, 1);
-  let restoreAfter = -1;
-  for (const prefixItem of promotion.crossedPrefix) {
-    restoreAfter = Math.max(restoreAfter, pendingMessages.indexOf(prefixItem));
-  }
+  // Single-turn model: strict FIFO order with no source-based promotion or rollback.
   pendingInterruptionPromotion = null;
-  if (restoreAfter < 0) {
-    // Every crossed prefix item was independently retired. Keep the moved item
-    // where it is; there is no surviving FIFO prefix to restore behind.
-    pendingMessages.splice(Math.min(movedIndex, pendingMessages.length), 0, promotion.movedItem);
-    return false;
-  }
-  // A prepended recovery/control owner stays before every older item, while the
-  // promoted interactive input returns behind the exact prefix it crossed.
-  pendingMessages.splice(restoreAfter + 1, 0, promotion.movedItem);
-  return true;
+  return false;
 }
 
 /** Managed Claude prompts share one queue and observe the native foreground. */
@@ -44855,85 +44828,7 @@ function claudeForegroundHold(allowOwnedDraft = false, steer = false, requireDra
 
 /** Reorder only an authorized interactive steer, never settle its host turn. */
 function promotePendingHumanInterruption(): boolean {
-  const serialClaude = typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo();
-  if (serialClaude && (!claudeQuotaState?.active || !ownerChooserPermit || ownerChooserPermit.used)) return false;
-  const outstanding = pendingInterruptionPromotion;
-  if (outstanding && !pendingMessages.includes(outstanding.movedItem)) {
-    pendingInterruptionPromotion = null;
-  } else if (outstanding?.turnBound) {
-    // A recovery/control head does not settle the older reorder. Keep its exact
-    // identity until the pre-dequeue check restores it or admits the moved item.
-    return false;
-  }
-  if (!backend || !cliAdapter || cliRestartInProgress || currentInputDeliveryQuarantine()) return false;
-  if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isWakeActive()) return false;
-  const runtimeSupportsTypeAhead = runtimePtyInputPolicy().supportsTypeAhead;
-  const effectiveSupportsTypeAhead = typeof shouldAllowTypeAheadOnReattach === 'function'
-    ? shouldAllowTypeAheadOnReattach(
-        typeof reattachOpenTurnGate === 'boolean' && reattachOpenTurnGate && !isCodexAppCliId(lastInitConfig?.cliId),
-        runtimeSupportsTypeAhead,
-      )
-    : runtimeSupportsTypeAhead;
-  // Scheduled continuations must wait for the current task, but must not
-  // swallow the owner's live interruption behind that wait. This is a queue
-  // selection only: retain authority, delivery fences and the scheduled work.
-  // Use the principal gate even when experimental isolation is disabled.
-  if (durableTurnInFlight || directRpcTurnBlocksTypeAhead()) return false;
-  const queue = lastInitConfig?.adoptMode && pendingAdoptMessages.length > 0 ? pendingAdoptMessages : pendingMessages;
-  const head = queue[0] ?? {};
-  const permit = ownerChooserPermit;
-  if (serialClaude && isPromptReady && permit && !permit.used && permit.generation === cliSpawnGeneration
-    && permit.turnId && head.turnId !== permit.turnId && promoteQuotaGrant(queue, permit.turnId)) return true;
-  const quotaBlockedAutomaticHead = isPromptReady && automaticScheduledInputTask(head) !== undefined
-    && claudeQuotaBlocksAutomatic();
-  if (quotaBlockedAutomaticHead) {
-    // The quota-blocked CLI is idle, so this remains a serial queue selection,
-    // not type-ahead. It applies equally to adopt and idle remote backends; their
-    // busy-transport exclusions must not suppress an in-memory reorder.
-    return promoteInteractiveInputPastQuotaSchedules(queue, input =>
-      (!serialClaude || claudeQuotaCanWrite(input)) && !activeTurnAuthority.blocks(turnAuthorityIdentity(input)));
-  }
-  if (serialClaude) return false;
-  const startupBooting = typeof awaitingFirstPrompt === 'boolean'
-    && awaitingFirstPrompt
-    && !idleDetector?.isStartupComplete?.()
-    && !(typeof argvFirstTurnTypeAheadBooted === 'function' && argvFirstTurnTypeAheadBooted(effectiveSupportsTypeAhead));
-  const pendingHead = pendingMessages[0];
-  // A serial schedule at queue head is blocked either by an active turn
-  // authority OR by a non-ready CLI (e.g., OSC 7501 working held by a
-  // background shell or a local/wake turn after authority was released).
-  // When the CLI is idle and no authority blocks the schedule, preserve FIFO.
-  // A held bot input at a closed visible turn is admissible, not blocked: it
-  // goes first, in arrival order, and a human behind it follows normally.
-  const scheduleHeadBlocked = !!pendingHead
-    && !heldBotHeadAdmissible(pendingHead, effectiveSupportsTypeAhead)
-    && (activeTurnBlocks(pendingHead) || (!isPromptReady && !startupBooting));
-  if (effectiveSupportsTypeAhead && !programStatusBlockedHoldsTypeAhead()
-    && !isRemoteBackendType(effectiveBackendType)
-    && !isCodexAppCliId(lastInitConfig?.cliId) && scheduleHeadBlocked) {
-    // Held bot→bot inputs may sit in the same prefix: a bot-only prefix admits
-    // the human exactly when the ordinary type-ahead gate would (it must not
-    // change a human's delivery); any schedule in it keeps the principal gate.
-    // A Codex RPC native turn takes only a human steer (hybridRpcInputMaySteer),
-    // so a bot's @steer moved to the head there would only overtake the held bots.
-    const promotionTarget = activeTurnAuthority.snapshot();
-    const steeredBotsMayJoin = !codexRpcEngine
-      && (!!promotionTarget || isPromptReady || heldBotVisibleTurnClosed());
-    return promoteInteractiveInputPastSchedules(pendingMessages, input =>
-      !activeTurnAuthority.blocks(turnAuthorityIdentity(input)),
-    input => !activeTurnBlocks(input), steeredBotsMayJoin,
-    info => {
-      // The pure function has already unshifted the moved item to the head.
-      const movedItem = pendingMessages[0]!;
-      pendingInterruptionPromotion = {
-        targetTurnId: promotionTarget?.turnId,
-        movedItem,
-        crossedPrefix: pendingMessages.slice(1, info.prefixLength + 1),
-        turnBound: info.crossedReply === true || movedItem.steeredBotInput === true,
-      };
-    }, lastInitConfig?.cliId === 'codex' && promotionTarget?.turnId && !codexRpcEngine
-      ? lastInitConfig.sessionId : undefined);
-  }
+  // Single-turn model: never jump human/steer inputs ahead of earlier queued items.
   return false;
 }
 
@@ -44957,30 +44852,6 @@ function heldBotVisibleTurnClosed(): boolean {
   if (activeTurnAuthority.snapshot()) return false;
   return (typeof backgroundWaitTasks === 'number' && backgroundWaitTasks > 0)
     || (typeof backgroundTaskTracker !== 'undefined' && backgroundTaskTracker.backgroundWait() > 0);
-}
-
-/** flushPending would write this held bot head now: the visible turn closed,
- *  the ordinary type-ahead gates pass, and either no turn authority blocks it
- *  or the only authority is a HELD_WAITING_BG background hold it may supersede
- *  (the cross-principal gate still applies when isolation is on). */
-function heldBotHeadAdmissible(item: PendingCliInput, adapterSupportsTypeAhead: boolean): boolean {
-  if (!isHeldBotInput(item) || !heldBotInputAllowsTypeAhead(
-    adapterSupportsTypeAhead,
-    durableTurnInFlight,
-    item,
-    directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
-    heldBotVisibleTurnClosed(),
-  )) return false;
-  if (!activeTurnBlocks(item)) return true;
-  return typeof backgroundAuthorityHold !== 'undefined'
-    && backgroundAuthorityHold.phase() === 'HELD_WAITING_BG'
-    && typeof supersedeBackgroundAuthorityHold === 'function'
-    && (!crossPrincipalIsolationOn() || !activeTurnAuthority.blocks(turnAuthorityIdentity({
-      turnId: item.turnId,
-      dispatchAttempt: item.dispatchAttempt,
-      trustedCaller: item.trustedCaller,
-      trustedController: item.trustedController,
-    })));
 }
 
 /** Nothing else re-drives a held bot input when the visible turn closes while
@@ -45408,18 +45279,22 @@ async function flushPending(): Promise<void> {
         trustedController: candidate.trustedController,
       })))
   );
+  const headQuotaBlocked = pendingMessages.length > 0
+    && typeof usageLimitTracker !== 'undefined'
+    && typeof automaticInputHeldByQuota === 'function'
+    && automaticInputHeldByQuota(pendingMessages[0]!);
   const isDeferredIdleHoldScheduledHead = (candidate: PendingCliInput | undefined, readyNow: boolean): boolean => (
     !!candidate && readyNow
     && !!(candidate.turnId && typeof parseScheduledTurnId === 'function' && parseScheduledTurnId(candidate.turnId))
-    && !(typeof automaticScheduledInputTask === 'function' && automaticScheduledInputTask(candidate) !== undefined
-      && typeof usageLimitTracker !== 'undefined'
-      && claudeQuotaBlocksAutomatic())
+    && !headQuotaBlocked
     && canSupersedeIdleHoldFor(candidate)
   );
   if (pendingMessages.length > 0 && canSupersedeIdleHoldFor(pendingMessages[0]!)) {
     const nextMsg = pendingMessages[0]!;
-    const nextMsgIsScheduled = !!(nextMsg.turnId && typeof parseScheduledTurnId === 'function' && parseScheduledTurnId(nextMsg.turnId));
-    const nextMsgCanDrain = !serialClaude && !nextMsgIsScheduled && (
+    // Do not drop the active hold before an async write-admission gate approves this head
+    // (the scheduled admission branch supersedes immediately after decision === 'allow').
+    const awaitsWriteAdmission = !!(nextMsg.turnId && typeof parseScheduledTurnId === 'function' && parseScheduledTurnId(nextMsg.turnId));
+    const nextMsgCanDrain = !serialClaude && !lastInitConfig?.adoptMode && !headQuotaBlocked && !awaitsWriteAdmission && (
       isPromptReady
       || pendingInputAllowsTypeAhead(
         effectiveSupportsTypeAhead,
@@ -45433,12 +45308,12 @@ async function flushPending(): Promise<void> {
       supersedeBackgroundAuthorityHold('superseded_by_message');
     }
   }
-  const typeAheadAllowed = claudeSteerReady || adapterSteerReady || !serialClaude && (pendingInputAllowsTypeAhead(
+  const typeAheadAllowed = !lastInitConfig?.adoptMode && (claudeSteerReady || adapterSteerReady || !serialClaude && (pendingInputAllowsTypeAhead(
     effectiveSupportsTypeAhead,
     durableTurnInFlight,
     pendingMessages[0],
     directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
-  ) || heldBotMayTypeAhead(pendingMessages[0])) && !activeTurnBlocks(pendingMessages[0] ?? {});
+  ) || heldBotMayTypeAhead(pendingMessages[0])) && !activeTurnBlocks(pendingMessages[0] ?? {}));
   // Native /rename is an administrative command, not a steer/queued model
   // message. It must wait for a real prompt even on type-ahead CLIs. Normal
   // pending messages can still drain while busy; the rename stays queued.
@@ -45498,7 +45373,7 @@ async function flushPending(): Promise<void> {
   // `already-ready`.
   if (!rawInputReady && !supportedSessionRenameReady && !adoptInputReady
     && pendingMessages.length > 0 && !activeSteerAdmits(pendingMessages[0]) && activeTurnBlocks(pendingMessages[0]!)
-    && !(serialClaude && (isPromptReady || foregroundReady) && canSupersedeIdleHoldFor(pendingMessages[0]!))
+    && !(serialClaude && (isPromptReady || foregroundReady) && !headQuotaBlocked && canSupersedeIdleHoldFor(pendingMessages[0]!))
     && !isDeferredIdleHoldScheduledHead(pendingMessages[0], isPromptReady)
     && typeof backgroundAuthorityHold !== 'undefined'
     && backgroundAuthorityHold.isIdleWaiting()) {
@@ -46303,7 +46178,7 @@ async function flushPending(): Promise<void> {
             // The ordinary write still has its own mandatory recall gate.
             return false;
           }
-        });
+        }, { pluginsActive: Boolean(lastInitConfig?.pluginTurnContext) });
       }
       const enterInputTurn = (): void => {
         if (continuedExecution && item.turnId) workerSessionEventScope?.enterContinuation(item.turnId, continuedExecution);
@@ -49200,12 +49075,7 @@ function sendToPty(
   // when another reply from the same peer bot currently owns the CLI. Keep it
   // on the terminal boundary instead of letting adapter type-ahead, queue
   // merging, or isolation-off envelope adoption splice tasks together.
-  const scheduledNeedsSerialTurn = turnId && parseScheduledTurnId(turnId)
-    && !(typeof usesClaudeForegroundFifo === 'function' && usesClaudeForegroundFifo());
-  const queueAfterActiveTurn = inputForcesSerialTurn(
-    { ...opts, ...(scheduledNeedsSerialTurn ? { queueAfterActiveTurn: true as const } : {}) },
-    activeTurnAuthority.snapshot()?.caller,
-  );
+  const queueAfterActiveTurn = inputForcesSerialTurn(opts);
   const next: PendingCliInput = {
     scheduledRun: opts.scheduledRun,
     content,
@@ -49311,7 +49181,8 @@ function sendToPty(
     && adapterPromptMaySteer(next);
   // An attested IM prefix is frozen only at write time, never by the
   // adapter's legacy tail merge (which cannot check the incoming placement).
-  const shouldMergeQueued = !next.plainTextPlacement && !pendingMessages.at(-1)?.plainTextPlacement
+  const shouldMergeQueued = !lastInitConfig?.pluginTurnContext
+    && !next.plainTextPlacement && !pendingMessages.at(-1)?.plainTextPlacement
     && !serialClaude && !adapterMaySteerNext && !traexAutoModelRuntimeEligible()
     && opts.dispatchAttempt === undefined && !durableTurnInFlight
     && !isFlushing && !shouldWriteNow({
@@ -49324,7 +49195,9 @@ function sendToPty(
     holdForPiSubmitReady: piSubmitReadyGate.shouldHold(),
   }) && cliAdapter.mergeQueuedInput === true
     && (typeof isRecallTurnId !== 'function' || (!isRecallTurnId(next.turnId) && !isRecallTurnId(pendingMessages.at(-1)?.turnId)));
-  const mergedQueued = shouldMergeQueued && mergeQueuedCliInput(pendingMessages, next);
+  const mergedQueued = shouldMergeQueued && mergeQueuedCliInput(pendingMessages, next, {
+    pluginsActive: Boolean(lastInitConfig?.pluginTurnContext),
+  });
   if (mergedQueued) {
     log(`Merged queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}" — ${cliName()} ${awaitingFirstPrompt ? 'still booting' : 'is busy'}`);
   } else {
