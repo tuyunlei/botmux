@@ -794,7 +794,8 @@ describe('empty-started session — first real business turn must use the new-to
     );
 
     const opts = mocks.sendWorkerInput.mock.calls[0]?.[3];
-    expect(opts?.codexAppSteerable).toBeUndefined();
+    // Single-turn model: sender type alone no longer disables Codex App steer.
+    expect(opts?.codexAppSteerable).toBe(true);
   });
 
   it('live worker: bot-to-bot serial switch OFF admits a plain foreign-bot message as steerable via production wiring', async () => {
@@ -1360,39 +1361,33 @@ describe('computeCodexAppSteerable — fail-closed positive-human gate (R7-B1)',
     expect(computeCodexAppSteerable({ ...humanFacts })).toBe(true);
   });
 
-  it('is fail-closed: NO humanSender ⇒ serial even when every exclusion is absent (the fail-open root)', () => {
-    // The bug codex caught: excluding a list of known non-human sources is not
-    // enough — an un-enumerated non-user source (humanSender:false) must still be
-    // denied. This is the core positive-assert guarantee.
-    expect(computeCodexAppSteerable({ ...humanFacts, humanSender: false })).toBe(false);
+  it('single-turn model: sender identity flags do not block steer when safety gates are clear', () => {
+    expect(computeCodexAppSteerable({ ...humanFacts, humanSender: false })).toBe(true);
   });
 
-  it('each special-source fact independently forces serial', () => {
+  it('each safety gate independently forces serial', () => {
     for (const key of [
-      'adopted', 'isForeignBot', 'isBotSenderType', 'substituteTrigger',
+      'adopted', 'substituteTrigger',
       'controlRewrite', 'messageListener', 'vcMeetingReceiver', 'vcMeetingImTurnOrigin', 'crossChatFollowUp',
     ] as const) {
       expect(computeCodexAppSteerable({ ...humanFacts, [key]: true })).toBe(false);
     }
   });
 
-  it('a known peer bot (isForeignBot true / humanSender false) stays serial even if sender_type looked user-like', () => {
-    // The known-peer fallback: an anomalous sender_type from a known peer must
-    // NOT be authorized. Both the humanSender=false and isForeignBot=true facts
-    // (which the daemon derives via isKnownPeerBot) independently deny it.
+  it('sender-type / peer-bot flags alone do not override single-turn steerability', () => {
     expect(computeCodexAppSteerable({
       ...humanFacts, humanSender: false, isForeignBot: true,
-    })).toBe(false);
+    })).toBe(true);
   });
 
-  it('authorizes a known peer bot only when it carries an explicit @steer directive', () => {
+  it('allows a peer bot with or without @steer under single-turn steerability', () => {
     const botFacts = {
       ...humanFacts,
       humanSender: false,
       isForeignBot: true,
       isBotSenderType: true,
     };
-    expect(computeCodexAppSteerable({ ...botFacts })).toBe(false);
+    expect(computeCodexAppSteerable({ ...botFacts })).toBe(true);
     expect(computeCodexAppSteerable({ ...botFacts, explicitBotSteer: true })).toBe(true);
   });
 

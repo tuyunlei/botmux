@@ -652,6 +652,8 @@ it('stages a tombstoned Feishu passthrough command before raw IPC', () => {
     config: { session: { dataDir } }, LarkTurnRecall, larkRecallSource, larkRecipientRoute: () => recallRoute(chatId),
     cancelDeploymentContinuation() {}, deploymentContinuationAuthority: () => undefined,
     controllerForSession: () => undefined, withTurnCaller: (_ds: unknown, msg: unknown) => msg,
+    resolveSessionCausalActivityKey: () => undefined,
+    recordAcceptedSessionActivity: () => false,
     assistantTransferInputDeliveryAllowed: () => true, bufferTransferInput: () => false,
     afterWorkerIpcBootstrap: (_worker: unknown, callback: () => void) => { callback(); return true; },
   };
