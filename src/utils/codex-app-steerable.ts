@@ -55,7 +55,7 @@ function eligibleForSteering(facts: SteerFacts): boolean {
   const foreignBotSteer = !facts.substituteTrigger && facts.isForeignBot
     && (facts.explicitBotSteer === true || facts.allowForeignBotSteer === true);
 
-  return (plainHuman || foreignBotSteer)
+  return (!facts.substituteTrigger || plainHuman || foreignBotSteer)
     && !facts.adopted
     && !facts.controlRewrite
     && !facts.messageListener
