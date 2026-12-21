@@ -7973,10 +7973,15 @@ export async function deliverOwnerBatchTurn(
     }
   }
   return withActiveSessionKeyLock(activeSessions, key, async () => {
+    const preWriteError = (err: unknown): Error => {
+      if (err instanceof SelfContinuePreWriteError) return err;
+      const msg = err instanceof Error ? err.message : String(err);
+      return input.expectedSessionId ? new SelfContinuePreWriteError(msg) : (err instanceof Error ? err : new Error(msg));
+    };
     const existing = activeSessions.get(key);
     const requiredSessionId = input.expectedSessionId ?? input.resumeClosedSessionId;
     if (requiredSessionId && existing?.session.sessionId !== requiredSessionId) {
-      throw new Error('self_continue_session_changed');
+      throw preWriteError('self_continue_session_changed');
     }
     if (existing && superAgentTurnAlreadyAccepted(existing, turnId)) {
       // 历史 Worker 收据补记到本 daemon 的有界交接表；重投只回相同 session，不再注入。
@@ -7984,7 +7989,8 @@ export async function deliverOwnerBatchTurn(
       return { sessionId: existing.session.sessionId, created: false };
     }
     if (existing) {
-      runtime?.assertTurnAdmission?.(existing);
+      try { runtime?.assertTurnAdmission?.(existing); }
+      catch (err) { throw preWriteError(err); }
       const reservedState = existing.pendingRepo
         ? 'pending_repo'
         : existing.pendingRepoCommitInFlight
@@ -7997,55 +8003,64 @@ export async function deliverOwnerBatchTurn(
                 ? 'queued_backlog'
                 : undefined;
       // 管家会话还在等开场（选仓库、建 worktree…）：不能抢在开场 prompt 前面，留给重投。
-      if (reservedState) throw new Error(`steward session ${existing.session.sessionId} is in ${reservedState}`);
+      if (reservedState) throw preWriteError(`steward session ${existing.session.sessionId} is in ${reservedState}`);
       if (hasProtectedSessionMutationOwnership(existing)) {
-        throw new Error(`steward session ${existing.session.sessionId} is being recovered`);
+        throw preWriteError(`steward session ${existing.session.sessionId} is being recovered`);
       }
       if (isRelayableRealSession(existing) || existing.session.suspendedColdResume) {
-        await runtime?.prepareTurnIdentity?.(existing, turnId);
+        try { await runtime?.prepareTurnIdentity?.(existing, turnId); }
+        catch (err) { throw preWriteError(err); }
         if (activeSessions.get(key) !== existing || existing.session.status !== 'active') {
-          throw new Error(`steward session ${existing.session.sessionId} is no longer active`);
+          throw preWriteError(`steward session ${existing.session.sessionId} is no longer active`);
         }
         // 开场检查过了才发横幅（shared 模式用它做这一回合的回复根）。
         const sharedTopicRootId = sharedRootFor(await postBanner());
         // prepareTurnIdentity / banner 都可能 await；真正构造并注入输入前再次重验。
-        runtime?.assertTurnAdmission?.(existing);
-        // 批次就是 owner 刚点的提交：按真人入站同口径刷新人活动钟，并清掉管家的决策举手
-        // （否则 Dashboard「需要你」常亮，且空闲自动关闭会一直跳过这个会话）。
-        if (!input.silent) {
-          markSessionActivity(existing, Date.now(), { human: !!senderOpenId });
-          clearAgentAttention(existing);
+        try { runtime?.assertTurnAdmission?.(existing); }
+        catch (err) { throw preWriteError(err); }
+        let payload: CliTurnPayload;
+        let noteAcceptedSelfContinue: () => void;
+        try {
+          // 批次就是 owner 刚点的提交：按真人入站同口径刷新人活动钟，并清掉管家的决策举手
+          // （否则 Dashboard「需要你」常亮，且空闲自动关闭会一直跳过这个会话）。
+          if (!input.silent) {
+            markSessionActivity(existing, Date.now(), { human: !!senderOpenId });
+            clearAgentAttention(existing);
+          }
+          ensureSessionWhiteboard(existing);
+          if (sharedTopicRootId) {
+            beginReplyTargetTurn(existing, sharedTopicRootId, turnId);
+            sessionStore.updateSession(existing.session);
+          }
+          payload = buildFollowUpCliInput(input.prompt, existing.session.sessionId, {
+            isAdoptMode: false,
+            cliId: existing.session.cliLaunchSnapshot?.cliId ?? existing.session.cliId ?? bot.config.cliId,
+            cliPathOverride: sessionCliPathOverride(existing.session, bot.config),
+            locale: localeForBot(larkAppId),
+            larkAppId,
+            chatId,
+            whiteboardId: existing.session.whiteboardId,
+            sessionBackendType: existing.session.backendType,
+            promptInjection: sessionPromptInjection(existing),
+            attachments: input.attachments,
+            sender,
+            turnId,
+            trustedCaller,
+            ...(input.silent ? { omitReminder: true } : {}),
+          });
+          // 既有看板/群秘书路径保持原顺序。self-continue 只在明确接受后记录 last-input；
+          // 接受后的持久化收尾失败不得再翻译成允许同键重投的错误。
+          if (!input.expectedSessionId) rememberLastCliInput(existing, input.prompt, payload, turnId);
+          noteAcceptedSelfContinue = (): void => {
+            if (!input.expectedSessionId) return;
+            try { rememberLastCliInput(existing, input.prompt, payload, turnId); }
+            catch (error) { logger.warn(`[self-continue] accepted turn ${turnId} but failed to persist last-input: ${String(error)}`); }
+          };
+          if (input.silent) armSilentScheduledTurn(existing, turnId);
+        } catch (err) {
+          if (input.silent) disarmSilentScheduledTurn(existing, turnId);
+          throw preWriteError(err);
         }
-        ensureSessionWhiteboard(existing);
-        if (sharedTopicRootId) {
-          beginReplyTargetTurn(existing, sharedTopicRootId, turnId);
-          sessionStore.updateSession(existing.session);
-        }
-        const payload = buildFollowUpCliInput(input.prompt, existing.session.sessionId, {
-          isAdoptMode: false,
-          cliId: existing.session.cliLaunchSnapshot?.cliId ?? existing.session.cliId ?? bot.config.cliId,
-          cliPathOverride: sessionCliPathOverride(existing.session, bot.config),
-          locale: localeForBot(larkAppId),
-          larkAppId,
-          chatId,
-          whiteboardId: existing.session.whiteboardId,
-          sessionBackendType: existing.session.backendType,
-          promptInjection: sessionPromptInjection(existing),
-          attachments: input.attachments,
-          sender,
-          turnId,
-          trustedCaller,
-          ...(input.silent ? { omitReminder: true } : {}),
-        });
-        // 既有看板/群秘书路径保持原顺序。self-continue 只在明确接受后记录 last-input；
-        // 接受后的持久化收尾失败不得再翻译成允许同键重投的错误。
-        if (!input.expectedSessionId) rememberLastCliInput(existing, input.prompt, payload, turnId);
-        const noteAcceptedSelfContinue = (): void => {
-          if (!input.expectedSessionId) return;
-          try { rememberLastCliInput(existing, input.prompt, payload, turnId); }
-          catch (error) { logger.warn(`[self-continue] accepted turn ${turnId} but failed to persist last-input: ${String(error)}`); }
-        };
-        if (input.silent) armSilentScheduledTurn(existing, turnId);
         if (existing.worker && !existing.worker.killed) {
           let injected: boolean;
           try {
@@ -8105,8 +8120,13 @@ export async function deliverOwnerBatchTurn(
         return { sessionId: existing.session.sessionId, created: false };
       }
       if (isDisposableCommandScratch(existing)) {
+        if (input.expectedSessionId) {
+          throw preWriteError('self_continue_session_not_relayable');
+        }
         await closeSession(existing.session.sessionId);
         if (activeSessions.get(key) === existing) activeSessions.delete(key);
+      } else if (input.expectedSessionId) {
+        throw preWriteError('self_continue_session_not_relayable');
       }
     }
 

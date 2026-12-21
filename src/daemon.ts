@@ -77,7 +77,8 @@ import { resolveNativeScheduledControlActor } from './core/scheduled-control-act
 import { startBotEventObservers } from './core/plugins/events/runtime.js';
 import { feishuProposalAction } from './core/plugins/events/feishu-actions.js';
 import { reactionProposalTarget, verifiedProposalCaller } from './core/plugins/events/proposals.js';
-import { proposalTurnId, startDeliveryPlan } from './core/plugins/events/proposal-contract.js';
+import { proposalTurnId, startDeliveryPlan, type ExpectedExecutionTuple } from './core/plugins/events/proposal-contract.js';
+import { hasProposalStore, ProposalStore } from './core/plugins/events/proposal-store.js';
 import { publishTurnLifecycle } from './core/plugins/events/lifecycle.js';
 import { LarkTurnRecall, larkRecallNoticeRequest, offerLarkRecallNotices } from './services/lark-turn-recall.js';
 import { acceptHostEventRequest, claimEventJournal, HOST_EVENT_ROUTE } from './core/plugins/events/publisher.js';
@@ -4727,7 +4728,7 @@ async function promoteMaterializedTaskPositionSession(
   sessions: Map<string, DaemonSession>,
   ds: DaemonSession,
   rootMessageId: string,
-): Promise<'promoted' | 'not_task_position' | 'virtual_lost' | 'real_key_occupied'> {
+): Promise<'promoted' | 'not_task_position' | 'virtual_lost' | 'real_key_occupied' | 'anchor_mismatch'> {
   const run = ds.session.deferredScheduleRun;
   if (!run || !run.routingAnchor.startsWith('schedule-task:')) {
     return 'not_task_position';
@@ -4753,23 +4754,36 @@ async function promoteMaterializedTaskPositionSession(
         );
         return 'real_key_occupied' as const;
       }
-      // Guards passed — commit the durable/session state first, then move the
-      // live registration. reconcileDeferredTopicBinding already set
-      // rootMessageId + aliases on the session.
-      scheduler.bindRuntimeTaskRootMessageId(run.taskId, rootMessageId, larkAppId, 'task-materialize');
-      if (run.runId) {
-        scheduler.bindActiveTaskRunAnchor({
-          appId: larkAppId,
-          taskId: run.taskId,
-          chatId: ds.chatId,
-          rootMessageId,
-          runId: run.runId,
-          sessionId: ds.session.sessionId,
-          workerGeneration: ds.workerGeneration ?? 0,
-          expectedRunId: run.runId,
-          expectedSessionId: ds.session.sessionId,
-          expectedGeneration: ds.workerGeneration ?? 0,
-        });
+      // Guards passed — commit the durable task root and active run anchor
+      // atomically in ONE transaction before mutating session or live maps.
+      const expectedGen = ds.workerGeneration ?? 0;
+      const bound = scheduler.bindRuntimeTaskRootMessageId(
+        run.taskId,
+        rootMessageId,
+        larkAppId,
+        'task-materialize',
+        run.runId
+          ? {
+              activeRunGuard: {
+                appId: larkAppId,
+                chatId: ds.chatId,
+                runId: run.runId,
+                sessionId: ds.session.sessionId,
+                workerGeneration: expectedGen,
+                expectedRunId: run.runId,
+                expectedSessionId: ds.session.sessionId,
+                expectedGeneration: expectedGen,
+                allowPausedManual: true,
+              },
+            }
+          : {},
+      );
+      if (!bound) {
+        logger.warn(
+          `[scheduler] Task-position promotion rejected by stale/mismatched active run anchor `
+          + `task=${run.taskId} run=${run.runId ?? 'none'} session=${ds.session.sessionId.slice(0, 8)} gen=${expectedGen}`,
+        );
+        return 'anchor_mismatch' as const;
       }
       ds.session.deferredScheduleRun = undefined;
       ds.session.scope = 'thread';
@@ -4920,7 +4934,7 @@ function scheduleDeferredScheduleSettlement(
             );
           });
         } else if (ds.session.deferredScheduleRun?.runId) {
-          scheduler.bindActiveTaskRunAnchor({
+          const bound = scheduler.bindActiveTaskRunAnchor({
             appId: ds.larkAppId,
             taskId: ds.session.deferredScheduleRun.taskId,
             chatId: ds.chatId,
@@ -4931,7 +4945,15 @@ function scheduleDeferredScheduleSettlement(
             expectedRunId: ds.session.deferredScheduleRun.runId,
             expectedSessionId: ds.session.sessionId,
             expectedGeneration: ds.workerGeneration ?? 0,
+            allowPausedManual: true,
           });
+          if (!bound) {
+            logger.warn(
+              `[scheduler] Deferred run anchor bind rejected for task=${ds.session.deferredScheduleRun.taskId} `
+              + `run=${ds.session.deferredScheduleRun.runId} session=${sessionId.slice(0, 8)} gen=${ds.workerGeneration ?? 0}`,
+            );
+            return;
+          }
         }
         return;
       }
@@ -13661,21 +13683,23 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
       : undefined;
     const outstanding = turnId && session?.scheduledRunOutstanding
       ? session.scheduledRunOutstanding[turnId] === true
-      : undefined;
+      : false;
     const activeSingleRun = !boundRun && turnId && session?.scheduledRun?.turnId === turnId
       ? session.scheduledRun
       : undefined;
-    const turnRun = boundRun && outstanding !== false ? boundRun : activeSingleRun;
+    // Require a unique, active (unsettled) registered run binding for this turn.
+    // Never fall back to parsing turnId alone when unbound or already settled.
+    const turnRun = outstanding ? (boundRun ?? activeSingleRun) : undefined;
+    if (!turnRun?.taskId) {
+      return jsonRes(res, 400, { ok: false, error: 'schedule_self_ambiguous' });
+    }
     const selfFromTurn = parseScheduledTurnId(turnId);
-    if (turnRun?.taskId && selfFromTurn && turnRun.taskId !== selfFromTurn) {
+    if (selfFromTurn && turnRun.taskId !== selfFromTurn) {
       return jsonRes(res, 400, { ok: false, error: 'schedule_self_ambiguous' });
     }
-    const candidateId = turnRun?.taskId || selfFromTurn;
-    if (!candidateId) {
-      return jsonRes(res, 400, { ok: false, error: 'schedule_self_ambiguous' });
-    }
+    const candidateId = turnRun.taskId;
     const candidateRecord = scheduleAuthorityStore.getRecord(appId, candidateId);
-    if (turnRun?.runId && candidateRecord?.scopeBinding?.activeRunId) {
+    if (turnRun.runId && candidateRecord?.scopeBinding?.activeRunId) {
       if (candidateRecord.scopeBinding.activeRunId !== turnRun.runId
         || (candidateRecord.scopeBinding.activeRunSessionId
           && candidateRecord.scopeBinding.activeRunSessionId !== resolved.authority.sessionId)) {
@@ -28773,6 +28797,8 @@ setOpeningRouteRelease(releaseOpeningRouteAfterFork);
 export function pluginProposalTriggerOptions(id: string, start: {
   queueAfterActiveTurn?: boolean;
   expectedExecutionKey?: string;
+  expectedExecution?: ExpectedExecutionTuple;
+  expectedTarget?: DaemonSession;
   resolveTarget?: () => DaemonSession | undefined;
   delegatedMessage: NonNullable<TriggerSessionInternalOptions['delegatedMessage']>;
   feishuInputFragments?: TriggerSessionInternalOptions['feishuInputFragments'];
@@ -28787,10 +28813,29 @@ export function pluginProposalTriggerOptions(id: string, start: {
     ...(start.feishuInputFragments ? { feishuInputFragments: start.feishuInputFragments } : {}),
     validateBeforeDispatch: () => {
       if (!start.authorized()) throw new Error('event_proposal_grant_revoked');
-      if (start.expectedExecutionKey) {
-        const currentExec = activeExecution(start.resolveTarget?.());
-        if (!currentExec || !currentExec.appendable || currentExec.executionKey !== start.expectedExecutionKey) {
-          throw new Error('event_proposal_execution_changed');
+      if (start.expectedExecution || start.expectedExecutionKey || start.expectedTarget) {
+        const resolved = start.resolveTarget?.();
+        if (start.expectedTarget && resolved !== start.expectedTarget) {
+          throw Object.assign(new Error('event_proposal_execution_changed'), {
+            code: 'event_proposal_execution_changed',
+            confirmedNotWritten: true,
+          });
+        }
+        const currentExec = activeExecution(resolved);
+        const exp = start.expectedExecution;
+        const tupleMatches = !exp || (
+          (exp.sessionId === undefined || currentExec?.sessionId === exp.sessionId)
+          && (exp.workerGeneration === undefined || currentExec?.workerGeneration === exp.workerGeneration)
+          && (exp.turnId === undefined || currentExec?.turnId === exp.turnId)
+          && (exp.dispatchAttempt === undefined || currentExec?.dispatchAttempt === exp.dispatchAttempt)
+          && (exp.executionKey === undefined || currentExec?.executionKey === exp.executionKey)
+        );
+        const keyMatches = !start.expectedExecutionKey || currentExec?.executionKey === start.expectedExecutionKey;
+        if (!currentExec || !currentExec.appendable || !tupleMatches || !keyMatches) {
+          throw Object.assign(new Error('event_proposal_execution_changed'), {
+            code: 'event_proposal_execution_changed',
+            confirmedNotWritten: true,
+          });
         }
       }
     },
@@ -43657,6 +43702,23 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           if (sessionId && (!lockedTarget || lockedTarget.chatId !== chatId || lockedTarget.larkAppId !== cfg.larkAppId)) return;
           const lockedExec = activeExecution(lockedTarget);
           const plan = startDeliveryPlan(intent.delivery, lockedExec);
+          // Persist the expected execution tuple before dispatching so any early
+          // native confirmation can reconcile cleanly even across a daemon restart.
+          if (hasProposalStore(config.session.dataDir, cfg.larkAppId)) {
+            const expectedToPersist: ExpectedExecutionTuple | undefined = plan.expectedExecution
+              ?? (lockedTarget ? { sessionId: lockedTarget.session.sessionId, turnId: proposalTurnId(id) } : undefined);
+            if (expectedToPersist) {
+              let pStore: ProposalStore | undefined;
+              try {
+                pStore = new ProposalStore(config.session.dataDir, cfg.larkAppId);
+                pStore.recordExpectedExecution(id, { ...expectedToPersist });
+              } catch (error) {
+                logger.warn(`[event-observer] failed to persist expected execution for proposal ${id}: ${String(error)}`);
+              } finally {
+                try { pStore?.close(); } catch { /* ignore */ }
+              }
+            }
+          }
           const currentRequester = () => verifiedProposalCaller(event, cfg.larkAppId, trusted,
             (chat, openId, unionId) => evaluateTalk(cfg.larkAppId, chat, openId, undefined, unionId, 'group').allowed);
           const delegatedMessageCaller = currentRequester();
@@ -43671,6 +43733,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           }, { larkAppId: cfg.larkAppId, activeSessions }, pluginProposalTriggerOptions(id, {
             queueAfterActiveTurn: plan.queueAfterActiveTurn,
             ...(plan.expectedExecutionKey ? { expectedExecutionKey: plan.expectedExecutionKey } : {}),
+            ...(plan.expectedExecution ? { expectedExecution: plan.expectedExecution } : {}),
+            ...(plan.expectedExecution && lockedTarget ? { expectedTarget: lockedTarget } : {}),
             resolveTarget: () => route?.session ?? (sessionId ? findActiveBySessionId(sessionId) : undefined),
             delegatedMessage: route?.delegatedMessage
               ?? { messageId, replyRootId: sourceRoot ?? messageId, quoteOnly: !sourceRoot },
