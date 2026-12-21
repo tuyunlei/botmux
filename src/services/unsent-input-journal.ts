@@ -192,6 +192,9 @@ function readUnsentInputFile(path: string): SavedUnsentInput[] | null {
     // were handed on. Fall back to a stable per-record identity for this entry.
     const entryIds = recordedIdsAreUnique ? [...recordedIds] : [legacyId];
     const input = item as PendingCliInput;
+    // Single-turn model: normalize legacy `foreignBotInput` markers away on
+    // restore so old journal entries follow generic queue rules strictly.
+    delete input.foreignBotInput;
     input.unsentInputRecovery = { ids: [...entryIds], savedAtMs };
     // The raw-record alias also lets a well-formed new main entry supersede just
     // the matching member of a corrupt duplicate-id taken file.
@@ -227,6 +230,62 @@ export function takeUnsentInputs(
   if (expired.length > 0) writeUnsentInputFile(path, fresh);
   renameSync(path, takenPath(path));
   return { inputs: fresh.map(entry => entry.input), expired, unconfirmed };
+}
+
+/** Persist coalesced logical items onto `.taken` so a second crash before
+ *  writing reports each deduplicated logical item once instead of double-
+ *  counting collapsed duplicates. */
+export function coalesceTakenUnsentInputs(
+  path: string,
+  logicalEntries: readonly PendingCliInput[],
+): void {
+  const entries = readUnsentInputFile(takenPath(path));
+  if (!entries || entries.length === 0) return;
+  const groups = new Map<string, SavedUnsentInput[]>();
+  const ownerById = new Map<string, string>();
+  logicalEntries.forEach((item, idx) => {
+    const ids = item.unsentInputRecovery?.ids;
+    if (!ids || ids.length < 2) return;
+    const groupKey = String(idx);
+    for (const id of ids) ownerById.set(id, groupKey);
+  });
+  if (ownerById.size === 0) return;
+  for (const entry of entries) {
+    const groupKey = entry.ids.map(id => ownerById.get(id)).find(Boolean);
+    if (!groupKey) continue;
+    let list = groups.get(groupKey);
+    if (!list) {
+      list = [];
+      groups.set(groupKey, list);
+    }
+    list.push(entry);
+  }
+  const ordered: SavedUnsentInput[] = [];
+  const placedGroups = new Set<string>();
+  const collapsedByGroup = new Map<string, SavedUnsentInput>();
+  for (const [groupKey, group] of groups.entries()) {
+    const first = group[0]!;
+    const mergedIds = [...new Set(group.flatMap(g => g.ids))];
+    const mergedKeys = [...new Set(group.flatMap(g => g.keys))];
+    const savedAtMs = Math.min(...group.map(g => g.savedAtMs));
+    const collapsed: SavedUnsentInput = { input: first.input, savedAtMs, ids: mergedIds, keys: mergedKeys };
+    collapsed.input.unsentInputRecovery = { ids: [...mergedIds], savedAtMs };
+    collapsedByGroup.set(groupKey, collapsed);
+  }
+  for (const entry of entries) {
+    const groupKey = entry.ids.map(id => ownerById.get(id)).find(Boolean);
+    if (!groupKey) {
+      ordered.push(entry);
+      continue;
+    }
+    if (placedGroups.has(groupKey)) continue;
+    placedGroups.add(groupKey);
+    ordered.push(collapsedByGroup.get(groupKey)!);
+  }
+  if (ordered.length === entries.length && ordered.every((e, i) => e.ids.length === entries[i]!.ids.length)) {
+    return;
+  }
+  writeUnsentInputFile(takenPath(path), ordered);
 }
 
 /** Remove definitely unwritten, discarded recovery lineages from crash evidence. */
