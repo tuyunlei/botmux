@@ -736,8 +736,8 @@ function matchTranscriptAgainstMark(
   const residueFingerprintMatch = fingerprint(residue);
   const residueFull = full(residue);
   const residueTruncationMatch = truncated(residue);
-  const legacyMatch = legacyFingerprintMatch || legacyTruncationMatch;
-  const legacyStrongMatch = legacyFull || legacyTruncationMatch;
+  const legacyMatch = legacyExact || legacyFingerprintMatch || legacyTruncationMatch;
+  const legacyStrongMatch = legacyExact || legacyFull || legacyTruncationMatch;
   return {
     fingerprintMatch: legacyFingerprintMatch || residueFingerprintMatch,
     anyFullContentMatch: legacyFull || residueFull,
@@ -781,11 +781,11 @@ function residueAttributionConflictTurns(
   evaluations: readonly MarkMatchEvaluation[],
   head: MarkMatchEvaluation,
 ): BridgePendingTurn[] {
-  if (!head.match.fingerprintMatch && !head.match.truncationMatch) return [];
+  if (!head.match.legacyExactContentMatch && !head.match.fingerprintMatch && !head.match.truncationMatch) return [];
   const conflict: BridgePendingTurn[] = [];
   for (const other of evaluations) {
     if (other.turn === head.turn) continue;
-    if (!other.match.anyFullContentMatch && !other.match.truncationMatch) continue;
+    if (!other.match.legacyExactContentMatch && !other.match.anyFullContentMatch && !other.match.truncationMatch) continue;
     if (other.turn.contentNormalized === head.turn.contentNormalized) continue;
     if (head.match.residueOnlyMatch || other.match.residueOnlyStrongMatch) conflict.push(other.turn);
   }
@@ -810,15 +810,12 @@ function exactAttributionSiblings(
     .map(item => item.turn);
 }
 
-/** A stripped-prefix-only fingerprint is a safe bind proof only when it is
- *  long enough to be specific or is corroborated by exact/truncation evidence.
- *  The raw 30-char fingerprint and residue-tolerant matches keep their existing
- *  behaviour; this gate applies solely to the new invisible-stripped prefix. */
-function strippedFingerprintBindAllowed(match: TranscriptMarkMatch): boolean {
-  if (!match.legacyStrippedOnlyFingerprintMatch) return true;
-  return match.legacyExactContentMatch
-    || match.truncationMatch
-    || match.strippedFingerprintLength >= STRIPPED_FINGERPRINT_MIN_BIND_CHARS;
+/** A complete submitted variant can bind without a surviving raw prefix.
+ * A stripped prefix alone must still be long enough to be specific. */
+function hasFifoAttributionMatch(match: TranscriptMarkMatch): boolean {
+  return match.legacyExactContentMatch || match.truncationMatch
+    || (match.fingerprintMatch && (!match.legacyStrippedOnlyFingerprintMatch
+      || match.strippedFingerprintLength >= STRIPPED_FINGERPRINT_MIN_BIND_CHARS));
 }
 
 /** How a transcript user/queued-command record bound a pending Lark turn.
@@ -1946,8 +1943,7 @@ export class BridgeTurnQueue {
       // successor and the head would then be pruned).
       const successorSafe = conflict.length === 0
         && exactAttributionSiblings(evaluations, evaluation).length === 0
-        && (evaluation.match.fingerprintMatch || evaluation.match.truncationMatch)
-        && strippedFingerprintBindAllowed(evaluation.match);
+        && hasFifoAttributionMatch(evaluation.match);
       return successorSafe ? 'successor' : 'head';
     }
     return 'none';
@@ -3686,15 +3682,13 @@ export class BridgeTurnQueue {
       const eventTimeMs = Number.isFinite(tsParsed) ? tsParsed : Date.now();
       const conflict = residueAttributionConflictTurns(evaluations, evaluation);
       if (conflict.length > 0) this.noteResidueConflict(conflict, eventTimeMs);
-      const exactAmbiguous = exactAttributionSiblings(evaluations, evaluation).length > 0;
-      const weakStrippedBind = evaluation.match.fingerprintMatch
-        && !strippedFingerprintBindAllowed(evaluation.match);
-      if ((requireExact && !evaluation.match.legacyExactContentMatch)
-        || (next.capacityObservation || next.nativeAttributionScope ? !evaluation.match.legacyExactContentMatch
-        : ((!evaluation.match.fingerprintMatch && !evaluation.match.truncationMatch)
-          || conflict.length > 0 || exactAmbiguous || weakStrippedBind))) return false;
-      fullContentMatch = next.capacityObservation || next.nativeAttributionScope ? true : evaluation.match.legacyFullContentMatch;
-      exactContentMatch = evaluation.match.legacyExactContentMatch;
+      const scoped = !!(next.capacityObservation || next.nativeAttributionScope);
+      const match = evaluation.match;
+      if ((requireExact || scoped) && !match.legacyExactContentMatch) return false;
+      if (!scoped && (!hasFifoAttributionMatch(match) || conflict.length > 0
+        || exactAttributionSiblings(evaluations, evaluation).length > 0)) return false;
+      fullContentMatch = scoped || match.legacyFullContentMatch;
+      exactContentMatch = match.legacyExactContentMatch;
     }
     next.started = true;
     next.fullContentMatch = fullContentMatch;
@@ -3873,32 +3867,14 @@ export class BridgeTurnQueue {
         const ambiguous = conflict.length > 0 || exactSiblings.length > 0;
         fullContentMatch = match.legacyFullContentMatch;
         exactContentMatch = match.legacyExactContentMatch;
-        if (!ambiguous && match.fingerprintMatch && strippedFingerprintBindAllowed(match)) {
-          next.started = true;
-          if (!next.sourceJsonlPath) next.sourceJsonlPath = sourceJsonlPath;
-          next.markTimeMs = eventTimeMs;
-          this.collecting = next;
-          consumedNext = true;
-        } else if (!ambiguous && match.truncationMatch) {
-          // TRUNCATION-PROOF bind (capability-agnostic — see isTruncatedMatch).
-          // The head-substring fingerprint didn't match because claude-code
-          // TRUNCATES the leading envelope lines (`<user_message>` +
-          // `<botmux_task …>`) when persisting the user turn. But the recorded
-          // line is PROVABLY this turn's user event: its normalised text is a
-          // non-trivial contiguous substring of the FULL marked content
-          // (`contentNormalized`), i.e. exactly the surviving tail of what we
-          // sent. This does NOT guess from session type (apiOnly/adopt) —
-          // unrelated local terminal input like `pwd` is not a substring of the
-          // marked API/Lark prompt, so it can never steal the durable mark
-          // (the write-terminal race codex flagged on PR #724).
+        if (!ambiguous && hasFifoAttributionMatch(match)) {
           next.started = true;
           if (!next.sourceJsonlPath) next.sourceJsonlPath = sourceJsonlPath;
           next.markTimeMs = eventTimeMs;
           this.collecting = next;
           consumedNext = true;
         }
-        // Otherwise (no fingerprint match, not a provable truncation) falls
-        // through to local-turn synthesis below (adopt) or is skipped (managed).
+        // Unproven matches fall through to the local-turn path.
       } else {
         // Legacy mark() with no fingerprint — start on the next turn-start.
         next.started = true;
@@ -3924,16 +3900,8 @@ export class BridgeTurnQueue {
       });
     }
     if (!consumedNext) {
-      // The user event neither fingerprint-matched nor proved a truncation of a
-      // pending durable mark. Treat it as local-terminal input: synthesise a
-      // started local turn ahead of any unstarted turn so chronological order
-      // matches transcript order at emit time. This is SAFE regardless of
-      // session type — it never steals a pending durable mark (the mark stays
-      // unstarted, to be bound by its real user line). Restoring the original
-      // pre-PR behavior here (no session-type gate) is what keeps codex's
-      // requirement: a genuine local turn on a normal managed writable terminal
-      // still emits and is not silently dropped. The mark-stealing bug lived in
-      // the fingerprint-MISMATCH bind above, now gated on the truncation proof.
+      // No pending mark could safely bind this event. Preserve transcript
+      // order by inserting the local turn ahead of the still-unstarted marks.
       const localTurn: BridgePendingTurn = {
         turnId: `local-${uuid}`,
         started: true,
