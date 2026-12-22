@@ -27,7 +27,7 @@ import {
 
 type Notify = (
   turn: { turnId: string; userUuid?: string; isLocal?: boolean; isScheduled?: boolean },
-  evidence: { fullContentMatch: boolean; sourceJsonlPath?: string },
+  evidence: { fullContentMatch: boolean; exactContentMatch?: boolean; sourceJsonlPath?: string },
 ) => void;
 
 it('records the pending Codex successor and preserves the Antigravity absorption receipt across reconnect', () => {
@@ -173,9 +173,12 @@ function claudeTranscriptHarness(overrides: Record<string, unknown> = {}) {
 const transcript = '/home/u/.claude/projects/p/0f3c1d2e-aaaa-bbbb-cccc-1234567890ab.jsonl';
 
 describe('Claude transcript native input consumption receipt', () => {
-  it('acknowledges a full transcript match with the transcript-derived native session id', () => {
+  it.each([
+    { fullContentMatch: true },
+    { fullContentMatch: false, exactContentMatch: true },
+  ])('acknowledges the complete transcript input with the transcript-derived native session id (%j)', evidence => {
     const h = claudeTranscriptHarness();
-    h.notify({ turnId: 'om_turn' }, { fullContentMatch: true, sourceJsonlPath: transcript });
+    h.notify({ turnId: 'om_turn' }, { ...evidence, sourceJsonlPath: transcript });
     expect(h.acknowledgeNativeInputConsumed).toHaveBeenCalledExactlyOnceWith(
       'om_turn', 'claude_transcript_user_record', '0f3c1d2e-aaaa-bbbb-cccc-1234567890ab',
     );
