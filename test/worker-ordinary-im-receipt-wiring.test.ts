@@ -12,12 +12,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { createQueuedActivationReceiptObserver } from '../src/services/queued-activation-receipts.js';
 import { isAuthoritativeStructuredTranscriptTurn } from '../src/services/submit-confirmation.js';
-import { BridgeTurnQueue, type BridgePendingTurn, type BridgeTurnStartEvidence } from '../src/services/bridge-turn-queue.js';
+import { BridgeTurnQueue, makeFingerprint, normaliseForFingerprint, type BridgePendingTurn, type BridgeTurnStartEvidence } from '../src/services/bridge-turn-queue.js';
 import type { TranscriptEvent } from '../src/services/claude-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { beginDelivery, deliveryRows, observeDelivery } from '../src/core/message-delivery.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { WorkerToDaemon } from '../src/types.js';
+import { sanitizeClaudeInput } from '../src/adapters/cli/claude-code.js';
 import {
   readSessionTurns,
   recordSessionTurnInput,
@@ -181,6 +182,20 @@ describe('Claude transcript native input consumption receipt', () => {
     h.notify({ turnId: 'om_turn' }, { ...evidence, sourceJsonlPath: transcript });
     expect(h.acknowledgeNativeInputConsumed).toHaveBeenCalledExactlyOnceWith(
       'om_turn', 'claude_transcript_user_record', '0f3c1d2e-aaaa-bbbb-cccc-1234567890ab',
+    );
+  });
+
+  it('settles the exact native input whose embedded BOM was removed on submit', () => {
+    const h = claudeTranscriptHarness();
+    const q = new BridgeTurnQueue(undefined, undefined, h.notify);
+    const raw = '<user_message>check\uFEFFthis promptly please</user_message>';
+    const submitted = sanitizeClaudeInput(raw);
+    q.mark('om_turn', makeFingerprint(raw), 100, normaliseForFingerprint(raw), 1, {
+      extraExactContents: [normaliseForFingerprint(submitted)],
+    });
+    q.ingest([{ type: 'user', uuid: 'native-input', message: { role: 'user', content: submitted } }], transcript);
+    expect(h.acknowledgeNativeInputConsumed).toHaveBeenCalledExactlyOnceWith(
+      'om_turn', 'claude_transcript_user_record', '0f3c1d2e-aaaa-bbbb-cccc-1234567890ab', undefined, 1,
     );
   });
 
