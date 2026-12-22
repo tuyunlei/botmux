@@ -61,7 +61,7 @@ describe('ci.yml concurrency per trigger', () => {
 
   it('runs ci.yml only on pull requests, master pushes, and reusable workflow_call dispatch', () => {
     const on = CI.on as { push?: { branches?: string[] } };
-    expect(on.push?.branches).toEqual(['master']);
+    expect(on.push?.branches).toEqual(['master', 'candidate/**']);
   });
 
   for (const [event, expected] of Object.entries(EXPECTED)) {
