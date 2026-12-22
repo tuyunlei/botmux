@@ -8,8 +8,9 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildBotmuxEnvAssignments, shellCommandArgv, shellWrapperScript } from '../src/adapters/backend/tmux-backend.js';
+import { paneLaunchLoader, writePaneLaunchFile } from '../src/adapters/backend/pane-launch.js';
 import { ptyChildEnv } from '../src/adapters/backend/pty-backend.js';
 import { strictPaneEnvArgs } from '../src/adapters/backend/strict-env.js';
 import type { SpawnOpts } from '../src/adapters/backend/types.js';
@@ -161,22 +162,27 @@ describe('pane argv budget', () => {
     }
   }
 
-  it.skipIf(!hasTmux || !hasBash)('two full layers plus a typical managed pane command still fit one tmux command', () => {
+  it.skipIf(!hasTmux || !hasBash)('delivers two full layers and a large CLI argument through the tmux launch file', async () => {
     const work = tempDir('se-budget-');
     const inject = { ...fullLayer('GLOBAL'), ...fullLayer('BOT') };
-    // The wrapper script is built for real below (~2.6 KiB). Stand-in for the
-    // rest of a managed pane command — botmux's own per-session values and the
-    // CLI argv — which on a live fleet adds up to < 4 KiB (pane start commands
-    // measured ≤ 6.5 KiB in total).
-    const restOfCommand = 'z'.repeat(4 * 1024);
+    const cliArgument = 'z'.repeat(4 * 1024);
+    const report = join(work, 'report');
+    const launch = writePaneLaunchFile(join(work, 'launch'), {
+      kind: 'sh',
+      script: shellWrapperScript(join(work, 'bin'), 'sh'),
+      argv: [work, ...buildBotmuxEnvAssignments({}, inject, []), '/bin/sh', '-c',
+        'printf "%s\\n" "$GLOBAL_0" "$BOT_0" "$1" > "$2"', '_', cliArgument, report],
+    });
     const argv = shellCommandArgv(
-      { shell: '/bin/bash', flags: [] },
-      shellWrapperScript(join(work, 'bin'), 'sh'),
-      [work, ...buildBotmuxEnvAssignments({}, inject, []), '/bin/sh', '-c', 'exit 0', '_', restOfCommand],
+      { shell: '/bin/bash', flags: [] }, paneLaunchLoader('sh'), [launch.path],
     );
     try {
       execFileSync('tmux', ['new-session', '-d', '-s', 'budget', '--', ...argv], { stdio: ['ignore', 'pipe', 'pipe'] });
+      await vi.waitFor(() => {
+        expect(readFileSync(report, 'utf8')).toBe([inject.GLOBAL_0, inject.BOT_0, cliArgument, ''].join('\n'));
+      });
     } finally {
+      launch.discard();
       spawnSync('tmux', ['kill-session', '-t', 'budget'], { stdio: 'ignore' });
     }
   });
