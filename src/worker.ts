@@ -6055,8 +6055,9 @@ function zeroPromptTerminalSync(): boolean {
 
 /** Claude-family transcript proof: the owned session's JSONL holds a user or
  *  dequeued queued_command record whose normalised text contains the whole
- *  marked input. Fingerprint-prefix / truncation binds attribute replies but
- *  do not prove envelope consumption, so they stay on the terminal fallback. */
+ *  marked input or equals its validated submitted variant. Prefix and
+ *  truncation matches attribute replies but leave consumption to the terminal
+ *  fallback. */
 function notifyNativeTranscriptConsumedLarkTurn(
   turn: {
     turnId: string;
@@ -6071,7 +6072,8 @@ function notifyNativeTranscriptConsumedLarkTurn(
   },
   evidence: BridgeTurnStartEvidence,
 ): void {
-  if (!evidence.fullContentMatch || turn.isLocal || (turn.isScheduled && !turn.absorbedIntoTurnId)) return;
+  if ((!evidence.fullContentMatch && !evidence.exactContentMatch)
+    || turn.isLocal || (turn.isScheduled && !turn.absorbedIntoTurnId)) return;
   if (!cliAdapter?.claudeDataDir || lastInitConfig?.adoptMode) return;
   const exactAttempt = typeof claudeSteerReceipts === 'undefined' ? undefined
     : claudeSteerReceipts.find(receipt => receipt.item.turnId === turn.turnId
