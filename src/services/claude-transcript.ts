@@ -3001,7 +3001,9 @@ export const CLAUDE_STRIPPED_INVISIBLE_RE = /[\u200B-\u200D\u2060-\u2064\uFEFF\u
 
 /** Preserve the raw spelling so distinct pending turns can be disambiguated. */
 export function normaliseForFingerprint(s: string): string {
-  return s.replace(/\s+/g, ' ').trim();
+  // JS whitespace includes BOM, which the Claude submission path deletes.
+  // Keep it in the raw identity, even at the edges.
+  return s.replace(/[^\S\uFEFF]+/g, ' ').replace(/^ | $/g, '');
 }
 
 export function normalisePromptKeyText(text: string): string {

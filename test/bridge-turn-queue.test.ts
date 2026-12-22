@@ -1708,6 +1708,62 @@ describe('BridgeTurnQueue', () => {
       expect(q.size()).toBe(0);
     });
 
+    describe.each(['standalone', 'absorbed'] as const)('complete submitted identity (%s)', mode => {
+      const host = 'active host turn';
+      const withBom = '<user_message>check\uFEFFthis promptly please</user_message>';
+      const submitted = '<user_message>checkthis promptly please</user_message>';
+      const carriers = '\u2063'.repeat(30);
+      const at = 5000;
+
+      function play(rawInputs: string[], eventText: string) {
+        const started = vi.fn();
+        const q = new BridgeTurnQueue(undefined, undefined, started);
+        if (mode === 'absorbed') {
+          q.mark('host', makeFingerprint(host), at - 200, normaliseForFingerprint(host), 1);
+          q.ingest([user('host-start', host), assistantToolUse('host-tool')]);
+          started.mockClear();
+        }
+        for (const [i, raw] of rawInputs.entries()) {
+          q.mark(`om_input_${i}`, makeFingerprint(raw), at - 100 + i, normaliseForFingerprint(raw), 1, {
+            extraExactContents: [normaliseForFingerprint(sanitizeClaudeInput(raw))],
+          });
+        }
+        const event = mode === 'absorbed'
+          ? absorbedQueued('submitted', eventText, new Date(at).toISOString())
+          : user('submitted', eventText, new Date(at).toISOString());
+        q.ingest([event, assistant('answer', 'done'), { type: 'system', subtype: 'turn_duration', uuid: 'duration' }]);
+        return { started, q };
+      }
+
+      it.each([
+        ['an embedded BOM', withBom, submitted],
+        ['an entirely stripped prefix', carriers + withBom, submitted],
+      ])('binds and settles the exact cleaned input with %s', (_name, raw, expected) => {
+        expect(sanitizeClaudeInput(raw)).toBe(expected);
+        const { started, q } = play([raw], expected);
+        expect(started).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ turnId: 'om_input_0', dispatchAttempt: 1 }),
+          { fullContentMatch: false, exactContentMatch: true },
+        );
+        const ready = q.drainEmittable({ explicitTerminalOnly: true });
+        expect(ready.map(turn => turn.turnId)).toEqual(mode === 'absorbed' ? ['host', 'om_input_0'] : ['om_input_0']);
+        expect(ready.at(-1)).toMatchObject({ terminalObserved: true, terminalOutcome: { status: 'completed' } });
+        if (mode === 'absorbed') expect(ready[1]?.absorbedIntoTurnId).toBe('host');
+      });
+
+      it('does not bind the space spelling as the original input', () => {
+        const { started, q } = play([withBom], submitted.replace('checkthis', 'check this'));
+        expect(started).not.toHaveBeenCalled();
+        expect(q.peek()).toEqual(expect.arrayContaining([expect.objectContaining({ turnId: 'om_input_0', started: false })]));
+      });
+
+      it('leaves both marks pending when distinct stripped prefixes share a complete submitted spelling', () => {
+        const { started, q } = play([carriers + withBom, '\u2064'.repeat(30) + withBom], submitted);
+        expect(started).not.toHaveBeenCalled();
+        expect(q.peek().filter(turn => !turn.started).map(turn => turn.turnId)).toEqual(['om_input_0', 'om_input_1']);
+      });
+    });
+
     it('binds an absorbed residue candidate without granting full-content evidence', () => {
       const started: string[] = [];
       const q = new BridgeTurnQueue(undefined, undefined, (turn, evidence) => {
