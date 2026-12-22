@@ -435,7 +435,7 @@ describe('worker turn-idle channel', () => {
     expect(report.sessionId.startsWith('turnidle')).toBe(true);
     expect(report.sandboxEngaged).toBe(false);
     expect(report.loopbackShared).toBe(true);
-    expect(report.model).toBe(process.platform === 'linux' ? 'proven' : 'single');
+    expect(report.model).toBe(process.platform === 'linux' || process.platform === 'darwin' ? 'proven' : 'single');
     // The decision lands before the first prompt_ready, so no turn can be
     // published against an unreported model.
     expect(harness.messages.findIndex(m => m.type === 'session_identity_decision'))
