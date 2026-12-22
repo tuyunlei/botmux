@@ -118,8 +118,13 @@ it('a Codex App head recalled before its write drains the queued input behind it
     codexAppRecoveredDispatches: [],
     shortCorrelationId: (id: string) => id,
     rememberBounded: (set: Set<string>, value: string) => { set.add(value); },
-    submittedCodexAppReplyTurnIds: new Set<string>(),
+    submittedCodexAppReplyTurnIds: new Map<string, number>(),
+    pendingCodexAppSteerAckIds: new Map(),
+    CODEX_APP_CORRELATION_LIMIT: 256,
   });
+  for (const name of ['rememberBoundedMap', 'flushSteerReceipt']) {
+    scope[name] = loadWorkerFunction(name, scope);
+  }
   loadRecallHelpers(scope);
   await flush();
   await vi.waitFor(() => {
@@ -128,6 +133,7 @@ it('a Codex App head recalled before its write drains the queued input behind it
   });
   expect(terminals).toContainEqual([head.turnId, 'cancelled', 'lark_message_recalled', head.dispatchAttempt]);
   expect(written).not.toContain('secret');
+  expect(scope.submittedCodexAppReplyTurnIds.get(next.turnId)).toBe(1);
 });
 
 it.each([['during paste', 1], ['before paste after the write lock wait', 0]])(
