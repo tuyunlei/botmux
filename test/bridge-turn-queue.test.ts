@@ -3093,9 +3093,12 @@ describe('onLarkTurnStarted evidence', () => {
     // strips them from submitted input, so the transcript lacks them.
     const stamped = `<shared_group_context>reply card${'\u2063'.repeat(13)}</shared_group_context>\n<user_message>看一下图库</user_message>`;
     const seen: boolean[] = [];
-    const q = queueWith((_turn, evidence) => seen.push(evidence.fullContentMatch));
-    q.mark('om_stamped', makeFingerprint(stamped), Date.now(), normaliseForFingerprint(stamped));
-    q.ingest([user('u1', stamped.replace(/\u2063/g, ''))]);
+    const q = queueWith((_turn, evidence) => seen.push(evidence.exactContentMatch));
+    const submitted = stamped.replace(/\u2063/g, '');
+    q.mark('om_stamped', makeFingerprint(stamped), Date.now(), normaliseForFingerprint(stamped), undefined, {
+      extraExactContents: [normaliseForFingerprint(submitted)],
+    });
+    q.ingest([user('u1', submitted)]);
     expect(seen).toEqual([true]);
   });
 
