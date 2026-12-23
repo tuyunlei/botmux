@@ -587,15 +587,26 @@ export class ProposalStore {
     });
   }
 
+  /** A pending batch is a snapshot. Another consumer may already own the
+   * execution and its confirmations by the time this decision is made. */
+  denyQueued(id: string, details?: ProposalResult['details']): void {
+    this.transaction(() => {
+      const result = this.db.prepare("UPDATE effects SET state='denied',details=? WHERE id=? AND state='queued'")
+        .run(details ? JSON.stringify(details) : null, id);
+      if (!result.changes) return;
+      this.db.prepare('DELETE FROM effect_expected_executions WHERE id=?').run(id);
+      this.db.prepare('DELETE FROM pending_delivery_confirmation_tuples WHERE id=?').run(id);
+      this.db.prepare('DELETE FROM pending_delivery_confirmations WHERE id=?').run(id);
+    });
+  }
+
   finish(id: string, state: ProposalState, details?: ProposalResult['details']): void {
     this.transaction(() => {
-      const row = this.db.prepare("SELECT state FROM effects WHERE id=? AND state IN ('queued','running')")
-        .get(id) as { state: ProposalState } | undefined;
-      if (!row) return;
+      if (!this.db.prepare("SELECT 1 FROM effects WHERE id=? AND state='running'").get(id)) return;
       this.importLegacyPendingConfirmations();
       this.db.prepare('DELETE FROM effect_native_sources WHERE id=?').run(id);
       let expectedRaw = this.getExpectedExecutionRaw(id);
-      if (state !== 'accepted' && row.state === 'running' && this.settleConfirmed(id, expectedRaw)) return;
+      if (state !== 'accepted' && this.settleConfirmed(id, expectedRaw)) return;
       let merged: Record<string, string> | undefined = details ? { ...details } : undefined;
       if (state === 'accepted') {
         const base = merged ?? {};
@@ -647,7 +658,7 @@ export class ProposalStore {
         this.db.prepare('DELETE FROM pending_delivery_confirmations WHERE id=?').run(id);
         this.db.prepare('DELETE FROM effect_expected_executions WHERE id=?').run(id);
       }
-      this.db.prepare("UPDATE effects SET state=?,details=? WHERE id=? AND state IN ('queued','running')")
+      this.db.prepare("UPDATE effects SET state=?,details=? WHERE id=? AND state='running'")
         .run(state, merged ? JSON.stringify(merged) : null, id);
     });
   }

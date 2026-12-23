@@ -110,6 +110,7 @@ import {
   applyTurnInput, parseTurnInputResult, redactRecalledTurnInput, type TurnInputResult,
 } from './core/plugins/turn-input/contract.js';
 import { readTurnHook } from './core/plugins/turn-input/store.js';
+import { invalidateTurnMessageFile } from './core/plugins/turn-input/files.js';
 import {
   applyTurnInputToStructured, proposalInputFailure, recalledGroupHistoryFiles, redactGroupHistory,
   redactStructuredGroupHistory, refreshTurnInput, structuredFeishuMatches,
@@ -70260,7 +70261,12 @@ async function prepareWorkerTurnInput(
   try {
     const prior = parseTurnInputResult(readTurnHook(dataDir, turn, 'input'));
     if (prior) return typeof redactWorkerTurnInput === 'function' ? redactWorkerTurnInput(cfg, prior, turnId, dispatchAttempt) : prior;
-    if (cfg.pluginTurnContext === 'replay') return EMPTY_TURN_INPUT;
+    if (cfg.pluginTurnContext === 'replay') {
+      // No frozen reference and no grant to collect again. A packet file
+      // left between writing and freezing can no longer be used by this attempt.
+      if (writeText.includes('<botmux_feishu_input>')) invalidateTurnMessageFile(dataDir, turn);
+      return EMPTY_TURN_INPUT;
+    }
     const requestId = randomBytes(16).toString('hex');
     const inlineBudgetMs = cfg.inlineInputBudgetMs ?? cliAdapter?.inlineInputBudgetMs;
     const estimatedInputMs = backend && cliAdapter?.estimateInputMs

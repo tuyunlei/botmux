@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
+import { isFeishuSourceMessageId } from './feishu-input-fragments.js';
 import type { TriggerRequest } from './trigger-types.js';
 
 export interface RecallRoute {
@@ -44,7 +45,7 @@ export function larkRecallSource(
   sourceMessageId: string | undefined,
 ): { chatId: string; messageId: string } | undefined {
   if (!/^oc_[a-zA-Z0-9_-]{1,252}$/.test(chatId)
-      || !sourceMessageId || !/^om_[a-zA-Z0-9_-]{1,252}$/.test(sourceMessageId)) return;
+      || !isFeishuSourceMessageId(sourceMessageId)) return;
   return { chatId, messageId: sourceMessageId };
 }
 
