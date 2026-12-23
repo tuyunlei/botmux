@@ -4,8 +4,9 @@
  *   GET /api/plugins/lark/v1/open-apis/…?<Feishu query>
  *   Authorization: Bearer <the plugin's service token>, X-Botmux-Plugin, X-Lark-App-Id
  *
- * Path, query and answer are Feishu's own: a reader only changes its base URL.
- * Only the read list (`LARK_READ_ROUTES`), app identity, and chats in the
+ * Linked-document GETs additionally require host-only source parameters.
+ * Only the read list (`LARK_READ_ROUTES`) or a separately authorized GET
+ * for a document linked by a live message, app identity, and chats in the
  * plugin's `lark.read` scope; a read by message ID is checked against the chat
  * in the answer and an out-of-scope answer is not returned.
  *
@@ -20,10 +21,11 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Readable } from 'node:stream';
 import type { PluginGrant } from '../grants.js';
+import { readLinkedDocument } from './document-read.js';
 import { grantAllows } from '../grants.js';
 import { isValidPluginId } from '../ids.js';
 import {
-  matchLarkReadRoute, describeLarkRequest, isMessageId, type LarkGet, type LarkReadBudget, type LarkReadOutcome,
+  matchLarkReadRoute, matchLinkedDocumentRoute, describeLarkRequest, isMessageId, type LarkGet, type LarkReadBudget, type LarkReadOutcome,
   type LarkResponse,
 } from '../../../im/lark/transport/hooks.js';
 
@@ -68,6 +70,11 @@ export interface HostApiDeps {
   tokenMatches(pluginId: string, token: string): boolean;
   /** Read Feishu directly, past the router, through the rate gate. */
   readDirect(request: LarkGet, options: { stream: boolean; waiting: boolean; budget: LarkReadBudget }): Promise<RawRead & { queueMs?: number }>;
+  /** Required only for the host's direct linked-document reads. */
+  documentSource?: {
+    brand(appId: string): 'feishu' | 'lark';
+    isRecalled(appId: string, chatId: string, messageId: string): boolean;
+  };
   /** The chat a message is in, from what the host knows or one direct read. */
   chatOfMessage(appId: string, messageId: string, budget?: LarkReadBudget): Promise<string | undefined>;
   ledger(appId: string, line: LedgerLine): void;
@@ -245,6 +252,17 @@ export function authenticate(
   return { pluginId, appId };
 }
 
+function directResult(raw: RawRead): HostApiResult {
+  switch (raw.kind) {
+    case 'response': return shape(raw.response);
+    case 'unreachable': return unreachable();
+    case 'throttled': return { status: 429, headers: { 'content-type': 'application/json', 'x-botmux-throttled': '1',
+      'retry-after': String(raw.retryAfterS) }, body: { code: -1, msg: 'read_throttled' } };
+    case 'deadline': return { status: 504, headers: { 'content-type': 'application/json', 'x-botmux-deadline': 'exceeded' },
+      body: { code: -1, msg: 'read_deadline_exceeded' } };
+  }
+}
+
 /** Decide and perform one plugin read. Pure of HTTP: see `servePluginLarkRead`. */
 export async function handlePluginLarkRead(
   req: Pick<IncomingMessage, 'headers' | 'url' | 'method'>, deps: HostApiDeps, signal?: AbortSignal,
@@ -256,11 +274,36 @@ export async function handlePluginLarkRead(
   if ('status' in caller) return caller;
   const { pluginId, appId } = caller;
   const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  if (!url.pathname.startsWith(PLUGIN_LARK_READ_PREFIX + '/open-apis/')) return denied('route');
   const described = describeLarkRequest({ url: url.pathname.slice(PLUGIN_LARK_READ_PREFIX.length) + url.search });
-  const route = described && matchLarkReadRoute(described.path);
-  if (!described || !route) return denied('route');
+  if (!described) return denied('route');
+  const document = matchLinkedDocumentRoute(described.path);
+  if (document && !url.searchParams.has('botmux_source_message_id')) return denied('route');
   const grant = deps.grant(appId, pluginId);
   if (!grant?.some(rule => rule.capabilities.includes('lark.read'))) return denied('grant');
+  const reason = readReason(req);
+  const logRead = (template: string, at: number, result: HostApiResult, lineReason: LedgerLine['reason'], queueMs: number) => {
+    const code = businessCode(result.body);
+    deps.ledger(appId, { at, plugin: pluginId, route: template, reason: lineReason, queueMs,
+      durationMs: Math.max(0, now() - at), status: result.status, ...(code !== undefined ? { code } : {}) });
+    return result;
+  };
+  if (document) {
+    // These three GETs are direct only. Neither the caller nor any read
+    // server can supply the message or Wiki evidence for its own access.
+    if (req.method !== 'GET' || req.headers.range !== undefined || req.url?.split('?')[0] !== url.pathname
+      || req.url.includes('#')) return denied('route');
+    return await readLinkedDocument(deps, appId, pluginId, document, described.path, url.searchParams,
+      async (path, query, template) => {
+        const at = now();
+        const raw = await deps.readDirect({
+          appId, path, query, search: new URLSearchParams(query).toString(), consumer: `plugin:${pluginId}`,
+        }, { stream: false, waiting: reason === 'waiting', budget });
+        return logRead(template, at, directResult(raw), reason, raw.queueMs ?? 0);
+      }) ?? denied('scope');
+  }
+  const route = matchLarkReadRoute(described.path);
+  if (!route) return denied('route');
   const seen = (header(req, 'x-botmux-seen') ?? '').split(',').map(id => id.trim()).filter(isMessageId);
   const range = header(req, 'range');
   const request: LarkGet = {
@@ -269,18 +312,13 @@ export async function handlePluginLarkRead(
   };
   const requestChat = chatOfRequest(request);
   if (requestChat && !allows(grant, 'lark.read', requestChat)) return denied('scope');
-  const reason = readReason(req);
   const noCache = /\bno-cache\b/i.test(header(req, 'cache-control') ?? '');
   const serving = deps.servingPlugin?.(request);
   const stream = route.template.endsWith('/resources/{file_key}');
   const inScope = (body: unknown) => answerInScope(grant, 'lark.read', request, body,
     message => deps.chatOfMessage(appId, message, budget));
-  const finish = (result: HostApiResult, lineReason: LedgerLine['reason'], queueMs: number) => {
-    const code = businessCode(result.body);
-    deps.ledger(appId, { at: started, plugin: pluginId, route: route.template, reason: lineReason, queueMs,
-      durationMs: Math.max(0, now() - started), status: result.status, ...(code !== undefined ? { code } : {}) });
-    return result;
-  };
+  const finish = (result: HostApiResult, lineReason: LedgerLine['reason'], queueMs: number) =>
+    logRead(route.template, started, result, lineReason, queueMs);
 
   // Another plugin's read goes where the host's own reads go.
   // A file names no chat: find the message's chat before anything is fetched.
@@ -297,15 +335,7 @@ export async function handlePluginLarkRead(
   }
   const raw = await deps.readDirect(request, { stream, waiting: reason === 'waiting', budget });
   const queueMs = raw.queueMs ?? 0;
-  if (raw.kind === 'throttled') {
-    return finish({ status: 429, headers: { 'content-type': 'application/json', 'x-botmux-throttled': '1',
-      'retry-after': String(raw.retryAfterS) }, body: { code: -1, msg: 'read_throttled' } }, reason, queueMs);
-  }
-  if (raw.kind === 'unreachable') return finish(unreachable(), reason, queueMs);
-  if (raw.kind === 'deadline') {
-    return finish({ status: 504, headers: { 'content-type': 'application/json', 'x-botmux-deadline': 'exceeded' },
-      body: { code: -1, msg: 'read_deadline_exceeded' } }, reason, queueMs);
-  }
+  if (raw.kind !== 'response') return finish(directResult(raw), reason, queueMs);
   if (!stream && !await inScope(raw.response.body)) return finish(denied('scope'), reason, queueMs);
   if (serving && serving !== pluginId && !stream && (noCache || routedFailed)) {
     await deps.reportDirect?.(request, raw.response, noCache ? 'live' : 'fallback');
