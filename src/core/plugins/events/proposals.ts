@@ -145,21 +145,32 @@ export async function drainProposals(
       eventAllows(observer.grant, 'turn.start.trusted', event),
     ].join() : undefined;
     let activeSource: EffectSource | undefined;
+    const reaction = event.providerType === REACTION_CREATED;
+    // Record what the pre-write check observed. A later cancellation cannot
+    // establish whether an unrelated transport failure happened before a write.
+    const sourceRefusal = () => {
+      if (proposal.kind !== 'start' || event.scope.kind !== 'chat') return;
+      const message = reaction ? (event.data as { messageId?: string }).messageId : event.subject?.id;
+      if (message && store.isRecalled(message, event.scope.id)) return { reason: 'recalled' };
+      if (reaction && reactionActive?.(event) !== true) return { reason: 'reaction_revoked' };
+    };
+    let refusal: ReturnType<typeof sourceRefusal>;
     try {
       const grant = findGrant();
-      const reaction = event.providerType === REACTION_CREATED;
-      // How fresh a reaction must be is the plugin's policy; the host only
-      // requires that the reaction is still there.
-      const currentReaction = () => !reaction || reactionActive?.(event) === true;
       const appending = proposal.kind === 'start' && proposal.delivery === 'append';
       if (!grant || event.scope.kind !== 'chat' || event.receivedAt + proposalTtl() <= now()
-        || !currentReaction() || (reaction && proposal.kind !== 'start')
+        || (reaction && proposal.kind !== 'start')
         // Joining a running turn is its own operator decision, off unless granted.
         || (appending && (reaction || !eventAllows(grant.grant, 'turn.append', event)))) {
         store.finish(id, 'denied');
         continue;
       }
       if (proposal.kind === 'start') {
+        refusal = sourceRefusal();
+        if (refusal) {
+          store.finish(id, 'denied', refusal);
+          continue;
+        }
         const { messageId } = event.data as { messageId?: string };
         const currentProposers = (chat: string) => reaction
           ? reactionStartProposers(observers(), chat) : startProposers(observers(), chat);
@@ -174,7 +185,7 @@ export async function drainProposals(
         const untrusted = !reaction && event.actor?.kind === 'user'
           && eventAllows(grant.grant, 'turn.start.untrusted', event);
         if (!source || !host.canStart(event, { untrusted }) || !store.beginEffect(id, source)) {
-          store.finish(id, 'denied');
+          store.finish(id, 'denied', sourceRefusal());
           continue;
         }
         activeSource = source;
@@ -184,16 +195,17 @@ export async function drainProposals(
           trusted: eventAllows(grant.grant, 'turn.start.trusted', event),
         };
         const authorized = () => {
+          refusal = sourceRefusal();
+          if (refusal) return false;
           const current = findGrant();
           return host.ready() && !!current && startFlags(current) === flags
             && (!appending || eventAllows(current.grant, 'turn.append', event))
             && event.scope.kind === 'chat' && isExclusive(event.scope.id)
-            && currentReaction()
-            && (!activeSource || !store.isSourceRevoked(id, activeSource))
+            && (!('message' in source) || !store.delegationRevoked(source))
             && host.canStart(event, { untrusted }) && event.receivedAt + proposalTtl() > now();
         };
         const result = await host.start(proposal, event, id, plugin, options, authorized);
-        store.finish(id, result ? 'accepted' : 'denied', result);
+        store.finish(id, result ? 'accepted' : 'denied', result ?? refusal);
       } else {
         // Execute sequentially across this bot's write targets. Recheck the
         // current declaration and operator scope after asynchronous lookups.
@@ -211,17 +223,20 @@ export async function drainProposals(
         || (error instanceof Error && error.message === 'event_proposal_execution_changed')
         || (typeof error === 'object' && error !== null
           && (error as { confirmedNotWritten?: unknown }).confirmedNotWritten === true);
+      if (activeSource && error instanceof Error && error.message === 'event_proposal_grant_revoked') {
+        store.finish(id, 'denied', refusal ?? sourceRefusal());
+        continue;
+      }
       if (confirmedPreWriteSwitch) {
+        if (activeSource && (refusal ??= sourceRefusal())) {
+          store.finish(id, 'denied', refusal);
+          continue;
+        }
         // Execution switched before any input reached the worker: keep the
         // proposal queued and release native delegation so the next drain
         // recomputes against the fresh active execution. Recalled sources are
         // terminated inside requeue instead of returning to the queue.
         store.requeue(id, activeSource);
-        continue;
-      }
-      if (error instanceof Error && error.message === 'event_proposal_grant_revoked'
-        && activeSource && store.isSourceRevoked(id, activeSource)) {
-        store.finish(id, 'denied', { reason: 'message_recalled' });
         continue;
       }
       // Any exception after execution began may indicate a lost provider ACK.
