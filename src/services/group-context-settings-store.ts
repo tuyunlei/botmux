@@ -49,8 +49,8 @@ export function isGroupContextHistoryMode(settings: Pick<GroupContextSettings, '
   return !isGroupContextProgressMode(settings);
 }
 
-function unconfiguredGroupSettings(enabled = config.groupContextDefaultEnabled): GroupContextSettings {
-  return { ...DEFAULT_GROUP_CONTEXT_SETTINGS, enabled };
+function unconfiguredGroupSettings(enabled: boolean = config.groupContextDefaultEnabled === true): GroupContextSettings {
+  return { ...DEFAULT_GROUP_CONTEXT_SETTINGS, enabled: enabled === true };
 }
 
 export interface GroupContextSettingsRegistry {
