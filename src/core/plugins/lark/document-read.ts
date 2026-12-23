@@ -40,9 +40,9 @@ function linksTo(item: Record<string, unknown>, brand: 'feishu' | 'lark', kind: 
         || (node.tag === 'button' && key !== 'text'))) continue;
       if (typeof value !== 'string') { stack.push(value); continue; }
       if (!['text', 'title', 'content', 'href'].includes(key)) continue;
-      for (const [url] of value.matchAll(/https:\/\/[^\s<>"'`)\]]+/gi)) {
+      for (const [url] of value.matchAll(/https:\/\/[^\s<>"'`)\]）】」』》〉”’“‘！。，；：？]+/gi)) {
         const link = /^https:\/\/([a-z0-9_-]+(?:\.[a-z0-9_-]+)+)(?::443)?\/(docx|wiki)\/([a-z0-9_-]{1,240})\/?(?:[?#].*)?$/i
-          .exec(url.replace(/[.,，。]+$/, ''));
+          .exec(url.replace(/[.,;:!?}]+$/, ''));
         if (link?.[2] !== kind || link[3] !== token) continue;
         const host = link[1]!.toLowerCase();
         if (host.endsWith(brand === 'feishu' ? '.feishu.cn' : '.larksuite.com') || host.endsWith('.larkoffice.com')) return true;
