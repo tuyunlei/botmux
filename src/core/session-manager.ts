@@ -34,10 +34,12 @@ import { basename, dirname, join, isAbsolute } from 'node:path';
 import { expandHome, validateWorkingDir } from './working-dir.js';
 import { config } from '../config.js';
 import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission, resolveAssistantSpawn } from './assistant-spawn.js';
+import { proposalIdFromTurnId } from './plugins/events/proposal-contract.js';
 import { recordTurnMessage } from './plugins/turn-input/store.js';
 import { turnInputGranted } from './plugins/turn-input/config.js';
 import * as sessionStore from '../services/session-store.js';
 import type { TakeoverFailureBudget } from './takeover-failure-budget.js';
+import type { ProposalMessageVersion } from '../services/group-context.js';
 import { groupContextEpoch, groupContextForPrompt } from '../services/group-context-prompt.js';
 import { isNonBackgroundCommand } from '../services/group-context.js';
 import { freezeGroupContextForTurn, groupContextConversationForSession, turnGroupBackgroundRequest } from '../services/group-context-runtime.js';
@@ -1575,6 +1577,13 @@ function isSelfMentionForRpc(
   return !!selfMention.name && mention.name === selfMention.name;
 }
 
+// Zero injection omits both context sidecars. Keep the actual packet
+// in the same place as on PTY instead of sending just the display cue.
+function structuredMessageText(content: string, opts: { turnId?: string; codexAppText?: string } | undefined, zero: boolean) {
+  if (zero && proposalIdFromTurnId(opts?.turnId) && content.startsWith('<botmux_feishu_input>')) return content;
+  return opts?.codexAppText ?? content;
+}
+
 /** Codex RPC has no Codex App runner declaring routing/credentials out of band.
  * Build its hidden context from the SAME block set as the legacy prompt, not the
  * Codex App-specific reduced sidecar. Zero injection returns only its
@@ -1915,6 +1924,7 @@ function relatedTopicsForInput(sessionId: string): string | undefined {
  * the renderer marks it untrusted history, never the turn's task. */
 function backgroundForInput(sessionId: string, cliId: string | undefined, opts?: {
   larkAppId?: string; chatId?: string; turnId?: string; promptInjection?: PromptInjection;
+  proposalMessage?: ProposalMessageVersion;
   /** The turn's own text, used only to rank older sources. */
   query?: string;
 }) {
@@ -1931,7 +1941,7 @@ function backgroundForInput(sessionId: string, cliId: string | undefined, opts?:
     promptInjection: opts.promptInjection,
     // Skip daemon/raw-passthrough/bang controls; skill slash turns (e.g. `/resume-chat`) keep background.
     freeze: isNonBackgroundCommand(opts.query ?? '', { cliId }) ? undefined : () => freezeGroupContextForTurn(turnGroupBackgroundRequest({
-      appId, chatId, turnId, query: opts.query ?? '', createTime: Date.now(),
+      appId, chatId, turnId, query: opts.query ?? '', createTime: Date.now(), proposalMessage: opts.proposalMessage,
       conversation: groupContextConversationForSession(nativeSession ?? {}),
       session: { sessionId, nativeSessionId: nativeId, cliId },
     })),
@@ -2529,6 +2539,7 @@ export function buildNewTopicCliInput(
     codexAppFollowUpContexts?: string[];
     chatContext?: ChatContext;
     groupJoinContext?: GroupJoinContext;
+    proposalMessage?: ProposalMessageVersion;
     sharedGroupContext?: string;
     linkRefMode?: LinkRefMode;
     linkRefSourceType?: Extract<LinkRefSourceType, 'user_message' | 'card'>;
@@ -2679,6 +2690,7 @@ export function buildNewTopicCliInput(
   const availableBotsBlock = zeroInjection ? '' : renderAvailableBotsBlock(availableBots, mentions, locale);
   const chatContextPolicyBlock = zeroInjection ? '' : renderChatContextPolicyBlock(opts?.chatContext, locale);
   const chatContextBlock = zeroInjection ? '' : renderChatContextBlock(opts?.chatContext);
+  const structuredText = structuredMessageText(userMessage, opts, zeroInjection);
   const structuredInput = codexRpcStructured
     ? buildCodexRpcStructuredInput(
       buildNewTopicBlocks(
@@ -2686,7 +2698,7 @@ export function buildNewTopicCliInput(
         availableBots, followUps, botIdentity, locale, sender, opts, true,
       ),
       {
-        text: [opts?.codexAppText ?? userMessage, ...(opts?.codexAppFollowUps ?? [])].join('\n\n'),
+        text: [structuredText, ...(opts?.codexAppFollowUps ?? [])].join('\n\n'),
         attachments,
         mentions,
         selfMention: opts?.selfMention,
@@ -2700,7 +2712,7 @@ export function buildNewTopicCliInput(
       },
     )
     : buildCodexAppTurnInput({
-      text: [opts?.codexAppText ?? userMessage, ...(opts?.codexAppFollowUps ?? [])].join('\n\n'),
+      text: [structuredText, ...(opts?.codexAppFollowUps ?? [])].join('\n\n'),
       roleBlock: [roleBlock, summaryMemoryBlock, groupJoinContextBlock].filter(Boolean).join('\n\n'),
       responseStyleBlock,
       whiteboardBlock,
@@ -2744,6 +2756,7 @@ export const FOLLOW_UP_ENVELOPE_KEYS: ReadonlySet<FollowUpBlockKey> = new Set<Fo
 /** follow-up 构建选项。sessionBackendType 取会话冻结的后端类型（非当前 bot 配置，
  *  那些是 next-session 生效），用于判断该会话是否有本地 Claude hook 进程。 */
 export type FollowUpOpts = {
+  proposalMessage?: ProposalMessageVersion;
   preview?: PromptPreviewTurnOverrides;
   compactDecision?: RoleRenderOptions['compactDecision'];
   /** Already-authored per-message envelopes from the daemon's opening buffer. */
@@ -3876,9 +3889,10 @@ function buildFollowUpCliInputUnmarked(
   const attachmentBlock = formatAttachmentsHint(opts.attachments, opts.locale, opts.cliId);
   const mentionBlock = zeroInjection ? '' : renderMentionBlock(opts.mentions);
   const sessionHistoryHint = zeroInjection ? '' : followUpSessionHistoryHint(sessionStore.getSession(sessionId), opts, noTransport);
+  const structuredText = structuredMessageText(content, opts, zeroInjection);
   const structuredInput = codexRpcStructured
     ? buildCodexRpcStructuredInput(buildFollowUpBlocks(content, sessionId, opts, true), {
-      text: opts.codexAppText ?? content,
+      text: structuredText,
       attachments: opts.attachments,
       mentions: opts.mentions,
       selfMention: opts.selfMention,
@@ -3890,7 +3904,7 @@ function buildFollowUpCliInputUnmarked(
       messageContextBlock: zeroInjection ? undefined : opts.codexAppMessageContext,
     })
     : buildCodexAppTurnInput({
-      text: opts.codexAppText ?? content,
+      text: structuredText,
       roleBlock: [roleBlock, summaryMemoryBlock].filter(Boolean).join('\n\n'),
       responseStyleBlock,
       formattingBlock,

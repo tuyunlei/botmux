@@ -5,6 +5,7 @@
  * `turn.input.externalize` capability, which of the turn's own segments to
  * move into host-owned files.
  */
+import { emptyFeishuPacket, feishuFragmentSources, redactFeishuInputFragments } from '../../../services/feishu-input-fragments.js';
 import { PLUGIN_CARD_ACTION_TIMEOUT_MS } from '../card-actions/protocol.js';
 import { PLUGIN_COMMAND_TIMEOUT_MS } from '../commands/protocol.js';
 
@@ -177,6 +178,7 @@ export function retainGroupHistory(text: string, isRecalled: (messageId: string)
 export function redactRecalledTurnInput(
   input: TurnInputResult, isRecalled: (messageId: string) => boolean, hasRecalls: () => boolean,
   invalidateFile?: (reference: string) => void,
+  refreshMessage?: (text: string) => string,
 ): TurnInputResult {
   const legacyReactionSources = (text: string): string[] | undefined => {
     const lines = text.split('\n');
@@ -205,6 +207,20 @@ export function redactRecalledTurnInput(
       }) + wrapper[3]
     : input.context && input.context !== TURN_INPUT_UNAVAILABLE && omitLegacy(input.context) ? '' : input.context;
   const replacements = input.replacements.map(entry => {
+    // Also handle pre-upgrade frozen files without provenance. Recompute
+    // from the inline original, never from the old file or its reference.
+    if (entry.original.includes('<botmux_feishu_input>') && (entry.replacement.startsWith('<botmux_input_file kind="message"')
+      || entry.replacement.includes('<botmux_feishu_input>'))) {
+      const removed = feishuFragmentSources(entry.original).filter(isRecalled);
+      const safe = redactFeishuInputFragments(entry.original, removed, hasRecalls());
+      if (safe === entry.original && !refreshMessage) return entry;
+      if (!emptyFeishuPacket(safe) && refreshMessage) {
+        try { return { ...entry, replacement: refreshMessage(safe) }; }
+        catch { /* Keep the filtered message inline. */ }
+      }
+      invalidateFile?.(entry.replacement);
+      return { ...entry, replacement: safe };
+    }
     const known = entry.feishuSourceMessageIds;
     const history = entry.original.startsWith('<shared_group_context');
     if (history && (hasRecalls() || known?.some(isRecalled))) {
