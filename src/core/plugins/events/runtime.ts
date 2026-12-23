@@ -1,4 +1,5 @@
 import { getBot, getBotOpenId } from '../../../bot-registry.js';
+import { isFeishuSourceMessageId } from '../../../services/feishu-input-fragments.js';
 import { readGlobalConfig } from '../../../global-config.js';
 import { readPluginRegistryReadOnly } from '../../../services/plugin-registry-store.js';
 import { logger } from '../../../utils/logger.js';
@@ -268,7 +269,7 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
       const reaction = REACTION_EVENTS.has(type);
       if (reaction) {
         const { messageId } = event.data as { messageId?: string };
-        if (!messageId || !/^om_[a-zA-Z0-9_-]{1,252}$/.test(messageId)) return;
+        if (!isFeishuSourceMessageId(messageId)) return;
         const tenant = event.source.tenantKey ?? '';
         const known = resolved ?? store.locate(tenant, messageId);
         const grants = eligible.filter(({ grant }) => known
