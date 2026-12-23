@@ -111,6 +111,9 @@ export class ProposalStore {
           id TEXT PRIMARY KEY, message TEXT NOT NULL, chat TEXT NOT NULL, revision INTEGER NOT NULL, created INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS effect_native_sources_msg ON effect_native_sources(message,chat);
+        CREATE TABLE IF NOT EXISTS reaction_starts (
+          chat TEXT NOT NULL, message TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(chat,message)
+        );
         CREATE TABLE IF NOT EXISTS reaction_event_starts (
           chat TEXT NOT NULL, event_id TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(chat,event_id)
         );
@@ -141,29 +144,11 @@ export class ProposalStore {
         this.db.exec(`
           INSERT OR REPLACE INTO effect_expected_executions(id, expected_execution)
           SELECT id, expected_execution FROM effects WHERE expected_execution IS NOT NULL;
-          CREATE TABLE effects_v7 (
-            id TEXT PRIMARY KEY, plugin TEXT NOT NULL, submission TEXT NOT NULL, event TEXT NOT NULL,
-            state TEXT NOT NULL, details TEXT, created INTEGER NOT NULL
-          );
-          INSERT INTO effects_v7(id, plugin, submission, event, state, details, created)
-          SELECT id, plugin, submission, event, state, details, created FROM effects ORDER BY rowid;
-          DROP TABLE effects;
-          ALTER TABLE effects_v7 RENAME TO effects;
-          CREATE INDEX IF NOT EXISTS effect_state ON effects(state,created);
+          -- Keep row order and existing reaction triggers/views intact.
+          ALTER TABLE effects DROP COLUMN expected_execution;
         `);
       }
-      // Recover the event behind each legacy target lock, including uncertain
-      // writes. A new click on the same card must not inherit that lock.
-      if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reaction_starts'").get()) {
-        this.db.exec(`
-          INSERT OR IGNORE INTO reaction_event_starts(chat,event_id,created)
-          SELECT r.chat,json_extract(e.event,'$.id'),r.created FROM effects e
-          JOIN reaction_starts r ON r.chat=json_extract(e.event,'$.scope.id')
-            AND r.message=json_extract(e.event,'$.data.messageId') AND r.created=e.created
-          WHERE json_extract(e.event,'$.kind')='reaction.created' AND e.state!='queued';
-          DROP TABLE reaction_starts;
-        `);
-      }
+      this.installReactionLocks();
       // Restore legacy single-key pending_delivery_confirmations(id PK) if an intermediate
       // build (17c522d53) altered it to (id, tuple_key), keeping tuple-keyed entries in
       // pending_delivery_confirmation_tuples so b83adc04f ON CONFLICT(id) stays compatible.
@@ -195,6 +180,69 @@ export class ProposalStore {
       this.db.close();
       throw error;
     }
+  }
+
+  /** Both generations claim through the same queued -> running transition.
+   * Keep the old three-column table as a projection for older connections,
+   * never as an admission check for new code. Install and backfill atomically. */
+  private installReactionLocks(): void {
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='reaction_claim'").get()) return;
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS reaction_card ON effects(
+        json_extract(event,'$.scope.id'),json_extract(event,'$.data.messageId'),created
+      ) WHERE json_extract(event,'$.kind')='reaction.created';
+
+      -- A legacy batch has one timestamp. A denied sibling is evidence only
+      -- if none of the candidates can be identified as an actual attempt.
+      WITH candidates AS (
+        SELECT r.chat,r.message,r.created,json_extract(e.event,'$.id') AS event_id,
+          e.state IN ('accepted','running','in_flight','unknown') AS attempted
+        FROM reaction_starts r JOIN effects e ON e.created=r.created
+          AND json_extract(e.event,'$.scope.id')=r.chat
+          AND json_extract(e.event,'$.data.messageId')=r.message
+        WHERE json_extract(e.event,'$.kind')='reaction.created' AND e.state!='queued'
+      ), ranked AS (
+        SELECT *,max(attempted) OVER (PARTITION BY chat,message) AS strongest FROM candidates
+      )
+      INSERT OR IGNORE INTO reaction_event_starts(chat,event_id,created)
+        SELECT chat,event_id,created FROM ranked WHERE attempted=strongest;
+
+      -- An intermediate build kept only event locks. Restore its rollback
+      -- protection too, expiring a card with its last outstanding click.
+      CREATE VIEW IF NOT EXISTS locked_reaction_cards AS
+        SELECT s.chat,json_extract(e.event,'$.data.messageId') AS message,s.created
+        FROM effects e JOIN reaction_event_starts s
+          ON s.chat=json_extract(e.event,'$.scope.id') AND s.event_id=json_extract(e.event,'$.id')
+          AND s.created=e.created
+        WHERE json_extract(e.event,'$.kind')='reaction.created';
+      INSERT INTO reaction_starts(chat,message,created)
+        SELECT chat,message,max(created) FROM locked_reaction_cards GROUP BY chat,message
+        ON CONFLICT(chat,message) DO UPDATE SET created=max(created,excluded.created);
+
+      CREATE TRIGGER reaction_claim AFTER UPDATE OF state ON effects
+      WHEN OLD.state='queued' AND NEW.state='running' AND json_extract(NEW.event,'$.kind')='reaction.created'
+      BEGIN
+        INSERT OR IGNORE INTO reaction_event_starts VALUES
+          (json_extract(NEW.event,'$.scope.id'),json_extract(NEW.event,'$.id'),NEW.created);
+        INSERT INTO reaction_starts VALUES
+          (json_extract(NEW.event,'$.scope.id'),json_extract(NEW.event,'$.data.messageId'),NEW.created)
+          ON CONFLICT(chat,message) DO UPDATE SET created=max(created,excluded.created);
+      END;
+      CREATE TRIGGER reaction_release AFTER UPDATE OF state ON effects
+      WHEN OLD.state='running' AND NEW.state='queued' AND json_extract(NEW.event,'$.kind')='reaction.created'
+      BEGIN
+        DELETE FROM reaction_event_starts WHERE chat=json_extract(OLD.event,'$.scope.id')
+          AND event_id=json_extract(OLD.event,'$.id') AND created=OLD.created;
+        DELETE FROM reaction_starts WHERE chat=json_extract(OLD.event,'$.scope.id')
+          AND message=json_extract(OLD.event,'$.data.messageId') AND created=OLD.created;
+      END;
+      -- An old requeue also deletes by card and time. A different click,
+      -- even one claimed in the same millisecond, must keep its protection.
+      CREATE TRIGGER reaction_keep_siblings AFTER DELETE ON reaction_starts BEGIN
+        INSERT INTO reaction_starts SELECT chat,message,max(created) FROM locked_reaction_cards
+          WHERE chat=OLD.chat AND message=OLD.message GROUP BY chat,message;
+      END;
+    `);
   }
 
   close(): void { this.db.close(); }
@@ -290,11 +338,12 @@ export class ProposalStore {
     });
   }
 
-  isSourceRevoked(_id: string, source: EffectSource): boolean {
-    if (!('message' in source)) return false;
-    const recalled = this.db.prepare('SELECT 1 AS present FROM native_recalls WHERE message=? AND chat=?')
-      .get(source.message, source.chat);
-    if (recalled) return true;
+  isRecalled(message: string, chat: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM native_recalls WHERE message=? AND chat=?').get(message, chat);
+  }
+
+  delegationRevoked(source: Extract<EffectSource, { message: string }>): boolean {
+    if (this.isRecalled(source.message, source.chat)) return true;
     const current = this.native(source.message);
     if (!current || current.chat !== source.chat) return true;
     return current.state !== 'delegated' || current.revision !== source.revision;
@@ -337,15 +386,21 @@ export class ProposalStore {
 
   beginEffect(id: string, source?: EffectSource): boolean {
     return this.transaction(() => {
-      const state = this.db.prepare('SELECT state,created FROM effects WHERE id=?').get(id) as { state: ProposalState; created: number } | undefined;
+      const state = this.db.prepare(`
+        SELECT state,created,json_extract(event,'$.kind') AS kind,json_extract(event,'$.id') AS eventId,
+          json_extract(event,'$.scope.id') AS chat FROM effects WHERE id=?
+      `).get(id) as { state: ProposalState; created: number; kind: string; eventId: string; chat: string } | undefined;
       if (state?.state !== 'queued') return false;
-      if (source && 'reactionEventId' in source && !this.db.prepare(
-        'INSERT OR IGNORE INTO reaction_event_starts VALUES (?,?,?)',
-      ).run(source.chat, source.reactionEventId, state.created).changes) return false;
+      // BEGIN IMMEDIATE serializes this check with the claim trigger, even
+      // when the other writer still only knows about card-level locks.
+      if (state.kind === 'reaction.created') {
+        if (!source || !('reactionEventId' in source)
+          || state.chat !== source.chat || state.eventId !== source.reactionEventId) return false;
+        if (this.db.prepare('SELECT 1 FROM reaction_event_starts WHERE chat=? AND event_id=?')
+          .get(state.chat, state.eventId)) return false;
+      }
       if (source && 'message' in source) {
-        const recalled = this.db.prepare('SELECT 1 AS present FROM native_recalls WHERE message=? AND chat=?')
-          .get(source.message, source.chat);
-        if (recalled) return false;
+        if (this.isRecalled(source.message, source.chat)) return false;
         if (!this.db.prepare(`
           UPDATE native SET state='delegated'
           WHERE message=? AND chat=? AND state='eligible' AND revision=?
@@ -445,24 +500,48 @@ export class ProposalStore {
     return true;
   }
 
+  // A matching worker receipt outranks a lost or negative queue acknowledgement.
+  private settleConfirmed(id: string, expected: string | null): boolean {
+    if (!expected) return false;
+    const scopes = parseExpectedScopes(expected);
+    const pendingRows = this.db.prepare(
+      'SELECT delivery,extra FROM pending_delivery_confirmation_tuples WHERE id=? ORDER BY created ASC, tuple_key ASC',
+    ).all(id) as Array<{ delivery: 'appended' | 'started'; extra: string | null }>;
+    for (const pending of pendingRows) {
+      if (pending.delivery === 'started' && !scopes.self?.sessionId) continue;
+      const extra = pending.extra ? JSON.parse(pending.extra) as Record<string, string> : undefined;
+      if (this.matchesConfirmationTuple(id, expected, {}, pending.delivery, extra)) {
+        const details = { ...(extra ?? {}), delivery: pending.delivery };
+        this.db.prepare("UPDATE effects SET state='accepted',details=? WHERE id=? AND state='running'")
+          .run(JSON.stringify(details), id);
+        this.db.prepare('DELETE FROM pending_delivery_confirmation_tuples WHERE id=?').run(id);
+        this.db.prepare('DELETE FROM pending_delivery_confirmations WHERE id=?').run(id);
+        this.db.prepare('DELETE FROM effect_native_sources WHERE id=?').run(id);
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** Return a confirmed pre-write execution switch back to queued so the next
    *  drain recomputes its delivery plan against the new active execution.
    *  If the original message was recalled in the meantime, terminate as denied. */
   requeue(id: string, source?: EffectSource): boolean {
     return this.transaction(() => {
-      const row = this.db.prepare('SELECT state,created FROM effects WHERE id=?').get(id) as { state: ProposalState; created: number } | undefined;
+      const row = this.db.prepare('SELECT state FROM effects WHERE id=?').get(id) as { state: ProposalState } | undefined;
       if (row?.state !== 'running') return false;
       const recordedSource = this.db.prepare('SELECT message,chat,revision FROM effect_native_sources WHERE id=?')
         .get(id) as { message: string; chat: string; revision: number } | undefined;
       const effectiveSource: EffectSource | undefined = source ?? recordedSource;
       this.importLegacyPendingConfirmations();
+      if (this.settleConfirmed(id, this.getExpectedExecutionRaw(id))) return false;
       this.db.prepare('DELETE FROM effect_expected_executions WHERE id=?').run(id);
       this.db.prepare('DELETE FROM effect_native_sources WHERE id=?').run(id);
       this.db.prepare('DELETE FROM pending_delivery_confirmations WHERE id=?').run(id);
       this.db.prepare('DELETE FROM pending_delivery_confirmation_tuples WHERE id=?').run(id);
-      if (effectiveSource && 'message' in effectiveSource && this.isSourceRevoked(id, effectiveSource)) {
+      if (effectiveSource && 'message' in effectiveSource && this.delegationRevoked(effectiveSource)) {
         this.db.prepare("UPDATE effects SET state='denied',details=? WHERE id=?")
-          .run(JSON.stringify({ reason: 'message_recalled' }), id);
+          .run(JSON.stringify({ reason: this.isRecalled(effectiveSource.message, effectiveSource.chat) ? 'recalled' : 'source_changed' }), id);
         return false;
       }
       this.db.prepare("UPDATE effects SET state='queued',details=NULL WHERE id=?").run(id);
@@ -471,9 +550,6 @@ export class ProposalStore {
           UPDATE native SET state='eligible'
           WHERE message=? AND chat=? AND state='delegated' AND revision=?
         `).run(effectiveSource.message, effectiveSource.chat, effectiveSource.revision);
-      } else if (effectiveSource && 'reactionEventId' in effectiveSource) {
-        this.db.prepare('DELETE FROM reaction_event_starts WHERE chat=? AND event_id=? AND created=?')
-          .run(effectiveSource.chat, effectiveSource.reactionEventId, row.created);
       }
       return true;
     });
@@ -519,6 +595,7 @@ export class ProposalStore {
       this.importLegacyPendingConfirmations();
       this.db.prepare('DELETE FROM effect_native_sources WHERE id=?').run(id);
       let expectedRaw = this.getExpectedExecutionRaw(id);
+      if (state !== 'accepted' && row.state === 'running' && this.settleConfirmed(id, expectedRaw)) return;
       let merged: Record<string, string> | undefined = details ? { ...details } : undefined;
       if (state === 'accepted') {
         const base = merged ?? {};
@@ -640,26 +717,7 @@ export class ProposalStore {
         LEFT JOIN effect_expected_executions x ON x.id = e.id
         WHERE e.state='running'
       `).all() as Array<{ id: string; expected_execution: string | null }>;
-      for (const row of runningRows) {
-        if (!row.expected_execution) continue;
-        const scopes = parseExpectedScopes(row.expected_execution);
-        const pendingRows = this.db.prepare(
-          'SELECT delivery,extra FROM pending_delivery_confirmation_tuples WHERE id=? ORDER BY created ASC, tuple_key ASC',
-        ).all(row.id) as Array<{ delivery: 'appended' | 'started'; extra: string | null }>;
-        for (const pending of pendingRows) {
-          if (pending.delivery === 'started' && !scopes.self?.sessionId) continue;
-          const extra = pending.extra ? JSON.parse(pending.extra) as Record<string, string> : undefined;
-          if (this.matchesConfirmationTuple(row.id, row.expected_execution, {}, pending.delivery, extra)) {
-            const details = { ...(extra ?? {}), delivery: pending.delivery };
-            this.db.prepare("UPDATE effects SET state='accepted',details=? WHERE id=? AND state='running'")
-              .run(JSON.stringify(details), row.id);
-            this.db.prepare('DELETE FROM pending_delivery_confirmation_tuples WHERE id=?').run(row.id);
-            this.db.prepare('DELETE FROM pending_delivery_confirmations WHERE id=?').run(row.id);
-            this.db.prepare('DELETE FROM effect_native_sources WHERE id=?').run(row.id);
-            break;
-          }
-        }
-      }
+      for (const row of runningRows) this.settleConfirmed(row.id, row.expected_execution);
       // Remaining running effects may have written externally before receipt commit.
       // Never auto-retry them; a queued command never crossed that boundary.
       this.db.exec("UPDATE effects SET state='unknown' WHERE state='running'");
@@ -676,6 +734,7 @@ export class ProposalStore {
     this.db.prepare('DELETE FROM native WHERE modified<?').run(now - RETENTION);
     this.db.prepare('DELETE FROM native_recalls WHERE recalled_at<?').run(now - RETENTION);
     this.db.prepare('DELETE FROM reaction_event_starts WHERE created<?').run(now - RETENTION);
+    this.db.prepare('DELETE FROM reaction_starts WHERE created<?').run(now - RETENTION);
     this.db.prepare('DELETE FROM pending_delivery_confirmations WHERE created<?').run(now - RETENTION);
     this.db.prepare('DELETE FROM pending_delivery_confirmation_tuples WHERE created<?').run(now - RETENTION);
   }

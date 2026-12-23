@@ -152,20 +152,22 @@ it('requires both declarations and live chat grants with one start proposer', as
   expect(adapter.start).not.toHaveBeenCalled();
 });
 
+const reactionObserver = {
+  ...proposer, types: new Set([type, REACTION_CREATED, REACTION_DELETED]), proposeTypes: new Set([type, REACTION_CREATED]),
+  grant: [
+    { events: [type, REACTION_CREATED, REACTION_DELETED], scope: { chats: [chatId] }, capabilities: ['observe' as const] },
+    { events: [type], scope: { chats: [chatId] }, capabilities: ['turn.start' as const] },
+    // Reaction starts are their own rule: observing reactions grants nothing more.
+    { events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['turn.start' as const] },
+  ],
+};
+
 it('requires an empty location target and admits one wake per reaction event', async () => {
   const { store } = fixture();
   const adapter = host();
   const journal = new EventJournal(':memory:');
   cleanup.push(() => journal.close());
-  const observer = {
-    ...proposer, types: new Set([type, REACTION_CREATED, REACTION_DELETED]), proposeTypes: new Set([type, REACTION_CREATED]),
-    grant: [
-      { events: [type, REACTION_CREATED, REACTION_DELETED], scope: { chats: [chatId] }, capabilities: ['observe' as const] },
-      { events: [type], scope: { chats: [chatId] }, capabilities: ['turn.start' as const] },
-      // Reaction starts are their own rule: observing reactions grants nothing more.
-      { events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['turn.start' as const] },
-    ],
-  };
+  const observer = reactionObserver;
   const observeOnly = { ...observer, grant: observer.grant.slice(0, 2) };
   const add: EventV1 = {
     ...event, id: 'b'.repeat(64), providerType: REACTION_CREATED, kind: 'reaction.created',
@@ -225,30 +227,122 @@ it('requires an empty location target and admits one wake per reaction event', a
   expect(store.native(message)?.state).toBe('eligible');
 });
 
-it('migrates a legacy card lock and only releases the requeued click', () => {
-  const { store, dir, restart } = fixture();
-  const add = { ...event, providerType: REACTION_CREATED, kind: 'reaction.created',
-    reactionTargetMode: 'location', reactionStartEligible: true, data: { messageId: message, emoji: 'OK' } } as const;
-  const submit = (db: ProposalStore, id: string, key: string) => {
-    db.permit(pluginId, { ...add, id }, now());
-    return submitProposals(db, pluginId, [{ eventId: id, proposal: { ...start.proposal, key } }], now())[0]!.id;
-  };
-  const first = submit(store, 'b'.repeat(64), 'first');
-  expect(store.beginEffect(first)).toBe(true);
-  store.finish(first, 'accepted');
-  const db = openDatabaseSyncOrThrow(join(dir, 'plugin-proposals', createHash('sha256').update(app).digest('hex') + '.sqlite'));
+const reaction = (id: string, emoji = 'OK'): EventV1 => ({
+  ...event, id, kind: 'reaction.created', providerType: REACTION_CREATED, occurredAt: now(),
+  reactionTargetMode: 'location', reactionStartEligible: true, data: { messageId: message, emoji, reactionId: id },
+});
+
+function beginClick(store: ProposalStore, click: EventV1, key: string) {
+  store.permit(pluginId, click, now());
+  const command = { eventId: click.id, proposal: { ...start.proposal, key } };
+  const { id } = submitProposals(store, pluginId, [command], now())[0]!;
+  const source = { chat: chatId, reactionEventId: click.id };
+  return { claimed: store.beginEffect(id, source), id, source };
+}
+
+// Execute the baseline's positional inserts and state transitions through a
+// real connection that stays open across the upgrade and can resume writing.
+function legacyReactions() {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-legacy-reaction-'));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'plugin-proposals'));
+  const file = join(dir, 'plugin-proposals', createHash('sha256').update(app).digest('hex') + '.sqlite');
+  const db = openDatabaseSyncOrThrow(file);
+  cleanup.push(() => db.close());
+  db.exec(`
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE effects (id TEXT PRIMARY KEY, plugin TEXT, submission TEXT, event TEXT, state TEXT, details TEXT, created INTEGER);
+    CREATE TABLE reaction_starts (chat TEXT, message TEXT, created INTEGER, PRIMARY KEY(chat,message));
+  `);
+  const claim = db.prepare('INSERT OR IGNORE INTO reaction_starts VALUES (?,?,?)');
+  function legacyStart(click: EventV1, key: string, outcome = 'accepted') {
+    const command = { eventId: click.id, proposal: { ...start.proposal, key } };
+    const id = createHash('sha256').update(JSON.stringify([pluginId, click.id, key])).digest('hex');
+    db.exec('BEGIN IMMEDIATE');
+    db.prepare("INSERT INTO effects VALUES (?,?,?,?,'queued',NULL,?)")
+      .run(id, pluginId, JSON.stringify(command), JSON.stringify(click), now());
+    const claimed = !!claim.run(chatId, message, now()).changes;
+    if (claimed) db.prepare("UPDATE effects SET state='running' WHERE id=?").run(id);
+    db.prepare('UPDATE effects SET state=? WHERE id=?').run(claimed ? outcome : 'denied', id);
+    db.exec('COMMIT');
+    return claimed;
+  }
+  return { dir, legacyStart };
+}
+
+it.each(['accepted', 'running', 'in_flight', 'unknown'])('migrates the %s attempt without locking its denied batch sibling', state => {
+  const { dir, legacyStart } = legacyReactions();
+  const ok = reaction('b'.repeat(64));
+  const done = reaction('c'.repeat(64), 'DONE');
+  expect(legacyStart(ok, 'ok', state)).toBe(true);
+  expect(legacyStart(done, 'done')).toBe(false);
+  const store = new ProposalStore(dir, app);
   try {
-    db.exec('CREATE TABLE reaction_starts (chat TEXT, message TEXT, created INTEGER, PRIMARY KEY(chat,message))');
-    db.prepare('INSERT INTO reaction_starts VALUES (?,?,?)').run(chatId, message, now());
-  } finally { db.close(); }
-  const resumed = restart();
-  const original = { chat: chatId, reactionEventId: 'b'.repeat(64) };
-  const next = { chat: chatId, reactionEventId: 'c'.repeat(64) };
-  const second = submit(resumed, next.reactionEventId, 'second');
-  expect(resumed.beginEffect(second, next)).toBe(true);
-  expect(resumed.requeue(second, next)).toBe(true);
-  expect(resumed.beginEffect(submit(resumed, original.reactionEventId, 'retry'), original)).toBe(false);
-  expect(resumed.beginEffect(second, next)).toBe(true);
+    store.recover();
+    expect(beginClick(store, ok, 'rekeyed').claimed).toBe(false);
+    const next = beginClick(store, done, 'retry');
+    expect(next.claimed).toBe(true);
+    expect(store.requeue(next.id, next.source)).toBe(true);
+    expect(store.beginEffect(next.id, next.source)).toBe(true);
+  } finally { store.close(); }
+  expect(legacyStart(ok, 'rollback')).toBe(false);
+});
+
+it('protects uncertain old and new clicks across overlapping connections and rollback', () => {
+  const { dir, legacyStart } = legacyReactions();
+  const ok = reaction('b'.repeat(64));
+  const done = reaction('c'.repeat(64), 'DONE');
+  const store = new ProposalStore(dir, app);
+  try {
+    expect(legacyStart(ok, 'old', 'unknown')).toBe(true);
+    expect(beginClick(store, ok, 'new').claimed).toBe(false);
+    const next = beginClick(store, done, 'new');
+    expect(next.claimed).toBe(true);
+    expect(store.requeue(next.id, next.source)).toBe(true);
+    expect(legacyStart(ok, 'overlap')).toBe(false);
+    expect(store.beginEffect(next.id, next.source)).toBe(true);
+  } finally { store.close(); }
+  const restored = new ProposalStore(dir, app);
+  try {
+    restored.recover();
+    expect(beginClick(restored, done, 'unconfirmed').claimed).toBe(false);
+  } finally { restored.close(); }
+  expect(legacyStart(done, 'rollback')).toBe(false);
+});
+
+it('makes a new unconfirmed start visible to an already open older writer and to rollback', () => {
+  const { dir, legacyStart } = legacyReactions();
+  const ok = reaction('b'.repeat(64));
+  const store = new ProposalStore(dir, app);
+  try {
+    const attempt = beginClick(store, ok, 'new');
+    expect(attempt.claimed).toBe(true);
+    expect(legacyStart(ok, 'overlap')).toBe(false);
+    store.finish(attempt.id, 'unknown');
+  } finally { store.close(); }
+  expect(legacyStart(ok, 'rollback')).toBe(false);
+});
+
+it('retains ambiguous legacy locks when the batch has no positive attempt evidence', () => {
+  const { dir, legacyStart } = legacyReactions();
+  const ok = reaction('b'.repeat(64));
+  expect(legacyStart(ok, 'denied', 'denied')).toBe(true);
+  const store = new ProposalStore(dir, app);
+  try { expect(beginClick(store, ok, 'replay').claimed).toBe(false); }
+  finally { store.close(); }
+});
+
+it.each(['ADB', 'ABD', 'DAB', 'DBA', 'BAD', 'BDA'])('resolves same-ms clicks independently of arrival order %s', order => {
+  const journal = new EventJournal(':memory:');
+  cleanup.push(() => journal.close());
+  const create = (id: string): EventV1 => ({ ...event, id, kind: 'reaction.created', providerType: REACTION_CREATED,
+    occurredAt: now(), data: { messageId: message, emoji: 'OK', reactionId: id } });
+  const a = create('A');
+  const b = create('B');
+  const remove = { ...a, id: 'D', kind: 'reaction.deleted', providerType: REACTION_DELETED };
+  for (const id of order) journal.append(id === 'A' ? a : id === 'B' ? b : remove, []);
+  expect(journal.reactionActive(a)).toBe(false);
+  expect(journal.reactionActive(b)).toBe(true);
 });
 
 it('matches a removal by target, person, emoji and available reaction id even within one millisecond', () => {
@@ -270,6 +364,56 @@ it('matches a removal by target, person, emoji and available reaction id even wi
   expect(journal.reactionActive(again)).toBe(true);
   journal.append({ ...remove, id: 'unknown', data: { messageId: message, emoji: 'OK' } }, []);
   expect(journal.reactionActive(again)).toBe(false);
+});
+
+it.each(['recalled', 'reaction_revoked'] as const)('reports %s consistently before any write', async reason => {
+  for (const timing of ['queued', 'returned', 'thrown', 'switch']) {
+    const { store, restart } = fixture();
+    const journal = new EventJournal(':memory:');
+    cleanup.push(() => journal.close());
+    const input = reason === 'recalled' ? event : reaction('d'.repeat(64));
+    journal.append(input, []);
+    store.permit(pluginId, input, now());
+    const command = { ...start, eventId: input.id };
+    submitProposals(store, pluginId, [command], now());
+    const revoke = () => reason === 'recalled' ? store.recall(message, chatId, now())
+      : journal.append({ ...input, id: 'e'.repeat(64), providerType: REACTION_DELETED, kind: 'reaction.deleted' }, []);
+    const adapter = host();
+    let writes = 0;
+    if (timing === 'queued') revoke();
+    adapter.start.mockImplementationOnce(async (_proposal, _event, _id, _plugin, _options, authorized) => {
+      revoke();
+      if (timing === 'switch') throw new Error('event_proposal_execution_changed');
+      if (!authorized()) {
+        if (timing === 'thrown') throw new Error('event_proposal_grant_revoked');
+        return;
+      }
+      writes++;
+      return { sessionId: 's' };
+    });
+    await drainProposals(store, adapter, () => [reactionObserver], now, item => journal.reactionActive(item));
+    expect(adapter.start, timing).toHaveBeenCalledTimes(timing === 'queued' ? 0 : 1);
+    expect(writes, timing).toBe(0);
+    expect(submitProposals(restart(), pluginId, [command], now())[0], timing)
+      .toMatchObject({ state: 'denied', details: { reason } });
+  }
+});
+
+it.each([true, false])('keeps delivery evidence across an ACK failure and late recall (confirmed=%s)', async confirmed => {
+  const { store, restart } = fixture();
+  const adapter = host();
+  submitProposals(store, pluginId, [start], now());
+  adapter.start.mockImplementationOnce(async (_proposal, _event, id, _plugin, _options, authorized) => {
+    if (!authorized()) return;
+    const hostTurnId = proposalTurnId(id);
+    store.recordExpectedExecution(id, { self: { sessionId: 's', turnId: hostTurnId, workerGeneration: '2' } });
+    if (confirmed) store.confirmDelivery(id, 'started', { sessionId: 's', workerGeneration: '2', hostTurnId });
+    store.recall(message, chatId, now());
+    throw new Error('transport lost');
+  });
+  await drainProposals(store, adapter, () => [proposer], now);
+  expect(submitProposals(restart(), pluginId, [start], now())[0]).toMatchObject(confirmed
+    ? { state: 'accepted', details: { delivery: 'started' } } : { state: 'unknown' });
 });
 
 it.each(['recalled', 'filtered_empty'] as const)('returns %s to the proposer after a preflight refusal', async reason => {
