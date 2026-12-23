@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { ProposalStore } from '../src/core/plugins/events/proposal-store.js';
 import { canPropose, drainProposals, reactionProposalTarget, submitProposals, verifiedProposalCaller, type ProposalHost } from '../src/core/plugins/events/proposals.js';
 import type { EventV1 } from '../src/core/plugins/events/contract.js';
@@ -12,7 +13,7 @@ import { REACTION_CREATED, REACTION_DELETED } from '../src/core/plugins/events/f
 import { EventJournal } from '../src/core/plugins/events/journal.js';
 import { buildHostEvent } from '../src/core/plugins/events/host-events.js';
 import { createEventObserverRuntime } from '../src/core/plugins/events/runtime.js';
-import { proposalTurnId } from '../src/core/plugins/events/proposal-contract.js';
+import { ProposalInputFilteredError, proposalTurnId } from '../src/core/plugins/events/proposal-contract.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import { sweep } from './helpers/plugin-events.js';
 
@@ -151,7 +152,7 @@ it('requires both declarations and live chat grants with one start proposer', as
   expect(adapter.start).not.toHaveBeenCalled();
 });
 
-it('requires an empty location target, cancels removal and admits one wake per target', async () => {
+it('requires an empty location target and admits one wake per reaction event', async () => {
   const { store } = fixture();
   const adapter = host();
   const journal = new EventJournal(':memory:');
@@ -211,10 +212,106 @@ it('requires an empty location target, cancels removal and admits one wake per t
   await run();
   expect(adapter.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({target:{}}),
     eligible, expect.any(String), pluginId, { quiet: false, trusted: false }, expect.any(Function));
-  submit({...eligible,id:'f'.repeat(64),occurredAt:now()+6});
+  const replay = { ...start, eventId: eligible.id, proposal: { ...start.proposal, key: 'changed-key' } };
+  expect(submit(eligible).state).toBe('accepted');
+  submitProposals(store, pluginId, [replay], now());
+  const done = { ...eligible, id: 'f'.repeat(64), occurredAt: now() + 6,
+    data: { messageId: message, emoji: 'DONE', target: { rootId: message } } };
+  submit(done);
   await run();
-  expect(adapter.start).toHaveBeenCalledOnce();
+  expect(submitProposals(store, pluginId, [replay], now())[0]?.state).toBe('denied');
+  expect(submit(done).state).toBe('accepted');
+  expect(adapter.start.mock.calls.map(([, e]) => e.id)).toEqual([eligible.id, done.id]);
   expect(store.native(message)?.state).toBe('eligible');
+});
+
+it('migrates a legacy card lock and only releases the requeued click', () => {
+  const { store, dir, restart } = fixture();
+  const add = { ...event, providerType: REACTION_CREATED, kind: 'reaction.created',
+    reactionTargetMode: 'location', reactionStartEligible: true, data: { messageId: message, emoji: 'OK' } } as const;
+  const submit = (db: ProposalStore, id: string, key: string) => {
+    db.permit(pluginId, { ...add, id }, now());
+    return submitProposals(db, pluginId, [{ eventId: id, proposal: { ...start.proposal, key } }], now())[0]!.id;
+  };
+  const first = submit(store, 'b'.repeat(64), 'first');
+  expect(store.beginEffect(first)).toBe(true);
+  store.finish(first, 'accepted');
+  const db = openDatabaseSyncOrThrow(join(dir, 'plugin-proposals', createHash('sha256').update(app).digest('hex') + '.sqlite'));
+  try {
+    db.exec('CREATE TABLE reaction_starts (chat TEXT, message TEXT, created INTEGER, PRIMARY KEY(chat,message))');
+    db.prepare('INSERT INTO reaction_starts VALUES (?,?,?)').run(chatId, message, now());
+  } finally { db.close(); }
+  const resumed = restart();
+  const original = { chat: chatId, reactionEventId: 'b'.repeat(64) };
+  const next = { chat: chatId, reactionEventId: 'c'.repeat(64) };
+  const second = submit(resumed, next.reactionEventId, 'second');
+  expect(resumed.beginEffect(second, next)).toBe(true);
+  expect(resumed.requeue(second, next)).toBe(true);
+  expect(resumed.beginEffect(submit(resumed, original.reactionEventId, 'retry'), original)).toBe(false);
+  expect(resumed.beginEffect(second, next)).toBe(true);
+});
+
+it('matches a removal by target, person, emoji and available reaction id even within one millisecond', () => {
+  const journal = new EventJournal(':memory:');
+  cleanup.push(() => journal.close());
+  const add: EventV1 = { ...event, kind: 'reaction.created', providerType: REACTION_CREATED, occurredAt: now(),
+    data: { messageId: message, emoji: 'OK', reactionId: 'A' } };
+  journal.append(add, []);
+  const remove = { ...add, kind: 'reaction.deleted', providerType: REACTION_DELETED };
+  journal.append({ ...remove, id: 'other-user', actor: { kind: 'user', openId: 'ou_other' },
+    data: { messageId: message, emoji: 'OK' } }, []);
+  journal.append({ ...remove, id: 'other-emoji', data: { messageId: message, emoji: 'DONE' } }, []);
+  expect(journal.reactionActive(add)).toBe(true);
+  journal.append({ ...remove, id: 'remove-A' }, []);
+  expect(journal.reactionActive(add)).toBe(false);
+  const again = { ...add, id: 'again', data: { messageId: message, emoji: 'OK', reactionId: 'B' } };
+  journal.append(again, []);
+  journal.append({ ...remove, id: 'late-A', occurredAt: now() + 2 }, []);
+  expect(journal.reactionActive(again)).toBe(true);
+  journal.append({ ...remove, id: 'unknown', data: { messageId: message, emoji: 'OK' } }, []);
+  expect(journal.reactionActive(again)).toBe(false);
+});
+
+it.each(['recalled', 'filtered_empty'] as const)('returns %s to the proposer after a preflight refusal', async reason => {
+  const { store, restart } = fixture();
+  const adapter = host();
+  adapter.start.mockRejectedValueOnce(new ProposalInputFilteredError(reason));
+  submitProposals(store, pluginId, [start], now());
+  await drainProposals(store, adapter, () => [proposer], now);
+  const receipt = submitProposals(restart(), pluginId, [start], now())[0];
+  expect(receipt).toMatchObject({ state: 'denied', details: { reason } });
+  expect(receipt?.details?.delivery).toBeUndefined();
+});
+
+it.each(['running', 'accepted'] as const)('settles an unwritten %s proposal once and fences late starts', state => {
+  const { store } = fixture();
+  const submit = () => submitProposals(store, pluginId, [start], now())[0]!;
+  const { id } = submit();
+  const identity = { sessionId: 's', workerGeneration: '2', hostTurnId: proposalTurnId(id) };
+  store.beginEffect(id);
+  store.recordExpectedExecution(id, { self: { sessionId: 's', workerGeneration: '2', turnId: identity.hostTurnId } });
+  if (state === 'accepted') store.finish(id, 'accepted', { sessionId: 's', turnId: identity.hostTurnId });
+  store.rejectDelivery(id, 'recalled', { ...identity, workerGeneration: '1' });
+  expect(submit().state).toBe(state);
+  store.rejectDelivery(id, 'filtered_empty', identity);
+  store.finish(id, 'accepted', { sessionId: 's', turnId: identity.hostTurnId });
+  store.confirmDelivery(id, 'started', identity);
+  expect(submit()).toMatchObject({ state: 'denied', details: { reason: 'filtered_empty' } });
+  expect(submit().details?.delivery).toBeUndefined();
+});
+
+it('keeps confirmed starts when cancellation races the queue acknowledgement', () => {
+  const { store } = fixture();
+  const submit = () => submitProposals(store, pluginId, [start], now())[0]!;
+  const { id } = submit();
+  const identity = { sessionId: 's', workerGeneration: '2', hostTurnId: proposalTurnId(id) };
+  store.beginEffect(id);
+  store.recordExpectedExecution(id, { self: { sessionId: 's', workerGeneration: '2', turnId: identity.hostTurnId } });
+  store.confirmDelivery(id, 'started', identity);
+  store.rejectDelivery(id, 'recalled', identity);
+  store.finish(id, 'accepted', { sessionId: 's', turnId: identity.hostTurnId });
+  store.rejectDelivery(id, 'recalled', identity);
+  expect(submit()).toMatchObject({ state: 'accepted', details: { delivery: 'started' } });
 });
 
 it('chooses the session at the reacted location and preserves the topic on main fallback', () => {

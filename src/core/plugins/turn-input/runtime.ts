@@ -1,3 +1,5 @@
+import { LarkTurnRecall } from '../../../services/lark-turn-recall.js';
+import { emptyFeishuPacket, feishuFragmentSources, redactFeishuInputFragments } from '../../../services/feishu-input-fragments.js';
 import { readGlobalConfig } from '../../../global-config.js';
 import { readPluginRegistryReadOnly } from '../../../services/plugin-registry-store.js';
 import { escapeXmlAttr, escapeXmlText } from '../../../utils/xml.js';
@@ -294,9 +296,17 @@ export async function collectTurnInput(
     const chosen = new Set(answers.flatMap(answer => answer?.externalize ?? []));
     const replacements = segments.filter(segment => chosen.has(segment.id)).flatMap(segment => {
       try {
-        const file = writeTurnInputFile(dataDir, turn, segment.id, segment.text);
+        let text = segment.text;
+        let sources = segment.feishuSourceMessageIds;
+        if (segment.kind === 'message' && text.includes('<botmux_feishu_input>')) {
+          sources = feishuFragmentSources(text);
+          const { recalled, omitUnknown } = new LarkTurnRecall(dataDir, turn.appId).packetRecalls(request.chatId, sources);
+          text = redactFeishuInputFragments(text, recalled, omitUnknown);
+          if (emptyFeishuPacket(text)) return [];
+        }
+        const file = writeTurnInputFile(dataDir, turn, segment.id, text);
         return [{ original: segment.text, replacement: renderTurnInputFileReference(segment.kind, file),
-          ...(segment.feishuSourceMessageIds ? { feishuSourceMessageIds: segment.feishuSourceMessageIds } : {}) }];
+          ...(sources ? { feishuSourceMessageIds: sources } : {}) }];
       } catch {
         // The text stays inline: still correct, only slower to type.
         return [];

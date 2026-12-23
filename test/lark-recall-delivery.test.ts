@@ -4,7 +4,8 @@ import { sendWorkerInput } from '../src/core/worker-pool.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { normalizeCommandText, readClaudeFramedComposer } from '../src/core/startup-command-recovery.js';
 import { writeRunnerInput } from '../src/adapters/cli/runner-input.js';
-import { applyTurnInputToStructured, redactGroupHistory, redactStructuredGroupHistory } from '../src/core/plugins/turn-input/worker-input.js';
+import { renderFeishuInputFragments } from '../src/services/feishu-input-fragments.js';
+import { proposalInputFailure, refreshTurnInput, applyTurnInputToStructured, redactGroupHistory, redactStructuredGroupHistory } from '../src/core/plugins/turn-input/worker-input.js';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -38,7 +39,7 @@ afterEach(() => {
 });
 
 function loadRecallHelpers(scope: Record<string, unknown>) {
-  Object.assign(scope, { isRecallTurnId, LarkTurnRecall, redactRecalledTurnInput });
+  Object.assign(scope, { isRecallTurnId, LarkTurnRecall, redactRecalledTurnInput, proposalInputFailure, refreshTurnInput });
   for (const name of ['workerRecallPlaceholders', 'mayWriteWorkerRecall', 'finishWorkerRecallWrite', 'redactWorkerTurnInput']) {
     scope[name] = loadWorkerFunction(name, scope);
   }
@@ -52,11 +53,60 @@ function staged(sessionId: string, turnId: string) {
   return { store, input, recall: () => store.recall(input.chatId, input.messageId) };
 }
 
-it('leaves no prepared structured dispatch after a pre-write recall', async () => {
+it('cancels an adopted pane proposal before the backend sees a recalled trigger', async () => {
+  const turnId = 'trg_proposal_adopt';
+  const { store, input, recall } = staged('adopted', turnId);
+  recall();
+  const write = vi.fn();
+  const emitTurnTerminal = vi.fn();
+  const scope = {
+    sessionId: input.sessionId, cliAdapter: { id: 'codex' }, cliInterruptGeneration: 1,
+    rememberTurnLinkRefMode: vi.fn(), captureAdoptWriteFence: () => ({ backend: { write } }),
+    adoptWriteFenceIsCurrent: () => true, parseScheduledTurnId: () => undefined,
+    lastInitConfig: { chatId: input.chatId }, workerLarkRecall: () => store,
+    redactWorkerGroupHistory: redactGroupHistory, removePromptContextForTurn: vi.fn(), emitTurnTerminal,
+  };
+  loadRecallHelpers(scope);
+  const deliver = loadWorkerFunction<(text: string, turn: string, attempt: number) => Promise<string>>('writeAdoptMessage', scope);
+  const packet = renderFeishuInputFragments([{ messageId: input.messageId, text: 'removed' }]);
+  expect(await deliver(packet, turnId, 3)).toBe('refused-before-write');
+  expect(write).not.toHaveBeenCalled();
+  expect(emitTurnTerminal).toHaveBeenCalledExactlyOnceWith(turnId, 'cancelled', 'lark_message_recalled', 3);
+});
+
+it.each([true, false])('cancels a filtered proposal before PTY input even with nonempty history (target=%s)', async target => {
   const { scope, flush } = workerSubmitHarness();
   const head = scope.pendingMessages[0];
+  head.turnId = 'trg_proposal_packet';
+  head.content = '<shared_group_context>other</shared_group_context>\n'
+    + renderFeishuInputFragments([{ text: 'withdrawn', messageId: target ? 'om_test' : undefined }]);
+  const { store, recall } = staged(scope.sessionId, head.turnId);
+  if (target) recall();
+  else store.recall('oc_review', 'om_unrelated');
+  const write = vi.fn(async () => ({ submitted: true }));
+  scope.cliAdapter.writeInput = write;
+  const terminals: unknown[] = [];
+  Object.assign(scope, { workerLarkRecall: () => store, recalledLarkInput, removePromptContextForTurn: vi.fn(),
+    lastInitConfig: { ...scope.lastInitConfig, chatId: 'oc_review' },
+    redactWorkerGroupHistory: redactGroupHistory, emitTurnTerminal: (...args: unknown[]) => terminals.push(args) });
+  loadRecallHelpers(scope);
+  await flush();
+  expect(write).not.toHaveBeenCalled();
+  expect(terminals).toContainEqual([head.turnId, 'cancelled', target ? 'lark_message_recalled' : 'filtered_empty', head.dispatchAttempt]);
+});
+
+it.each([false, true])('leaves no prepared structured dispatch after a pre-write recall (empty packet=%s)', async empty => {
+  const { scope, flush } = workerSubmitHarness();
+  const head = scope.pendingMessages[0];
+  if (empty) head.turnId = 'trg_proposal_hidden';
   const { store, recall } = staged(scope.sessionId, head.turnId);
   Object.assign(head, { codexAppInput: { text: 'secret', clientUserMessageId: head.turnId }, codexAppDispatchId: 'dispatch' });
+  if (empty) {
+    head.codexAppInput.additionalContext = {
+      botmux_message_context: { kind: 'untrusted', value: renderFeishuInputFragments([{ text: 'legacy' }]) },
+    };
+    store.recall('oc_review', 'om_unrelated');
+  }
   let ledger: any[] = [{ dispatchId: head.codexAppDispatchId, turnId: head.turnId,
     dispatchAttempt: head.dispatchAttempt, state: 'accepted' }];
   const writeStructuredInput = vi.fn();
@@ -64,7 +114,8 @@ it('leaves no prepared structured dispatch after a pre-write recall', async () =
   Object.assign(scope, {
     codexAppRuntimeTypeAheadReady: () => true,
     workerLarkRecall: () => store, recalledLarkInput, removePromptContextForTurn: vi.fn(),
-    lastInitConfig: { cliId: 'codex-app' }, isCodexAppCliId: () => true,
+    lastInitConfig: { cliId: 'codex-app', chatId: 'oc_review' }, isCodexAppCliId: () => true,
+    redactStructuredGroupHistory, redactWorkerGroupHistory: redactGroupHistory,
     cliAdapter: { id: 'codex-app', writeStructuredInput, reliableTurnTerminal: true },
     codexAppTurnDispatchQueue: { reserve: () => ({ handle: 1 }), cancelExact: () => true },
     codexAppTurnLiveness: { begin: () => 1, cancelExact: () => ({ cancelled: true }), hasActiveTurn: () => false },
@@ -73,7 +124,7 @@ it('leaves no prepared structured dispatch after a pre-write recall', async () =
       const transition = operation === 'submit' ? prepareCodexAppDispatch : cancelCodexAppDispatch;
       const result = transition(ledger, entry);
       if (result.ok) ledger = result.ledger;
-      if (operation === 'submit') recall();
+      if (!empty && operation === 'submit') recall();
       return result.ok;
     },
     emitTurnTerminal: (...args: unknown[]) => terminals.push(args),
@@ -82,7 +133,7 @@ it('leaves no prepared structured dispatch after a pre-write recall', async () =
   loadRecallHelpers(scope);
   await flush();
   expect(writeStructuredInput).not.toHaveBeenCalled();
-  expect(terminals).toContainEqual([head.turnId, 'cancelled', 'lark_message_recalled', head.dispatchAttempt]);
+  expect(terminals).toContainEqual([head.turnId, 'cancelled', empty ? 'filtered_empty' : 'lark_message_recalled', head.dispatchAttempt]);
   expect(ledger.find(row => row.state === 'prepared')).toBeUndefined();
 });
 
