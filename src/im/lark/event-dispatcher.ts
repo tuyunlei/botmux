@@ -10994,7 +10994,6 @@ export function createLarkEventDispatcherRuntime(
         fn();
       }
     };
-    let eligible = false;
     // Why native handling did not take this message, settled in `finally`.
     // Plugins see it as a fact; delegable reasons may be proposed for.
     let decline: NativeFacts | undefined;
