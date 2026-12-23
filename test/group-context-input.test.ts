@@ -14,6 +14,16 @@ beforeEach(() => {
 const options = { larkAppId: 'cli_group', chatId: 'oc_room', turnId: 'om_next' };
 
 describe('shared group history reaches native inputs', () => {
+  it('keeps the actual forwarded packet when zero injection disables structured sidecars', () => {
+    const packet = '<botmux_feishu_input><feishu_fragment source="om_event">OK</feishu_fragment></botmux_feishu_input>';
+    const opts = { ...options, cliId: 'codex-app', turnId: 'trg_proposal_fixture', promptInjection: 'none',
+      codexAppText: 'cue', codexAppApplicationContext: packet } as const;
+    const opening = buildNewTopicCliInput(packet, 'sid', opts.cliId, undefined, undefined, undefined, undefined,
+      undefined, undefined, 'zh', undefined, opts);
+    const next = buildFollowUpCliInput(packet, 'sid', opts);
+    for (const built of [opening, next]) expect(built.codexAppInput?.text).toBe(packet);
+  });
+
   it('attaches explicit LinkRef sidecars for user and group-visible text', () => {
     const followUp = buildFollowUpCliInput('继续 https://user.example.test/p', 'sid', {
       ...options,
