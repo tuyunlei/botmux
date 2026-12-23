@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
 import { join } from 'node:path';
 import { escapeXmlAttr } from '../../../utils/xml.js';
 import type { TurnHookIdentity } from './store.js';
-import { RETENTION_MS } from './store.js';
+import { RETENTION_MS, validTurnHookIdentity } from './store.js';
 import type { TurnInputSegmentKind } from './contract.js';
 
 /**
@@ -69,6 +69,7 @@ export function renderTurnInputFileReference(kind: TurnInputSegmentKind, file: W
 /** An interrupted collection may have written the file without freezing
  * its reference. Only the host's fixed message path for this attempt is eligible. */
 export function invalidateTurnMessageFile(dataDir: string, turn: TurnHookIdentity): void {
+  if (!validTurnHookIdentity(turn)) return;
   const dir = turnInputFileDir(dataDir, turn);
   for (const part of [join(dataDir, ROOT), join(dir, '..', '..'), join(dir, '..'), dir]) {
     if (!existsSync(part) || !lstatSync(part).isDirectory()) return;

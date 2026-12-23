@@ -1,5 +1,10 @@
 import { escapeXmlText } from '../utils/xml.js';
 
+/** A proposal source must also be addressable by the recall ledger. */
+export function isFeishuSourceMessageId(value: unknown): value is string {
+  return typeof value === 'string' && /^om_[A-Za-z0-9_-]{1,252}$/.test(value);
+}
+
 /** App and source chat are bound by the host event, never by plugin text. */
 export interface FeishuInputFragment {
   messageId?: string | null;
