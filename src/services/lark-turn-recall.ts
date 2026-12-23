@@ -182,6 +182,17 @@ export class LarkTurnRecall {
     }
   }
 
+  /** Read a whole packet with one SQLite snapshot, including the unknown
+   * source policy. A packet may carry up to 1,024 separate fragments. */
+  packetRecalls(chatId: string, ids: readonly string[]) {
+    return this.access(false, db => {
+      const rows = db.prepare(`SELECT messageId FROM recalls WHERE chatId=? AND messageId IN
+        (SELECT value FROM json_each(?)) UNION ALL SELECT NULL WHERE EXISTS
+        (SELECT 1 FROM recalls WHERE chatId=?)`).all(chatId, JSON.stringify(ids), chatId) as { messageId: string | null }[];
+      return { recalled: rows.flatMap(row => row.messageId ?? []), omitUnknown: rows.length > 0 };
+    }) ?? { recalled: [], omitUnknown: false };
+  }
+
   isRecalled(chatId: string, messageId: string): boolean {
     return this.access(false, db => !!db.prepare('SELECT 1 FROM recalls WHERE chatId=? AND messageId=?').get(chatId, messageId)) ?? false;
   }

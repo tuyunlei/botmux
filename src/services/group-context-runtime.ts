@@ -559,6 +559,7 @@ export interface TurnGroupBackgroundInput {
   conversation: GroupContextConversation;
   /** The consuming session; absent while a native opening has no session yet. */
   session?: { sessionId: string; nativeSessionId?: string; cliId?: string };
+  proposalMessage?: GroupContextTurnRequest['proposalMessage'];
   /** Exact journal revisions already carried by the turn's own input (a native message). */
   nativeInputSeqs?: number[];
 }
@@ -570,6 +571,7 @@ export function turnGroupBackgroundRequest(input: TurnGroupBackgroundInput): Gro
     scope: input.conversation.scope,
     ...(input.conversation.rootId ? { rootId: input.conversation.rootId } : {}),
     ...(input.conversation.threadId ? { threadId: input.conversation.threadId } : {}),
+    ...(input.proposalMessage ? { proposalMessage: input.proposalMessage } : {}),
     ...(input.nativeInputSeqs?.length ? { nativeInputSeqs: [...input.nativeInputSeqs] } : {}),
     ...(input.session ? {
       sessionId: input.session.sessionId,

@@ -26,6 +26,23 @@ function fixture(overrides: Partial<GroupContextPreparationDeps> = {}) {
 }
 
 describe('automatic group context preparation', () => {
+  it('omits only the exact Router source version after selecting the latest body', async () => {
+    const current = { ...row('om_trigger', 'original', 2), updateTime: 150 };
+    const proposalMessage = { messageId: current.messageId, type: current.msgType,
+      createdAt: 100, updatedAt: 150, presentation: { kind: 'content' as const, text: current.text } };
+    const prepare = (latest: GroupContextRenderMessage, version = true) => fixture({
+      backfill: async () => ({ messages: [], incomplete: false }),
+      readLocal: () => ({ messages: [row('om_trigger', 'older', 1), latest, row('om_other', 'additional', 3)], incomplete: false }),
+    }).prepare({ ...request, turnId: 'trg_proposal_fixture', proposalMessage: version ? proposalMessage : undefined });
+    const exact = await prepare(current);
+    expect(exact?.includedSeqs).toEqual([3]);
+    expect(exact?.body).not.toMatch(/older|original/);
+    for (const result of [await prepare({ ...current, updateTime: 151 }),
+      await prepare({ ...current, resourceRefs: [{ type: 'image', key: 'new' }] }),
+      await prepare({ ...current, text: 'edited' }), await prepare(current, false)]) {
+      expect(result?.includedSeqs).toContain(2);
+    }
+  });
   it('uses later stable topic evidence without leaking its future body or the older topic body into main', async () => {
     const records = [{ ...row('om_old_topic', 'OLD_TOPIC_SECRET', 1), conversationScope: undefined },
       { ...row('om_old_topic', 'FUTURE_TOPIC_SECRET', 2), threadId: 'omt_topic', rootId: 'om_topic',

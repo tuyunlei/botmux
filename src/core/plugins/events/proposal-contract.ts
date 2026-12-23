@@ -6,6 +6,10 @@ import type { FeishuInputFragment } from '../../../services/feishu-input-fragmen
  * CLI supports it). Needs `target.sessionId` and the `turn.append` grant. */
 export type StartDelivery = 'append';
 
+export class ProposalInputFilteredError extends Error {
+  constructor(readonly reason: 'recalled' | 'filtered_empty') { super(reason); }
+}
+
 export type Proposal =
   | { kind: 'start'; key: string; target: { rootMessageId?: string; sessionId?: string }; input: string;
       inputFragments?: FeishuInputFragment[]; delivery?: StartDelivery }

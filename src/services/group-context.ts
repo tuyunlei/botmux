@@ -1,4 +1,6 @@
 import { buildGroupContextBlock, type GroupContextRenderMessage } from './group-context-render.js';
+import { groupContextRepresentationsMatch, sameGroupContextPlatformVersion } from './group-context-content.js';
+import type { FeishuMessagePresentationV1 } from '../core/plugins/events/contract.js';
 import type { LarkAttachment } from '../types.js';
 import { isTopicHeader, parseTopicHeader } from '../core/topic-header.js';
 import { parseSlashCommandInvocation } from '../core/command-router.js';
@@ -50,6 +52,27 @@ export function groupContextQuery(
   return isNonBackgroundCommand(query, options) ? undefined : query;
 }
 
+/** Provider evidence for the body carried by a Router message proposal.
+ * Native admission counters and local history revision numbers are unrelated. */
+export interface ProposalMessageVersion {
+  messageId: string;
+  type?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  presentation?: FeishuMessagePresentationV1;
+}
+
+function sameProposalVersion(message: GroupContextRenderMessage, source: ProposalMessageVersion): boolean {
+  const body = source.presentation;
+  if (message.deleted || body?.kind !== 'content' || message.msgType !== source.type
+    || source.createdAt !== Number(message.createTime)) return false;
+  if (source.updatedAt !== undefined || message.updateTime !== undefined) {
+    if (!sameGroupContextPlatformVersion(source.createdAt, source.updatedAt, message.updateTime)) return false;
+  } else if ((message.rawText ?? message.text) !== (body.rawText ?? body.text)) return false;
+  return groupContextRepresentationsMatch(message, { ...body, msgType: message.msgType })
+    && JSON.stringify(message.resourceRefs ?? []) === JSON.stringify(body.resources ?? []);
+}
+
 export interface GroupContextTurnRequest {
   appId: string;
   chatId: string;
@@ -62,6 +85,7 @@ export interface GroupContextTurnRequest {
   threadId?: string;
   sessionId?: string;
   epoch?: string;
+  proposalMessage?: ProposalMessageVersion;
   /** Exact native request revisions captured before asynchronous history reads. */
   nativeInputSeqs?: number[];
 }
@@ -195,6 +219,11 @@ export function renderLocalConversation(
   for (const message of messages) {
     if (!latest.has(message.messageId) || latest.get(message.messageId)!.seq < message.seq) latest.set(message.messageId, message);
   }
+  // Exclude only the latest identical revision, after deduplication so an
+  // earlier body cannot resurface. Keep edits, recalls and new resources.
+  const source = request.proposalMessage;
+  const current = source && latest.get(source.messageId);
+  if (source && current && sameProposalVersion(current, source)) alreadyDeliveredSeqs.push(current.seq);
   const covered = new Set(alreadyDeliveredSeqs);
   const unseen = [...latest.values()].filter(message => !covered.has(message.seq));
   const rendered = buildGroupContextBlock(messages, {

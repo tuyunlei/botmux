@@ -1656,6 +1656,7 @@ import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { publishTurnFinished, turnFinishedSenderOpenId } from './turn-finished-event.js';
 import { publishTurnLifecycle } from './plugins/events/lifecycle.js';
+import { feishuFragmentSources, redactFeishuInputFragments } from '../services/feishu-input-fragments.js';
 import { LarkTurnRecall, isRecallTurnId, larkRecallSource, matchesRecallRoute, recallRoute } from '../services/lark-turn-recall.js';
 import {
   mergeAtomcodeLiveUsage,
@@ -35875,6 +35876,11 @@ function setupWorkerHandlers(
               route: recipient, context: true }] : [];
           }));
           const message = readTurnMessage(config.session.dataDir, turn);
+          let query = message ?? '';
+          if (query.includes('<botmux_feishu_input>')) {
+            const { recalled, omitUnknown } = larkRecall.packetRecalls(scope.chatId, feishuFragmentSources(query));
+            query = redactFeishuInputFragments(query, recalled, omitUnknown);
+          }
           const segments: TurnInputSegmentText[] = [
             ...(message ? [{ id: 'message', kind: 'message' as const, text: message }] : []),
             ...(history ? [{ id: 'group-history', kind: 'group_history' as const, text: history,
@@ -35884,7 +35890,7 @@ function setupWorkerHandlers(
             schemaVersion: 1, ...scope, appId: ds.larkAppId, turnId: msg.turnId,
             sessionId: ds.session.sessionId, routeRevision: recipient.revision, recipientTopicId: recipient.topicId,
             dispatchAttempt: msg.dispatchAttempt,
-            query: Array.from((message ?? '').trim()).slice(0, 2048).join(''),
+            query: Array.from(query.trim()).slice(0, 2048).join(''),
             sourceMessageIds,
             hostRecallMessageIds: larkRecall.ownedRecalls(ds.chatId, ds.session.sessionId, recipient),
             nativeMessageIds: history ? renderedGroupContextMessageIds(history, 64) : [],
@@ -42568,6 +42574,22 @@ function setupWorkerHandlers(
             `(worker=${msg.sessionId}, daemon=${ds.session.sessionId}, turn=${msg.turnId.substring(0, 8)})`,
           );
           break;
+        }
+        if (msg.status === 'cancelled' && (msg.errorCode === 'lark_message_recalled' || msg.errorCode === 'filtered_empty')
+          && ds.workerGeneration === workerGeneration && ds.session.workerGeneration === workerGeneration) {
+          const id = proposalIdFromTurnId(msg.turnId);
+          if (id && hasProposalStore(config.session.dataDir, ds.larkAppId)) {
+            let store: ProposalStore | undefined;
+            try {
+              store = new ProposalStore(config.session.dataDir, ds.larkAppId);
+              store.rejectDelivery(id, msg.errorCode === 'filtered_empty' ? 'filtered_empty' : 'recalled', {
+                hostTurnId: msg.turnId, sessionId: msg.sessionId, workerGeneration: String(workerGeneration),
+                ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: String(msg.dispatchAttempt) } : {}),
+              });
+            } catch (error) {
+              logger.warn(`[${t}] Failed to record filtered proposal ${id}: ${String(error)}`);
+            } finally { store?.close(); }
+          }
         }
         // Host-owned durable park evidence, never a worker-supplied JSON flag.
         // A stale generation cannot hide another executor's missing delivery.

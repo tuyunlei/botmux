@@ -112,8 +112,10 @@ import {
   applyTurnInput, parseTurnInputResult, redactRecalledTurnInput, type TurnInputResult,
 } from './core/plugins/turn-input/contract.js';
 import { readTurnHook } from './core/plugins/turn-input/store.js';
-import { applyTurnInputToStructured, recalledGroupHistoryFiles, redactGroupHistory, redactStructuredGroupHistory } from './core/plugins/turn-input/worker-input.js';
-import { invalidateTurnInputFile } from './core/plugins/turn-input/files.js';
+import {
+  applyTurnInputToStructured, proposalInputFailure, recalledGroupHistoryFiles, redactGroupHistory,
+  redactStructuredGroupHistory, refreshTurnInput, structuredFeishuMatches,
+} from './core/plugins/turn-input/worker-input.js';
 import { SCHEDULE_PROMPT_UNDELIVERED_ERROR_CODE } from './core/deferred-schedule-settlement.js';
 import { openCodeTranscriptEnvironment, supportsTranscriptReplyDeliveryForBot } from './core/reply-delivery.js';
 import { TurnProgressNotice, progressNoticeIntervalMinutes } from './utils/turn-progress-notice.js';
@@ -2670,7 +2672,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       const turnInput = cfg.pluginTurnContext && cfg.turnId
         ? await prepareWorkerTurnInput(cfg, cfg.turnId, cfg.dispatchAttempt, initialPrompt) : undefined;
       assertRpcEngagementCurrent();
-      const openingUnknown = typeof opaqueFeishuInputScope === 'function' ? opaqueFeishuInputScope(cfg, initialPrompt, turnInput) : undefined;
+      const openingUnknown = typeof opaqueFeishuInputScope === 'function' ? opaqueFeishuInputScope(cfg, initialPrompt, turnInput, cfg.promptCodexAppInput) : undefined;
       const openingRecall = typeof workerLarkRecall === 'function' ? workerLarkRecall(cfg, cfg.turnId, !!openingUnknown) : undefined;
       const contextRecalls = openingRecall && cfg.turnId ? openingRecall.recalledContext(cfg.sessionId, cfg.turnId) : [];
       const recalled = openingRecall && cfg.turnId
@@ -2690,6 +2692,12 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         : typeof redactWorkerGroupHistory === 'function'
           ? redactWorkerGroupHistory(initialWithContext, contextRecalls, [], omitOpeningUnknown)
           : initialWithContext;
+      const openingStructured = cfg.cliId === 'codex' && cfg.promptCodexAppInput
+        ? redactStructuredGroupHistory(structuredClone(cfg.promptCodexAppInput), contextRecalls, [], omitOpeningUnknown)
+        : undefined;
+      // Let the normal queue settle a rejected opening, without starting RPC.
+      if (typeof proposalInputFailure === 'function'
+        && proposalInputFailure(cfg.turnId, recalled, firstTurnPrompt, openingStructured)) return 'not-engaged';
       const firstIdentity: CodexRpcTurnIdentity = {
         turnId: cfg.turnId ?? `codex-rpc-${randomBytes(8).toString('hex')}`,
         ...(cfg.dispatchAttempt !== undefined
@@ -2710,7 +2718,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       const openingEngine = engine;
       const startNative = () => openingEngine.sendFirstTurn(firstTurnPrompt, firstIdentity,
         (tid, submittedContent) => codexRolloutProbe(cfg.cliId, tid, submittedContent, 12_000),
-        { codexAppInput: cfg.cliId === 'codex' ? cfg.promptCodexAppInput : undefined });
+        { codexAppInput: placeholders.length ? undefined : openingStructured });
       const openingAttempt = openingRecall && cfg.turnId ? randomBytes(16).toString('hex') : undefined;
       let first: Awaited<ReturnType<typeof startNative>>;
       if (openingAttempt) {
@@ -34436,7 +34444,17 @@ async function writeAdoptMessage(
       ? recalledGroupHistoryFiles(lastInitConfig, turnId, recalledContext) : [];
     content = redactWorkerGroupHistory(content, recalledContext, files, omitUnknown);
   }
-  const hasRecall = !!(recallStore && sessionId && turnId && recallStore.recalledInput(sessionId, turnId).length);
+  const withdrawn = recallStore && sessionId && turnId ? recallStore.recalledInput(sessionId, turnId) : [];
+  const hasRecall = !!withdrawn.length;
+  const failure = typeof proposalInputFailure === 'function' && proposalInputFailure(turnId, withdrawn, content);
+  if (turnId && failure) {
+    if (sessionId) {
+      recallStore?.deferPlaceholders(sessionId, turnId);
+      removePromptContextForTurn(sessionId, turnId);
+    }
+    emitTurnTerminal(turnId, 'cancelled', failure, dispatchAttempt);
+    return 'refused-before-write';
+  }
   if ((hasRecall && !placeholders.length)
     || (typeof mayWriteWorkerRecall === 'function' && !mayWriteWorkerRecall(recallStore, turnId, placeholderIds))) return 'refused-before-write';
   if (placeholders.length) content = recalledLarkInput(placeholders.map(notice => notice.messageId));
@@ -48089,7 +48107,7 @@ async function flushPending(): Promise<void> {
       const memberTurnIds = item.mergedInputs?.flatMap(member => member.turnId ?? []);
       const recallTurnIds = memberTurnIds ?? (item.turnId ? [item.turnId] : []);
       const opaqueScope = typeof opaqueFeishuInputScope === 'function'
-        ? opaqueFeishuInputScope(lastInitConfig, item.content, turnInput) : undefined;
+        ? opaqueFeishuInputScope(lastInitConfig, item.content, turnInput, item.codexAppInput) : undefined;
       const recallStore = typeof workerLarkRecall === 'function'
         ? recallTurnIds.map(id => workerLarkRecall(lastInitConfig, id, !!opaqueScope)).find(store => store !== undefined) : undefined;
       const recalledContext = recallStore && sessionId
@@ -48121,9 +48139,10 @@ async function flushPending(): Promise<void> {
             sessionId, turnId: item.turnId, previousPtyText: item.content, nextPtyText: turnInputText,
           }).content
         : turnInputText;
-      const logicalMsg = withdrawal ?? (item.logicalContent && turnInput
-        ? (recalledContext.length ? turnInputText : applyTurnInput(item.logicalContent, turnInput))
-        : item.logicalContent ?? turnInputMsg);
+      const logicalMsg = withdrawal ?? (item.logicalContent && typeof redactWorkerGroupHistory === 'function'
+        ? redactWorkerGroupHistory(turnInput ? applyTurnInput(item.logicalContent, turnInput) : item.logicalContent,
+          recalledContext, recalledFiles, omitUnknown)
+        : item.logicalContent && turnInput ? applyTurnInput(item.logicalContent, turnInput) : item.logicalContent ?? turnInputMsg);
       // The raw Cursor PTY can rewrite soft newlines and share the same
       // prompt prefix across messages. Give each managed write its own
       // transcript marker, leaving zero-injection and native commands alone.
@@ -48155,6 +48174,8 @@ async function flushPending(): Promise<void> {
         text: withdrawal, clientUserMessageId: item.codexAppInput.clientUserMessageId,
       }
         : turnInput ? applyTurnInputToStructured(safeStructuredInput, turnInput) : safeStructuredInput;
+      const proposalFailure = typeof proposalInputFailure === 'function'
+        ? proposalInputFailure(item.turnId, withdrawn, msg, pluginStructuredInput) : undefined;
       let submittedText = pluginStructuredInput?.text ?? msg;
       const unknownSourceChat = !withdrawal && !omitUnknown ? opaqueScope : undefined;
       let turnSeq = usageLimitTracker.currentTurn();
@@ -48905,6 +48926,10 @@ async function flushPending(): Promise<void> {
       let rpcContext: PreparedTraexNativeContext | undefined;
       let rpcSteering = false;
       try {
+        if (proposalFailure) {
+          recallVetoed = true;
+          throw new SubmissionWriteError(proposalFailure, undefined, false);
+        }
         if (item.taskContinuation && !writeRpcEngine) {
           emitTurnTerminal(
             item.turnId ?? 'task-continuation-unknown',
@@ -49815,13 +49840,15 @@ async function flushPending(): Promise<void> {
             if (codexAppDispatchReservation) codexAppTurnDispatchQueue.cancelExact(codexAppDispatchReservation.handle);
             codexAppPromptReplay.cancelSubmission(codexAppTurnLiveness, codexAppReadyAuthority, codexAppLivenessHandle);
           }
-          if (routeQuarantined) {
+          if (routeQuarantined || proposalFailure) {
+            if (proposalFailure && sessionId && item.turnId) recallStore?.deferPlaceholders(sessionId, item.turnId);
             const queuedIndex = pendingMessages.indexOf(item);
             if (queuedIndex >= 0) pendingMessages.splice(queuedIndex, 1);
             if (item.turnId && sessionId) removePromptContextForTurn(sessionId, item.turnId);
             if (item.queuedActivationToken && !tracksCodexAppLiveness) acknowledgeQueuedActivationToken(item.queuedActivationToken);
-            if (item.turnId) emitTurnTerminal(item.turnId, 'cancelled', 'lark_recall_route_changed', item.dispatchAttempt);
-            log(`Settled CLI input turn=${item.turnId ?? '-'} registered for a previous route`);
+            const reason = proposalFailure ?? 'lark_recall_route_changed';
+            if (item.turnId) emitTurnTerminal(item.turnId, 'cancelled', reason, item.dispatchAttempt);
+            log(`Settled CLI input turn=${item.turnId ?? '-'} before submission reason=${reason}`);
             itemsDroppedInThisFlush++;
             restoreReadinessAfterUnwrittenVeto();
             continue;
@@ -68928,10 +68955,12 @@ function workerLarkRecall(cfg: typeof lastInitConfig, turnId?: string, opaque = 
   if (opaque || isRecallTurnId(turnId) || store.hasInput(sessionId, turnId) || store.hasAttempt(sessionId, turnId)) return store;
 }
 
-function opaqueFeishuInputScope(cfg: typeof lastInitConfig, text: string, input?: TurnInputResult): string | undefined {
+function opaqueFeishuInputScope(cfg: typeof lastInitConfig, text: string, input?: TurnInputResult,
+  structured?: CodexAppTurnInput): string | undefined {
   const chatId = cfg?.chatId;
   if (!chatId?.startsWith('oc_')) return;
-  if (containsUnknownFeishuFragment(text)) return chatId;
+  if (containsUnknownFeishuFragment(text)
+    || (structured && structuredFeishuMatches(structured, containsUnknownFeishuFragment))) return chatId;
   if (input) {
     const checked = redactRecalledTurnInput(input, () => false, () => true);
     if (checked.context !== input.context || checked.replacements.some((entry, index) => entry !== input.replacements[index])) return chatId;
@@ -68959,18 +68988,10 @@ function workerRecallPlaceholders(store: LarkTurnRecall | undefined, turnId?: st
 
 function redactWorkerTurnInput(cfg: typeof lastInitConfig, input: TurnInputResult, turnId?: string, dispatchAttempt?: number): TurnInputResult {
   if (!cfg?.larkAppId || !cfg.chatId) return input;
-  const recall = new LarkTurnRecall(config.session.dataDir, cfg.larkAppId);
-  const statuses = new Map<string, boolean>();
-  let recallRisk: boolean | undefined;
-  return redactRecalledTurnInput(input,
-    id => {
-      const status = statuses.get(id) ?? recall.isRecalled(cfg.chatId!, id);
-      statuses.set(id, status);
-      return status;
-    },
-    () => recallRisk ??= recall.hasRecalls(cfg.chatId!),
-    turnId && typeof invalidateTurnInputFile === 'function' ? reference => invalidateTurnInputFile(config.session.dataDir,
-      { appId: cfg.larkAppId, sessionId: cfg.sessionId, turnId, dispatchAttempt }, reference) : undefined);
+  if (!turnId) return input;
+  return refreshTurnInput(config.session.dataDir, {
+    appId: cfg.larkAppId, sessionId: cfg.sessionId, turnId, dispatchAttempt,
+  }, cfg.chatId, input);
 }
 
 function redactWorkerGroupHistory(text: string, recalled: readonly string[], files: readonly string[] = [], omitUnknown = false): string {
