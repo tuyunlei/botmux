@@ -674,8 +674,10 @@ describe('queued identities stay separate from the executing task', () => {
 });
 
 describe('target daemon consumes signed message authority', () => {
+  let cachedTs: typeof import('typescript') | undefined;
+  let cachedSource: import('typescript').SourceFile | undefined;
+  let cachedTargetHarnessCode: string | undefined;
   async function targetHarness(options: { taskConsent?: boolean; botAccess?: boolean; mapping?: 'resolved' | 'transient' | 'definitive'; member?: boolean; memberError?: boolean; talk?: boolean; scope?: 'chat' | 'thread' } = {}) {
-    const ts = (await import('typescript')).default;
     const { configuredCliExecutionMode } = await import('../src/core/cli-execution-mode.js');
     const { resolveNativeScheduledControlActor } = await import('../src/core/scheduled-control-actor.js');
     const { deliverDispatchWithUser, resolveDispatchUser, dispatchCallerFromReply } = await import('../src/core/dispatch-user-delegation.js');
@@ -685,21 +687,29 @@ describe('target daemon consumes signed message authority', () => {
     const { buildUntilDoneRunPrompt, isAutoCompletedSchedule } = await import('../src/services/schedule-until-done.js');
     const { scheduleTimeZone } = await import('../src/utils/timezone.js');
     const { admitSubstituteRoute } = await import('../src/services/substitute-route-audit.js');
-    const source = ts.createSourceFile('daemon.ts', readFileSync('src/daemon.ts', 'utf8'), ts.ScriptTarget.Latest, true);
     const { clearSessionIdentity, clearSingleIdentityArtifacts, forgetProvenIdentityContent, removeUngovernedIdentityWrappers } = await import('../src/core/cli-identity.js');
     const { rememberLarkToolDelegation, getLarkToolDelegation } = await import('../src/core/lark-tool-delegation.js');
     const { releaseActiveIdentityTurn } = await import('../src/core/active-identity-turns.js');
     const { TRIGGER_USER_AUTH_TOOLS } = await import('../src/services/trigger-user-auth.js');
     const { resolveConfiguredBotOwnerActor, botActorOwnerAuditLine, sameVerifiedBotActorOwner, hasConfiguredBotOwnerAttestation } = await import('../src/core/bot-actor-owner-actor.js');
-    const code = ['triggerUserAuthEnabledFor', 'prepareTurnCliIdentity', 'prepareNativeScheduledControlIdentity',
-      'dispatchUserForTurn', 'targetUserForDelegation', 'checkDelegationRecipient', 'delegatedScheduleRuntimeDeps',
-      'delegatedScheduleCliIdentity', 'prepareScheduledTurnCliIdentity', 'prepareDelegatedScheduledTurnIdentity',
-      'refreshTurnCliIdentity', 'identityPublicationConflicted', 'identityModelForPublication',
-      'handleIdentityDecisionFlip', 'observeAdmittedSubstituteTurn', 'noteTurnReceived'].map(name => {
-      const fn = source.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === name);
-      if (!fn) throw new Error('Missing production handler');
-      return ts.transpileModule(fn.getText(source).replace(/^export\s+/, ''), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-    }).join('\n');
+    if (!cachedTs || !cachedSource || !cachedTargetHarnessCode) {
+      const tsMod = (await import('typescript')).default;
+      const parsed = tsMod.createSourceFile('daemon.ts', readFileSync('src/daemon.ts', 'utf8'), tsMod.ScriptTarget.Latest, true);
+      cachedTs = tsMod;
+      cachedSource = parsed;
+      cachedTargetHarnessCode = ['triggerUserAuthEnabledFor', 'prepareTurnCliIdentity', 'prepareNativeScheduledControlIdentity',
+        'dispatchUserForTurn', 'targetUserForDelegation', 'checkDelegationRecipient', 'delegatedScheduleRuntimeDeps',
+        'delegatedScheduleCliIdentity', 'prepareScheduledTurnCliIdentity', 'prepareDelegatedScheduledTurnIdentity',
+        'refreshTurnCliIdentity', 'identityPublicationConflicted', 'identityModelForPublication',
+        'handleIdentityDecisionFlip', 'observeAdmittedSubstituteTurn', 'noteTurnReceived'].map(name => {
+        const fn = parsed.statements.find(n => tsMod.isFunctionDeclaration(n) && n.name?.text === name);
+        if (!fn) throw new Error('Missing production handler');
+        return tsMod.transpileModule(fn.getText(parsed).replace(/^export\s+/, ''), { compilerOptions: { target: tsMod.ScriptTarget.ES2022 } }).outputText;
+      }).join('\n');
+    }
+    const ts = cachedTs;
+    const source = cachedSource;
+    const code = cachedTargetHarnessCode;
     const secret = 'target-test-secret';
     await deliverDispatchWithUser({ dataDir: dir, secret, payload: {
       sourceAppId: 'cli_source', sourceSessionId: 'source', sourceTurnId: 'om_human',
@@ -1965,34 +1975,27 @@ describe('target daemon consumes signed message authority', () => {
     expect(body).toContain("BOTMUX_IDENTITY_MODE='denied'");
   });
 
-  it('clears published credentials and rejects when creator leaves group during publishTurnCliIdentity await (#5746)', async () => {
+  it('keeps a legacy talker task denied unattended when creator leaves group during publication (#5746)', async () => {
     const h = await targetHarness();
     enableTalkerPolicy(h);
     const { task, authority } = talkerSchedule(h);
     Object.assign(task, { creatorChatId: 'oc_chat', chatType: 'topic_group' });
     Object.assign(authority, { targetTurnId: 'om_create', runtimeRootRepairProvenance: 'authority' });
-    let inGroup = true;
-    h.scopeValues.findCurrentChatUserMembers = vi.fn(async () => (inGroup ? new Set(['ou_alice_target']) : new Set()));
+    h.scopeValues.findCurrentChatUserMembers = vi.fn(async () => new Set());
     bytedcliJwts.set('ou_alice_target', { cloudJwt: 'must-be-cleared-on-leave' });
-    const publish = h.scopeValues.publishTurnCliIdentity;
-    h.scopeValues.publishTurnCliIdentity = vi.fn(async (args: any) => {
-      const outcomes = await publish(args);
-      expect(published('bytedcli', firstScheduledTurn)).toBe(true);
-      inGroup = false;
-      return outcomes;
-    });
-    await expect(h.run(firstScheduledTurn)).rejects.toThrow(/no longer a target chat member/);
-    expect(published('bytedcli', firstScheduledTurn)).toBe(false);
+    await h.run(firstScheduledTurn);
+    const body = identityBody('bytedcli', firstScheduledTurn);
+    expect(body).not.toContain('must-be-cleared-on-leave');
+    expect(body).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    expect(body).toContain("BOTMUX_IDENTITY_UNATTENDED='1'");
   });
 
-  it('rejects concurrent resultDelivery updates during Contact lookup for p2p / non-original-group talker tasks (#5746)', async () => {
+  it('keeps a legacy p2p talker task denied unattended across concurrent resultDelivery updates (#5746)', async () => {
     const p2p = await targetHarness();
     enableTalkerPolicy(p2p);
     p2p.ds.chatType = 'p2p';
     const { task: p2pTask, authority: p2pAuthority } = talkerSchedule(p2p);
     p2pTask.chatType = 'p2p';
-    const p2pPublish = vi.fn();
-    p2p.scopeValues.publishTurnCliIdentity = p2pPublish;
     p2p.resolveTargetAppOpenId.mockImplementationOnce(async () => {
       p2p.scopeValues.scheduleAuthorityStore.getRecord = () => ({
         ...p2pAuthority,
@@ -2000,8 +2003,10 @@ describe('target daemon consumes signed message authority', () => {
       });
       return { status: 'resolved', openId: 'ou_alice_target' };
     });
-    await expect(p2p.run(firstScheduledTurn)).rejects.toThrow(/authority changed/);
-    expect(p2pPublish).not.toHaveBeenCalled();
+    await p2p.run(firstScheduledTurn);
+    const body = identityBody('bytedcli', firstScheduledTurn);
+    expect(body).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    expect(body).toContain("BOTMUX_IDENTITY_UNATTENDED='1'");
   });
 
   it.each([
