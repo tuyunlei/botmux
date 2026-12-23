@@ -611,12 +611,8 @@ function hasAntigravityQueuedSteerFooter(plain: string): boolean {
 /** An agy task footer is positive work evidence; unrelated PTY/syslog output
  * alone is not proof that a native quota refusal recovered. */
 export function isAntigravityWorkingScreen(screen: string): boolean {
-<<<<<<< HEAD
-  return ANTIGRAVITY_BUSY_FOOTER_RE.test(stripAnsiScreenText(screen));
-=======
   const plain = stripAnsiScreenText(screen);
-  return /(?:^|\n)[ \t]*esc to cancel(?:\s|$)/i.test(plain) || hasAntigravityQueuedSteerFooter(plain);
->>>>>>> c2387047a (fix(worker): 按会话实际 CLI 探测版本、接入 Antigravity 长输入落盘与全来源 steer)
+  return ANTIGRAVITY_BUSY_FOOTER_RE.test(plain) || hasAntigravityQueuedSteerFooter(plain);
 }
 
 const PROACTIVE_FEEDBACK_HEADER_RE = /^How's the CLI experience so far\?/i;
