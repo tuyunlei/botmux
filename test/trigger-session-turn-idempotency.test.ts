@@ -199,6 +199,28 @@ describe('trigger environment overrides', () => {
   });
 });
 
+it('refuses a recalled or empty Router trigger before queue admission even when other context survives', async () => {
+  mockGetBot.mockReturnValue({ config: { cliId: 'claude-code', apiOnly: false } });
+  const chatId = 'oc_recalled';
+  const store = new LarkTurnRecall(config.session.dataDir, APP);
+  store.recall(chatId, 'om_old');
+  const trigger = (messageId: string, feishuInputFragments: Array<{ messageId?: string; text: string }>) =>
+    triggerSessionTurn({
+      source: { type: 'plugin', connectorId: 'group-router-events', requestId: 'id' },
+      target: { kind: 'turn', chatId, sessionId: SID },
+      envelope: { format: 'text', sourceName: 'group-router-events', trusted: false, payload: 'payload' },
+    }, { larkAppId: APP, activeSessions: new Map() }, {
+      stableTurnId: 'trg_proposal_fixture', delegatedMessage: { messageId, quoteOnly: true }, feishuInputFragments,
+    });
+  const other = { messageId: 'om_other', text: 'distinct surviving context' };
+  await expect(trigger('om_old', [{ messageId: 'om_old', text: 'withdrawn' }, other]))
+    .rejects.toMatchObject({ reason: 'recalled' });
+  await expect(trigger('om_target', [{ text: 'legacy' }])).rejects.toMatchObject({ reason: 'filtered_empty' });
+  await expect(trigger('om_target', [other])).rejects.toMatchObject({ reason: 'filtered_empty' });
+  expect(mockSendWorkerInput).not.toHaveBeenCalled();
+  expect(mockForkWorker).not.toHaveBeenCalled();
+});
+
 it('starts a reaction turn at the topic or main fallback with the same frozen topic reply', async () => {
   mockGetBot.mockReturnValue({ config: { cliId: 'claude-code', apiOnly: false } });
   const chat = 'oc_reaction';
