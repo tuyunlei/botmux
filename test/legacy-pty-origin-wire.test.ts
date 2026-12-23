@@ -12,7 +12,7 @@ describe('legacy-pty origin wire contract', () => {
 
   it('derives the origin from the paired precedence resolver, not an OR across sources', () => {
     expect(poolSrc).toMatch(/resolvePairedSpawnWithOrigin\(\s*agentCfg\.cliId,/);
-    expect(poolSrc).toMatch(/const legacyPtyBackend = spawnBackend\.legacyPty;/);
+    expect(poolSrc).toMatch(/const legacyPtyBackend = coldResumeTarget \? false : spawnBackend\.legacyPty;/);
   });
 
   it('persists the marker in the same provisional session stamp write (crash window)', () => {

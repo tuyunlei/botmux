@@ -420,7 +420,13 @@ describe('footer session name stays inside the session thread', () => {
 
 // Sends whose destination is decided outside the flags above: a scheduled
 // result target, or a chat-scope --quote that lands in the quoted message's chat.
-function runSessionSend(session: Record<string, unknown>, turn: string, args: string[]) {
+function runSessionSend(
+  session: Record<string, unknown>,
+  turn: string,
+  args: string[],
+  responseKind = 'final',
+  extraEnv: Record<string, string> = {},
+) {
   const root = mkdtempSync(join(tmpdir(), 'botmux-footer-name-'));
   const dataDir = join(root, 'data');
   try {
@@ -430,11 +436,11 @@ function runSessionSend(session: Record<string, unknown>, turn: string, args: st
     writeFileSync(bots, JSON.stringify([{ larkAppId: session.larkAppId, larkAppSecret: 'x', cliId: session.cliId,
       replyCardMode: 'legacy', replyFooterSession: true }]));
     seedPersistedSessionRows(dataDir, String(session.larkAppId), { [String(session.sessionId)]: { ...session, workingDir: root } });
-    const result = spawnSyncTsScript(fixture, ['send', '--response-kind', 'final', ...args], {
+    const result = spawnSyncTsScript(fixture, ['send', '--response-kind', responseKind, ...args], {
       cwd: repoRoot, encoding: 'utf8', timeout: 60_000,
       env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: bots,
         BOTMUX_SESSION_ID: String(session.sessionId), BOTMUX_TURN_ID: turn, BOTMUX_LARK_APP_ID: String(session.larkAppId),
-        BOTMUX_TEST_CAPTURE_HTTP: '1' },
+        BOTMUX_TEST_CAPTURE_HTTP: '1', ...extraEnv },
     });
     expect(result.status, String(result.stderr)).toBe(0);
     return String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
@@ -467,8 +473,15 @@ describe('footer session name stays out of scheduled result targets and quoted c
       chatId: 'oc_test', chatType: 'group', scope: 'chat', rootMessageId: 'om_root',
       title: NAME, titleSource: 'user', status: 'active', createdAt,
       turnReplyContexts: { [turn]: { target: { mode: 'plain' }, sourceMessageId: turn, quoteTargetId: turn } } };
-    const quoted = runSessionSend(session, turn, ['--quote', 'om_foreign_chat_msg', '--no-mention', 'hello'])
-      .filter(request => request.path.includes('om_foreign_chat_msg'));
+    // Quoting a non-turn message in the same session uses auxiliary per 8f5ad32e7
+    // and must carry chat_id placement for assertQuotePlacement.
+    const quoted = runSessionSend(
+      session,
+      turn,
+      ['--quote', 'om_foreign_chat_msg', '--no-mention', 'hello'],
+      'auxiliary',
+      { BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify({ om_foreign_chat_msg: { chat_id: 'oc_test' } }) },
+    ).filter(request => request.path.includes('om_foreign_chat_msg'));
     expect(quoted.length).toBeGreaterThan(0);
     expect(JSON.stringify(quoted)).toContain('sid: sid_chat');
     expect(JSON.stringify(quoted)).not.toContain(NAME);
