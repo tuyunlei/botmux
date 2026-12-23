@@ -1897,7 +1897,7 @@ import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSe
 import { findScheduleRunTrigger } from '../services/schedule-run-log-store.js';
 import { triggerFailureStaysWithCaller, turnFailureAudience, type TurnFailureAudience } from './turn-failure-notice.js';
 import { allowsAbsorbedMemberReply, workerReplyRouteFor } from './absorbed-reply-dispatch.js';
-import { allowsAbsorbedTriggerReply, inheritActiveTurnFinalSuppression, isTriggerFailureSuppressed, isTriggerFinalSuppressed, isTriggerOutputSuppressed, recordTriggerFailureSuppression } from './trigger-final-suppression.js';
+import { inheritActiveTurnFinalSuppression, isTriggerFailureSuppressed, isTriggerFinalSuppressed, isTriggerOutputSuppressed, recordTriggerFailureSuppression } from './trigger-final-suppression.js';
 import { deferredTopicRootFactsFromDetail } from './deferred-topic-claim.js';
 import { readDeferredTopicBinding, writeDeferredTopicBinding } from './deferred-topic-binding.js';
 import {

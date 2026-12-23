@@ -46114,7 +46114,7 @@ function claudePromptMaySteer(item: PendingCliInput): boolean {
   }
   return !!item.turnId && !!currentBotmuxTurnId && item.turnId !== currentBotmuxTurnId
     && !item.queueAfterActiveTurn
-    && !(typeof inputForcesSerialTurn === 'function' && inputForcesSerialTurn(item))
+    && !(typeof inputForcesSerialTurn === 'function' && inputForcesSerialTurn(item, activeTurnAuthority.snapshot()?.caller))
     && !item.absorbedReplyFollowUp
     && !isDutyTurn(item.turnId) && !privateTurnBlocksSuccessor(item.turnId)
     && !item.content.trimStart().startsWith('/') && lastInitConfig?.claudeSteer !== false
@@ -46154,7 +46154,7 @@ function adapterPromptMaySteer(item: PendingCliInput | undefined): boolean {
       return false;
     }
   }
-  if (typeof inputForcesSerialTurn === 'function' && inputForcesSerialTurn(item)) return false;
+  if (typeof inputForcesSerialTurn === 'function' && inputForcesSerialTurn(item, activeTurnAuthority.snapshot()?.caller)) return false;
   if (item.absorbedReplyFollowUp) return false;
   if (isDutyTurn(item.turnId) || isDutyTurn(currentBotmuxTurnId) || privateTurnBlocksSuccessor(item.turnId)) return false;
   if (item.content.trimStart().startsWith('/')) return false;
@@ -51045,7 +51045,7 @@ function sendToPty(
   // when another reply from the same peer bot currently owns the CLI. Keep it
   // on the terminal boundary instead of letting adapter type-ahead, queue
   // merging, or isolation-off envelope adoption splice tasks together.
-  const queueAfterActiveTurn = inputForcesSerialTurn(opts);
+  const queueAfterActiveTurn = inputForcesSerialTurn(opts, activeTurnAuthority.snapshot()?.caller);
   const next: PendingCliInput = {
     scheduledRun: opts.scheduledRun,
     content,

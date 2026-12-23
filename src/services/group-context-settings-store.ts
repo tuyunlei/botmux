@@ -195,6 +195,7 @@ export function groupContextBlocksHistory(appId: string, chatId: string, dataDir
   try {
     const path = groupContextSettingsStorePath(dataDir);
     const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    if (!registry) return true;
     const settings = registry.configs[chatId];
     return !!settings?.enabled && isGroupContextProgressMode(settings);
   } catch { return true; }
