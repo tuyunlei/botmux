@@ -198,6 +198,18 @@ export const LARK_READ_ROUTES = [
   'GET /open-apis/contact/v3/users/{user_id}',
 ] as const;
 
+/** Host-only GETs. A document token carries no chat identity. Keep these
+ * out of LARK_READ_ROUTES so a plugin cannot serve or observe these reads. */
+export const WIKI_NODE_PATH = '/open-apis/wiki/v2/spaces/get_node';
+export function matchLinkedDocumentRoute(path: string) {
+  if (path === WIKI_NODE_PATH) return { kind: 'wiki' as const, template: 'GET ' + WIKI_NODE_PATH };
+  const match = /^\/open-apis\/docx\/v1\/documents\/([A-Za-z0-9_-]{1,240})(\/raw_content)?$/.exec(path);
+  if (match) return {
+    kind: match[2] ? 'raw' as const : 'metadata' as const, token: match[1]!,
+    template: 'GET /open-apis/docx/v1/documents/{document_id}' + (match[2] ?? ''),
+  };
+}
+
 const SEGMENT = '[A-Za-z0-9_.~-]{1,256}';
 function templateRegex(template: string): RegExp {
   const [, path] = template.split(' ');

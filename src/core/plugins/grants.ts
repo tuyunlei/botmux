@@ -24,9 +24,10 @@ export const TURN_CAPABILITIES = ['turn.input', 'turn.input.externalize'] as con
  * routes its own reads in those chats to the plugin, which answers them in
  * Feishu's shape. `lark.read.doc_titles`: the plugin may ask for the titles of
  * the documents linked in a message of those chats (the host finds the links;
- * the plugin never names a document).
+ * the plugin never names a document). `lark.read.documents` separately allows
+ * Wiki node, Docx metadata and raw text reads bound to a live chat message.
  */
-export const LARK_READ_CAPABILITIES = ['lark.read', 'lark.read.serve', 'lark.read.doc_titles'] as const;
+export const LARK_READ_CAPABILITIES = ['lark.read', 'lark.read.serve', 'lark.read.doc_titles', 'lark.read.documents'] as const;
 const UNBOUND_CAPABILITIES: readonly string[] = [...TURN_CAPABILITIES, ...LARK_READ_CAPABILITIES];
 export const PLUGIN_CAPABILITIES = [...EVENT_CAPABILITIES, ...TURN_CAPABILITIES, ...LARK_READ_CAPABILITIES] as const;
 export type PluginCapability = typeof PLUGIN_CAPABILITIES[number];

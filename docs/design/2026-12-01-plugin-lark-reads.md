@@ -58,6 +58,10 @@ F1（事件写进日志就投、按道有序、缺口按位置投）是它们的
 
 链接解析和标题查询复用消息监听的 `services/message-listener-document-titles.ts`：监听仍只认 docx、wiki，仍只取成功的标题，行为不变。文档 token 不带群归属，所以没有把文档元数据接口加进 `LARK_READ_ROUTES`（那样插件就能查机器人看得到的任何文档）。
 
+### 5.2 来源消息所链文档的读取（`lark.read.documents`）
+
+仅对宿主插件入口开放 Wiki 节点、Docx 元数据和全文三个 GET，保留通用 `LARK_READ_ROUTES` 的边界。宿主按所选应用直读 `botmux_source_message_id`，从飞书返回的消息核对群、未撤回状态和链接。该群须同时授权 `lark.read` 与 `lark.read.documents`。通过 Wiki 请求 Docx 还须给 `botmux_source_wiki_token`，宿主现查节点并比对文档号。成功返回前再核对来源，避免读取期间撤回或改掉链接。所有直读共用一次请求的截止时间，逐次限流和记账。请求示例见 [插件文档](../../docs-site/docs/zh/plugins.md)。
+
 ## 6. 回答读取（F4）
 
 - 启用条件：插件声明了这个接口；对这个群（或按消息 ID 读、群未知时对这个机器人）恰好一个插件有 `lark.read.serve`；它观察 `host.delivery.gap_v1`。不满足就记日志（同一原因 10 分钟一行），不启用。
