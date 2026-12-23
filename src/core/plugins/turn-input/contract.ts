@@ -98,6 +98,8 @@ export interface TurnInputResponseV1 {
  * and exact, once-only text replacements for externalized segments. */
 export interface TurnInputResult {
   context: string;
+  /** Trusted source notices survive clipping of the optional context. */
+  feishuRecallMessageIds?: string[];
   replacements: Array<{ original: string; replacement: string; feishuSourceMessageIds?: string[] }>;
 }
 
@@ -243,7 +245,7 @@ export function redactRecalledTurnInput(
 }
 
 export function turnInputFeishuSources(input: TurnInputResult): { sources: string[]; recalls: string[] } {
-  const recalls = new Set<string>();
+  const recalls = new Set(input.feishuRecallMessageIds ?? []);
   const sources = new Set(input.replacements.flatMap(entry => entry.feishuSourceMessageIds ?? []));
   for (const [, attrs] of input.context.matchAll(/<section\b([^>]*)>/g)) {
     const target = /\bfeishu_recall="true"/.test(attrs!) ? recalls : sources;

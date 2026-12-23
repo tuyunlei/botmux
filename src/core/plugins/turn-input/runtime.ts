@@ -17,7 +17,7 @@ import {
   readTurnInputContribution, type TurnInputRequestV1, type TurnInputResult, type TurnInputSectionV1,
   type TurnInputSegmentKind,
 } from './contract.js';
-import { renderTurnInputFileReference, writeTurnInputFile } from './files.js';
+import { invalidateTurnMessageFile, renderTurnInputFileReference, writeTurnInputFile } from './files.js';
 import { freezeTurnHook, readTurnHook, validTurnHookIdentity, type TurnHookIdentity } from './store.js';
 
 type HookBot = TurnInputBot;
@@ -262,7 +262,9 @@ export async function collectTurnInput(
   signal?: AbortSignal, onDelivery?: (ack: () => void) => void,
   skipRecall?: AbortSignal,
 ): Promise<TurnInputResult> {
-  if (!plugins.length) return { context: '', replacements: [] };
+  if (!plugins.length && !segments.some(segment => segment.kind === 'message' && segment.text.includes('<botmux_feishu_input>'))) {
+    return { context: '', replacements: [] };
+  }
   const timers: Array<ReturnType<typeof setTimeout>> = [];
   try {
     const acknowledgements = new Map<number, () => void>();
@@ -293,29 +295,44 @@ export async function collectTurnInput(
       return answer;
     }));
     signal?.throwIfAborted();
+    // readAnswer validates these notices only for the granted Router. They
+    // are source state even when the presentation budget omits the section.
+    const recalls = [...new Set(answers.flatMap(answer => answer?.sections.flatMap(section =>
+      section.feishuRecall ? section.feishuSourceMessageIds ?? [] : []) ?? []))];
+    const ledger = new LarkTurnRecall(dataDir, turn.appId);
+    ledger.recallMany(request.chatId, recalls);
     const chosen = new Set(answers.flatMap(answer => answer?.externalize ?? []));
-    const replacements = segments.filter(segment => chosen.has(segment.id)).flatMap(segment => {
-      try {
-        let text = segment.text;
-        let sources = segment.feishuSourceMessageIds;
-        if (segment.kind === 'message' && text.includes('<botmux_feishu_input>')) {
-          sources = feishuFragmentSources(text);
-          const { recalled, omitUnknown } = new LarkTurnRecall(dataDir, turn.appId).packetRecalls(request.chatId, sources);
-          text = redactFeishuInputFragments(text, recalled, omitUnknown);
-          if (emptyFeishuPacket(text)) return [];
+    const replacements = segments.flatMap(segment => {
+      let text = segment.text;
+      let sources = segment.feishuSourceMessageIds;
+      if (segment.kind === 'message' && text.includes('<botmux_feishu_input>')) {
+        sources = feishuFragmentSources(text);
+        const { recalled, omitUnknown } = ledger.packetRecalls(request.chatId, sources);
+        text = redactFeishuInputFragments(text, recalled, omitUnknown);
+        if (emptyFeishuPacket(text) || (!chosen.has(segment.id) && text !== segment.text)) {
+          invalidateTurnMessageFile(dataDir, turn);
+          return [];
         }
+      }
+      if (!chosen.has(segment.id)) return [];
+      // Leave affected history inline for the worker's per-message redaction.
+      if (segment.kind === 'group_history' && sources?.some(id => recalls.includes(id))) return [];
+      try {
         const file = writeTurnInputFile(dataDir, turn, segment.id, text);
         return [{ original: segment.text, replacement: renderTurnInputFileReference(segment.kind, file),
           ...(sources ? { feishuSourceMessageIds: sources } : {}) }];
       } catch {
-        // The text stays inline: still correct, only slower to type.
+        // A failed rewrite must not leave an earlier unfiltered file behind.
+        if (text !== segment.text) invalidateTurnMessageFile(dataDir, turn);
         return [];
       }
     });
-    return { context: renderSections(plugins, answers, request, index => {
+    const notices = recalls.length ? { feishuRecallMessageIds: recalls } : {};
+    const context = renderSections(plugins, answers, request, index => {
       const ack = acknowledgements.get(index);
       if (ack) { acknowledgements.delete(index); onDelivery?.(ack); }
-    }), replacements };
+    });
+    return { context, replacements, ...notices };
   } finally {
     for (const timer of timers) clearTimeout(timer);
   }
@@ -350,11 +367,14 @@ export async function turnInputForTurn(
       const transport = request.transport;
       const usable = transport?.files === true && transport.inlineBudgetMs !== undefined
         && transport.estimatedInputMs !== undefined ? segments : [];
+      // Keep the packet for stale-file cleanup even if this retry cannot
+      // externalize. Only advertised segment IDs can be selected.
+      const collected = usable.length ? usable : segments.filter(segment => segment.kind === 'message');
       value = await collectTurnInput(dataDir, turn, enabled, {
         ...request, segments: usable.length ? usable.map(segment => ({
           id: segment.id, kind: segment.kind, bytes: Buffer.byteLength(segment.text), lines: segment.text.split('\n').length,
         })) : undefined,
-      }, usable, callService, requestSignal, ack => acknowledgements.push(ack), skipRecall);
+      }, collected, callService, requestSignal, ack => acknowledgements.push(ack), skipRecall);
     } catch { value = { context: TURN_INPUT_UNAVAILABLE, replacements: [] }; }
     if (requestSignal.aborted) return JSON.stringify({ context: TURN_INPUT_UNAVAILABLE, replacements: [] });
     const prepared = beforeFreeze?.(value) ?? value;
