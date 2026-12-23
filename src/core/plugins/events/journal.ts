@@ -222,8 +222,8 @@ export class EventJournal {
 
   reactionActive(event: EventV1): boolean {
     if (event.scope.kind !== 'chat' || event.actor?.kind !== 'user' || !event.actor.openId) return false;
-    const { messageId, emoji, target } = event.data as {
-      messageId?: string; emoji?: string; target?: { rootId?: string };
+    const { messageId, emoji, reactionId, target } = event.data as {
+      messageId?: string; emoji?: string; reactionId?: string; target?: { rootId?: string };
     };
     if (!messageId || !emoji || !event.occurredAt) return false;
     const current = this.locate(event.source.tenantKey ?? '', messageId);
@@ -232,22 +232,26 @@ export class EventJournal {
     // location invalidates it rather than moving that judgment to a new session.
     if (current && (current.chatId !== event.scope.id || current.threadId !== thread
       || (thread && (current.target?.rootId ?? messageId) !== (target?.rootId ?? messageId)))) return false;
+    // An identified removal belongs only to that click, even if a new
+    // click shares its millisecond. Without both ids, ties fail closed.
     const cancelled = this.db.prepare(`
       SELECT 1 FROM events WHERE json_extract(body,'$.scope.id')=?
         AND json_extract(body,'$.data.messageId')=?
         AND (json_extract(body,'$.kind')='message.recalled' OR
           (json_extract(body,'$.kind')='reaction.deleted' AND json_extract(body,'$.actor.kind')='user'
-            AND coalesce(json_extract(body,'$.occurredAt'),received)>=?))
+            AND json_extract(body,'$.actor.openId')=? AND json_extract(body,'$.data.emoji')=?
+            AND CASE WHEN ? IS NOT NULL AND json_extract(body,'$.data.reactionId') IS NOT NULL
+              THEN json_extract(body,'$.data.reactionId')=?
+              ELSE coalesce(json_extract(body,'$.occurredAt'),received)>=? END))
       LIMIT 1
-    `).get(event.scope.id, messageId, event.occurredAt);
+    `).get(event.scope.id, messageId, event.actor.openId, emoji, reactionId ?? null, reactionId ?? null, event.occurredAt);
     if (cancelled) return false;
     const latest = this.db.prepare(`
-      SELECT id FROM events WHERE json_extract(body,'$.kind') IN ('reaction.created','reaction.deleted')
+      SELECT id FROM events WHERE json_extract(body,'$.kind')='reaction.created'
         AND pool != ${POOL_REACTION_OBSERVATIONS}
         AND json_extract(body,'$.scope.id')=? AND json_extract(body,'$.data.messageId')=?
         AND json_extract(body,'$.actor.openId')=? AND json_extract(body,'$.data.emoji')=?
-      ORDER BY coalesce(json_extract(body,'$.occurredAt'),received) DESC,
-        (json_extract(body,'$.kind')='reaction.deleted') DESC, seq DESC LIMIT 1
+      ORDER BY coalesce(json_extract(body,'$.occurredAt'),received) DESC, seq DESC LIMIT 1
     `).get(event.scope.id, messageId, event.actor.openId, emoji) as { id: string } | undefined;
     return latest?.id === event.id;
   }

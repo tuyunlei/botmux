@@ -20,7 +20,9 @@ import {
 } from '../src/core/plugins/turn-input/contract.js';
 import { collectTurnInput, turnInputForTurn } from '../src/core/plugins/turn-input/runtime.js';
 import { freezeTurnHook, readTurnHook } from '../src/core/plugins/turn-input/store.js';
-import { applyTurnInputToStructured } from '../src/core/plugins/turn-input/worker-input.js';
+import { LarkTurnRecall } from '../src/services/lark-turn-recall.js';
+import { renderFeishuInputFragments } from '../src/services/feishu-input-fragments.js';
+import { applyTurnInputToStructured, refreshTurnInput, redactStructuredGroupHistory, proposalInputFailure } from '../src/core/plugins/turn-input/worker-input.js';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 const chatId = 'oc_fixture';
@@ -378,6 +380,51 @@ it('moves a long segment into a host-owned file only with the capability, a budg
   expect(applyTurnInput('<user_message>other</user_message>', result)).toBe('<user_message>other</user_message>');
   // Codex App input gets the same replacement in its message text.
   expect(applyTurnInputToStructured({ text: message }, result)?.text).toContain('<botmux_input_file kind="message"');
+});
+
+it('filters before spilling and rebuilds a frozen message file when more sources are recalled', async () => {
+  const dir = temp();
+  const binding = { ...turn, turnId: 'trg_proposal_packet' };
+  const store = new LarkTurnRecall(dir, turn.appId);
+  const packet = renderFeishuInputFragments([
+    { messageId: 'om_trigger', text: 'current' }, { messageId: 'om_quote', text: 'quote' },
+    { messageId: 'om_late', text: 'late' }, { text: 'unknown' },
+  ]);
+  const message = 'envelope\n' + packet;
+  const result = await collectTurnInput(dir, binding, [{ id: 'long-input', sections: false, externalize: true }],
+    { ...request, turnId: binding.turnId, segments: [{ kind: 'message', id: 'message', bytes: message.length, lines: 8 }] },
+    [{ id: 'message', kind: 'message', text: message }], async () => {
+      store.recall(chatId, 'om_quote');
+      return { schemaVersion: 1, externalize: ['message'] };
+    });
+  const file = (text: string) => readFileSync(/path="([^"]+)"/.exec(text)![1], 'utf8');
+  const first = applyTurnInput(message, result);
+  expect(file(first)).toContain('late');
+  expect(file(first)).not.toMatch(/quote|unknown/);
+  store.recall(chatId, 'om_late');
+  const refreshed = refreshTurnInput(dir, binding, chatId, result);
+  const current = applyTurnInput(message, refreshed);
+  expect(current).not.toBe(first);
+  expect(file(current)).toContain('current');
+  expect(file(current)).not.toMatch(/late|quote|unknown/);
+  expect(file(applyTurnInputToStructured({ text: message }, refreshed)!.text)).toBe(file(current));
+  const context = redactStructuredGroupHistory({ text: packet, additionalContext: {
+    botmux_application_context_0001: { value: message.slice(0, 80), kind: 'application' },
+    botmux_application_context_0002: { value: message.slice(80), kind: 'application' },
+    botmux_message_context: { value: packet, kind: 'untrusted' },
+  } }, ['om_late', 'om_quote'], [], true)!;
+  expect(JSON.stringify(context)).not.toMatch(/late|quote|unknown/);
+  expect(context.text).toContain('current');
+  expect(proposalInputFailure(binding.turnId, [], 'visible cue', context)).toBeUndefined();
+  const empty = redactStructuredGroupHistory({ ...context, text: 'cue' }, ['om_trigger'])!;
+  expect(proposalInputFailure(binding.turnId, [], 'nonempty history', empty)).toBe('filtered_empty');
+  expect(proposalInputFailure(binding.turnId, ['om_trigger'], message)).toBe('lark_message_recalled');
+  store.recall(chatId, 'om_trigger');
+  const last = refreshTurnInput(dir, binding, chatId, result);
+  expect(applyTurnInput(message, last)).not.toContain('botmux_input_file');
+  expect(() => file(first)).toThrow();
+  const retried = refreshTurnInput(dir, binding, chatId, last);
+  expect(proposalInputFailure(binding.turnId, [], applyTurnInput(message, retried))).toBe('filtered_empty');
 });
 
 it('reopens the exact frozen attempt result in a replacement process', () => {
