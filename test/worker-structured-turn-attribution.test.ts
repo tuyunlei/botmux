@@ -402,7 +402,7 @@ describe('structured bridge terminal delivery', () => {
   it('failed with a summary: the summary is the terminal\'s error text (its 8th argument)', () => {
     const calls = emitOne({ turnId: 'om_failed', started: true, finalText: '', markTimeMs: 200,
       terminalStatus: 'failed', terminalErrorCode: 'provider_server_error', terminalErrorSummary: 'upstream 502 from the gateway' });
-    expect(calls).toEqual([['om_failed', 'failed', 'provider_server_error', undefined, undefined, undefined, undefined, 'upstream 502 from the gateway']]);
+    expect(calls).toEqual([['om_failed', 'failed', 'provider_server_error', undefined, undefined, undefined, undefined, 'upstream 502 from the gateway', undefined, undefined, undefined, undefined]]);
   });
 
   it.each([

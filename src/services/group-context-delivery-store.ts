@@ -651,7 +651,7 @@ function selectPrepared(
 export function writePreparedGroupContext(input: PreparedGroupContext, dataDir: string = config.session.dataDir): PreparedGroupContext {
   const prepared = normalizePrepared(input);
   const settings = getGroupContextSettings(input.appId, input.chatId, dataDir);
-  if (!!input.progress !== (settings.enabled && settings.mode === 'progress') ||
+  if (!!input.progress !== (settings.enabled === true && settings.mode === 'progress') ||
       (input.progress && input.progress.generation !== (settings.progressGeneration ?? ''))) throw new Error('Group progress mode changed');
   return withStore(dataDir, prepared, true, (db, now) => {
     const existing = selectPrepared(db, prepared.appId, prepared.chatId, prepared.turnId, prepared.epoch ?? '');

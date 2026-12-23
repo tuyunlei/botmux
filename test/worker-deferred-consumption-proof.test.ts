@@ -42,7 +42,7 @@ describe('deferred native consumption proof watcher', () => {
     proven = { cliSessionId: 'native-1' };
     vi.advanceTimersByTime(10_000);
     expect(scope.acknowledgeNativeInputConsumed.mock.calls).toEqual([
-      ['om_turn', 'antigravity_transcript_user_input', 'native-1', undefined, 2],
+      ['om_turn', 'antigravity_transcript_user_input', 'native-1', undefined, 2, undefined],
     ]);
     vi.advanceTimersByTime(60_000);
     expect(scope.acknowledgeNativeInputConsumed).toHaveBeenCalledTimes(1);

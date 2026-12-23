@@ -324,8 +324,6 @@ describeBatched('schedule CLI frequency updates', 2, it => {
   it.each([
     ['calendar_once_unsupported', '--calendar none'],
     ['schedule_precondition_update_failed', '已全部回滚'],
-    ['schedule_mutation_operator_denied', '当前发起人不是本 bot 管理员'],
-    ['schedule_mutation_current_human_required', '本轮不是由本 bot 管理员（真人）直接发起的'],
     ['until_done_retry_requires_once', '--retry-every 只用于一次性任务'],
     ['until_done_deadline_before_first_run', '--deadline 早于任务第一次执行的时间'],
   ])('turns the frequency refusal %s into Chinese text', (code, text) => withFixture(async f => {
@@ -337,16 +335,19 @@ describeBatched('schedule CLI frequency updates', 2, it => {
   }));
 
   it.each([
-    ['remove', 'schedule_mutation_operator_denied', '当前发起人不是本 bot 管理员'],
-    ['pause', 'schedule_mutation_operator_denied', '当前发起人不是本 bot 管理员'],
-    ['remove', 'schedule_mutation_current_human_required', '本轮不是由本 bot 管理员（真人）直接发起的'],
-  ] as const)('turns %s refusal %s into actionable Chinese text without mutating the task', (verb, code, text) => withFixture(async f => {
+    [['update', '--schedule', 'every 4h'], 'schedule_mutation_operator_denied', 'botmux schedule: schedule_mutation_operator_denied'],
+    [['update', '--schedule', 'every 4h'], 'schedule_mutation_current_human_required', '已废弃的旧分级错误码'],
+    [['remove'], 'schedule_mutation_operator_denied', 'botmux schedule: schedule_mutation_operator_denied'],
+    [['pause'], 'schedule_mutation_operator_denied', 'botmux schedule: schedule_mutation_operator_denied'],
+    [['remove'], 'schedule_mutation_current_human_required', '已废弃的旧分级错误码'],
+  ] as const)('reports retired tiered refusal %j / %s under the single-turn model without mutating the task', (args, code, text) => withFixture(async f => {
     await managed(f, undefined, 'om_live', undefined, code);
     const before = readFileSync(f.path, 'utf8');
-    const result = await f.run([verb, f.task.id]);
+    const [verb, ...rest] = args;
+    const result = await f.run([verb, f.task.id, ...rest]);
     expect(result.code, result.output).toBe(1);
     expect(result.output).toContain(text);
-    expect(result.output).not.toContain(code);
+    expect(result.output).toContain(code);
     expect(result.output).not.toMatch(STACK_FRAME);
     expect(readFileSync(f.path, 'utf8')).toBe(before);
   }));
