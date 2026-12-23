@@ -460,7 +460,7 @@ export default {
 ```
 
 - 作用域：`chats`、`documents`、`meetings` 取 `"all"` 或 ID 列表；`exceptChats` 从中剔除群（`"all"` 也一样），所以 Bot 之后加入的群无需改授权即被覆盖。`connectors` 指定规则覆盖哪些 Webhook 连接器的入站事件。`unresolved: true` 覆盖宿主无法归属的事件。
-- 能力：`observe`、`raw`（脱敏后的原始事件）、`turn.start`、`turn.start.cross_thread`（在别的话题或会话发起）、`turn.start.quiet`（隐藏思考过程和自动最终答复）、`turn.start.untrusted`（没有对话权限的真人也可发起）、`turn.start.trusted`（将匹配的插件开轮输入渲染为可信任务）、`turn.start.mentions_other`（@ 了本 bot 以外其他人的消息也可发起）、`turn.append`（把 start 投进目标会话正在运行的轮次，见下文）、`message.send`、`message.reply`、`reaction.add`、`reaction.remove`、`card.update`，以及不需要 `events` 的轮次能力 `turn.input`、`turn.input.externalize` 和飞书读取能力 `lark.read`、`lark.read.doc_titles`、`lark.read.serve`（见下文几节）。
+- 能力：`observe`、`raw`（脱敏后的原始事件）、`turn.start`、`turn.start.cross_thread`（在别的话题或会话发起）、`turn.start.quiet`（隐藏思考过程和自动最终答复）、`turn.start.untrusted`（没有对话权限的真人也可发起）、`turn.start.trusted`（将匹配的插件开轮输入渲染为可信任务）、`turn.start.mentions_other`（@ 了本 bot 以外其他人的消息也可发起）、`turn.append`（把 start 投进目标会话正在运行的轮次，见下文）、`message.send`、`message.reply`、`reaction.add`、`reaction.remove`、`card.update`，以及不需要 `events` 的轮次能力 `turn.input`、`turn.input.externalize` 和飞书读取能力 `lark.read`、`lark.read.doc_titles`、`lark.read.documents`、`lark.read.serve`（见下文几节）。
 - 格式错误的规则整条忽略，并记录一次日志。
 - 只有当一个群里恰好一个插件能发起轮次时，消息才能委托给它。表情只能在发出被点表情消息的那个会话发起轮次，只对真人生效，并且插件必须同时观察表情移除。
 
@@ -523,6 +523,21 @@ GET <X-Botmux-Host>/api/plugins/lark/v1/message-doc-titles/om_…
 - 宿主按插件自己用 `lark.read` 读 `im/v1/messages/{message_id}` 的同一条路径读这条消息（含卡片内容），那次读的授权、群核对、回答读取的插件和账本都照旧；消息所在的群还要在 `lark.read.doc_titles` 的范围内。消息读不到时，原样返回那次读的拒绝或飞书错误。
 - 链接只从消息本身取：飞书域名下的 `docx`、`wiki`、`sheets`、`base`，最多 20 个，多了标 `truncated`。标题用机器人的应用身份经限流闸查，每次飞书调用记一行账本。`missing` 是 `forbidden`（无权限）、`not_found`、`unsupported`（不支持的类型）或 `unavailable`（暂时没取到）。
 - 只给标题，不给文档内容，也不返回消息本身。
+
+### 读取消息所链的 Wiki 节点和 Docx 文档
+
+只给需要读取全文的插件授权。来源消息所在群必须同时允许 `lark.read` 和 `lark.read.documents`。`lark.read.doc_titles` 仍只允许读取标题。沿用上述插件令牌、插件名和应用号请求头，后台补抓使用 `X-Botmux-Read-Reason: repair`。
+
+```http
+GET /api/plugins/lark/v1/open-apis/wiki/v2/spaces/get_node?token=Home&botmux_source_message_id=om_card
+GET /api/plugins/lark/v1/open-apis/docx/v1/documents/Resolved?botmux_source_message_id=om_card&botmux_source_wiki_token=Home
+GET /api/plugins/lark/v1/open-apis/docx/v1/documents/Resolved/raw_content?botmux_source_message_id=om_card&botmux_source_wiki_token=Home
+GET /api/plugins/lark/v1/open-apis/docx/v1/documents/Plan/raw_content?botmux_source_message_id=om_post
+```
+
+每次请求都要给 `botmux_source_message_id`。原消息直接链接 Docx 时，元数据和正文只需这个参数。原消息链接 Wiki 时，先按 `token` 查节点，再用返回的 Docx 编号请求元数据和正文，两次都要附原节点的 `botmux_source_wiki_token`。把来源参数纳入插件的请求合并键。宿主不会把这两个参数传给飞书。
+
+宿主用指定应用直读来源消息，从实际群和仍有效的链接核验权限。经 Wiki 读取时还会核对节点到 Docx 的映射。来源缺失、已撤回、链接不匹配、重复或额外参数均拒绝。文档请求不能指定 `Range`，也不能由其他插件代答。`raw_content` 返回飞书全文，需要摘录时由调用方截取。
 
 ### 插件问自己的事件道还欠什么
 

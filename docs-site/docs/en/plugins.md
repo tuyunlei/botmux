@@ -460,7 +460,7 @@ A plugin with a Host Service can observe events, start turns and shape what a tu
 ```
 
 - Scope: `chats`, `documents` and `meetings` are `"all"` or a list of IDs; `exceptChats` removes chats, including from `"all"`, so chats the bot joins later are covered without editing the grant. `connectors` names the webhook connectors whose ingress the rule covers. `unresolved: true` covers events the host could not attribute.
-- Capabilities: `observe`, `raw` (the sanitized provider payload), `turn.start`, `turn.start.cross_thread` (start in another topic or session), `turn.start.quiet` (hide thinking and the automatic final), `turn.start.untrusted` (also start for people without talk permission), `turn.start.trusted` (render the plugin input as a trusted task for matching starts), `turn.start.mentions_other` (also start for messages that @ someone other than the bot), `turn.append` (deliver a start into the target session's running turn, see below), `message.send`, `message.reply`, `reaction.add`, `reaction.remove`, `card.update`, and the capabilities that need no `events`: the turn capabilities `turn.input` and `turn.input.externalize`, and the Feishu read capabilities `lark.read`, `lark.read.doc_titles` and `lark.read.serve` (see the sections below).
+- Capabilities: `observe`, `raw` (the sanitized provider payload), `turn.start`, `turn.start.cross_thread` (start in another topic or session), `turn.start.quiet` (hide thinking and the automatic final), `turn.start.untrusted` (also start for people without talk permission), `turn.start.trusted` (render the plugin input as a trusted task for matching starts), `turn.start.mentions_other` (also start for messages that @ someone other than the bot), `turn.append` (deliver a start into the target session's running turn, see below), `message.send`, `message.reply`, `reaction.add`, `reaction.remove`, `card.update`, and the capabilities that need no `events`: the turn capabilities `turn.input` and `turn.input.externalize`, and the Feishu read capabilities `lark.read`, `lark.read.doc_titles`, `lark.read.documents` and `lark.read.serve` (see the sections below).
 - A malformed rule is ignored as a whole and logged once.
 - A message can be delegated to a plugin only when exactly one plugin may start turns in that chat. A reaction starts a turn only in the session that sent the reacted message, only for a person, and only while the plugin also observes reaction removals.
 
@@ -523,6 +523,21 @@ GET <X-Botmux-Host>/api/plugins/lark/v1/message-doc-titles/om_…
 - The host reads the message as the plugin's own `lark.read` of `im/v1/messages/{message_id}` would (card content included), so that read's grant, chat check, read server and ledger apply; the message's chat must also be in the `lark.read.doc_titles` scope. If the message cannot be read, that read's refusal or Feishu's error comes back as is.
 - Links come from the message itself: `docx`, `wiki`, `sheets` and `base` on Feishu hosts, at most 20 (`truncated` when there are more). Titles are looked up with the bot's app identity through the rate gate, one ledger line per Feishu call. `missing` is `forbidden`, `not_found`, `unsupported` or `unavailable` (could not be obtained now).
 - Only titles: no document content, and the message itself is not returned.
+
+### Reading linked Wiki nodes and Docx documents
+
+Grant full text access only to plugins that need it. The source chat must allow both `lark.read` and `lark.read.documents`. The separate `lark.read.doc_titles` grant still covers titles only. Use the same plugin token, plugin ID and app ID headers as above. For background repairs send `X-Botmux-Read-Reason: repair`.
+
+```http
+GET /api/plugins/lark/v1/open-apis/wiki/v2/spaces/get_node?token=Home&botmux_source_message_id=om_card
+GET /api/plugins/lark/v1/open-apis/docx/v1/documents/Resolved?botmux_source_message_id=om_card&botmux_source_wiki_token=Home
+GET /api/plugins/lark/v1/open-apis/docx/v1/documents/Resolved/raw_content?botmux_source_message_id=om_card&botmux_source_wiki_token=Home
+GET /api/plugins/lark/v1/open-apis/docx/v1/documents/Plan/raw_content?botmux_source_message_id=om_post
+```
+
+Every GET requires `botmux_source_message_id`. For a direct Docx link this is the only parameter on both document GETs. For a Wiki link, first look up the node by `token`. Use the resolved Docx ID in both document paths and include the original node token as `botmux_source_wiki_token` on each. Include the source parameters in any request coalescing key. The host strips them before calling Feishu.
+
+The host reads the source directly with the selected app, checks the actual chat and live link, and verifies any Wiki to Docx mapping. Missing or recalled sources, mismatched links, extra or duplicate parameters and `Range` requests are denied. Plugins cannot serve these reads. The `raw_content` response contains the full text. Callers can truncate it for an excerpt.
 
 ### Asking what the host still owes a plugin
 

@@ -45,6 +45,7 @@ import {
 import { handlePluginDocTitles, type DocTitlesDeps } from './doc-titles.js';
 import { executeWithLarkGate } from '../../../im/lark/api-gate.js';
 import { normalizeBrand } from '../../../im/lark/lark-hosts.js';
+import { LarkTurnRecall } from '../../../services/lark-turn-recall.js';
 import { resolveDocumentTitle, type TenantRequest } from '../../../services/message-listener-document-titles.js';
 
 export type IpcRoute = (
@@ -180,6 +181,10 @@ export function hostApiDeps(): HostApiDeps {
       try { return constantTimeEqual(readPluginCardActionToken(pluginId), token); } catch { return false; }
     },
     readDirect: (request, options) => readFeishuDirect(request, options),
+    documentSource: {
+      brand: appId => normalizeBrand(getBot(appId).config.brand),
+      isRecalled: (appId, chatId, messageId) => new LarkTurnRecall(defaultDataDir(), appId).isRecalled(chatId, messageId),
+    },
     chatOfMessage,
     ledger: (appId, line) => appendLarkCallLedger(defaultDataDir(), appId, line),
   };
