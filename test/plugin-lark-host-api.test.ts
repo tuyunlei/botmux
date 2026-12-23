@@ -9,6 +9,9 @@ import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
 import * as Lark from '@larksuiteoapi/node-sdk';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { config } from '../src/config.js';
+import { LarkTurnRecall } from '../src/services/lark-turn-recall.js';
+import { hostApiDeps } from '../src/core/plugins/lark/install.js';
 import { registerBot } from '../src/bot-registry.js';
 import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
 import type { PluginGrant } from '../src/core/plugins/grants.js';
@@ -212,6 +215,32 @@ describe('the direct read', () => {
     __testOnly_resetLarkGate();
     return calls;
   }
+
+  it('uses the selected tenant SDK and its own recall ledger for linked documents', async () => {
+    const mid = 'om_doc_sdk';
+    const source = '/open-apis/im/v1/messages/' + mid;
+    const path = '/open-apis/docx/v1/documents/Plan/raw_content';
+    const calls = fakeFeishu(config => ({ status: 200, data: { code: 0, data:
+      config.url.includes(source) ? { items: [{ message_id: mid, chat_id: chat, deleted: false,
+        msg_type: 'text', body: { content: JSON.stringify({ text: 'https://docs.feishu.cn/docx/Plan' }) } }] }
+        : { content: 'fixture text' } } }));
+    const host = hostApiDeps();
+    const { value } = deps({
+      documentSource: host.documentSource, readDirect: host.readDirect,
+      grant: () => readGrant({ chats: [chat] }, ['lark.read', 'lark.read.documents']),
+    });
+    const read = () => handlePluginLarkRead(request(path + '?botmux_source_message_id=' + mid,
+      { 'x-botmux-plugin': 'feishu-mirror', 'x-botmux-read-reason': 'repair' }), value);
+    new LarkTurnRecall(config.session.dataDir, 'cli_other').recall(chat, mid);
+    expect(await read()).toMatchObject({ status: 200, body: { data: { content: 'fixture text' } } });
+    expect(calls.map(call => call.url.slice(call.url.indexOf('/open-apis/')))).toEqual([
+      source + '?card_msg_content_type=user_card_content', path, source + '?card_msg_content_type=user_card_content',
+    ]);
+    expect(calls.every(call => call.method.toUpperCase() === 'GET')).toBe(true);
+    new LarkTurnRecall(config.session.dataDir, appId).recall(chat, mid);
+    expect((await read()).status).toBe(403);
+    expect(calls.filter(call => call.url.endsWith(path))).toHaveLength(1);
+  });
 
   it('keeps a Feishu error status and body instead of throwing, once, without retrying', async () => {
     const calls = fakeFeishu(() => ({ status: 400, data: { code: 230001, msg: 'bad' }, headers: { 'x-ogw-ratelimit-limit': '5' } }));
