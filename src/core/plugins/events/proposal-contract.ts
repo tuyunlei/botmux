@@ -1,5 +1,5 @@
 import type { ProposalCapability } from '../grants.js';
-import type { FeishuInputFragment } from '../../../services/feishu-input-fragments.js';
+import { isFeishuSourceMessageId, type FeishuInputFragment } from '../../../services/feishu-input-fragments.js';
 
 /** `append`: deliver the input into the target session's running turn, as a
  * message a person sends mid-turn is (type-ahead or steer, where the session's
@@ -37,7 +37,10 @@ export function parseSubmission(value: unknown): Submission {
     return input;
   };
   const id = (input: unknown) => text(input, 256, /^[A-Za-z0-9_-]+$/);
-  const message = (input: unknown) => text(input, 256, /^om_[A-Za-z0-9_-]+$/);
+  const message = (input: unknown) => {
+    if (!isFeishuSourceMessageId(input)) throw invalid();
+    return input;
+  };
   const request = object(value);
   const eventId = text(request.eventId, 64, /^[a-f0-9]{64}$/);
   const command = object(request.proposal);

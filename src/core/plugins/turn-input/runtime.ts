@@ -1,5 +1,5 @@
 import { LarkTurnRecall } from '../../../services/lark-turn-recall.js';
-import { emptyFeishuPacket, feishuFragmentSources, redactFeishuInputFragments } from '../../../services/feishu-input-fragments.js';
+import { emptyFeishuPacket, feishuFragmentSources, isFeishuSourceMessageId, redactFeishuInputFragments } from '../../../services/feishu-input-fragments.js';
 import { readGlobalConfig } from '../../../global-config.js';
 import { readPluginRegistryReadOnly } from '../../../services/plugin-registry-store.js';
 import { escapeXmlAttr, escapeXmlText } from '../../../utils/xml.js';
@@ -197,10 +197,11 @@ function readAnswer(value: unknown, request: TurnInputRequestV1, provider: Provi
         || section.resourceHandles.length > 32 || !section.resourceHandles.every(id => allowedResources.has(id))))) {
       throw new Error('plugin_turn_input_invalid_section');
     }
+    // Each recall is independent. A malformed sibling must not discard
+    // the valid notices, even when this section is clipped from the prompt.
     const feishuSources = provider.id === 'group-router-events' && Array.isArray(section.feishuSourceMessageIds)
       && section.feishuSourceMessageIds.length <= 32
-      && section.feishuSourceMessageIds.every(id => typeof id === 'string' && /^om_[a-zA-Z0-9_-]{1,124}$/.test(id))
-      ? section.feishuSourceMessageIds : undefined;
+      ? section.feishuSourceMessageIds.filter(isFeishuSourceMessageId) : undefined;
     return { label: section.label, text: section.text, messageIds: section.messageIds, resourceHandles: section.resourceHandles,
       feishuSourceMessageIds: feishuSources, feishuRecall: !!feishuSources?.length && section.feishuRecall === true };
 
