@@ -6,13 +6,25 @@ export interface FeishuInputFragment {
   text: string;
 }
 
-const fragmentPattern = /<feishu_fragment source="(om_[A-Za-z0-9_-]+|unknown)">[\s\S]*?<\/feishu_fragment>/g;
+const fragmentPattern = /<feishu_fragment source="(om_[A-Za-z0-9_-]+|unknown)">([\s\S]*?)<\/feishu_fragment>/g;
 const packetPattern = /<botmux_feishu_input>[\s\S]*?<\/botmux_feishu_input>/g;
 
 export function renderFeishuInputFragments(fragments: readonly FeishuInputFragment[]): string {
   return '<botmux_feishu_input>\n' + fragments.map(fragment =>
     `<feishu_fragment source="${fragment.messageId ?? 'unknown'}">${escapeXmlText(fragment.text)}</feishu_fragment>`,
   ).join('\n') + '\n</botmux_feishu_input>';
+}
+
+export function feishuFragmentSources(text: string): string[] {
+  return [...new Set((text.match(packetPattern) ?? []).flatMap(packet =>
+    [...packet.matchAll(fragmentPattern)].flatMap(([, source]) => source === 'unknown' ? [] : [source])))];
+}
+
+/** Only the packet counts. A nonempty envelope, history or plugin prefix
+ * cannot establish delivery of a forwarded message. */
+export function emptyFeishuPacket(text: string): boolean {
+  return (text.match(packetPattern) ?? []).some(packet =>
+    ![...packet.matchAll(fragmentPattern)].some(([, , body]) => body.trim()));
 }
 
 export function redactFeishuInputFragments(text: string, recalled: readonly string[], omitUnknown: boolean): string {

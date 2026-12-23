@@ -4,8 +4,8 @@ import { PROPOSAL_CAPABILITIES } from '../grants.js';
 import type { EventV1 } from './contract.js';
 import { eventAllows, type EventObserver } from './grants.js';
 import type { PluginGrant } from '../grants.js';
-import { parseSubmission, proposalCapability, ProposalExecutionChangedError, type Proposal, type SubmissionResult } from './proposal-contract.js';
-import { ProposalStore, type NativeDisposition, type NativeRow } from './proposal-store.js';
+import { parseSubmission, proposalCapability, ProposalExecutionChangedError, ProposalInputFilteredError, type Proposal, type SubmissionResult } from './proposal-contract.js';
+import { ProposalStore, type EffectSource, type NativeDisposition, type NativeRow } from './proposal-store.js';
 import { proposalTtl } from './policy.js';
 import { MESSAGE_RECEIVED, REACTION_CREATED, REACTION_DELETED } from './feishu-event-types.js';
 
@@ -144,7 +144,7 @@ export async function drainProposals(
       eventAllows(observer.grant, 'turn.start.untrusted', event), eventAllows(observer.grant, 'turn.start.mentions_other', event),
       eventAllows(observer.grant, 'turn.start.trusted', event),
     ].join() : undefined;
-    let activeSource: { message: string; chat: string; revision: number } | { reactionMessage: string; chat: string } | undefined;
+    let activeSource: EffectSource | undefined;
     try {
       const grant = findGrant();
       const reaction = event.providerType === REACTION_CREATED;
@@ -169,7 +169,7 @@ export async function drainProposals(
         };
         const source = reaction
           ? messageId && Object.keys(proposal.target).length === 0 && isExclusive(event.scope.id)
-            ? { reactionMessage: messageId, chat: event.scope.id } : undefined
+            ? { reactionEventId: event.id, chat: event.scope.id } : undefined
           : startSource({ id, plugin, proposal, event }, observers(), grant, store);
         const untrusted = !reaction && event.actor?.kind === 'user'
           && eventAllows(grant.grant, 'turn.start.untrusted', event);
@@ -203,6 +203,10 @@ export async function drainProposals(
         store.finish(id, result ? 'accepted' : 'denied', result);
       }
     } catch (error) {
+      if (error instanceof ProposalInputFilteredError) {
+        store.finish(id, 'denied', { reason: error.reason });
+        continue;
+      }
       const confirmedPreWriteSwitch = error instanceof ProposalExecutionChangedError
         || (error instanceof Error && error.message === 'event_proposal_execution_changed')
         || (typeof error === 'object' && error !== null

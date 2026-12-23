@@ -1,3 +1,4 @@
+import { proposalInputFailure, redactStructuredGroupHistory } from '../src/core/plugins/turn-input/worker-input.js';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -688,6 +689,8 @@ function engageHarness(opts: {
   base.commitWorkerLarkInput = () => [];
   base.opaqueFeishuInputScope = () => undefined;
   base.workerLarkRecall = () => undefined;
+  base.proposalInputFailure = proposalInputFailure;
+  base.redactStructuredGroupHistory = redactStructuredGroupHistory;
   base.workerRecallPlaceholders = () => [];
   base.mayWriteWorkerRecall = () => true;
   base.redactWorkerGroupHistory = (text: string) => text;
@@ -710,6 +713,22 @@ function engageHarness(opts: {
     },
   };
 }
+
+it('withholds a fresh RPC opening when only the structured packet is filtered empty', async () => {
+  const h = engageHarness({});
+  Object.assign(h.cfg, {
+    cliId: 'codex', chatId: 'oc_rpc_fixture', turnId: 'trg_proposal_opening', prompt: 'visible cue',
+    promptCodexAppInput: { text: 'visible cue', additionalContext: {
+      botmux_application_context: { kind: 'application',
+        value: '<botmux_feishu_input><feishu_fragment source="unknown">legacy</feishu_fragment></botmux_feishu_input>' },
+    } },
+  });
+  h.base.workerLarkRecall = () => ({
+    recalledContext: () => [], checkInput: () => [], bindUnwrittenInputToCurrentRoute: () => true, hasRecalls: () => true,
+  });
+  expect(await h.engage()).toBe('not-engaged');
+  expect(h.engines[0].sendFirstTurn).not.toHaveBeenCalled();
+});
 
 describe('actual worker Codex RPC isolated home', () => {
   it('prepares the isolated config and gateway before plugin generation', async () => {

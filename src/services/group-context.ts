@@ -1,3 +1,4 @@
+import type { FeishuMessagePresentationV1 } from '../core/plugins/events/contract.js';
 import { isTopicHeader, parseTopicHeader } from '../core/topic-header.js';
 import { parseSlashCommandInvocation } from '../core/command-router.js';
 import { DAEMON_COMMANDS, ROUTE_SPECIAL_COMMANDS, isBuiltinSlashCommandName } from '../core/command-schema.js';
@@ -47,6 +48,17 @@ export function groupContextQuery(
   return isNonBackgroundCommand(query, options) ? undefined : query;
 }
 
+
+/** Provider evidence for the body carried by a Router message proposal.
+ * Native admission counters and local history revision numbers are unrelated. */
+export interface ProposalMessageVersion {
+  messageId: string;
+  type?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  presentation?: FeishuMessagePresentationV1;
+}
+
 export interface GroupContextTurnRequest {
   appId: string;
   chatId: string;
@@ -59,6 +71,7 @@ export interface GroupContextTurnRequest {
   threadId?: string;
   sessionId?: string;
   epoch?: string;
+  proposalMessage?: ProposalMessageVersion;
 }
 
 export async function bounded<T>(work: (signal: AbortSignal) => Promise<T>, timeoutMs: number): Promise<T> {

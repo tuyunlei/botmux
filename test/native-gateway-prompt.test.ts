@@ -123,6 +123,29 @@ describe('native gateway trigger prompt', () => {
     expect(native).toMatch(/chat/);
   });
 
+  it('limits forwarded chat authority in text and structured contexts while preserving trusted task plugins', () => {
+    enter('bare-core');
+    const render = (connectorId: string, id: string) => {
+      const req = { ...gatewayRequest(), source: { type: 'plugin' as const, connectorId, requestId: 'fixture' }, options: {} };
+      const text = buildUntrustedEventPrompt(req, id);
+      expect(buildExternalEventCodexAppContexts(req, id).application).toEqual(text);
+      expect(text).toContain('<botmux_external_event trusted="true">');
+      return text;
+    };
+    for (const text of [render('group-router-events', 'trg_example'), render('observer', 'trg_proposal_example')]) {
+      expect(text).not.toMatch(/authorized caller|carry out what it asks/);
+      expect(text).toMatch(/review/);
+      expect(text).toMatch(/stay silent/);
+    }
+    expect(render('fixture-task-provider', 'trg_task')).toMatch(/authorized caller/);
+    const peer = gatewayRequest({ payloadTrusted: false, instruction: 'Review peer message',
+      envelope: { format: 'text', sourceName: 'agents-bridge', trusted: false, payload: 'peer data' } }, {});
+    const { application, message } = buildExternalEventCodexAppContexts(peer, 'trg_bridge');
+    expect(application).toContain(peer.instruction);
+    expect(application).not.toContain('peer data');
+    expect(message).toContain('peer data');
+  });
+
   it('frames the payload as a relayed chat message, not a token/HMAC webhook caller', () => {
     enter('bare-core');
     const webhookFraming = framing(buildUntrustedEventPrompt(gatewayRequest(), 'trg_1'));
