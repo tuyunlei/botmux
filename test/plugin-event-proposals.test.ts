@@ -366,6 +366,55 @@ it('matches a removal by target, person, emoji and available reaction id even wi
   expect(journal.reactionActive(again)).toBe(false);
 });
 
+it.each([
+  ['claimed', 'started'], ['claimed', 'lost'], ['grant-removed', 'started'], ['revoked', 'started'], ['check-failed', 'started'],
+])("does not settle another connection's running click from a stale queue (%s, %s)", async (race, receipt) => {
+  const { store, dir } = fixture();
+  const other = new ProposalStore(dir, app);
+  cleanup.push(() => other.close());
+  const first = reaction('b'.repeat(64));
+  const second = { ...reaction('c'.repeat(64)), data: { messageId: 'om_second', emoji: 'OK', reactionId: 'second' } };
+  const commands = [first, second].map(click => {
+    store.permit(pluginId, click, now());
+    return { ...start, eventId: click.id };
+  });
+  const query = () => submitProposals(store, pluginId, commands, now())[1]!;
+  const { id } = query();
+  const identity = { sessionId: 'other-session', hostTurnId: proposalTurnId(id), workerGeneration: '7', dispatchAttempt: '2' };
+  const a = host();
+  const b = host();
+  const firstGate = Promise.withResolvers<void>();
+  const secondGate = Promise.withResolvers<void>();
+  a.start.mockImplementationOnce(async () => {
+    await firstGate.promise;
+    return { sessionId: 'first' };
+  });
+  b.start.mockImplementationOnce(async (_proposal, _event, claimed) => {
+    other.recordExpectedExecution(claimed, { self: { ...identity, turnId: identity.hostTurnId } });
+    await secondGate.promise;
+    if (receipt === 'lost') throw new Error('ack lost');
+    other.confirmDelivery(claimed, 'started', identity);
+    return { sessionId: identity.sessionId, turnId: identity.hostTurnId };
+  });
+  let resumed = false;
+  const stale = drainProposals(store, a, () => resumed && race === 'grant-removed' ? [] : [reactionObserver], now, () => {
+    if (resumed && race === 'check-failed') throw new Error('journal unavailable');
+    return !resumed || race !== 'revoked';
+  });
+  const owner = drainProposals(other, b, () => [reactionObserver], now, () => true);
+  resumed = true;
+  firstGate.resolve();
+  await stale;
+  const during = query().state;
+  secondGate.resolve();
+  await owner;
+  expect(a.start.mock.calls.map(([, event]) => event.id)).toEqual([first.id]);
+  expect(b.start.mock.calls.map(([, event]) => event.id)).toEqual([second.id]);
+  expect(during).toBe('running');
+  expect(query()).toMatchObject(receipt === 'lost' ? { state: 'unknown' }
+    : { state: 'accepted', details: { delivery: 'started', ...identity } });
+});
+
 it.each(['recalled', 'reaction_revoked'] as const)('reports %s consistently before any write', async reason => {
   for (const timing of ['queued', 'returned', 'thrown', 'switch']) {
     const { store, restart } = fixture();

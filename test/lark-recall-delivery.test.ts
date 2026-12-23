@@ -15,9 +15,9 @@ import { LarkTurnRecall, isRecallTurnId, larkRecallNoticeRequest, larkRecallSour
 import { appendAcceptedCodexAppDispatch, prepareCodexAppDispatch, cancelCodexAppDispatch, settleCodexAppDispatch, retryPreparedCodexAppDispatch } from '../src/utils/codex-app-dispatch-ledger.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
-import { freezeTurnHook, readTurnHook } from '../src/core/plugins/turn-input/store.js';
+import { freezeTurnHook, readTurnHook, recordTurnMessage } from '../src/core/plugins/turn-input/store.js';
 import { applyTurnInput, parseTurnInputResult, redactRecalledTurnInput } from '../src/core/plugins/turn-input/contract.js';
-import { invalidateTurnInputFile, renderTurnInputFileReference, writeTurnInputFile } from '../src/core/plugins/turn-input/files.js';
+import { invalidateTurnInputFile, invalidateTurnMessageFile, renderTurnInputFileReference, writeTurnInputFile } from '../src/core/plugins/turn-input/files.js';
 import { buildGroupContextBlock, renderedGroupContextMessageIds } from '../src/services/group-context-render.js';
 import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import { replaceQueuedCliInputMembers } from '../src/utils/pending-input-queue.js';
@@ -496,6 +496,40 @@ it.each(['trg_bridge', 'sched_test:run'])('recall state leaves source-free %s in
   await flush();
   expect(write).toHaveBeenCalledOnce();
   expect(write.mock.calls[0][1]).toBe('payload');
+});
+
+it('clears only the interrupted attempt when a revoked input grant forces replay without a snapshot', async () => {
+  const dir = scratch();
+  const { scope, flush } = workerSubmitHarness();
+  const head = scope.pendingMessages[0];
+  const turn = { appId: 'cli_fixture', sessionId: scope.sessionId, turnId: 'trg_proposal_replay', dispatchAttempt: 2 };
+  const packet = renderFeishuInputFragments([{ text: 'withdrawn'.repeat(2000) }]);
+  Object.assign(head, { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt, content: packet });
+  recordTurnMessage(dir, turn, packet);
+  const prior = writeTurnInputFile(dir, { ...turn, dispatchAttempt: 1 }, 'message', 'earlier attempt');
+  const stale = writeTurnInputFile(dir, turn, 'message', packet);
+  expect(readTurnHook(dir, turn, 'input')).toBeUndefined();
+  const store = new LarkTurnRecall(dir, turn.appId);
+  store.recall('oc_review', 'om_unrelated');
+  const terminal = vi.fn();
+  const write = vi.fn(async () => ({ submitted: true }));
+  scope.cliAdapter.writeInput = write;
+  Object.assign(scope, {
+    lastInitConfig: { ...scope.lastInitConfig, pluginTurnContext: 'replay', larkAppId: turn.appId,
+      sessionId: turn.sessionId, chatId: 'oc_review' },
+    config: { session: { dataDir: dir } }, readTurnHook, parseTurnInputResult, applyTurnInput, applyTurnInputToStructured, invalidateTurnMessageFile,
+    EMPTY_TURN_INPUT: { context: '', replacements: [] }, TURN_INPUT_UNAVAILABLE: 'unavailable',
+    workerLarkRecall: () => store, redactWorkerGroupHistory: redactGroupHistory, removePromptContextForTurn: vi.fn(),
+    emitTurnTerminal: terminal,
+  });
+  loadRecallHelpers(scope);
+  scope.prepareWorkerTurnInput = vi.fn(loadWorkerFunction('prepareWorkerTurnInput', scope));
+  await flush();
+  expect(scope.prepareWorkerTurnInput).toHaveBeenCalledOnce();
+  expect(write).not.toHaveBeenCalled();
+  expect(terminal).toHaveBeenCalledWith(turn.turnId, 'cancelled', 'filtered_empty', turn.dispatchAttempt);
+  expect(existsSync(stale.path)).toBe(false);
+  expect(existsSync(prior.path)).toBe(true);
 });
 
 it('a frozen router attachment does not replay withdrawn text in an unrelated turn', async () => {

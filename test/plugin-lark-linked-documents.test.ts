@@ -109,7 +109,7 @@ it('also accepts another explicitly authorized plugin and a linked token contain
   expect((await get('/docx/v1/documents/Plan_v-2?' + post, { 'x-botmux-plugin': 'reader' })).status).toBe(200);
 });
 
-it.each(['（%s）', '【%s】', '「%s」', '“%s”', '‘%s’', '%s！', '%s。', '%s，', '%s；', '%s：', '%s？'])(
+it.each(['（%s）', '【%s】', '［%s］', '｛%s｝', '〔%s〕', '%s、', '「%s」', '“%s”', '‘%s’', '%s！', '%s。', '%s，', '%s；', '%s：', '%s？'])(
   'accepts exact Docx and Wiki links at Chinese punctuation boundaries %s', async wrapper => {
     const { get, source, wiki } = fixture();
     const text = (path: string) => wrapper.replace('%s', 'https://docs.feishu.cn/' + path) + '请查收';
