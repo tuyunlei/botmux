@@ -10,6 +10,7 @@ import { installLocalPlugin } from '../src/core/plugins/install.js';
 import { parseBotmuxManifest } from '../src/core/plugins/manifest.js';
 import { getOrCreatePluginCardActionToken } from '../src/core/plugins/card-actions/auth.js';
 import { pluginServiceStatePath } from '../src/core/plugins/paths.js';
+import { parseSubmission } from '../src/core/plugins/events/proposal-contract.js';
 import { isEventType } from '../src/core/plugins/events/contract.js';
 import { readPluginGrants } from '../src/core/plugins/grants.js';
 import {
@@ -382,29 +383,43 @@ it('moves a long segment into a host-owned file only with the capability, a budg
   expect(applyTurnInputToStructured({ text: message }, result)?.text).toContain('<botmux_input_file kind="message"');
 });
 
-it.each([0, 8_000])('records same-turn Router recalls before clipping or writing any packet (prefix %i)', async prefix => {
+const longId = 'om_' + 'a'.repeat(125);
+const maxId = 'om_' + 'b'.repeat(252);
+it.each([
+  { prefix: 0, ids: ['om_quote'] },
+  { prefix: 8_000, ids: ['om_quote'] },
+  { prefix: 8_000, ids: [longId] },
+  { prefix: 8_000, ids: [longId, 'om_quote'] },
+  { prefix: 8_000, ids: [maxId, 'om_quote'], invalid: ['om_bad id', 'om_', maxId + 'x', 3] },
+])('records same-turn Router recalls before clipping or writing any packet (prefix $prefix, batch $ids)', async ({ prefix, ids, invalid }) => {
   const dir = temp();
   const binding = { ...turn, turnId: 'trg_proposal_same_turn' };
   const store = new LarkTurnRecall(dir, turn.appId);
-  const message = renderFeishuInputFragments([
+  const inputFragments = [
     { messageId: 'om_trigger', text: 'current'.repeat(2000) },
-    { messageId: 'om_quote', text: 'recalled quote' },
-  ]);
-  const notice = (id: string) => ({ label: 'withdrawn', text: 'recall',
-    feishuRecall: true, feishuSourceMessageIds: [id] });
+    ...ids.map(messageId => ({ messageId, text: 'recalled quote' })),
+  ];
+  const { proposal } = parseSubmission({ eventId: 'a'.repeat(64), proposal: {
+    kind: 'start', key: 'wake', target: {}, input: inputFragments.map(fragment => fragment.text).join('\n'), inputFragments,
+  } });
+  if (proposal.kind !== 'start' || !proposal.inputFragments) throw new Error('missing proposal fragments');
+  const message = renderFeishuInputFragments(proposal.inputFragments);
+  const notice = (sources: unknown[]) => ({ label: 'withdrawn', text: 'recall',
+    feishuRecall: true, feishuSourceMessageIds: sources });
   const result = await collectTurnInput(dir, binding, [
     { id: 'group-router-events', sections: true, externalize: false },
     { id: 'long-input', sections: true, externalize: true },
   ], { ...request, turnId: binding.turnId, segments: [{ kind: 'message', id: 'message', bytes: message.length, lines: 4 }] },
   [{ id: 'message', kind: 'message', text: message }], async id => id === 'group-router-events'
-    ? { schemaVersion: 1, sections: [{ label: 'prefix', text: 'a'.repeat(prefix) }, notice('om_quote')] }
-    : { schemaVersion: 1, sections: [notice('om_trigger')], externalize: ['message'] });
+    ? { schemaVersion: 1, sections: [{ label: 'prefix', text: 'a'.repeat(prefix) }, notice([...ids, ...(invalid ?? [])])] }
+    : { schemaVersion: 1, sections: [notice(['om_trigger'])], externalize: ['message'] });
   const read = (text: string) => readFileSync(/path="([^"]+)"/.exec(text)![1], 'utf8');
-  const expected = redactFeishuInputFragments(message, ['om_quote'], true);
+  const expected = redactFeishuInputFragments(message, ids, true);
   expect(read(applyTurnInput(message, result))).toBe(expected);
-  if (prefix) expect(result.context).not.toContain('om_quote');
+  if (prefix) expect(result.context).not.toContain('feishu_recall="true"');
   const provenance = turnInputFeishuSources(parseTurnInputResult(JSON.stringify(result))!);
-  expect(provenance.recalls).toEqual(['om_quote']);
+  expect(provenance.recalls).toEqual(ids);
+  for (const id of ids) expect(store.isRecalled(chatId, id)).toBe(true);
   expect(store.isRecalled(chatId, 'om_trigger')).toBe(false);
   store.stageMany(provenance.recalls.map(messageId => ({ ...binding, chatId, messageId, context: true })));
   const omitted = store.recalledContext(binding.sessionId, binding.turnId);
