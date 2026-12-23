@@ -231,7 +231,10 @@ describe('Antigravity shared-server committed-final recovery', () => {
   it('does not full-destination replay a consumed non-absorbed successor during catchup', () => {
     const world = makeSendWorld();
     writeFileSync(join(world.dataDir, 'turn-sends'), 'blocked');
-    const first = world.run('answer', ['--quote', 'om_quote']);
+    // Omit unrelated --quote: fork quote-ownership guard (8f5ad32e7) rejects
+    // same-session finals quoting a non-turn message; this still exercises the
+    // rewriteHostDestination = false catchup boundary (om_live_topic vs om_next_topic).
+    const first = world.run('answer');
     expect(first.result.status).toBe(1);
     expect(first.requests.map(r => r.path)).toEqual(['/open-apis/im/v1/messages/om_live_topic/reply']);
     const marker = JSON.parse(readFileSync(world.markerPath, 'utf8')) as Record<string, unknown>;
@@ -242,7 +245,7 @@ describe('Antigravity shared-server committed-final recovery', () => {
     writeFileSync(world.markerPath, JSON.stringify(marker));
     rmSync(join(world.dataDir, 'turn-sends'));
 
-    const successor = world.run('answer', ['--quote', 'om_quote']);
+    const successor = world.run('answer');
     expect(successor.result.status, String(successor.result.stderr)).toBe(0);
     expect(successor.requests.map(r => r.path), String(successor.result.stderr))
       .toEqual(['/open-apis/im/v1/messages/om_next_topic/reply']);
