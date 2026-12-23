@@ -522,7 +522,7 @@ import { getGroupContextSettings, groupContextReadPolicy, listEnabledGroupContex
 import { setGroupContextSettingsResolver } from './services/group-context-ingest.js';
 import { prepareGroupContextForTurn, prepareTurnGroupBackground } from './services/group-context-runtime.js';
 import { groupContextConversationForTurn } from './services/group-context-location.js';
-import { groupContextQuery } from './services/group-context.js';
+import { groupContextQuery, type ProposalMessageVersion } from './services/group-context.js';
 import { groupContextEpoch } from './services/group-context-prompt.js';
 import { resolveRecallReconcile } from './services/group-context-recall-gate.js';
 import { confirmNativeGroupContextTurn, confirmNativeGroupContextInput } from './services/group-context-native.js';
@@ -45110,7 +45110,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           const reaction = event.kind === 'reaction.created';
           const route = reaction ? reactionProposalTarget(event, cfg.larkAppId, activeSessions) : undefined;
           if (reaction && !route) return;
-          const { rootId } = event.data as { rootId?: string };
+          const source = event.data as ProposalMessageVersion & { rootId?: string };
+          const { rootId } = source;
           const messageId = event.subject.id;
           const sourceRoot = !reaction && event.scope.threadId ? rootId ?? messageId : undefined;
           const { rootMessageId } = intent.target;
@@ -45189,7 +45190,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             },
             resolveTarget: () => route?.session ?? (sessionId ? findActiveBySessionId(sessionId) : undefined),
             delegatedMessage: route?.delegatedMessage
-              ?? { messageId, replyRootId: sourceRoot ?? messageId, quoteOnly: !sourceRoot },
+              ?? { messageId, replyRootId: sourceRoot ?? messageId, quoteOnly: !sourceRoot,
+                ...(plugin === 'group-router-events' && source.messageId === messageId
+                  && intent.inputFragments?.some(fragment => fragment.messageId === messageId)
+                  ? { version: { messageId, type: source.type, createdAt: source.createdAt,
+                      updatedAt: source.updatedAt, presentation: source.presentation } } : {}) },
             ...(plugin === 'group-router-events' ? { feishuInputFragments: intent.inputFragments ?? [{ text: intent.input }] } : {}),
             delegatedMessageCaller,
             authorized: () => authorized(),

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { escapeXmlAttr } from '../../../utils/xml.js';
 import type { TurnHookIdentity } from './store.js';
@@ -11,8 +11,9 @@ import type { TurnInputSegmentKind } from './contract.js';
  *
  * Layout: `<dataDir>/turn-input-files/<sha256(appId)>/<sessionId>/<turn>/<segment>.txt`,
  * directories 0700 and files 0600. Paths come only from host identifiers, never
- * from plugin input. A turn attempt writes each file once; every retry of that
- * attempt reuses it. Files expire with the turn-input store's retention.
+ * from plugin input. Retries reuse identical files. A recall can shrink a
+ * frozen packet, so replace stale bytes atomically before reusing the path.
+ * Files expire with the turn-input store's retention.
  */
 const ROOT = 'turn-input-files';
 let lastPrune = 0;
@@ -43,7 +44,7 @@ export function writeTurnInputFile(
   for (const part of [join(dataDir, ROOT), join(dir, '..', '..'), join(dir, '..'), dir]) ensureDir(part);
   const path = join(dir, `${segmentId}.txt`);
   const sha256 = createHash('sha256').update(text).digest('hex');
-  if (!existsSync(path)) {
+  if (!existsSync(path) || (segmentId === 'message' && text.includes('<botmux_feishu_input>') && readFileSync(path, 'utf8') !== text)) {
     const temporary = `${path}.${process.pid}.tmp`;
     writeFileSync(temporary, text, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     renameSync(temporary, path);
