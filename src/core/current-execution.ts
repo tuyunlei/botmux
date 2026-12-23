@@ -39,7 +39,7 @@ export function resolveDaemonCurrentExecutionWithProof(
  * durable input acceptance are deliberately not implied by an execution proof. */
 export function resolveDaemonCurrentExecution(
   input: CurrentTurnPeerAttestationInput,
-  options: { includeOrigin?: boolean; includeCli?: boolean;
+  options: { includeOrigin?: boolean; includeCli?: boolean; includeReplyOrigin?: boolean;
     cliExecution?: (session: DaemonSession) => CliExecutionInfo } = {},
 ): CurrentExecutionDocument | null {
   return resolveDaemonCurrentExecutionWithProof(input, options).document;
