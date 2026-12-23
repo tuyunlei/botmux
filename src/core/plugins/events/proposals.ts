@@ -144,6 +144,7 @@ export async function drainProposals(
       eventAllows(observer.grant, 'turn.start.untrusted', event), eventAllows(observer.grant, 'turn.start.mentions_other', event),
       eventAllows(observer.grant, 'turn.start.trusted', event),
     ].join() : undefined;
+    let claimed = false;
     let activeSource: EffectSource | undefined;
     const reaction = event.providerType === REACTION_CREATED;
     // Record what the pre-write check observed. A later cancellation cannot
@@ -162,13 +163,13 @@ export async function drainProposals(
         || (reaction && proposal.kind !== 'start')
         // Joining a running turn is its own operator decision, off unless granted.
         || (appending && (reaction || !eventAllows(grant.grant, 'turn.append', event)))) {
-        store.finish(id, 'denied');
+        store.denyQueued(id);
         continue;
       }
       if (proposal.kind === 'start') {
         refusal = sourceRefusal();
         if (refusal) {
-          store.finish(id, 'denied', refusal);
+          store.denyQueued(id, refusal);
           continue;
         }
         const { messageId } = event.data as { messageId?: string };
@@ -185,9 +186,10 @@ export async function drainProposals(
         const untrusted = !reaction && event.actor?.kind === 'user'
           && eventAllows(grant.grant, 'turn.start.untrusted', event);
         if (!source || !host.canStart(event, { untrusted }) || !store.beginEffect(id, source)) {
-          store.finish(id, 'denied', sourceRefusal());
+          store.denyQueued(id, sourceRefusal());
           continue;
         }
+        claimed = true;
         activeSource = source;
         const flags = startFlags(grant);
         const options = {
@@ -210,11 +212,16 @@ export async function drainProposals(
         // Execute sequentially across this bot's write targets. Recheck the
         // current declaration and operator scope after asynchronous lookups.
         if (!store.beginEffect(id)) continue;
+        claimed = true;
         const result = await host.action(proposal, event, id, () => host.ready() && !!findGrant()
           && event.receivedAt + proposalTtl() > now());
         store.finish(id, result ? 'accepted' : 'denied', result);
       }
     } catch (error) {
+      if (!claimed) {
+        store.denyQueued(id);
+        continue;
+      }
       if (error instanceof ProposalInputFilteredError) {
         store.finish(id, 'denied', { reason: error.reason });
         continue;

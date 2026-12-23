@@ -491,6 +491,7 @@ import { hasExplicitReplyForTurn } from '../services/bridge-reply-marker.js';
 import { TURN_INPUT_BUDGET, TURN_INPUT_UNAVAILABLE, turnInputResourceHandles, turnInputFeishuSources } from './plugins/turn-input/contract.js';
 import { turnInputConfigured } from './plugins/turn-input/config.js';
 import { turnInputForTurn, type TurnInputSegmentText } from './plugins/turn-input/runtime.js';
+import { invalidateTurnMessageFile } from './plugins/turn-input/files.js';
 import { hasAppTurnHookSnapshots, readTurnMessage, validTurnHookIdentity } from './plugins/turn-input/store.js';
 import { explicitSendOnlyEffective, explicitSendOnlyFor, noteDurableRepliesYieldToExplicitSend } from './explicit-send-only.js';
 import { replyToDocComment, chunkCommentText, unsubscribeDocFile, removeCommentReaction } from '../im/lark/doc-comment.js';
@@ -43680,6 +43681,17 @@ function setupWorkerHandlers(
         if (msg.status === 'cancelled' && (msg.errorCode === 'lark_message_recalled' || msg.errorCode === 'filtered_empty')
           && ds.workerGeneration === workerGeneration && ds.session.workerGeneration === workerGeneration) {
           const id = proposalIdFromTurnId(msg.turnId);
+          // Structured-only packets and disabled input hooks can reach the
+          // write veto without ever asking the host for a replacement.
+          if (id && msg.errorCode === 'filtered_empty') {
+            try {
+              invalidateTurnMessageFile(config.session.dataDir, {
+                appId: ds.larkAppId, sessionId: msg.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+              });
+            } catch (error) {
+              logger.warn(`[${t}] Failed to invalidate filtered input for ${id}: ${String(error)}`);
+            }
+          }
           if (id && hasProposalStore(config.session.dataDir, ds.larkAppId)) {
             let store: ProposalStore | undefined;
             try {
