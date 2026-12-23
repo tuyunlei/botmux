@@ -153,10 +153,18 @@ export class LarkTurnRecall {
   }
 
   recall(chatId: string, messageId: string): void {
-    if (!larkRecallSource(chatId, messageId)) return;
+    this.recallMany(chatId, [messageId]);
+  }
+
+  recallMany(chatId: string, messageIds: readonly string[]): void {
+    const ids = messageIds.filter(id => larkRecallSource(chatId, id));
+    if (!ids.length) return;
     this.transaction(db => {
-      db.prepare('INSERT OR IGNORE INTO recalls VALUES (?,?)').run(chatId, messageId);
-      this.classify(db, chatId, messageId);
+      const insert = db.prepare('INSERT OR IGNORE INTO recalls VALUES (?,?)');
+      for (const id of ids) {
+        insert.run(chatId, id);
+        this.classify(db, chatId, id);
+      }
     });
   }
 
