@@ -109,6 +109,19 @@ it('also accepts another explicitly authorized plugin and a linked token contain
   expect((await get('/docx/v1/documents/Plan_v-2?' + post, { 'x-botmux-plugin': 'reader' })).status).toBe(200);
 });
 
+it.each(['（%s）', '【%s】', '「%s」', '“%s”', '‘%s’', '%s！', '%s。', '%s，', '%s；', '%s：', '%s？'])(
+  'accepts exact Docx and Wiki links at Chinese punctuation boundaries %s', async wrapper => {
+    const { get, source, wiki } = fixture();
+    const text = (path: string) => wrapper.replace('%s', 'https://docs.feishu.cn/' + path) + '请查收';
+    source.body.content = JSON.stringify({ text: text('docx/Plan') });
+    wiki.body.content = JSON.stringify({ json_card: JSON.stringify({ content: text('wiki/Home') }) });
+    expect((await get(raw + '?' + post)).status).toBe(200);
+    expect((await get(node + '?token=Home&' + card)).status).toBe(200);
+    expect((await get(via + '?' + fromWiki)).status).toBe(200);
+    source.body.content = JSON.stringify({ text: text('docx/PlanOther') });
+    expect((await get(raw + '?' + post)).status).toBe(403);
+  });
+
 it('rejects the unbound mirror requests, non-GETs, ambiguous bindings and arbitrary routes before any read', async () => {
   const { get, direct } = fixture();
   for (const path of [
