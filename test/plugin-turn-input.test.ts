@@ -1,7 +1,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { once } from 'node:events';
 import { logger } from '../src/utils/logger.js';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,13 +15,13 @@ import { readPluginGrants } from '../src/core/plugins/grants.js';
 import {
   TURN_INPUT_BUDGET, TURN_INPUT_ENDPOINT, TURN_INPUT_MAX_TIMEOUT_MS,
   TURN_INPUT_PROGRESS_IDLE_MS, TURN_INPUT_PROGRESS_TYPE,
-  applyTurnInput, parseTurnInputResult,
+  applyTurnInput, parseTurnInputResult, turnInputFeishuSources,
   type TurnInputRequestV1, type TurnInputResult,
 } from '../src/core/plugins/turn-input/contract.js';
 import { collectTurnInput, turnInputForTurn } from '../src/core/plugins/turn-input/runtime.js';
 import { freezeTurnHook, readTurnHook } from '../src/core/plugins/turn-input/store.js';
 import { LarkTurnRecall } from '../src/services/lark-turn-recall.js';
-import { renderFeishuInputFragments } from '../src/services/feishu-input-fragments.js';
+import { redactFeishuInputFragments, renderFeishuInputFragments } from '../src/services/feishu-input-fragments.js';
 import { applyTurnInputToStructured, refreshTurnInput, redactStructuredGroupHistory, proposalInputFailure } from '../src/core/plugins/turn-input/worker-input.js';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
@@ -380,6 +380,60 @@ it('moves a long segment into a host-owned file only with the capability, a budg
   expect(applyTurnInput('<user_message>other</user_message>', result)).toBe('<user_message>other</user_message>');
   // Codex App input gets the same replacement in its message text.
   expect(applyTurnInputToStructured({ text: message }, result)?.text).toContain('<botmux_input_file kind="message"');
+});
+
+it.each([0, 8_000])('records same-turn Router recalls before clipping or writing any packet (prefix %i)', async prefix => {
+  const dir = temp();
+  const binding = { ...turn, turnId: 'trg_proposal_same_turn' };
+  const store = new LarkTurnRecall(dir, turn.appId);
+  const message = renderFeishuInputFragments([
+    { messageId: 'om_trigger', text: 'current'.repeat(2000) },
+    { messageId: 'om_quote', text: 'recalled quote' },
+  ]);
+  const notice = (id: string) => ({ label: 'withdrawn', text: 'recall',
+    feishuRecall: true, feishuSourceMessageIds: [id] });
+  const result = await collectTurnInput(dir, binding, [
+    { id: 'group-router-events', sections: true, externalize: false },
+    { id: 'long-input', sections: true, externalize: true },
+  ], { ...request, turnId: binding.turnId, segments: [{ kind: 'message', id: 'message', bytes: message.length, lines: 4 }] },
+  [{ id: 'message', kind: 'message', text: message }], async id => id === 'group-router-events'
+    ? { schemaVersion: 1, sections: [{ label: 'prefix', text: 'a'.repeat(prefix) }, notice('om_quote')] }
+    : { schemaVersion: 1, sections: [notice('om_trigger')], externalize: ['message'] });
+  const read = (text: string) => readFileSync(/path="([^"]+)"/.exec(text)![1], 'utf8');
+  const expected = redactFeishuInputFragments(message, ['om_quote'], true);
+  expect(read(applyTurnInput(message, result))).toBe(expected);
+  if (prefix) expect(result.context).not.toContain('om_quote');
+  const provenance = turnInputFeishuSources(parseTurnInputResult(JSON.stringify(result))!);
+  expect(provenance.recalls).toEqual(['om_quote']);
+  expect(store.isRecalled(chatId, 'om_trigger')).toBe(false);
+  store.stageMany(provenance.recalls.map(messageId => ({ ...binding, chatId, messageId, context: true })));
+  const omitted = store.recalledContext(binding.sessionId, binding.turnId);
+  expect(redactFeishuInputFragments(message, omitted, store.hasRecalls(chatId))).toBe(expected);
+  const refreshed = refreshTurnInput(dir, binding, chatId, result);
+  expect(read(applyTurnInput(message, refreshed))).toBe(expected);
+  expect(read(applyTurnInputToStructured({ text: message }, refreshed)!.text)).toBe(expected);
+});
+
+it('removes the uncommitted file of an empty retry and leaves other attempts intact', async () => {
+  const dir = temp();
+  const message = renderFeishuInputFragments([{ text: 'legacy content' }]);
+  const collect = (attempt: number) => collectTurnInput(dir, { ...turn, dispatchAttempt: attempt },
+    [{ id: 'long-input', sections: false, externalize: true }],
+    { ...request, dispatchAttempt: attempt, segments: [{ id: 'message', kind: 'message', bytes: message.length, lines: 3 }] },
+    [{ id: 'message', kind: 'message', text: message }], async () => ({ schemaVersion: 1, externalize: ['message'] }));
+  const path = (result: TurnInputResult) => /path="([^"]+)"/.exec(applyTurnInput(message, result))![1]!;
+  const previous = path(await collect(1));
+  const stale = path(await collect(2));
+  expect(readFileSync(stale, 'utf8')).toBe(message);
+  const inlineRetry = path(await collect(3));
+  expect(readTurnHook(dir, { ...turn, dispatchAttempt: 2 }, 'input')).toBeUndefined();
+  new LarkTurnRecall(dir, turn.appId).recall(chatId, 'om_another');
+  expect((await collect(2)).replacements).toEqual([]);
+  expect(existsSync(stale)).toBe(false);
+  await turnInputForTurn(dir, { plugins: [] }, { ...turn, dispatchAttempt: 3 }, { ...request, dispatchAttempt: 3 },
+    [{ id: 'message', kind: 'message', text: message }]);
+  expect(existsSync(inlineRetry)).toBe(false);
+  expect(readFileSync(previous, 'utf8')).toBe(message);
 });
 
 it('filters before spilling and rebuilds a frozen message file when more sources are recalled', async () => {

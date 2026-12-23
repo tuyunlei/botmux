@@ -35906,9 +35906,6 @@ function setupWorkerHandlers(
               return { context: TURN_INPUT_UNAVAILABLE, replacements: [] };
             }
             const provenance = turnInputFeishuSources(prepared);
-            // The trusted local Router can report a tombstone retained in its
-            // store from before this host began recording recall events.
-            for (const id of provenance.recalls) larkRecall.recall(scope.chatId, id);
             larkRecall.stageMany([...new Set([...provenance.sources, ...provenance.recalls])].flatMap(id => {
               const source = larkRecallSource(scope.chatId, id);
               return source ? [{ ...source, sessionId: ds.session.sessionId, turnId: msg.turnId,
