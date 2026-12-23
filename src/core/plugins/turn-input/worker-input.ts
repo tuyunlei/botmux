@@ -1,9 +1,48 @@
 import { readGroupContextDeliveryBinding, readPreparedGroupContext } from '../../../services/group-context-delivery-store.js';
-import { redactFeishuInputFragments } from '../../../services/feishu-input-fragments.js';
+import { invalidateTurnInputFile, renderTurnInputFileReference, writeTurnInputFile } from './files.js';
+import type { TurnHookIdentity } from './store.js';
+import { emptyFeishuPacket, feishuFragmentSources, redactFeishuInputFragments } from '../../../services/feishu-input-fragments.js';
 import { rewriteCodexContext, stripAttachmentReferences } from '../../../services/group-context-prompt.js';
 import type { CodexAppTurnInput } from '../../../types.js';
 import { withCodexAppContext } from '../../../utils/codex-app-context.js';
-import { replaceExactlyOnce, retainGroupHistory, type TurnInputResult } from './contract.js';
+import { LarkTurnRecall } from '../../../services/lark-turn-recall.js';
+import { proposalIdFromTurnId } from '../events/proposal-contract.js';
+import { redactRecalledTurnInput, turnInputFeishuSources, replaceExactlyOnce, retainGroupHistory, type TurnInputResult } from './contract.js';
+
+/** Recheck the frozen plugin result at each attempt, including packet
+ * sources missing from pre-upgrade snapshots. */
+export function refreshTurnInput(dataDir: string, turn: TurnHookIdentity, chatId: string, input: TurnInputResult): TurnInputResult {
+  const ids = new Set(turnInputFeishuSources(input).sources);
+  for (const entry of input.replacements) {
+    for (const id of feishuFragmentSources(entry.original)) ids.add(id);
+  }
+  const store = new LarkTurnRecall(dataDir, turn.appId);
+  const { recalled, omitUnknown } = store.packetRecalls(chatId, [...ids]);
+  const removed = new Set(recalled);
+  return redactRecalledTurnInput(input,
+    id => ids.has(id) ? removed.has(id) : store.isRecalled(chatId, id),
+    () => omitUnknown,
+    reference => invalidateTurnInputFile(dataDir, turn, reference),
+    text => renderTurnInputFileReference('message', writeTurnInputFile(dataDir, turn, 'message', text)));
+}
+
+/** Reassemble chunked values before inspecting packet boundaries. */
+export function structuredFeishuMatches(input: CodexAppTurnInput, matches: (text: string) => boolean): boolean {
+  if (matches(input.text)) return true;
+  for (const key of ['botmux_application_context', 'botmux_message_context']) {
+    let found = false;
+    rewriteCodexContext(input.additionalContext ?? {}, key, value => { found = matches(value); return undefined; });
+    if (found) return true;
+  }
+  return false;
+}
+
+export function proposalInputFailure(turnId: string | undefined, withdrawn: readonly string[], text: string,
+  structured?: CodexAppTurnInput): 'lark_message_recalled' | 'filtered_empty' | undefined {
+  if (!proposalIdFromTurnId(turnId)) return;
+  if (withdrawn.length) return 'lark_message_recalled';
+  if (emptyFeishuPacket(text) || (structured && structuredFeishuMatches(structured, emptyFeishuPacket))) return 'filtered_empty';
+}
 
 /** Structured (Codex App) input: replacements apply to the message text and
  * the context block travels as an untrusted sidecar instead of a prefix. */

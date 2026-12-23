@@ -329,6 +329,7 @@ export interface TurnGroupBackgroundInput {
   createTime: number;
   conversation: GroupContextConversation;
   session?: { sessionId: string; nativeSessionId?: string; cliId?: string };
+  proposalMessage?: GroupContextTurnRequest['proposalMessage'];
   nativeInputSeqs?: number[];
 }
 
@@ -339,6 +340,7 @@ export function turnGroupBackgroundRequest(input: TurnGroupBackgroundInput): Gro
     scope: input.conversation.scope,
     ...(input.conversation.rootId ? { rootId: input.conversation.rootId } : {}),
     ...(input.conversation.threadId ? { threadId: input.conversation.threadId } : {}),
+    ...(input.proposalMessage ? { proposalMessage: input.proposalMessage } : {}),
     ...(input.session ? {
       sessionId: input.session.sessionId,
       epoch: groupContextEpoch(input.session.sessionId, input.session.nativeSessionId, input.session.cliId, input.turnId),
