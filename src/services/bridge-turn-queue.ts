@@ -3883,7 +3883,6 @@ export class BridgeTurnQueue {
       next.fullContentMatch = fullContentMatch;
       next.exactContentMatch = exactContentMatch;
       if (!next.nativeTurnId && uuid) next.nativeTurnId = uuid;
-      if (afterUserInterrupt) next.startedAfterUserInterrupt = true;
       if (atBatchBoundary) next.startedAtBatchBoundary = true;
       const live = this.recordChainUuid(next, uuid, ev);
       live.startUuid = uuid;
