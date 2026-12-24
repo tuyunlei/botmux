@@ -1,4 +1,5 @@
 import { computeCodexAppSteerable, codexAppSteerFields } from '../utils/codex-app-steerable.js';
+import { isCodexAppCliId } from '../adapters/cli/types.js';
 import type { TrustedCaller } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { getBot } from '../bot-registry.js';

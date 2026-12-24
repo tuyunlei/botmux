@@ -215,6 +215,7 @@ export function listEnabledGroupContextChatIds(dataDir: string = config.session.
   try {
     const path = groupContextSettingsStorePath(dataDir);
     const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    if (!registry) return [];
     return Object.keys(registry.configs).filter(chatId => registry.configs[chatId]?.enabled === true);
   } catch (error) {
     logger.warn(

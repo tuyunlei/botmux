@@ -1,5 +1,3 @@
-import { selectHumanRequest } from './core/current-turn-provenance.js';
-import { findAuthenticatedAncestorSessionContext } from './core/session-marker.js';
 import {
   activeExecution,
   assertSessionCurrent,
@@ -513,10 +511,9 @@ import { resolvePricingConfig } from './services/model-pricing.js';
 import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, resolveMentions, steerDirectiveMentionNames, stripBotMentions, stripCommandLaneMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
 import { getGroupContextSettings, groupContextReadPolicy, listEnabledGroupContextChatIds } from './services/group-context-settings-store.js';
 import { setGroupContextSettingsResolver } from './services/group-context-ingest.js';
-import { prepareGroupContextForTurn, prepareTurnGroupBackground } from './services/group-context-runtime.js';
+import { prepareTurnGroupBackground } from './services/group-context-runtime.js';
 import { groupContextConversationForTurn } from './services/group-context-location.js';
 import { groupContextQuery, type ProposalMessageVersion } from './services/group-context.js';
-import { groupContextEpoch } from './services/group-context-prompt.js';
 import { resolveRecallReconcile } from './services/group-context-recall-gate.js';
 import { confirmNativeGroupContextTurn, confirmNativeGroupContextInput } from './services/group-context-native.js';
 import { resolveInboundAudio } from './im/lark/audio-transcribe.js';
@@ -38151,7 +38148,7 @@ async function handleThreadReplyAdmittedInner(
       }
       // Reuse the interactive admission decision, then narrow to an
       // unmodified human text event. Commands may already be wrapped here.
-      const placement = codexAppSteerable && !isBridge && !workflowHandoff && !ctx.forwardSeedData
+      const placement = steerPolicy.codexAppSteerable && !isBridge && !workflowHandoff && !ctx.forwardSeedData
         && !explicit && !ctx.commandTrigger && !ctx.effortTaskReentry && !ctx.cascadeBodyReentry
         && !replay && (!ctxChatId || ctxChatId === ds.chatId)
         && !cmdContent.trimStart().startsWith('/') && threadTrustedCaller?.senderType === 'user'
