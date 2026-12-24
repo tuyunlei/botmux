@@ -6297,6 +6297,7 @@ function notifyNativeTranscriptConsumedLarkTurn(
         : {}),
     }
     : undefined;
+  const nativeTurnId = turn.nativeTurnId ?? turn.userUuid;
   if (exactAttempt?.item.durablePrimaryInbox && exactAttempt.item.dispatchAttempt !== undefined
     && typeof persistAndPublishDurableClaudeReceipt === 'function') {
     persistAndPublishDurableClaudeReceipt(exactAttempt, {
@@ -6340,8 +6341,6 @@ function notifyNativeTranscriptConsumedLarkTurn(
     acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId, nativeTurnId);
   } else {
     acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId);
-  } else {
-    acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId, undefined, turn.dispatchAttempt);
   }
   if (exactAttempt && typeof commitConsumedClaudeSteer === 'function') commitConsumedClaudeSteer(exactAttempt);
 }
