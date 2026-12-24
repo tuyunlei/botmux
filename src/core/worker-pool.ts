@@ -1,7 +1,7 @@
 import { codexAppRootCanReceiveSteer, codexAppSteerFields } from '../utils/codex-app-steerable.js';
 import { effectiveReadOnlyToolOptions } from './read-only-tool-options.js';
 import { frozenReadOnlyWorkerInitFields } from './bot-read-only-admission.js';
-import { followActiveTaskCausalKey, recordAcceptedSessionActivity, resolveSessionCausalActivityKey } from './schedule-follow-active.js';
+import { recordAcceptedSessionActivity, resolveSessionCausalActivityKey } from './schedule-follow-active.js';
 import { recordInternalWorkerOutputException } from '../services/internal-task-output-policy.js';
 import { hasInternalTaskWorkerSession } from '../services/internal-task-transport.js';
 import { InternalParentWaitStore } from './internal-parent-wait.js';
@@ -53324,7 +53324,7 @@ function commitGroupContextDispatch(ds: DaemonSession, payload: CliTurnPayload, 
         && !payload.codexAppInput?.localImages?.length && !payload.localImages?.length && !payload.attachments?.length
         && !payload.content.includes('context-')) return;
     const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId;
-    commitGroupContextDispatchIntoPayload(payload, {
+    const committed = commitGroupContextDispatchIntoPayload(payload, {
       appId: ds.larkAppId, chatId: ds.chatId, turnId, sessionId: ds.session.sessionId,
       epoch: groupContextEpoch(ds.session.sessionId, ds.session.cliSessionId, cliId, turnId),
       ...(ds.session.workerGeneration !== undefined ? { workerGeneration: ds.session.workerGeneration } : {}),

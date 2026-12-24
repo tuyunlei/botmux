@@ -1,4 +1,4 @@
-import { withSeenMessages } from '../core/plugins/lark/read-router.js';
+import { withSeenMessages } from '../im/lark/transport/hooks.js';
 import { groupContextEpoch } from './group-context-prompt.js';
 import type { PreparedGroupContext } from './group-context-delivery-store.js';
 import { getMessageThreadId, listChatMessagesUntil } from '../im/lark/client.js';
