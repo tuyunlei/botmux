@@ -308,7 +308,7 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
     session.session.codexAppFollowUpMode = { mode: 'queue', revision: 1 };
     expect(policy(human)).toEqual({ codexAppReceiveSteer: true });
     expect(policy({ ...human, messageListener: true })).toEqual({});
-    expect(policy(bot)).toEqual({});
+    expect(policy(bot)).toEqual({ codexAppReceiveSteer: true });
     expect(policy({ ...bot, allowForeignBotSteer: true })).toEqual({ codexAppReceiveSteer: true });
     expect(policy({ ...bot, explicitBotSteer: true })).toEqual({ codexAppSteerable: true });
     session.session.codexAppFollowUpMode = { mode: 'steer', revision: 2 };
