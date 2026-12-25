@@ -81,7 +81,7 @@ import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptio
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { runProtectedHostSessionToolRead } from './services/protected-session-tool-read.js';
-import { assertMessageOriginsAllowed, readQuotedMessages } from './cli/quoted-read.js';
+import { assertMessageOriginsAllowed, assertQuotedDetailAllowed, readQuotedMessages } from './cli/quoted-read.js';
 import { getQuotedMessageDetail } from './cli/quoted-render.js';
 import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir, userInfo } from 'node:os';
@@ -12500,10 +12500,17 @@ async function cmdHistory(rest: string[]): Promise<void> {
       const readFeishu = (feishuRaw: typeof raw) => readHistoryMessages(appId, feishuRaw, readOptions, withCardJson, {
         expandMergeForward: async (botId, messageId, parsed, numberer) => {
           const { detail, format } = await getQuotedMessageDetail(botId, messageId, getMessageDetail);
-          if (detail?.items?.[0]?.message_id !== messageId) throw new Error('无法确认转发消息来源');
-          await assertMessageOriginsAllowed(detail.items, lookup.isChatBlocked);
+          await assertQuotedDetailAllowed(messageId, detail, {
+            currentChatId: lookup.policy === 'on-demand' ? s.chatId : undefined,
+            isChatBlocked: lookup.isChatBlocked,
+          });
           lookup.checkCurrent();
-          return expandMergeForward(botId, messageId, parsed, numberer, detail, format);
+          return expandMergeForward(botId, messageId, parsed, numberer, detail, format, {
+            canRefetchSubMessage: async (originChatId) => {
+              if (lookup.policy === 'on-demand' && originChatId !== s.chatId) return false;
+              return !(await lookup.isChatBlocked(originChatId));
+            },
+          });
         },
         resolveMergedCard: resolveMergedCardContent,
       });

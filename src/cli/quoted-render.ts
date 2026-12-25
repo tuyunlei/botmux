@@ -13,6 +13,7 @@ import {
   createImgNumberer,
   type MessageResource,
 } from '../im/lark/message-parser.js';
+import type { MergeForwardOptions } from '../im/lark/merge-forward.js';
 
 /** Which Lark representation the supplied `initialDetail` was fetched with.
  *  `'A'` = `userCardContent:false` (default simplified shape, carries root
@@ -55,6 +56,7 @@ export type ExpandMergeForwardFn = (
   numberer: ReturnType<typeof createImgNumberer>,
   initialDetail?: { items?: any[] },
   initialDetailFormat?: QuotedDetailFormat,
+  options?: MergeForwardOptions,
 ) => Promise<{ extraResources: MessageResource[] }>;
 
 /** Subset of resolveMergedCardContent used here (dependency-injected so tests
@@ -95,6 +97,7 @@ export async function renderQuotedMessage(
   initialDetail?: { items?: any[] },
   deliveryStore = new ReplyDeliveryStore(config.session.dataDir),
   initialDetailFormat?: QuotedDetailFormat,
+  mergeForwardOptions?: MergeForwardOptions,
 ): Promise<RenderedQuotedMessage> {
   const numberer = createImgNumberer();
   // Order: extractResources first so top-level keys get their numbers, then
@@ -112,9 +115,13 @@ export async function renderQuotedMessage(
   }
   const evidence = { ...(delivery ? { delivery } : {}), ...(deliveryError ? { deliveryError } : {}) };
   if (parsed.msgType === 'merge_forward') {
-    const { extraResources } = await expandMergeForward(
-      larkAppId, parsed.messageId, parsed, numberer, initialDetail, initialDetailFormat,
-    );
+    const { extraResources } = mergeForwardOptions
+      ? await expandMergeForward(
+          larkAppId, parsed.messageId, parsed, numberer, initialDetail, initialDetailFormat, mergeForwardOptions,
+        )
+      : await expandMergeForward(
+          larkAppId, parsed.messageId, parsed, numberer, initialDetail, initialDetailFormat,
+        );
     resources.push(...extraResources);
   }
   // Interactive cards: union both im.message.get representations so the quoted
