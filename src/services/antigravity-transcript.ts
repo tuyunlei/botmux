@@ -669,6 +669,24 @@ const LEGACY_TASK_RESULT_RE = /^[Tt]ask(?:\s+id)?\s*:?[ \t]*"?([A-Za-z0-9._/-]+)
 // must not erase unrelated command/subagent waits that are still outstanding.
 const SYSTEM_CANCEL_RE = /^(?:(?:the\s+)?user\s+)?(?:cancell?ed|interrupted|aborted)\b|^(?:the\s+)?(?:(?:user\s+)?request|turn)\s+(?:was\s+)?(?:cancell?ed|interrupted|aborted)\b/i;
 const SYSTEM_SINGLE_TASK_CANCEL_RE = /^(?:the\s+)?(?:background\s+)?task\s+(?:was\s+)?(?:cancell?ed|interrupted|aborted)\b/i;
+const SERVER_RESTART_STOPPED_TASKS_RE = /^(?:\[Notice\]\s*)?All (?:your )?(?:subagents and background tasks|background tasks and subagents|background tasks|subagents) have been stopped due to server restart\.?(?:\s|$)/i;
+const SYSTEM_RESTART_CLEANUP_RE = /\bstopped due to server restart\b/i;
+
+/** Recognize Antigravity's server-restart task/subagent cleanup notices.
+ *  Headed `[Message]` notices require `sender=system` (strictly before
+ *  `content=`) so a subagent or tool report quoting the phrase cannot clear
+ *  live waits. */
+function isAntigravityServerRestartCleanupNotice(
+  header: string,
+  sender: string | undefined,
+  payload: string,
+): boolean {
+  const trimmed = payload.trim();
+  if (/^Reminder:/i.test(trimmed)) return false;
+  if (!header) return SERVER_RESTART_STOPPED_TASKS_RE.test(trimmed);
+  return sender === 'system'
+    && (SERVER_RESTART_STOPPED_TASKS_RE.test(trimmed) || SYSTEM_RESTART_CLEANUP_RE.test(trimmed));
+}
 
 function backgroundTaskHeaderLine(obj: any): string {
   const content = typeof obj?.content === 'string' ? obj.content : '';
@@ -3672,9 +3690,10 @@ function foldRecordInner(
     // Pure system notices do not wake the planner with a result and may land
     // after its real final. Preserve both pending work and the held candidate,
     // except explicit user cancellation notices which terminate pending waits.
-    if (!header && !legacyTaskResult) {
+    const serverRestartCleanup = isAntigravityServerRestartCleanupNotice(header, sender, payload);
+    if (serverRestartCleanup || (!header && !legacyTaskResult)) {
       const trimmedPayload = payload.trim();
-      if (!/^Reminder:/i.test(trimmedPayload) && SYSTEM_CANCEL_RE.test(trimmedPayload)) {
+      if (serverRestartCleanup || (!/^Reminder:/i.test(trimmedPayload) && SYSTEM_CANCEL_RE.test(trimmedPayload))) {
         const oneShotIdsToRetire = new Set<string>([
           ...(state.oneShotScheduleTaskIds ?? []),
           ...(state.oneShotScheduleTimers?.map(timer => timer.taskId) ?? []),
@@ -3692,6 +3711,11 @@ function foldRecordInner(
         }
         return {
           ...eventTurn,
+          // A server-restart cleanup notice stops background waits without
+          // undoing a reply the planner already produced for this turn; keep
+          // the provisional final so cold-resume scanning sees the completion
+          // boundary instead of falsely leaving the turn open for 24 hours.
+          ...(serverRestartCleanup && state.provisionalFinal ? { provisionalFinal: state.provisionalFinal } : {}),
           ...(state.currentUserInputStep !== undefined ? { currentUserInputStep: state.currentUserInputStep } : {}),
           ...(state.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...state.ignoredDaemonTaskIds] } : {}),
           // Explicit cancellation is a reset/new-turn boundary too: released
@@ -4234,6 +4258,7 @@ export function drainAntigravityTranscriptForRestartScan(
       observedGenericSteps.add(recordStep);
     }
 
+    let serverRestartCleanup = false;
     if (type === 'USER_INPUT' && (obj.source === undefined || obj.source === 'USER_EXPLICIT')) {
       // One-shot timers survive USER_INPUT in agy until their condition fires or
       // they expire, so openCrossTurnTasks stays intact; only drop stepless hints
@@ -4346,7 +4371,13 @@ export function drainAntigravityTranscriptForRestartScan(
       const legacyTaskId = legacyMatch?.[1];
       const terminalTaskId = taskCompletion ? sender : legacyTaskId;
       const wakingSender = extractWakingMessageSender(header, sender, legacyTaskId);
-      if (!header && !legacyMatch) {
+      serverRestartCleanup = isAntigravityServerRestartCleanupNotice(header, sender, payload);
+      if (serverRestartCleanup) {
+        openCrossTurnTasks.clear();
+        openCrossTurnSubagents.clear();
+        crossTurnTimerHints = [];
+        crossTurnWakeupSignals = [];
+      } else if (!header && !legacyMatch) {
         const trimmedPayload = payload.trim();
         if (!/^Reminder:/i.test(trimmedPayload) && SYSTEM_CANCEL_RE.test(trimmedPayload)) {
           openCrossTurnTasks.clear();
@@ -4411,7 +4442,7 @@ export function drainAntigravityTranscriptForRestartScan(
       || type === 'GENERIC'
       || type === 'ERROR_MESSAGE'
       || type === 'ERROR'
-      || (type === 'SYSTEM_MESSAGE' && state !== prevState)
+      || (type === 'SYSTEM_MESSAGE' && !serverRestartCleanup && state !== prevState)
     ) {
       sawUnclosedActivitySinceLastClose = true;
     }

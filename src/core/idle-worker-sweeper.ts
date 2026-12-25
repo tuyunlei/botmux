@@ -42,6 +42,14 @@ import { CODEX_RATE_LIMIT_ERROR_CODE } from '../services/codex-transcript.js';
  * ('botDefaults.maxLiveWorkers*' i18n) — keep them in sync.
  */
 export const DEFAULT_MAX_LIVE_WORKERS = 30;
+/** Minimum residency after spawn before `live_worker_cap` may evict a worker.
+ *  Prevents thrashing when an active working set slightly exceeds the cap. */
+export const DEFAULT_LIVE_CAP_MIN_DWELL_MS = 5 * 60_000;
+/** Maximum non-TTL `live_worker_cap` evictions performed in one sweep pass. */
+export const DEFAULT_LIVE_CAP_MAX_EVICTIONS_PER_SWEEP = 4;
+/** Default sliding window and cold-fork burst limit while already at/over cap. */
+export const OVER_CAP_WAKE_WINDOW_MS = 30_000;
+export const DEFAULT_OVER_CAP_MAX_COLD_FORKS_PER_WINDOW = 4;
 export const IDLE_WORKER_SWEEP_MUTATION_ACQUIRE_TIMEOUT_MS = 1_000;
 const RATE_LIMITED_CAP_EFFECT_TIMEOUT_MS = 1_000;
 /** Maximum confirmed idle suspends in one bot's marginal admission reclaim. */
@@ -88,10 +96,96 @@ export interface IdleWorkerSweepOptions {
   /** Injected clock for tests; production uses Date.now(). */
   now?: number;
   /**
+   * Minimum residency (ms) after `ds.spawnedAt` before `live_worker_cap` may
+   * evict a worker. Defaults to {@link DEFAULT_LIVE_CAP_MIN_DWELL_MS}. Set `0`
+   * to disable cooldown. Never delays `idle_ttl` or `admission_memory`.
+   */
+  minDwellMs?: number;
+  /**
+   * Maximum non-TTL `live_worker_cap` evictions per sweep pass. Defaults to
+   * {@link DEFAULT_LIVE_CAP_MAX_EVICTIONS_PER_SWEEP}. Set `0` or `Infinity` to
+   * disable the per-sweep cap.
+   */
+  maxEvictionsPerSweep?: number;
+  /**
    * Bound how long a detached sweep may wait for already-admitted turns.
    * A wedged admission must not hold the bot-wide mutation gate forever.
    */
   mutationAcquireTimeoutMs?: number;
+}
+
+export interface OverCapWakeLimiterOptions {
+  windowMs?: number;
+  maxColdForksPerWindow?: number;
+  maxTrackedSlots?: number;
+}
+
+export type OverCapWakeReservation =
+  | { allowed: true }
+  | { allowed: false; retryAfterMs: number };
+
+export interface OverCapWakeLimiter {
+  reserve(botId: string, liveCount: number, cap: number, nowMs?: number): OverCapWakeReservation;
+  reset(botId?: string): void;
+}
+
+/**
+ * Per-bot sliding-window slot limiter for cold forks arriving while the bot is
+ * already at or above its live-worker cap.
+ *
+ * Calls under the cap proceed immediately without consuming burst slots. Once
+ * `liveCount >= cap`, bursts beyond `maxColdForksPerWindow` per `windowMs`
+ * reserve staggered future wake slots so concurrent triggers stay queued rather
+ * than launching a thundering herd.
+ */
+export function createOverCapWakeLimiter(
+  opts: OverCapWakeLimiterOptions = {},
+): OverCapWakeLimiter {
+  const windowMs = Math.max(1, opts.windowMs ?? OVER_CAP_WAKE_WINDOW_MS);
+  const maxColdForksPerWindow = Math.max(1, Math.floor(opts.maxColdForksPerWindow ?? DEFAULT_OVER_CAP_MAX_COLD_FORKS_PER_WINDOW));
+  const maxTrackedSlots = Math.max(maxColdForksPerWindow, opts.maxTrackedSlots ?? 256);
+  const slotsByBot = new Map<string, number[]>();
+
+  const prune = (botId: string, nowMs: number): number[] => {
+    const existing = slotsByBot.get(botId);
+    if (!existing || existing.length === 0) return [];
+    const cutoff = nowMs - windowMs;
+    const active = existing.filter(ts => ts > cutoff);
+    if (active.length === 0) slotsByBot.delete(botId);
+    else if (active.length !== existing.length) slotsByBot.set(botId, active);
+    return active;
+  };
+
+  return {
+    reserve(botId, liveCount, cap, nowMs = Date.now()) {
+      const slots = prune(botId, nowMs);
+      if (cap <= 0 || liveCount < cap) {
+        return { allowed: true };
+      }
+      if (slots.length < maxColdForksPerWindow) {
+        slots.push(nowMs);
+        slots.sort((a, b) => a - b);
+        slotsByBot.set(botId, slots);
+        return { allowed: true };
+      }
+      // Reserve the earliest slot that keeps any rolling `windowMs` span at or
+      // below `maxColdForksPerWindow`, preventing all deferred callers from
+      // waking at the same instant.
+      const anchorIndex = slots.length - maxColdForksPerWindow;
+      const slotAt = Math.max(nowMs + 1, slots[anchorIndex]! + windowMs);
+      slots.push(slotAt);
+      slots.sort((a, b) => a - b);
+      if (slots.length > maxTrackedSlots) {
+        slots.splice(0, slots.length - maxTrackedSlots);
+      }
+      slotsByBot.set(botId, slots);
+      return { allowed: false, retryAfterMs: Math.max(1, slotAt - nowMs) };
+    },
+    reset(botId) {
+      if (botId !== undefined) slotsByBot.delete(botId);
+      else slotsByBot.clear();
+    },
+  };
 }
 
 export interface ReclaimIdleWorkersOptions {
@@ -890,6 +984,23 @@ function idleTtlExpiredNow(ds: DaemonSession, opts: IdleWorkerSweepOptions): boo
     && ds.idleSinceAt + opts.idleTtlMs <= (opts.now ?? Date.now());
 }
 
+function withinLiveCapCooldown(ds: DaemonSession, opts: IdleWorkerSweepOptions, now: number): boolean {
+  const minDwellMs = opts.minDwellMs ?? DEFAULT_LIVE_CAP_MIN_DWELL_MS;
+  if (minDwellMs <= 0) return false;
+  const spawnedAt = ds.spawnedAt;
+  return typeof spawnedAt === 'number'
+    && Number.isFinite(spawnedAt)
+    && spawnedAt > 0
+    && spawnedAt <= now
+    && now - spawnedAt < minDwellMs;
+}
+
+function effectiveMaxEvictionsPerSweep(opts: IdleWorkerSweepOptions): number {
+  const raw = opts.maxEvictionsPerSweep ?? DEFAULT_LIVE_CAP_MAX_EVICTIONS_PER_SWEEP;
+  if (!Number.isFinite(raw) || raw <= 0) return Infinity;
+  return Math.max(1, Math.floor(raw));
+}
+
 const yieldToEventLoop = (): Promise<void> => new Promise<void>(resolve => setImmediate(resolve));
 
 function suspendAutomaticCandidate(
@@ -942,6 +1053,8 @@ export function sweepIdleWorkers(
   if (!overCap && !retryingTeardown && !running.some(ds => idleTtlExpiredNow(ds, sweepOpts))) return [];
 
   const suspended: IdleWorkerSweepResult[] = [];
+  const maxCapEvictions = effectiveMaxEvictionsPerSweep(sweepOpts);
+  let capEvictions = 0;
   let liveCount = running.length;
   for (const target of suspendableIdleCandidates(activeSessions, now, overCap || retryingTeardown)) {
     const { ds } = target;
@@ -952,7 +1065,12 @@ export function sweepIdleWorkers(
     // later TTL-due entries must still be visited.
     const retryOperationId = rateLimitedSuspendOperationId(ds);
     if (!isTtl && (terminalViewerHoldsWorker(ds.worker, now)
-      || ((cap <= 0 || liveCount <= cap) && retryOperationId === undefined))) continue;
+      || (retryOperationId === undefined && (
+        cap <= 0
+        || liveCount <= cap
+        || capEvictions >= maxCapEvictions
+        || withinLiveCapCooldown(ds, sweepOpts, now)
+      )))) continue;
     const reason = isTtl ? IDLE_TTL_REASON : 'live_worker_cap';
     if (ds.lastScreenStatus === 'limited') {
       if (!suspendWorker(ds, reason, operationId =>
@@ -963,6 +1081,7 @@ export function sweepIdleWorkers(
       continue;
     }
     suspended.push({ sessionId: ds.session.sessionId, reason });
+    if (!isTtl && retryOperationId === undefined) capEvictions++;
     liveCount--;
   }
   return suspended;
@@ -988,6 +1107,8 @@ export async function sweepIdleWorkersAsync(
 
   const candidates = suspendableIdleCandidates(activeSessions, opts.now ?? Date.now(), initiallyOverCap || retryingTeardown);
   const suspended: IdleWorkerSweepResult[] = [];
+  const maxCapEvictions = effectiveMaxEvictionsPerSweep(opts);
+  let capEvictions = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let deadline = Infinity;
   let open = true;
@@ -1004,7 +1125,12 @@ export async function sweepIdleWorkersAsync(
       const isTtl = idleTtlExpiredNow(candidate, { ...opts, now });
       const retryOperationId = rateLimitedSuspendOperationId(candidate);
       if (!isTtl && (terminalViewerHoldsWorker(target.worker, now)
-        || (retryOperationId === undefined && (cap <= 0 || !exceedsLiveWorkerCap(activeSessions, cap))))) continue;
+        || (retryOperationId === undefined && (
+          cap <= 0
+          || !exceedsLiveWorkerCap(activeSessions, cap)
+          || capEvictions >= maxCapEvictions
+          || withinLiveCapCooldown(candidate, opts, now)
+        )))) continue;
 
       const reason = isTtl ? IDLE_TTL_REASON : 'live_worker_cap';
       if (candidate.lastScreenStatus === 'limited') {
@@ -1034,6 +1160,7 @@ export async function sweepIdleWorkersAsync(
         continue;
       }
       suspended.push({ sessionId: target.sessionId, reason, workerGeneration: target.generation });
+      if (!isTtl && retryOperationId === undefined) capEvictions++;
     }
   } finally {
     open = false;
