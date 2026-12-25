@@ -47,8 +47,20 @@ function mergeSessionPatch(cur: Row, patch: Record<string, unknown>): Row {
  */
 export class Aggregator {
   private sessions = new Map<string, Row>();
+  private sessionOwners = new Map<string, Set<string>>();
   private schedules = new Map<string, Sched>();
   private listeners = new Set<(e: DashboardEvent & { larkAppId: string }) => void>();
+
+  private recordSessionOwner(sessionId: string, larkAppId: string): void {
+    const owner = larkAppId.trim();
+    if (!sessionId || !owner) return;
+    let owners = this.sessionOwners.get(sessionId);
+    if (!owners) {
+      owners = new Set<string>();
+      this.sessionOwners.set(sessionId, owners);
+    }
+    owners.add(owner);
+  }
 
   applyEvent(larkAppId: string, ev: DashboardEvent): void {
     let emitted = ev;
@@ -57,6 +69,7 @@ export class Aggregator {
         const r = ev.body.session as Row;
         const next = mergeSpawnedRow(this.sessions.get(r.sessionId), r, larkAppId);
         this.sessions.set(r.sessionId, next);
+        this.recordSessionOwner(r.sessionId, larkAppId);
         emitted = { ...ev, body: { session: next } };
         break;
       }
@@ -120,6 +133,7 @@ export class Aggregator {
   hydrateSessions(larkAppId: string, rows: Row[]): void {
     for (const r of rows) {
       this.sessions.set(r.sessionId, mergeSpawnedRow(this.sessions.get(r.sessionId), r, larkAppId));
+      this.recordSessionOwner(r.sessionId, larkAppId);
     }
   }
   /**
@@ -149,6 +163,15 @@ export class Aggregator {
   /** sessionId → owning daemon's larkAppId (used for write routing). */
   ownerOf(sessionId: string): string | undefined {
     return this.sessions.get(sessionId)?.larkAppId;
+  }
+
+  /** All distinct bot appIds that have reported this sessionId. Used by
+   *  fail-closed routing (such as POST /api/trigger without target.botId) so
+   *  an unexpected cross-bot collision never silently routes to the last writer. */
+  ownersOf(sessionId: string): string[] {
+    const owners = this.sessionOwners.get(sessionId);
+    if (!owners || owners.size === 0) return [];
+    return [...owners];
   }
 
   /** sessionId → owning bot daemon's terminal reverse-proxy port. Used by the

@@ -189,6 +189,7 @@ describe('which turns fall back to the bot owner', () => {
     expect(isExternallySubmittedTriggerSource({ type: 'vc_meeting' })).toBe(false);
     expect(isExternallySubmittedTriggerSource({ type: 'headless' })).toBe(false);
     expect(isExternallySubmittedTriggerSource({ type: 'workflow' })).toBe(false);
+    expect(isExternallySubmittedTriggerSource({ type: 'peer' })).toBe(false);
   });
 
   it('the audit line names the bot, the session, the turn and why nobody started it', () => {

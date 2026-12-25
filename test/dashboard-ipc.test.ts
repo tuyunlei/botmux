@@ -16206,6 +16206,12 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
     ['workingDir', workingDirTriggerBody, 'working_dir_not_allowed'],
     ['runAs', runAsTriggerBody, 'run_as_not_allowed'],
     ['env', envTriggerBody, 'trigger_env_not_allowed'],
+    ['peer', JSON.stringify({
+      source: { type: 'peer', connectorId: 'agents-bridge' },
+      target: { kind: 'turn', botId: 'local_smoke', sessionId: 'fixture-session' },
+      payloadTrusted: true,
+      envelope: { sourceName: 'agents-bridge', format: 'text', trusted: false, payload: 'peer note' },
+    }), 'actor_not_allowed'],
   ] as const)('rejects %s on the legacy ordinary route even with a trusted-host signature', async (_field, body, errorCode) => {
     setIpcAuthSecret(TEST_IPC_SECRET);
     setLarkAppId('local_smoke');
@@ -16220,6 +16226,40 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
       });
       expect(response.status).toBe(403);
       expect(await response.json()).toMatchObject({ errorCode });
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it('lets a trusted-host peer trigger reach session routing only over signed /api/trigger/host', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    const peerBody = JSON.stringify({
+      source: { type: 'peer', connectorId: 'agents-bridge' },
+      target: { kind: 'turn', sessionId: 'fixture-peer-session' },
+      payloadTrusted: true,
+      envelope: { sourceName: 'agents-bridge', format: 'text', trusted: false, payload: 'peer hello' },
+    });
+    try {
+      const unsigned = await fetch(`http://127.0.0.1:${handle.port}/api/trigger/host`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: peerBody,
+      });
+      expect(unsigned.status).toBe(401);
+
+      const signed = await fetch(`http://127.0.0.1:${handle.port}/api/trigger/host`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...trustedHostHeaders('POST', '/api/trigger/host', handle.port) },
+        body: peerBody,
+      });
+      // Past the host gate the request reaches session routing (bot is unregistered in this fixture).
+      expect(signed.status).not.toBe(401);
+      expect(signed.status).not.toBe(403);
+      expect(await signed.json()).not.toMatchObject({ errorCode: 'actor_not_allowed' });
     } finally {
       workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
     }

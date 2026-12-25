@@ -14938,12 +14938,17 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
     // mutation holds the bot gate. Bound admission by the signed POST time
     // (seconds, rounded down), even if socket close has not been observed yet.
     const gateway = request.source.type === 'schedule' ? nativeGatewayResponseProofs.get(res) : undefined;
+    const trustedHostPeer = endpoint === 'host'
+      && isTrustedHostIpcRequest(req)
+      && valid.request.source.type === 'peer'
+      && valid.request.payloadTrusted === true;
     const result = await triggerSessionTurn(request, {
       larkAppId: cachedLarkAppId, activeSessions,
       nativeScheduleAdmissionOpen: gateway ? () => !req.aborted && !res.destroyed
         && Date.now() < Number(gateway.ts) * 1000 + NATIVE_GATEWAY_CORE_REQUEST_TIMEOUT_MS : undefined,
       triggerEnv,
       externalRequest: isExternallySubmittedTriggerSource(valid.request.source),
+      trustedHostPeer,
       verifiedUserWebhook: webhookUser,
       webhookChatScope,
       connectorAgent,
@@ -14967,7 +14972,8 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       : (ownerActorEndpoint || (hostFieldsEndpoint && valid.request.actor === 'owner')) && result.errorCode === 'session_not_runnable'
         ? 409
       : result.errorCode === 'bot_not_in_chat' || result.errorCode === 'owner_unresolved' || result.errorCode === 'owner_mismatch'
-        || result.errorCode === 'run_as_not_allowed' || result.errorCode === 'run_as_unresolved' || result.errorCode === 'chat_not_allowed'
+        || result.errorCode === 'actor_not_allowed' || result.errorCode === 'run_as_not_allowed'
+        || result.errorCode === 'run_as_unresolved' || result.errorCode === 'chat_not_allowed'
         ? 403
         : result.errorCode === 'webhook_tool_credential_unavailable' || result.errorCode === 'bot_chat_membership_unverified'
           ? 503

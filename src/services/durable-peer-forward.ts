@@ -6,6 +6,7 @@ import type { ConnectorAgent } from '../core/agent-template-selector.js';
 import { isTcpPort, requestLiteralIp } from '../core/loopback-target.js';
 import type { TriggerDispatchLogContext } from '../dashboard/trigger-api.js';
 import {
+  hasTrustedPeerSource,
   hasTriggerHostOption,
   hasTriggerIdentityClaim,
   isRecord,
@@ -989,11 +990,15 @@ export function createPeerTriggerForwardHandler(deps: PeerTriggerForwardHandlerD
       // refusal only when the HMAC-signed marker proves that the webhook edge
       // already confined it to the connector root.
       const hasUnapprovedWorkingDir = hasTriggerHostOption(payload.request) && payload.webhookWorkingDir !== true;
-      if (!payload.allowOwnerActor && (hasTriggerIdentityClaim(payload.request) || hasUnapprovedWorkingDir)) {
+      if (!payload.allowOwnerActor && (
+        hasTriggerIdentityClaim(payload.request)
+        || hasUnapprovedWorkingDir
+        || hasTrustedPeerSource(payload.request)
+      )) {
         replySigned(403, {
           ok: false,
           errorCode: 'actor_not_allowed',
-          error: 'actor, runAs, and options.workingDir require the local Dashboard administrator token or trigger:host scope',
+          error: 'actor, runAs, options.workingDir, and peer source require the local Dashboard administrator token or trigger:host scope',
         });
         return true;
       }
