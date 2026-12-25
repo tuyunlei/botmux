@@ -477,7 +477,7 @@ import {
   updateTaskWithOptionalPrecondition,
   type SchedulePreconditionMutation,
 } from './schedule-precondition-config.js';
-import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getWorkerFlushWatchdog, retireWorkerForRespawn, shouldRespawnWorkerForRestart, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
+import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getWorkerFlushWatchdog, hasRespawnExitBarrier, retireWorkerForRespawn, shouldRespawnWorkerForRestart, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
 import { legacyTMatesResidualForRow } from './legacy-tmates.js';
 import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import { QODER_PERMISSION_MODES, normalizeQoderModeInput } from '../services/qoder-live-notifications.js';
@@ -5613,12 +5613,13 @@ ipcRoute('POST', '/api/sessions/:sessionId/restart', async (req, res, params) =>
   const cliId = ds.session.cliId ?? 'unknown';
   const sessionId = params.sessionId;
   const hasLiveWorker = Boolean(ds.worker && !ds.worker.killed);
+  const exitBarrierActive = hasRespawnExitBarrier(sessionId);
   const flushStall = getWorkerFlushWatchdog(ds);
   const respawnForRestart = shouldRespawnWorkerForRestart({
     hasLiveWorker,
     respawnWorkerRequested: body.respawnWorker === true,
     flushStalled: flushStall !== undefined,
-  });
+  }) || exitBarrierActive;
   if (respawnForRestart) {
     if (flushStall && body.respawnWorker !== true) {
       logger.warn(
@@ -5628,15 +5629,20 @@ ipcRoute('POST', '/api/sessions/:sessionId/restart', async (req, res, params) =>
     }
     const retired = await retireWorkerForRespawn(
       ds,
-      body.respawnWorker === true ? 'operator_respawn_worker' : 'stalled_flush_respawn',
+      body.respawnWorker === true ? 'operator_respawn_worker'
+        : flushStall ? 'stalled_flush_respawn'
+          : 'await_retiring_worker_respawn',
     );
-    if (retired.retired && !retired.exited) {
+    if ((retired.retired && !retired.exited) || hasRespawnExitBarrier(sessionId)) {
       return jsonRes(res, 502, { ok: false, error: 'worker_retire_timeout' });
     }
     const current = findActiveBySessionId(sessionId);
     if (!current) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
     if (isSessionTransferring(current)) {
       return jsonRes(res, 409, { ok: false, error: 'session_transferring' });
+    }
+    if (hasRespawnExitBarrier(sessionId)) {
+      return jsonRes(res, 502, { ok: false, error: 'worker_retire_timeout' });
     }
     if (isSessionRestartInFlight(current)) {
       return jsonRes(res, 409, {

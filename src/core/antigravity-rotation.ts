@@ -440,13 +440,11 @@ export function tryAntigravityQuotaAutoRotate(
         deps.clearUsageLimit?.();
       }
       if (deps.accountQuotaAggregator) {
-        const cleared = deps.accountQuotaAggregator.noteAccountSwitch({
+        deps.accountQuotaAggregator.noteAccountSwitch({
           fromAccountId: rotation.fromId ?? deps.sessionAccountId,
           toAccountId: effectiveAccountId,
+          sessionId: deps.sessionId,
         });
-        if (cleared.clearedCount > 0) {
-          deps.onAccountRecovered?.({ accountId: effectiveAccountId, clearedCount: cleared.clearedCount });
-        }
       }
     } catch (err) {
       // RestartCoordinator deliberately isolates observer exceptions. Handle

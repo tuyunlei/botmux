@@ -1104,4 +1104,95 @@ describe('Antigravity worker-pool replay safety', () => {
     // Clearing via rotation settlement also invalidates cursor lock and binds new account.
     expect(typeof workerPool.clearUsageLimitState).toBe('function');
   });
+
+  it('rolls back runtime and persisted state on failed manual antigravity_account switch so retry clears cleanly', async () => {
+    const h = await setupRotationScenario({ directFailure: false, accountCount: 2 });
+    const sessionStore = await import('../src/services/session-store.js');
+
+    const limit = {
+      limited: true as const, kind: 'usage' as const, retryAtMs: h.nowMs + 3_600_000,
+      retryLabel: '1h', retryReady: false, source: 'antigravity-native-log' as const,
+      nativeEpisodeKey: 'log:E1225 19:00:00.000000',
+    };
+    const initialCursor = {
+      lastConfirmed: limit,
+      recoveredEpisodeKey: null,
+      accountId: 'acc1',
+    };
+    h.ds.antigravityAccountId = 'acc1';
+    h.ds.session.antigravityAccountId = 'acc1';
+    h.ds.usageLimit = limit;
+    h.ds.session.usageLimit = limit;
+    h.ds.lastScreenStatus = 'limited';
+    (h.ds as any).antigravityQuotaCursor = initialCursor;
+    h.ds.session.antigravityQuotaCursor = initialCursor;
+    sessionStore.updateSession(h.ds.session);
+
+    // Inject SQLite failure on first switch attempt to acc2.
+    sessionStore.__testOnly_setBeforeRowPersist(() => {
+      throw new Error('injected manual switch persistence error');
+    });
+    cleanups.push(() => sessionStore.__testOnly_setBeforeRowPersist(undefined));
+    h.worker.emit('message', { type: 'antigravity_account', accountId: 'acc2' });
+    await h.flush();
+
+    expect(h.ds.antigravityAccountId).toBe('acc1');
+    expect(h.ds.session.antigravityAccountId).toBe('acc1');
+    expect((h.ds as any).antigravityQuotaCursor).toEqual(initialCursor);
+    expect(h.ds.session.antigravityQuotaCursor).toEqual(initialCursor);
+    expect(h.ds.usageLimit).toEqual(limit);
+    expect(h.ds.session.usageLimit).toEqual(limit);
+    expect(h.ds.lastScreenStatus).toBe('limited');
+
+    // Retry with persistence healthy: must not commit mixed B-account + A-cursor state.
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    h.worker.emit('message', { type: 'antigravity_account', accountId: 'acc2' });
+    await h.flush();
+
+    expect(h.ds.antigravityAccountId).toBe('acc2');
+    expect(h.ds.session.antigravityAccountId).toBe('acc2');
+    expect(h.ds.usageLimit).toBeUndefined();
+    expect(h.ds.lastScreenStatus).toBe('idle');
+    expect((h.ds as any).antigravityQuotaCursor).toEqual({
+      lastConfirmed: null,
+      recoveredEpisodeKey: limit.nativeEpisodeKey,
+      accountId: 'acc2',
+    });
+    const persisted = sessionStore.getSessionFresh(h.ds.session.sessionId);
+    expect(persisted?.antigravityAccountId).toBe('acc2');
+    expect(persisted?.usageLimit).toBeUndefined();
+    expect(persisted?.antigravityQuotaCursor).toEqual({
+      lastConfirmed: null,
+      recoveredEpisodeKey: limit.nativeEpisodeKey,
+      accountId: 'acc2',
+    });
+  });
+
+  it('clears suspendedColdResumeReason only via matching worker generation and reason CAS', async () => {
+    const h = await setupRotationScenario({ directFailure: false, accountCount: 1 });
+    const sessionStore = await import('../src/services/session-store.js');
+    h.ds.session.suspendedColdResumeReason = 'idle_ttl';
+    sessionStore.updateSession(h.ds.session);
+
+    // Mismatched reason does not clear persisted marker.
+    h.worker.emit('message', { type: 'suspended_reason_consumed', reason: 'manual_suspend' });
+    await h.flush();
+    expect(sessionStore.getSessionFresh(h.ds.session.sessionId)?.suspendedColdResumeReason).toBe('idle_ttl');
+
+    // Persistence error rolls back in-memory field so a later ACK can retry.
+    sessionStore.__testOnly_setBeforeRowPersist(() => {
+      throw new Error('injected suspend reason persist failure');
+    });
+    cleanups.push(() => sessionStore.__testOnly_setBeforeRowPersist(undefined));
+    h.worker.emit('message', { type: 'suspended_reason_consumed', reason: 'idle_ttl' });
+    await h.flush();
+    expect(h.ds.session.suspendedColdResumeReason).toBe('idle_ttl');
+
+    // Matching ACK clears durably.
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    h.worker.emit('message', { type: 'suspended_reason_consumed', reason: 'idle_ttl' });
+    await h.flush();
+    expect(h.ds.session.suspendedColdResumeReason).toBeUndefined();
+    expect(sessionStore.getSessionFresh(h.ds.session.sessionId)?.suspendedColdResumeReason).toBeUndefined();
+  });
 });

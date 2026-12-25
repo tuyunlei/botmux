@@ -125,52 +125,81 @@ describe('worker prepareWorkerTurnInput timeout and flush watchdog', () => {
     }
   });
 
-  it('reports stalled flush phase and headTurnId via watchdog log and IPC, then clears on exit', async () => {
+  it('keeps flush watchdog quiet through a single normal 30s turn_input_request timeout and triggers at 45s on real stalls', async () => {
     vi.useFakeTimers();
+    const dir = scratch();
+    const pendingTurnInput = new Map<string, (result: string) => void>();
     const logs: string[] = [];
     const sent: unknown[] = [];
-    const scope: Record<string, unknown> = {
-      isFlushing: true,
-      FLUSH_WATCHDOG_MS: 30_000,
-      flushPhase: 'idle',
-      flushHeadTurnId: '-',
-      flushStartedAtMs: undefined,
-      flushWatchdogTimer: undefined,
-      flushWatchdogReported: false,
-      pendingMessages: [{ turnId: 't-head' }, { turnId: 't-next' }],
-      log: (line: string) => { logs.push(line); },
-      send: (msg: unknown) => { sent.push(msg); },
-    };
+    const originalConnected = Object.getOwnPropertyDescriptor(process, 'connected');
+    Object.defineProperty(process, 'connected', { value: true, configurable: true });
 
-    const start = loadWorkerFunction<(headTurnIdValue: string) => void>('startFlushWatchdog', scope);
-    const notePhase = loadWorkerFunction<(phase: string, headTurnIdValue?: string) => void>('noteFlushPhase', scope);
-    const stop = loadWorkerFunction<() => void>('stopFlushWatchdog', scope);
+    try {
+      const scope: Record<string, unknown> = {
+        config: { session: { dataDir: dir } },
+        randomBytes,
+        readTurnHook,
+        parseTurnInputResult,
+        EMPTY_TURN_INPUT: { context: '', replacements: [] },
+        TURN_INPUT_UNAVAILABLE: 'unavailable',
+        TURN_INPUT_PREPARE_TIMEOUT_MS: 30_000,
+        FLUSH_WATCHDOG_MS: 45_000,
+        isFlushing: true,
+        flushPhase: 'idle',
+        flushHeadTurnId: '-',
+        flushStartedAtMs: undefined,
+        flushWatchdogTimer: undefined,
+        flushWatchdogReported: false,
+        pendingMessages: [{ turnId: 't-head' }, { turnId: 't-next' }],
+        pendingTurnInput,
+        cliAdapter: undefined,
+        backend: undefined,
+        turnInputFilesReadable: () => true,
+        log: (line: string) => { logs.push(line); },
+        send: (msg: unknown) => { sent.push(msg); },
+      };
 
-    // Healthy flush cleared before deadline emits no WARN and no IPC.
-    start('t-fast');
-    await vi.advanceTimersByTimeAsync(10_000);
-    stop();
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(logs).toEqual([]);
-    expect(sent).toEqual([]);
+      const start = loadWorkerFunction<(headTurnIdValue: string) => void>('startFlushWatchdog', scope);
+      const notePhase = loadWorkerFunction<(phase: string, headTurnIdValue?: string) => void>('noteFlushPhase', scope);
+      const stop = loadWorkerFunction<() => void>('stopFlushWatchdog', scope);
+      const prepare = loadWorkerFunction<
+        (cfg: Record<string, unknown>, turnId: string, dispatchAttempt: number | undefined, writeText: string) => Promise<{ context: string; replacements: unknown[] }>
+      >('prepareWorkerTurnInput', scope);
 
-    // Stalled flush emits WARN + worker_flush_watchdog(stalled:true) and clears on stop.
-    start('t-head');
-    notePhase('prepare-turn-input', 't-head');
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(logs).toHaveLength(1);
-    expect(logs[0]).toContain('prepare-turn-input');
-    expect(logs[0]).toContain('t-head');
-    expect(sent).toEqual([
-      expect.objectContaining({
-        type: 'worker_flush_watchdog',
-        stalled: true,
-        phase: 'prepare-turn-input',
-        headTurnId: 't-head',
-      }),
-    ]);
+      // Shared clock: bounded 30s timeout degrades cleanly before the 45s watchdog fires.
+      start('t-head');
+      notePhase('prepare-turn-input', 't-head');
+      const preparePromise = prepare(
+        { pluginTurnContext: 'prepare', larkAppId: 'cli_test', sessionId: 's-shared', chatId: 'oc_test' },
+        't-head',
+        undefined,
+        'hello',
+      );
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await preparePromise).toEqual({ context: 'unavailable', replacements: [] });
+      stop();
+      expect(sent.filter((m: any) => m.type === 'worker_flush_watchdog')).toEqual([]);
 
-    stop();
-    expect(sent[1]).toEqual({ type: 'worker_flush_watchdog', stalled: false });
+      // Genuinely stalled flush held to 45s emits WARN + worker_flush_watchdog(stalled:true) and clears on stop.
+      start('t-stalled');
+      notePhase('prepare-turn-input', 't-stalled');
+      await vi.advanceTimersByTimeAsync(44_999);
+      expect(sent.filter((m: any) => m.type === 'worker_flush_watchdog')).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(logs.some(line => line.includes('prepare-turn-input') && line.includes('t-stalled'))).toBe(true);
+      expect(sent.at(-1)).toEqual(
+        expect.objectContaining({
+          type: 'worker_flush_watchdog',
+          stalled: true,
+          phase: 'prepare-turn-input',
+          headTurnId: 't-stalled',
+        }),
+      );
+
+      stop();
+      expect(sent.at(-1)).toEqual({ type: 'worker_flush_watchdog', stalled: false });
+    } finally {
+      if (originalConnected) Object.defineProperty(process, 'connected', originalConnected);
+    }
   });
 });

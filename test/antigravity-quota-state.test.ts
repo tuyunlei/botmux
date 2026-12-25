@@ -678,14 +678,26 @@ describe('createAntigravityAccountQuotaAggregator', () => {
     expect(agg.shouldMergeBackgroundWake({ accountId: 'acc-old', quotaBucket: 'usage', nowMs: T0 + 60_000 }))
       .toEqual({ merge: false });
 
-    // Verified recovery or account switch clears once with summary metadata.
-    const cleared = agg.noteAccountSwitch({ fromAccountId: 'acc-old', toAccountId: 'acc-old', quotaBucket: 'usage' });
+    // Switching s1 into an already-exhausted account must NOT clear that target account's window.
+    expect(agg.recordExhaustion({
+      accountId: 'acc-busy', quotaBucket: 'usage', sessionId: 's-busy', resetAtMs: T0 + 600_000, nowMs: T0 + 10_000,
+    }).shouldAlert).toBe(true);
+    const switched = agg.noteAccountSwitch({
+      fromAccountId: 'acc-old', toAccountId: 'acc-busy', sessionId: 's1', quotaBucket: 'usage',
+    });
+    expect(switched.clearedCount).toBe(0);
+    // acc-busy remains silenced inside its 60s window for other sessions.
+    expect(agg.recordExhaustion({
+      accountId: 'acc-busy', quotaBucket: 'usage', sessionId: 's-busy-2', resetAtMs: T0 + 600_000, nowMs: T0 + 59_999,
+    }).shouldAlert).toBe(false);
+    // s1 was detached from acc-old, while s2 remains tracked until verified recovery.
+    const cleared = agg.resolveAccount('acc-old', 'usage');
     expect(cleared).toEqual({
       clearedCount: 1,
-      affectedSessionIds: ['s1', 's2'],
+      affectedSessionIds: ['s2'],
       deferredWakeCount: 1,
     });
-    expect(agg.noteAccountSwitch({ fromAccountId: 'acc-old', toAccountId: 'acc-old', quotaBucket: 'usage' }).clearedCount).toBe(0);
+    expect(agg.resolveAccount('acc-old', 'usage').clearedCount).toBe(0);
 
     // Re-exhaustion after resolution alerts once again; expiry auto-clears.
     expect(agg.recordExhaustion({

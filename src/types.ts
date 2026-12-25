@@ -3672,6 +3672,8 @@ export type WorkerToDaemonBase =
    *  the watchdog threshold, and cleared when that flush exits. */
   | { type: 'worker_flush_watchdog'; stalled: true; elapsedMs: number; phase?: string; headTurnId?: string }
   | { type: 'worker_flush_watchdog'; stalled: false }
+  /** Worker confirmed it consumed the persisted one-shot cold-resume suspend reason. */
+  | { type: 'suspended_reason_consumed'; reason: string }
   /** Native write observation, not an admission or completion receipt.
    * rawWithFollowUp marks the slash write before its bundled prompt, which may share the same id. */
   | { type: 'turn_execution_started'; turnId: string; dispatchAttempt?: number; startedAtMs: number; rawWithFollowUp?: true }

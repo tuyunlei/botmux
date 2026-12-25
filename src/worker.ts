@@ -3208,7 +3208,7 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // too: they may name a queued execution, but never assert that it has started.
   // The PTY log also belongs to the worker and can fill while its CLI is closing.
   // Side-question results also belong to the worker, without a main-session execution.
-  if (msg.type === 'codex_app_btw_result' || (msg.type === 'error' && msg.workflowLogLimit) || msg.type === 'cli_input_backlog' || msg.type === 'worker_queue_state' || msg.type === 'worker_flush_watchdog' || msg.type === 'protected_mcp_call_hold' || msg.type === 'failed_turn_rewind'
+  if (msg.type === 'codex_app_btw_result' || (msg.type === 'error' && msg.workflowLogLimit) || msg.type === 'cli_input_backlog' || msg.type === 'worker_queue_state' || msg.type === 'worker_flush_watchdog' || msg.type === 'suspended_reason_consumed' || msg.type === 'protected_mcp_call_hold' || msg.type === 'failed_turn_rewind'
     || msg.type === 'type_ahead_queued' || msg.type === 'type_ahead_delivered' || msg.type === 'type_ahead_turn_dropped'
     || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'steer_progress' || msg.type === 'queued_activation_submitted'
     || msg.type === 'turn_input_superseded' || msg.type === 'turn_native_anchor'
@@ -6575,7 +6575,9 @@ let promptReadyEdges = 0;
 /** Mutex for async flushPending — prevents concurrent flush loops. */
 let isFlushing = false;
 const TURN_INPUT_PREPARE_TIMEOUT_MS = 30_000;
-const FLUSH_WATCHDOG_MS = 30_000;
+/** Must leave headroom past TURN_INPUT_PREPARE_TIMEOUT_MS so a single normal
+ *  bounded fallback settles before flush reports a rebuild-eligible stall. */
+const FLUSH_WATCHDOG_MS = 45_000;
 let flushPhase = 'idle';
 let flushHeadTurnId = '-';
 let flushStartedAtMs: number | undefined;
@@ -62971,6 +62973,9 @@ async function spawnCliBody(
   const suspendedReason = cfg.suspendedReason;
   delete cfg.suspendedReason;
   if (lastInitConfig === cfg) delete lastInitConfig.suspendedReason;
+  if (suspendedReason && typeof send === 'function') {
+    send({ type: 'suspended_reason_consumed', reason: suspendedReason });
+  }
   const plannedAutoModelResume = shouldSuppressRestartInterruptionScan({
     restartCause: opts.restartCause,
     suspendedReason,
@@ -70779,8 +70784,8 @@ function send(msg: WorkerToDaemon, origin?: CapturedSessionOrigin, callback?: (e
     return;
   }
   // Once init is done, every message goes out behind the backlog it was sent under.
-  if (publishedCliInputBacklog !== undefined && msg.type !== 'cli_input_backlog' && msg.type !== 'worker_queue_state' && msg.type !== 'worker_flush_watchdog') publishCliInputBacklog();
-  if (publishedWorkerQueueState !== undefined && msg.type !== 'worker_queue_state' && msg.type !== 'cli_input_backlog' && msg.type !== 'worker_flush_watchdog') publishWorkerQueueState();
+  if (publishedCliInputBacklog !== undefined && msg.type !== 'cli_input_backlog' && msg.type !== 'worker_queue_state' && msg.type !== 'worker_flush_watchdog' && msg.type !== 'suspended_reason_consumed') publishCliInputBacklog();
+  if (publishedWorkerQueueState !== undefined && msg.type !== 'worker_queue_state' && msg.type !== 'cli_input_backlog' && msg.type !== 'worker_flush_watchdog' && msg.type !== 'suspended_reason_consumed') publishWorkerQueueState();
   if (closeRequested && msg.type === 'final_output') {
     log('Dropped final_output after close fence');
     return;

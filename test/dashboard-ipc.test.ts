@@ -7401,6 +7401,78 @@ describe('POST /api/sessions/:sessionId/restart', () => {
       restartSpy.mockRestore();
     }
   });
+
+  it('keeps the respawn exit barrier across timed-out retries until the old worker emits exit', async () => {
+    registerBot({
+      larkAppId: 'barrier-app',
+      larkAppSecret: 'secret',
+      cliId: 'antigravity',
+    });
+    const { EventEmitter } = await import('node:events');
+    const worker = Object.assign(new EventEmitter(), {
+      killed: false,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      pid: 99123,
+      send: vi.fn(),
+      kill: vi.fn(() => true),
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+    }) as any;
+    const ds = {
+      larkAppId: 'barrier-app',
+      chatId: 'oc_barrier',
+      scope: 'thread',
+      session: { sessionId: 's-barrier', rootMessageId: 'om_barrier', cliId: 'antigravity', status: 'active' },
+      worker,
+      adoptedFrom: undefined,
+      hasHistory: true,
+    } as any;
+    const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    const restartSpy = vi.spyOn(workerPool, 'requestSessionRestart')
+      .mockReturnValue({ attemptId: 'attempt-after-exit', joined: false });
+    try {
+      // First retire times out while the process stays alive (no 'exit' emitted).
+      const first = await workerPool.retireWorkerForRespawn(ds, 'operator_respawn_worker', 30);
+      expect(first).toEqual({ retired: true, exited: false });
+      expect(ds.worker).toBeNull();
+      expect(workerPool.hasRespawnExitBarrier('s-barrier')).toBe(true);
+
+      // Even with ds.worker === null, a retry must still wait on the barrier and refuse to spawn.
+      const second = await workerPool.retireWorkerForRespawn(ds, 'operator_respawn_worker', 30);
+      expect(second).toEqual({ retired: true, exited: false });
+
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const blocked = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/s-barrier/restart`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(blocked.status).toBe(502);
+      expect(await blocked.json()).toMatchObject({ ok: false, error: 'worker_retire_timeout' });
+      expect(restartSpy).not.toHaveBeenCalled();
+
+      // Normal cold fork entry is also blocked while the barrier holds.
+      expect(workerPool.forkWorker(ds, 'hello', { resume: true, turnId: 'om_blocked' })).toBe(false);
+
+      // Once the old process actually exits, the barrier lifts and restart proceeds cleanly.
+      worker.exitCode = 0;
+      worker.emit('exit', 0, null);
+      expect(workerPool.hasRespawnExitBarrier('s-barrier')).toBe(false);
+      const allowed = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/s-barrier/restart`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(allowed.status).toBe(200);
+      expect(await allowed.json()).toMatchObject({ ok: true, sessionId: 's-barrier', revived: true });
+      expect(restartSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      workerPool.__testOnly_clearRespawnExitBarriers();
+      findSpy.mockRestore();
+      restartSpy.mockRestore();
+    }
+  });
 });
 
 describe('POST /api/sessions/:sessionId/wake', () => {

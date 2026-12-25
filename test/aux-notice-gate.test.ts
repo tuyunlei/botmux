@@ -161,6 +161,38 @@ describe('stableQuotaNotificationKey & createQuotaNotificationLedger', () => {
     expect(ledger.claim({ sessionId: 's2', accountId: 'acc1', limit: noReset, nowMs: T0 + QUOTA_NOTIFY_FALLBACK_COOLDOWN_MS - 1 }).allowed).toBe(false);
     expect(ledger.claim({ sessionId: 's2', accountId: 'acc1', limit: noReset, nowMs: T0 + QUOTA_NOTIFY_FALLBACK_COOLDOWN_MS }).allowed).toBe(true);
   });
+
+  it('allows a distinct native episode after the prior reset timestamp has already elapsed', () => {
+    const ledger = createQuotaNotificationLedger();
+    const first: CliUsageLimitState = {
+      limited: true,
+      kind: 'usage',
+      retryAtMs: T0 + 60_000,
+      retryLabel: '1m',
+      retryReady: false,
+      source: 'antigravity-native-log',
+      nativeEpisodeKey: 'log:E1225 18:00:00.000000',
+    };
+    const distinctAfterElapsed: CliUsageLimitState = {
+      limited: true,
+      kind: 'usage',
+      retryAtMs: T0 + 355_000,
+      retryLabel: '4m54s',
+      retryReady: false,
+      source: 'antigravity-native-log',
+      nativeEpisodeKey: 'log:E1225 18:01:01.000000',
+    };
+    expect(ledger.claim({ sessionId: 's1', accountId: 'acc1', limit: first, nowMs: T0 }).allowed).toBe(true);
+    // While the prior reset window has not elapsed yet, jitter stays deduplicated.
+    expect(ledger.claim({ sessionId: 's1', accountId: 'acc1', limit: distinctAfterElapsed, nowMs: T0 + 30_000 }))
+      .toMatchObject({ allowed: false, reason: 'same_reset_window' });
+    // Once the prior retryAtMs has passed, a genuinely distinct native episode must notify.
+    expect(ledger.claim({ sessionId: 's1', accountId: 'acc1', limit: distinctAfterElapsed, nowMs: T0 + 61_000 }))
+      .toMatchObject({ allowed: true });
+    // Re-observing the same new episode stays suppressed.
+    expect(ledger.claim({ sessionId: 's1', accountId: 'acc1', limit: distinctAfterElapsed, nowMs: T0 + 62_000 }))
+      .toMatchObject({ allowed: false, reason: 'duplicate_episode' });
+  });
 });
 
 describe('claimFirstPromptTimeoutNotice', () => {

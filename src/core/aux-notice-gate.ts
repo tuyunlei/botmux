@@ -127,6 +127,11 @@ export function decideAuxNoticeDelivery(input: AuxNoticeGateInput): AuxNoticeGat
   return classifyLogicalTurnOrigin(input, turnId, 0);
 }
 
+function trustedNativeEpisodeKey(limit: CliUsageLimitState): string | undefined {
+  const ep = cliUsageLimitEpisodeKey(limit);
+  return ep && !ep.startsWith('usage:') && !ep.startsWith('rate:') ? ep : undefined;
+}
+
 /** Compute a stable per-session/account/quota-window notification dedup key.
  *  Never includes fluctuating relative countdown strings (`retryLabel`). */
 export function stableQuotaNotificationKey(input: {
@@ -137,8 +142,8 @@ export function stableQuotaNotificationKey(input: {
 }): string {
   const { sessionId, accountId, limit, nowMs = Date.now() } = input;
   const acct = accountId?.trim() || 'default';
-  const ep = cliUsageLimitEpisodeKey(limit);
-  if (ep && !ep.startsWith('usage:') && !ep.startsWith('rate:')) {
+  const ep = trustedNativeEpisodeKey(limit);
+  if (ep) {
     return `${sessionId}|${acct}|${limit.kind}|ep:${ep}`;
   }
   if (Number.isFinite(limit.retryAtMs) && limit.retryAtMs > 0) {
@@ -154,6 +159,7 @@ interface QuotaNoticeEntry {
   stableKey: string;
   sessionId: string;
   accountId: string;
+  episodeKey?: string;
   retryAtMs: number;
   notifiedAtMs: number;
   expiresAtMs: number;
@@ -199,6 +205,7 @@ export function createQuotaNotificationLedger(): QuotaNotificationLedger {
       prune(nowMs);
       const acct = accountId?.trim() || 'default';
       const scopeKey = `${sessionId}|${acct}|${limit.kind}`;
+      const incomingEpisodeKey = trustedNativeEpisodeKey(limit);
       const stableKey = stableQuotaNotificationKey({ sessionId, accountId: acct, limit, nowMs });
 
       const exact = entries.get(stableKey);
@@ -208,9 +215,15 @@ export function createQuotaNotificationLedger(): QuotaNotificationLedger {
       if (Number.isFinite(limit.retryAtMs) && limit.retryAtMs > 0) {
         for (const existing of entries.values()) {
           if (existing.scopeKey !== scopeKey || nowMs >= existing.expiresAtMs) continue;
-          if (Number.isFinite(existing.retryAtMs) && existing.retryAtMs > 0
-            && Math.abs(existing.retryAtMs - limit.retryAtMs) <= QUOTA_NOTIFY_RESET_WINDOW_TOLERANCE_MS) {
-            return { allowed: false, stableKey, reason: 'same_reset_window' };
+          if (Number.isFinite(existing.retryAtMs) && existing.retryAtMs > 0) {
+            const priorWindowElapsed = nowMs >= existing.retryAtMs;
+            const distinctNativeEpisode = incomingEpisodeKey !== undefined
+              && existing.episodeKey !== undefined
+              && incomingEpisodeKey !== existing.episodeKey;
+            if (priorWindowElapsed && distinctNativeEpisode) continue;
+            if (Math.abs(existing.retryAtMs - limit.retryAtMs) <= QUOTA_NOTIFY_RESET_WINDOW_TOLERANCE_MS) {
+              return { allowed: false, stableKey, reason: 'same_reset_window' };
+            }
           }
         }
       } else {
@@ -233,6 +246,7 @@ export function createQuotaNotificationLedger(): QuotaNotificationLedger {
         stableKey,
         sessionId,
         accountId: acct,
+        ...(incomingEpisodeKey !== undefined ? { episodeKey: incomingEpisodeKey } : {}),
         retryAtMs: limit.retryAtMs,
         notifiedAtMs: nowMs,
         expiresAtMs,

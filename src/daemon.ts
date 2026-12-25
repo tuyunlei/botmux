@@ -32119,7 +32119,7 @@ function durablePrimaryWorkerAdmission(
         // original fork returns. A later deferred signal means the re-entry
         // was durably parked behind another gate (for example device freeze),
         // so the Inbox claim no longer has to wait for that independent gate.
-        if (forkReturned && options.marginalReclaimScheduled === true) settle();
+        if (forkReturned && (options.marginalReclaimScheduled === true || options.overCapWakeDeferred === true)) settle();
         return;
       }
       settle();
@@ -32153,7 +32153,10 @@ function durablePrimaryWorkerAdmission(
     options,
     markForkReturned() { forkReturned = true; },
     async waitIfMarginal() {
-      if (options.marginalReclaimScheduled !== true || settled) return;
+      if ((options.marginalReclaimScheduled !== true && options.overCapWakeDeferred !== true) || settled) return;
+      const waitTimeoutMs = options.overCapWakeDeferred === true
+        ? Math.max(30_000, (options.overCapWakeRetryAfterMs ?? 0) + 15_000)
+        : 30_000;
       let timer: NodeJS.Timeout | undefined;
       try {
         await Promise.race([
@@ -32161,7 +32164,7 @@ function durablePrimaryWorkerAdmission(
           new Promise<never>((_resolve, reject) => {
             timer = setTimeout(() => {
               reject(new Error('durable primary worker admission did not settle'));
-            }, 30_000);
+            }, waitTimeoutMs);
             timer.unref?.();
           }),
         ]);

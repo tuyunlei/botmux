@@ -765,6 +765,8 @@ export interface AntigravityAccountQuotaAggregator {
     shouldAlert: boolean;
     record: AccountQuotaExhaustionRecord;
   };
+  /** Record a suppression hit inside the short per-account merge window
+   *  (telemetry only; callers own any queue/redrive scheduling). */
   shouldMergeBackgroundWake(input: {
     accountId: string;
     quotaBucket: string;
@@ -776,9 +778,12 @@ export interface AntigravityAccountQuotaAggregator {
     nowMs?: number;
   }): AccountQuotaExhaustionRecord | undefined;
   resolveAccount(accountId: string, quotaBucket?: string): AccountExhaustionResolution;
+  /** Detach a switching session from its previous account's affected set
+   *  without clearing the target account's active exhaustion window. */
   noteAccountSwitch(input: {
     fromAccountId?: string;
     toAccountId: string;
+    sessionId?: string;
     quotaBucket?: string;
   }): AccountExhaustionResolution;
   reset(): void;
@@ -788,9 +793,9 @@ export const DEFAULT_ACCOUNT_EXHAUSTION_MERGE_WINDOW_MS = 60_000;
 export const DEFAULT_ACCOUNT_EXHAUSTION_COOLDOWN_MS = 5 * 60_000;
 
 /** Host-scoped aggregator that collapses concurrent exhaustion events for the
- *  same `(accountId, quotaBucket)` into one operator alert, briefly merges
- *  non-urgent background wakes (preserving their queues), and clears once on
- *  account switch or verified recovery. */
+ *  same `(accountId, quotaBucket)` into one operator alert, tracks short-window
+ *  suppression hits for non-urgent background wakes (telemetry only), and
+ *  clears only when verified recovery resolves that exact account and bucket. */
 export function createAntigravityAccountQuotaAggregator(opts: {
   mergeWindowMs?: number;
   defaultCooldownMs?: number;
@@ -872,8 +877,20 @@ export function createAntigravityAccountQuotaAggregator(opts: {
     resolveAccount(accountId, quotaBucket) {
       return clearMatching(accountId, quotaBucket);
     },
-    noteAccountSwitch({ toAccountId, quotaBucket }) {
-      return clearMatching(toAccountId, quotaBucket);
+    noteAccountSwitch({ fromAccountId, toAccountId, sessionId, quotaBucket }) {
+      const fromAcct = normalizeQuotaAccountId(fromAccountId);
+      const toAcct = normalizeQuotaAccountId(toAccountId) ?? 'default';
+      if (fromAcct && sessionId && fromAcct !== toAcct) {
+        const bucket = quotaBucket?.trim();
+        for (const rec of active.values()) {
+          if (rec.accountId !== fromAcct) continue;
+          if (bucket !== undefined && rec.quotaBucket !== bucket) continue;
+          rec.affectedSessionIds.delete(sessionId);
+        }
+      }
+      // Switching into an account never proves that account has recovered:
+      // keep existing global exhaustion windows intact until resolveAccount().
+      return { clearedCount: 0, affectedSessionIds: [], deferredWakeCount: 0 };
     },
     reset() {
       active.clear();

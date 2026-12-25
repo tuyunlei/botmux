@@ -581,7 +581,7 @@ import {
 } from '../adapters/backend/session-backend-selector.js';
 import { isRemoteCliId, isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnWithOrigin, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
 import { isLegacyPtyBackend } from './backend-type.js';
-import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
+import { runDetachedBotTurnAdmission, withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
 import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota, resolveCostDisplay, DEFAULT_COST_DISPLAY, type CostDisplayMode } from '../bot-registry.js';
@@ -900,6 +900,46 @@ export function workerForkExecArgv(bun: boolean = Boolean(process.versions.bun))
  *  ds reference itself) is gone. Entries release on worker exit, so the map
  *  stays bounded by in-flight retirements. */
 const lifecycleRetiringBySessionId = new Map<string, Set<ChildProcess>>();
+/** Strict exit barrier for workers retired specifically to be respawned. Every
+ *  cold-fork and restart entry refuses to start a successor while any process
+ *  remains here; entries clear solely on the child's `exit` event. */
+const respawnExitBarriers = new Map<string, Set<ChildProcess>>();
+
+function registerRespawnExitBarrier(sessionId: string, worker: ChildProcess): void {
+  if (worker.exitCode !== null || worker.signalCode !== null) return;
+  let workers = respawnExitBarriers.get(sessionId);
+  if (!workers) {
+    workers = new Set();
+    respawnExitBarriers.set(sessionId, workers);
+  }
+  if (workers.has(worker)) return;
+  workers.add(worker);
+  if (typeof worker.once !== 'function') return;
+  worker.once('exit', () => {
+    const current = respawnExitBarriers.get(sessionId);
+    current?.delete(worker);
+    if (current?.size === 0) respawnExitBarriers.delete(sessionId);
+  });
+}
+
+export function hasRespawnExitBarrier(sessionId: string): boolean {
+  const workers = respawnExitBarriers.get(sessionId);
+  if (!workers || workers.size === 0) return false;
+  for (const worker of workers) {
+    if (worker.exitCode !== null || worker.signalCode !== null) {
+      workers.delete(worker);
+    }
+  }
+  if (workers.size === 0) {
+    respawnExitBarriers.delete(sessionId);
+    return false;
+  }
+  return true;
+}
+
+export function __testOnly_clearRespawnExitBarriers(): void {
+  respawnExitBarriers.clear();
+}
 
 type WorkerTurnInputWait = { turnId: string; lifecycle: AbortController; recall: AbortController };
 const workerTurnInputs = new WeakMap<ChildProcess, Set<WorkerTurnInputWait>>();
@@ -7687,6 +7727,9 @@ export function clearUsageLimitState(
   if (ds.session.claudeQuotaRecovery?.active
     && (!ds.session.cliId || ds.session.cliId === 'claude-code')) return;
   const previous = ds.usageLimit;
+  const prevHistory = ds.antigravityQuotaHistory;
+  const prevSessionHistory = ds.session.antigravityQuotaHistory;
+  const prevSessionLimit = ds.session.usageLimit;
   if (previous) rememberSessionAntigravityQuota(ds, previous);
   const prevFailed = ds.session.lastFailedTurn;
   const willClearFailed = Boolean(
@@ -7698,6 +7741,9 @@ export function clearUsageLimitState(
     persistStreamCardState(ds, { forceWrite: willClearFailed });
   } catch (error) {
     ds.usageLimit = previous;
+    ds.session.usageLimit = prevSessionLimit;
+    ds.antigravityQuotaHistory = prevHistory;
+    ds.session.antigravityQuotaHistory = prevSessionHistory;
     if (willClearFailed) ds.session.lastFailedTurn = prevFailed;
     throw error;
   }
@@ -13225,25 +13271,67 @@ export async function retireWorkerForRespawn(
   reason: string,
   waitTimeoutMs: number = WORKER_SIGKILL_BACKSTOP_MS + 500,
 ): Promise<{ retired: boolean; exited: boolean }> {
+  const sessionId = ds.session.sessionId;
   const w = ds.worker;
-  if (!w || w.killed) return { retired: false, exited: true };
-  retireWorkerProcessOnly(ds, reason);
-  if (w.exitCode !== null || w.signalCode !== null || typeof w.once !== 'function') {
+  if (w && !w.killed) {
+    registerRespawnExitBarrier(sessionId, w);
+    retireWorkerProcessOnly(ds, reason);
+    if (w.exitCode !== null || w.signalCode !== null) {
+      const current = respawnExitBarriers.get(sessionId);
+      current?.delete(w);
+      if (current?.size === 0) respawnExitBarriers.delete(sessionId);
+    }
+  }
+  // Collect both the explicit respawn barrier and any still-alive retiring
+  // workers recorded for this session so retries after a timeout cannot bypass
+  // an unexited predecessor once `ds.worker` has been cleared.
+  const waitingSet = new Set<ChildProcess>();
+  for (const existing of respawnExitBarriers.get(sessionId) ?? []) {
+    if (existing.exitCode === null && existing.signalCode === null) {
+      waitingSet.add(existing);
+    }
+  }
+  for (const existing of retiringWorkersForSession(sessionId)) {
+    if (existing.exitCode === null && existing.signalCode === null) {
+      registerRespawnExitBarrier(sessionId, existing);
+      waitingSet.add(existing);
+    }
+  }
+  if (w && !w.killed && w.exitCode === null && w.signalCode === null) {
+    waitingSet.add(w);
+  }
+  const pending = [...waitingSet];
+  if (pending.length === 0) {
+    return { retired: Boolean(w && !w.killed), exited: true };
+  }
+  const waitable = pending.filter(child => typeof child.once === 'function');
+  if (waitable.length === 0) {
     return { retired: true, exited: true };
   }
   const exited = await new Promise<boolean>(resolve => {
     let settled = false;
+    const listeners = new Map<ChildProcess, () => void>();
+    const allExited = (): boolean => waitable.every(child => child.exitCode !== null || child.signalCode !== null);
     const finish = (value: boolean): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      w.off?.('exit', onExit);
+      for (const [child, onExit] of listeners) {
+        child.off?.('exit', onExit);
+      }
+      listeners.clear();
       resolve(value);
     };
-    const onExit = (): void => finish(true);
-    const timer = setTimeout(() => finish(w.exitCode !== null || w.signalCode !== null), waitTimeoutMs);
+    const timer = setTimeout(() => finish(allExited()), waitTimeoutMs);
     timer.unref?.();
-    w.once('exit', onExit);
+    for (const child of waitable) {
+      const onExit = (): void => {
+        if (allExited()) finish(true);
+      };
+      listeners.set(child, onExit);
+      child.once('exit', onExit);
+    }
+    if (allExited()) finish(true);
   });
   return { retired: true, exited };
 }
@@ -14781,6 +14869,9 @@ export function requestSessionRestart(
       // successful restart. Not when the working directory is gone: forkWorker
       // refuses that start (and offers recovery), so killing the CLI first
       // would only lose it for nothing.
+      if (hasRespawnExitBarrier(ds.session.sessionId)) {
+        throw new Error('Previous worker is still exiting');
+      }
       const restartCwd = callbacks?.getSessionWorkingDir(ds);
       if (!restartCwd || existsSync(restartCwd)) {
         destroyLivePaneBeforeRestart(ds);
@@ -29445,6 +29536,12 @@ export type ForkWorkerOptions = {
   /** Internal: set on a deferred over-cap cold-fork replay so it consumes its
    *  reserved wake slot instead of re-entering the burst limiter. */
   overCapWakeRetry?: boolean;
+  /** Internal out-flag set synchronously when an over-cap cold fork was
+   *  staggered so callers such as durable primary admission wait for the
+   *  replayed outcome instead of acknowledging early. */
+  overCapWakeDeferred?: boolean;
+  /** Internal out-field holding the staggered delay in ms for waiter bounds. */
+  overCapWakeRetryAfterMs?: number;
   /**
    * Internal out-flag, set synchronously when the call entered the marginal
    * memory band and its single reclaim/re-check re-entry is pending. The
@@ -30491,6 +30588,10 @@ function replaySharedThreadActivation(
     // forkReservedInitialSession deliberately observes this synchronous out-flag
     // by object identity; wrapping onAdmission must not detach that contract.
     if (replayOpts.marginalReclaimScheduled) opts.marginalReclaimScheduled = true;
+    if (replayOpts.overCapWakeDeferred) {
+      opts.overCapWakeDeferred = true;
+      opts.overCapWakeRetryAfterMs = replayOpts.overCapWakeRetryAfterMs;
+    }
     // Synchronous false (for example tail-only quarantine) and a synchronous
     // rejected result each need their own observable cleanup path.
     if (!started) releaseClaim();
@@ -31059,6 +31160,15 @@ function forkWorkerPrepared(
   promptPayload = prepareFollowUpReforkInput(ds, promptPayload, { targetDshRuntime });
   prompt = promptPayload.content;
 
+  if (!opts.reattachLiveBackend && hasRespawnExitBarrier(ds.session.sessionId)) {
+    logger.warn(`[${tag(ds)}] Refused cold fork while previous worker is still exiting (respawn barrier active)`);
+    opts.onAdmissionBlocked?.({
+      content: tr('worker.cold_resume_backend_waiting', {}, localeForBot(ds.larkAppId)),
+      ...(initTurnId ? { turnId: initTurnId } : {}),
+    });
+    reportAdmission('rejected');
+    return false;
+  }
   const recordedInspection = (ds.session.suspendedColdResume || ds.session.coldResumePreviousTmux)
     ? inspectRecordedSessionWorker(ds.session) : undefined;
   const recordedWorker = recordedInspection?.status ?? 'gone';
@@ -31487,6 +31597,7 @@ function forkWorkerPrepared(
   const configuredCap = botCfg.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
   if (overCapActiveSessions
     && configuredCap > 0
+    && !restartAttemptId
     && !opts.reattachLiveBackend
     && !isSharedAdoptSession(ds)
     && (!ds.worker || ds.worker.killed)
@@ -31504,37 +31615,90 @@ function forkWorkerPrepared(
       const { sessionId } = ds.session;
       const isCurrent = () => ds.larkAppId === larkAppId && ds.session.sessionId === sessionId
         && findActiveBySessionId(sessionId) === ds;
+      const requiresDurableStage = prompt.length > 0 && !initDurablePrimaryInbox;
+      if (requiresDurableStage) {
+        if (!initTurnId) {
+          logger.warn(`[${tag(ds)}] Refused over-cap deferred cold fork without durable turnId`);
+          reportAdmission('rejected');
+          return false;
+        }
+        const alreadyStaged = ds.session.queuedActivationTurnId === initTurnId
+          || (ds.session.queuedActivationTail ?? []).some(entry => entry.turnId === initTurnId);
+        if (!alreadyStaged) {
+          const admitted = admitQueuedActivationTail(ds, {
+            userPrompt: prompt,
+            cliInput: promptPayload,
+            turnId: initTurnId,
+            ...(initEnqueuedAt !== undefined ? { enqueuedAt: initEnqueuedAt } : {}),
+            ...(initDispatchAttempt !== undefined ? { dispatchAttempt: initDispatchAttempt } : {}),
+          }, undefined, { codexAppInputGateFrozen: initCodexAppInputGateFrozen });
+          if (!admitted) {
+            reportAdmission('rejected');
+            return false;
+          }
+        }
+        if (!ds.session.queuedActivationPending) {
+          promoteQueuedActivationTail(ds, { send: false });
+        }
+      }
       logger.info(
         `[${tag(ds)}] Over-cap cold fork staggered by ${wakeReservation.retryAfterMs}ms `
-        + `(live=${liveCount}, cap=${configuredCap})`,
+        + `(live=${liveCount}, cap=${configuredCap}, staged=${requiresDurableStage})`,
       );
+      opts.overCapWakeDeferred = true;
+      opts.overCapWakeRetryAfterMs = wakeReservation.retryAfterMs;
       reportAdmission('deferred');
       const retryTimer = setTimeout(() => {
-        if (!isCurrent()) return;
-        if (ds.worker && !ds.worker.killed) {
-          if (prompt.length > 0) {
-            const routed = sendWorkerInput(ds, promptPayload, initTurnId, {
-              ...(initDispatchAttempt !== undefined ? { dispatchAttempt: initDispatchAttempt } : {}),
-              ...(initDurablePrimaryInbox ? { durablePrimaryInbox: true as const } : {}),
-              ...(initQueueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
-              ...initSteerPolicy,
-              ...(initTrustedCaller ? { trustedCaller: initTrustedCaller } : {}),
-              ...(initAtMostOnce ? { atMostOnce: true as const } : {}),
-            });
-            opts.onAdmission?.(routed ? 'accepted' : 'rejected');
-          } else {
-            opts.onAdmission?.('accepted');
+        void runDetachedBotTurnAdmission(larkAppId, () => {
+          if (!isCurrent() || ds.session.status !== 'active' || isSessionTransferring(ds)) return;
+          if (hasRespawnExitBarrier(sessionId)) {
+            if (initTurnId) opts.onDeferredLaunchFailed?.(initTurnId, new Error('worker_retire_timeout'));
+            opts.onAdmission?.('rejected');
+            return;
           }
-          return;
-        }
-        const reentered = forkWorker(ds, promptInput, resumeOrTurnId, {
-          ...opts,
-          overCapWakeRetry: true,
-        });
-        if (!reentered) {
-          if (initTurnId) opts.onDeferredLaunchFailed?.(initTurnId);
+          if (requiresDurableStage && initTurnId) {
+            const stillStaged = ds.session.queuedActivationTurnId === initTurnId
+              || (ds.session.queuedActivationTail ?? []).some(entry => entry.turnId === initTurnId);
+            if (!stillStaged) {
+              opts.onAdmission?.('rejected');
+              return;
+            }
+          }
+          if (ds.worker && !ds.worker.killed) {
+            if (prompt.length > 0 && !requiresDurableStage) {
+              const routed = sendWorkerInput(ds, promptPayload, initTurnId, {
+                ...(initDispatchAttempt !== undefined ? { dispatchAttempt: initDispatchAttempt } : {}),
+                ...(initDurablePrimaryInbox ? { durablePrimaryInbox: true as const } : {}),
+                ...(initQueueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
+                ...initSteerPolicy,
+                ...(initTrustedCaller ? { trustedCaller: initTrustedCaller } : {}),
+                ...(initAtMostOnce ? { atMostOnce: true as const } : {}),
+              });
+              if (!routed && initTurnId) opts.onDeferredLaunchFailed?.(initTurnId);
+              opts.onAdmission?.(routed ? 'accepted' : 'rejected');
+            } else {
+              opts.onAdmission?.('accepted');
+            }
+            return;
+          }
+          const reentered = forkWorker(ds, promptInput, resumeOrTurnId, {
+            ...opts,
+            overCapWakeRetry: true,
+            overCapWakeDeferred: false,
+            overCapWakeRetryAfterMs: undefined,
+          });
+          if (!reentered) {
+            if (initTurnId) opts.onDeferredLaunchFailed?.(initTurnId);
+            opts.onAdmission?.('rejected');
+          }
+        }).catch(error => {
+          logger.error(
+            `[${tag(ds)}] Over-cap cold fork replay failed: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          if (initTurnId) opts.onDeferredLaunchFailed?.(initTurnId, error);
           opts.onAdmission?.('rejected');
-        }
+        });
       }, wakeReservation.retryAfterMs);
       retryTimer.unref?.();
       return true;
@@ -32354,15 +32518,13 @@ function forkWorkerPrepared(
     }
   }
 
-  // Re-establishing a worker ends the cold-resume-suspended state: clear the
-  // persisted marker so a future restart no longer treats this session's
-  // backing as a deliberate-missing (a genuine later zombie must still close).
-  const coldResumeSuspendedReason = ds.session.suspendedColdResume
-    ? ds.session.suspendedColdResumeReason
-    : undefined;
+  // Re-establishing a worker ends the cold-resume-suspended state, but keep
+  // `suspendedColdResumeReason` persisted until the same-generation worker
+  // confirms consumption via `suspended_reason_consumed` so a spawn failure or
+  // daemon crash before init delivery cannot turn a clean suspend into a crash scan.
+  const coldResumeSuspendedReason = ds.session.suspendedColdResumeReason;
   if (ds.session.suspendedColdResume && !coldResumeTarget) {
     ds.session.suspendedColdResume = undefined;
-    ds.session.suspendedColdResumeReason = undefined;
     sessionStore.updateSession(ds.session);
   }
 
@@ -33315,7 +33477,6 @@ function forkWorkerPrepared(
     ds.session.pid = worker.pid;
     ds.session.pidProcStart = readWorkerProcessStart(worker.pid);
     ds.session.suspendedColdResume = undefined;
-    ds.session.suspendedColdResumeReason = undefined;
     sessionStore.updateSession(ds.session);
   } else if (ds.session.backendType !== initMsg.backendType) {
     ds.session.backendType = initMsg.backendType;
@@ -34545,8 +34706,8 @@ function setupWorkerHandlers(
         });
         if (merged.merge) {
           logger.info(
-            `[${t}] Merged non-urgent quota wake for account=${accountId ?? 'default'} `
-            + `bucket=${limit.kind} count=${merged.deferredWakeCount} retryAt=${merged.retryAtMs}`,
+            `[${t}] Quota exhaustion alert window active for account=${accountId ?? 'default'} `
+            + `bucket=${limit.kind} suppressedCount=${merged.deferredWakeCount} windowEndsAt=${merged.retryAtMs}`,
           );
         }
       }
@@ -37125,6 +37286,19 @@ function setupWorkerHandlers(
         }
         break;
       }
+      case 'suspended_reason_consumed': {
+        if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        const expected = ds.session.suspendedColdResumeReason;
+        if (!expected || msg.reason !== expected) break;
+        ds.session.suspendedColdResumeReason = undefined;
+        try {
+          sessionStore.updateSession(ds.session);
+        } catch (err: any) {
+          ds.session.suspendedColdResumeReason = expected;
+          logger.warn(`[${t}] Failed to clear consumed suspendedColdResumeReason: ${err?.message ?? err}`);
+        }
+        break;
+      }
       case 'turn_input_received': {
         if (
           ds.worker !== worker
@@ -39258,50 +39432,82 @@ function setupWorkerHandlers(
           ds.antigravityRotation.workerReportedAccountId = msg.accountId;
           break;
         }
-        const prevAccountId = ds.antigravityAccountId
-          ?? ds.session.antigravityAccountId
-          ?? (ds.antigravityQuotaCursor ?? ds.session.antigravityQuotaCursor)?.accountId;
-        const observedAccountId = msg.accountId ?? undefined;
-        const accountChanged = Boolean(
-          prevAccountId
-          && observedAccountId
-          && prevAccountId !== observedAccountId,
-        );
+        const prevRuntimeAccount = ds.antigravityAccountId;
+        const prevSessionAccount = ds.session.antigravityAccountId;
         const prevCursor = ds.antigravityQuotaCursor;
         const prevSessionCursor = ds.session.antigravityQuotaCursor;
-        const prevSessionAccount = ds.session.antigravityAccountId;
-        const nextCursor = accountChanged
-          ? invalidateAntigravityQuotaCursorForAccountSwitch(
+        const prevLimit = ds.usageLimit;
+        const prevSessionLimit = ds.session.usageLimit;
+        const prevHistory = ds.antigravityQuotaHistory;
+        const prevSessionHistory = ds.session.antigravityQuotaHistory;
+        const committedAccountId = prevSessionAccount
+          ?? (prevSessionCursor ?? prevCursor)?.accountId
+          ?? prevRuntimeAccount;
+        const observedAccountId = msg.accountId ?? undefined;
+        const accountChanged = committedAccountId !== undefined
+          && observedAccountId !== undefined
+          && committedAccountId !== observedAccountId;
+        const cursorAccountMismatch = Boolean(
+          observedAccountId !== undefined
+          && (prevSessionCursor ?? prevCursor)?.accountId
+          && (prevSessionCursor ?? prevCursor)?.accountId !== observedAccountId,
+        );
+        const needsAtomicSwitch = Boolean(
+          observedAccountId !== undefined
+          && (accountChanged || cursorAccountMismatch),
+        );
+        if (needsAtomicSwitch && observedAccountId !== undefined) {
+          const nextCursor = invalidateAntigravityQuotaCursorForAccountSwitch(
             prevCursor ?? prevSessionCursor,
             observedAccountId,
-          )
-          : undefined;
-        ds.antigravityAccountId = observedAccountId;
-        if (accountChanged && observedAccountId !== undefined) {
+          );
+          ds.antigravityAccountId = observedAccountId;
+          ds.session.antigravityAccountId = observedAccountId;
           if (nextCursor) {
             ds.antigravityQuotaCursor = nextCursor;
             ds.session.antigravityQuotaCursor = nextCursor;
           }
-          ds.session.antigravityAccountId = observedAccountId;
-          let clearedLimit = false;
-          if (ds.usageLimit) {
-            try {
-              clearUsageLimitState(ds);
-              clearedLimit = true;
-            } catch (err: any) {
-              ds.antigravityQuotaCursor = prevCursor;
-              ds.session.antigravityQuotaCursor = prevSessionCursor;
-              ds.session.antigravityAccountId = prevSessionAccount;
-              logger.warn(`[${t}] Failed to clear usage limit on Antigravity account switch: ${err?.message ?? err}`);
-              break;
-            }
+          if (prevLimit) {
+            rememberSessionAntigravityQuota(ds, prevLimit);
+            ds.session.antigravityQuotaHistory = ds.antigravityQuotaHistory ?? ds.session.antigravityQuotaHistory;
+            ds.usageLimit = undefined;
+            ds.session.usageLimit = undefined;
           }
-          if (!clearedLimit) {
+          try {
             sessionStore.updateSession(ds.session);
+          } catch (err: any) {
+            ds.antigravityAccountId = prevRuntimeAccount;
+            ds.session.antigravityAccountId = prevSessionAccount;
+            ds.antigravityQuotaCursor = prevCursor;
+            ds.session.antigravityQuotaCursor = prevSessionCursor;
+            ds.usageLimit = prevLimit;
+            ds.session.usageLimit = prevSessionLimit;
+            ds.antigravityQuotaHistory = prevHistory;
+            ds.session.antigravityQuotaHistory = prevSessionHistory;
+            logger.warn(`[${t}] Failed to settle Antigravity account switch: ${err?.message ?? err}`);
+            break;
           }
+          if (prevLimit) {
+            cancelComposerRecoveryRetry(ds);
+            cancelUsageLimitPersistRetry(ds);
+            if (ds.usageLimitRetryTimer) {
+              clearTimeout(ds.usageLimitRetryTimer);
+              ds.usageLimitRetryTimer = undefined;
+            }
+            ds.usageLimitPersistPending = false;
+            ds.rateLimitNotifiedKey = undefined;
+            ds.antigravityExhaustedNotifiedKey = undefined;
+            ds.quotaFallbackAttemptToken = undefined;
+            ds.usageLimitTurnScope = undefined;
+            ds.usageLimitNativeOriginScope = undefined;
+            bumpStreamCardStatusRevision(ds);
+          }
+          getQuotaNotificationLedger().clearSession(ds.session.sessionId, prevSessionAccount ?? prevRuntimeAccount);
+          getQuotaNotificationLedger().clearSession(ds.session.sessionId, observedAccountId);
           getAntigravityAccountQuotaAggregator().noteAccountSwitch({
-            fromAccountId: prevAccountId,
+            fromAccountId: committedAccountId,
             toAccountId: observedAccountId,
+            sessionId: ds.session.sessionId,
           });
           if (ds.lastScreenStatus === 'limited') {
             ds.lastScreenStatus = 'idle';
@@ -39310,9 +39516,16 @@ function setupWorkerHandlers(
           }
           break;
         }
+        ds.antigravityAccountId = observedAccountId;
         if (ds.session.antigravityAccountId !== observedAccountId) {
           ds.session.antigravityAccountId = observedAccountId;
-          sessionStore.updateSession(ds.session);
+          try {
+            sessionStore.updateSession(ds.session);
+          } catch (err: any) {
+            ds.antigravityAccountId = prevRuntimeAccount;
+            ds.session.antigravityAccountId = prevSessionAccount;
+            logger.warn(`[${t}] Failed to persist Antigravity account id: ${err?.message ?? err}`);
+          }
         }
         break;
       }
