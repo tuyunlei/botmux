@@ -62896,8 +62896,14 @@ async function spawnCliBody(
   // This cause belongs only to this exact successful resume, never the stored
   // init config or a later crash/follow-up spawn. Keep any interruption saved
   // by an earlier genuine crash: deliverRestartInterruptionNote still owns it.
+  // Consume one-shot cold-resume suspend reason on this spawn only so a later
+  // in-worker CLI crash still runs the interruption scan normally.
+  const suspendedReason = cfg.suspendedReason;
+  delete cfg.suspendedReason;
+  if (lastInitConfig === cfg) delete lastInitConfig.suspendedReason;
   const plannedAutoModelResume = shouldSuppressRestartInterruptionScan({
     restartCause: opts.restartCause,
+    suspendedReason,
     cliId: cfg.cliId,
     exactResumeSessionId: opts.exactResumeSessionId,
     effectiveCliSessionId: lastSpawnEffectiveCliSessionId,
@@ -65500,6 +65506,7 @@ async function spawnCliBody(
           const dispatchAttempt = head?.turnId !== undefined ? head.dispatchAttempt : currentBotmuxDispatchAttempt;
           send({
             type: 'user_notify',
+            kind: 'first_prompt_timeout',
             turnId,
             ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
             message: t('worker.first_prompt_program_status_blocked', {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  createAntigravityAccountQuotaAggregator,
   createAntigravityQuotaStateMachine,
   deriveLegacyAntigravityQuotaCursor,
 } from '../src/services/antigravity-quota-state.js';
@@ -645,5 +646,50 @@ describe('AntigravityQuotaStateMachine (SSOT)', () => {
       retryLabel: '24h56m14s',
     });
     expect(result.detectedThisTurn).toBe(true);
+  });
+});
+
+describe('createAntigravityAccountQuotaAggregator', () => {
+  const T0 = Date.parse('2026-12-25T09:17:00.000Z');
+
+  it('aggregates same account/bucket exhaustions into one alert, merges background wakes in a short window, and clears once on switch or recovery', () => {
+    const agg = createAntigravityAccountQuotaAggregator({ mergeWindowMs: 60_000, defaultCooldownMs: 300_000 });
+    const resetAtMs = T0 + 3 * 3600_000;
+
+    const first = agg.recordExhaustion({
+      accountId: 'acc-old', quotaBucket: 'usage', sessionId: 's1', resetAtMs, episodeKey: 'ep-1', nowMs: T0,
+    });
+    expect(first.shouldAlert).toBe(true);
+    const second = agg.recordExhaustion({
+      accountId: 'acc-old', quotaBucket: 'usage', sessionId: 's2', resetAtMs, episodeKey: 'ep-2', nowMs: T0 + 5_000,
+    });
+    expect(second.shouldAlert).toBe(false);
+    expect([...second.record.affectedSessionIds].sort()).toEqual(['s1', 's2']);
+
+    // Different bucket remains independent.
+    expect(agg.recordExhaustion({
+      accountId: 'acc-old', quotaBucket: 'rate', sessionId: 's1', resetAtMs: T0 + 600_000, nowMs: T0 + 5_000,
+    }).shouldAlert).toBe(true);
+
+    // Background wake merging applies only inside the short window.
+    expect(agg.shouldMergeBackgroundWake({ accountId: 'acc-old', quotaBucket: 'usage', nowMs: T0 + 10_000 }))
+      .toEqual({ merge: true, retryAtMs: T0 + 60_000, deferredWakeCount: 1 });
+    expect(agg.shouldMergeBackgroundWake({ accountId: 'acc-old', quotaBucket: 'usage', nowMs: T0 + 60_000 }))
+      .toEqual({ merge: false });
+
+    // Verified recovery or account switch clears once with summary metadata.
+    const cleared = agg.noteAccountSwitch({ fromAccountId: 'acc-old', toAccountId: 'acc-old', quotaBucket: 'usage' });
+    expect(cleared).toEqual({
+      clearedCount: 1,
+      affectedSessionIds: ['s1', 's2'],
+      deferredWakeCount: 1,
+    });
+    expect(agg.noteAccountSwitch({ fromAccountId: 'acc-old', toAccountId: 'acc-old', quotaBucket: 'usage' }).clearedCount).toBe(0);
+
+    // Re-exhaustion after resolution alerts once again; expiry auto-clears.
+    expect(agg.recordExhaustion({
+      accountId: 'acc-old', quotaBucket: 'usage', sessionId: 's3', resetAtMs: T0 + 120_000, nowMs: T0 + 70_000,
+    }).shouldAlert).toBe(true);
+    expect(agg.isExhausted({ accountId: 'acc-old', quotaBucket: 'usage', nowMs: T0 + 120_000 })).toBeUndefined();
   });
 });

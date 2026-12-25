@@ -17,6 +17,7 @@ import {
   type QuotaRotateAntigravityParams,
   type QuotaRotateAntigravityResult,
 } from '../services/antigravity-accounts.js';
+import type { AntigravityAccountQuotaAggregator } from '../services/antigravity-quota-state.js';
 
 export const MAX_ANTIGRAVITY_ROTATIONS_PER_TURN = 8;
 
@@ -129,6 +130,21 @@ export interface AntigravityQuotaAutoRotateDeps {
   restartInFlight?: boolean;
   /** Active account ID bound to this session's running `agy` process (if known). */
   sessionAccountId?: string;
+  /** Session ID recorded when aggregating exhaustion across sessions on the same account. */
+  sessionId?: string;
+  /** Quota bucket label (defaults to `limit.kind`). */
+  quotaBucket?: string;
+  /** Optional host-scoped aggregator to emit one ops alert per `(accountId, quotaBucket)`. */
+  accountQuotaAggregator?: AntigravityAccountQuotaAggregator;
+  /** Invoked at most once per active `(accountId, quotaBucket)` exhaustion window. */
+  notifyAccountExhaustedOnce?: (info: {
+    accountId: string;
+    quotaBucket: string;
+    resetAtMs?: number;
+    sessionId?: string;
+  }) => void;
+  /** Invoked once when an account switch clears prior exhaustion state. */
+  onAccountRecovered?: (info: { accountId: string; clearedCount: number }) => void;
   /** Turn ID associated with the screen_update (if proven). */
   screenTurnId?: string;
   /** Last CLI input turn ID on the session. */
@@ -313,6 +329,25 @@ export function tryAntigravityQuotaAutoRotate(
       rotationsUsed,
       ...(continuing && prev?.lastReplayTurnId ? { lastReplayTurnId: prev.lastReplayTurnId } : {}),
     });
+    if (deps.accountQuotaAggregator) {
+      const accountId = rotation.fromId ?? deps.sessionAccountId ?? 'default';
+      const quotaBucket = deps.quotaBucket ?? limit.kind;
+      const aggregated = deps.accountQuotaAggregator.recordExhaustion({
+        accountId,
+        quotaBucket,
+        sessionId: deps.sessionId,
+        resetAtMs: rotation.earliestRecoveryMs ?? limit.retryAtMs,
+        episodeKey: limitKey,
+      });
+      if (aggregated.shouldAlert) {
+        deps.notifyAccountExhaustedOnce?.({
+          accountId,
+          quotaBucket,
+          resetAtMs: aggregated.record.resetAtMs,
+          sessionId: deps.sessionId,
+        });
+      }
+    }
     return {
       outcome: 'exhausted',
       reason: 'all_in_cooldown',
@@ -403,6 +438,15 @@ export function tryAntigravityQuotaAutoRotate(
       } else {
         deps.updateSessionAccount?.(effectiveAccountId);
         deps.clearUsageLimit?.();
+      }
+      if (deps.accountQuotaAggregator) {
+        const cleared = deps.accountQuotaAggregator.noteAccountSwitch({
+          fromAccountId: rotation.fromId ?? deps.sessionAccountId,
+          toAccountId: effectiveAccountId,
+        });
+        if (cleared.clearedCount > 0) {
+          deps.onAccountRecovered?.({ accountId: effectiveAccountId, clearedCount: cleared.clearedCount });
+        }
       }
     } catch (err) {
       // RestartCoordinator deliberately isolates observer exceptions. Handle

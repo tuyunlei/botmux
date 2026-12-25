@@ -258,7 +258,18 @@ import { snapshotTaskContinuationSourceRegistry } from './task-continuation-call
 import { hasUnsentInputs, unsentInputJournalFile } from '../services/unsent-input-journal.js';
 import { checkWorkerAdmission, resolveWorkerAdmissionConfig, tierWorkerAdmission, type WorkerAdmissionDecision } from './worker-budget.js';
 import { MarginalAdmissionRescue } from './admission-reclaim.js';
-import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
+import {
+  createOverCapWakeLimiter,
+  DEFAULT_MAX_LIVE_WORKERS,
+  reclaimIdleWorkersForAdmissionAfterTurnDrain,
+  unsettledReplyHoldUntil,
+} from './idle-worker-sweeper.js';
+import {
+  claimFirstPromptTimeoutNotice,
+  createQuotaNotificationLedger,
+  decideAuxNoticeDelivery,
+} from './aux-notice-gate.js';
+import { createAntigravityAccountQuotaAggregator } from '../services/antigravity-quota-state.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER, type WorkerStderrRing } from './worker-stderr-ring.js';
 import * as sessionStore from '../services/session-store.js';
 import { bindActiveTaskRunAnchor, clearActiveTaskRunAnchor, getScheduleAuthorityRecord } from './scheduler.js';
@@ -7701,6 +7712,17 @@ export function clearUsageLimitState(
   // (even one with the same usageLimitStateKey) must notify the owner again.
   ds.rateLimitNotifiedKey = undefined;
   ds.antigravityExhaustedNotifiedKey = undefined;
+  const accountId = ds.antigravityAccountId ?? ds.session.antigravityAccountId;
+  getQuotaNotificationLedger().clearSession(ds.session.sessionId, accountId);
+  if (previous && isAntigravityNativeLimit(previous)) {
+    const resolved = getAntigravityAccountQuotaAggregator().resolveAccount(accountId ?? 'default', previous.kind);
+    if (resolved.clearedCount > 0) {
+      logger.info(
+        `[${tag(ds)}] Antigravity account quota exhaustion cleared on recovery `
+        + `(account=${accountId ?? 'default'}, bucket=${previous.kind}, mergedWakes=${resolved.deferredWakeCount})`,
+      );
+    }
+  }
   // Only the async ownership token is session-local. Cross-session duplicate
   // handoffs are suppressed by the source-bot five-minute event window.
   ds.quotaFallbackAttemptToken = undefined;
@@ -19186,6 +19208,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   // probes. See sweepIdleWorkers + restoreActiveSessions.
   ds.hasHistory = true;
   ds.session.suspendedColdResume = true;
+  ds.session.suspendedColdResumeReason = reason;
   // P1-13：suspend 会销毁 CLI 与其子进程，那一代 dev server 随之消失（端口号交还
   // 内核）。会话本身还活着，所以不会走 close 路径——预览必须在这里同步失效，否则
   // 「休眠中」的会话卡片仍然挂着一条指向空端口/别人进程的预览入口。
@@ -29378,6 +29401,9 @@ export type ForkWorkerOptions = {
    * attempted reclamation in its user notice. Never set from callers.
    */
   admissionReclaimedCount?: number;
+  /** Internal: set on a deferred over-cap cold-fork replay so it consumes its
+   *  reserved wake slot instead of re-entering the burst limiter. */
+  overCapWakeRetry?: boolean;
   /**
    * Internal out-flag, set synchronously when the call entered the marginal
    * memory band and its single reclaim/re-check re-entry is pending. The
@@ -29391,6 +29417,25 @@ export type ForkWorkerOptions = {
 };
 
 const marginalAdmissionRescue = new MarginalAdmissionRescue();
+let overCapWakeLimiter: ReturnType<typeof createOverCapWakeLimiter> | undefined;
+let quotaNotificationLedger: ReturnType<typeof createQuotaNotificationLedger> | undefined;
+let antigravityAccountQuotaAggregator: ReturnType<typeof createAntigravityAccountQuotaAggregator> | undefined;
+
+function getOverCapWakeLimiter() {
+  return (overCapWakeLimiter ??= createOverCapWakeLimiter());
+}
+function getQuotaNotificationLedger() {
+  return (quotaNotificationLedger ??= createQuotaNotificationLedger());
+}
+function getAntigravityAccountQuotaAggregator() {
+  return (antigravityAccountQuotaAggregator ??= createAntigravityAccountQuotaAggregator());
+}
+
+export function __testOnly_resetAuxNoticeState(): void {
+  quotaNotificationLedger?.reset();
+  antigravityAccountQuotaAggregator?.reset();
+  overCapWakeLimiter?.reset();
+}
 
 /**
  * Maintain the in-memory `idleSinceAt` stamp alongside a screen-status change:
@@ -31397,6 +31442,63 @@ function forkWorkerPrepared(
     reportAdmission('rejected');
     return true;
   }
+  const overCapActiveSessions = getActiveSessionsRegistry();
+  const configuredCap = botCfg.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
+  if (overCapActiveSessions
+    && configuredCap > 0
+    && !opts.reattachLiveBackend
+    && !isSharedAdoptSession(ds)
+    && (!ds.worker || ds.worker.killed)
+    && !ds.session.xpiSharedCwdAdmissionGroupId
+    && opts.deferDuringDeviceIsolation !== false
+    && !opts.overCapWakeRetry
+    && !opts.executionCapacityReceipt) {
+    let liveCount = 0;
+    for (const active of overCapActiveSessions.values()) {
+      if (active.worker && !active.worker.killed) liveCount += 1;
+    }
+    const wakeReservation = getOverCapWakeLimiter().reserve(ds.larkAppId, liveCount, configuredCap);
+    if (!wakeReservation.allowed) {
+      const { larkAppId } = ds;
+      const { sessionId } = ds.session;
+      const isCurrent = () => ds.larkAppId === larkAppId && ds.session.sessionId === sessionId
+        && findActiveBySessionId(sessionId) === ds;
+      logger.info(
+        `[${tag(ds)}] Over-cap cold fork staggered by ${wakeReservation.retryAfterMs}ms `
+        + `(live=${liveCount}, cap=${configuredCap})`,
+      );
+      reportAdmission('deferred');
+      const retryTimer = setTimeout(() => {
+        if (!isCurrent()) return;
+        if (ds.worker && !ds.worker.killed) {
+          if (prompt.length > 0) {
+            const routed = sendWorkerInput(ds, promptPayload, initTurnId, {
+              ...(initDispatchAttempt !== undefined ? { dispatchAttempt: initDispatchAttempt } : {}),
+              ...(initDurablePrimaryInbox ? { durablePrimaryInbox: true as const } : {}),
+              ...(initQueueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
+              ...initSteerPolicy,
+              ...(initTrustedCaller ? { trustedCaller: initTrustedCaller } : {}),
+              ...(initAtMostOnce ? { atMostOnce: true as const } : {}),
+            });
+            opts.onAdmission?.(routed ? 'accepted' : 'rejected');
+          } else {
+            opts.onAdmission?.('accepted');
+          }
+          return;
+        }
+        const reentered = forkWorker(ds, promptInput, resumeOrTurnId, {
+          ...opts,
+          overCapWakeRetry: true,
+        });
+        if (!reentered) {
+          if (initTurnId) opts.onDeferredLaunchFailed?.(initTurnId);
+          opts.onAdmission?.('rejected');
+        }
+      }, wakeReservation.retryAfterMs);
+      retryTimer.unref?.();
+      return true;
+    }
+  }
   if (ds.session.sharedThreadOpening && !ds.session.existingAppServerEndpoint) {
     if (ds.session.cliId !== 'codex' || ds.session.cliSessionId || ds.worker
       || botCfg.readIsolation === true || botCfg.wrapperCli || protectedHttpEgressPolicy
@@ -32214,8 +32316,12 @@ function forkWorkerPrepared(
   // Re-establishing a worker ends the cold-resume-suspended state: clear the
   // persisted marker so a future restart no longer treats this session's
   // backing as a deliberate-missing (a genuine later zombie must still close).
+  const coldResumeSuspendedReason = ds.session.suspendedColdResume
+    ? ds.session.suspendedColdResumeReason
+    : undefined;
   if (ds.session.suspendedColdResume && !coldResumeTarget) {
     ds.session.suspendedColdResume = undefined;
+    ds.session.suspendedColdResumeReason = undefined;
     sessionStore.updateSession(ds.session);
   }
 
@@ -32938,6 +33044,7 @@ function forkWorkerPrepared(
     ...(queuedActivationToken ? { queuedActivationToken } : {}),
     ...(reconcileQueuedActivation ? { reconcileQueuedActivation } : {}),
     resume,
+    ...(coldResumeSuspendedReason ? { suspendedReason: coldResumeSuspendedReason } : {}),
     // One-shot native fork intent (see Session.pendingForkSession). Only the
     // child's FIRST spawn resumes the SOURCE transcript (cliSessionId still
     // points at the parent's CLI id here) while forking forward into a new id;
@@ -33164,6 +33271,7 @@ function forkWorkerPrepared(
     ds.session.pid = worker.pid;
     ds.session.pidProcStart = readWorkerProcessStart(worker.pid);
     ds.session.suspendedColdResume = undefined;
+    ds.session.suspendedColdResumeReason = undefined;
     sessionStore.updateSession(ds.session);
   } else if (ds.session.backendType !== initMsg.backendType) {
     ds.session.backendType = initMsg.backendType;
@@ -34367,20 +34475,67 @@ function setupWorkerHandlers(
       ds.lastScreenStatus === 'limited'
       && !!ds.usageLimit
       && usageLimitStateKey(ds.usageLimit) === limitKey);
-    // The signed Codex App final already owns the user-facing notice and its delivery receipt.
-    if (limit.source !== 'codex-app-terminal' && ds.rateLimitNotifiedKey !== notifyKey) {
-      ds.rateLimitNotifiedKey = notifyKey;
-      const notifyBody = tr(
-        claudeQuotaNotice === 'queued' ? 'worker.claude_quota_queued'
-          : claudeQuotaNotice === 'refused' ? 'worker.claude_quota_refused' : limit.kind === 'usage' ? 'worker.rate_limit_notify.usage' : 'worker.rate_limit_notify.rate',
-        { cliName: sessionCliDisplayName(ds, botCfg), retryLabel: limit.retryLabel },
-        loc,
-      );
-      const ownerOpenId = ds.session.ownerOpenId;
-      const notifyText = ownerOpenId ? `<at id=${ownerOpenId}></at> ${notifyBody}` : notifyBody;
-      scopedReply(notifyText, 'text', turnId, { uuid: requestUuid }).catch((err: any) => {
-        logger.debug(`[${t}] Failed to deliver rate-limit notification: ${err?.message ?? err}`);
+    // Unified turn-origin gate: only real human IM turns, explicit owner_actor
+    // requests, or explicitly public schedules may post quota notices into the
+    // business chat. Internal bridge/observer/silent/router/unknown turns stay
+    // silent in chat while logging and updating dashboard attention hooks.
+    // Explicitly configured `quotaFallbackBot` handoff stays eligible for
+    // already-verified `codex-app-terminal` Lark sinks and acyclic Feishu
+    // bot-origin handoff chains (without posting any `@owner` alert).
+    const gate = decideAuxNoticeDelivery({
+      ds,
+      turnId,
+      dataDir: config.session.dataDir,
+      auxUiSuppressed: managedAuxUiSuppressed(turnId, undefined),
+    });
+    const allowFallbackOnly = !gate.allowed
+      && !managedAuxUiSuppressed(turnId, undefined)
+      && Boolean(botCfg.quotaFallbackBot?.enabled && botCfg.quotaFallbackBot.kinds.includes(limit.kind))
+      && (limit.source === 'codex-app-terminal' || gate.reason === 'internal_dispatch');
+    const accountId = ds.antigravityAccountId ?? ds.session.antigravityAccountId;
+    if (!gate.allowed && !allowFallbackOnly) {
+      if (sessionCliId(ds, botCfg) === 'antigravity' && isAntigravityNativeLimit(limit)) {
+        const merged = getAntigravityAccountQuotaAggregator().shouldMergeBackgroundWake({
+          accountId: accountId ?? 'default',
+          quotaBucket: limit.kind,
+        });
+        if (merged.merge) {
+          logger.info(
+            `[${t}] Merged non-urgent quota wake for account=${accountId ?? 'default'} `
+            + `bucket=${limit.kind} count=${merged.deferredWakeCount} retryAt=${merged.retryAtMs}`,
+          );
+        }
+      }
+      logger.info(`[${t}] Suppressed quota limit notice for turn=${turnId ?? 'none'} (reason=${gate.reason}, kind=${limit.kind})`);
+      emitSessionLifecycleHook(ds, 'session.requires_attention', {
+        reason: 'usage_limit',
+        message: `${limit.kind}:${limit.retryLabel}`,
       });
+      return;
+    }
+    // The signed Codex App final already owns the user-facing notice and its delivery receipt.
+    if (gate.allowed && limit.source !== 'codex-app-terminal' && ds.rateLimitNotifiedKey !== notifyKey) {
+      const claim = getQuotaNotificationLedger().claim({
+        sessionId: ds.session.sessionId,
+        accountId,
+        limit,
+      });
+      ds.rateLimitNotifiedKey = notifyKey;
+      if (!claim.allowed) {
+        logger.info(`[${t}] Deduplicated quota limit notice (reason=${claim.reason}, key=${claim.stableKey})`);
+      } else {
+        const notifyBody = tr(
+          claudeQuotaNotice === 'queued' ? 'worker.claude_quota_queued'
+            : claudeQuotaNotice === 'refused' ? 'worker.claude_quota_refused' : limit.kind === 'usage' ? 'worker.rate_limit_notify.usage' : 'worker.rate_limit_notify.rate',
+          { cliName: sessionCliDisplayName(ds, botCfg), retryLabel: limit.retryLabel },
+          loc,
+        );
+        const ownerOpenId = ds.session.ownerOpenId;
+        const notifyText = ownerOpenId ? `<at id=${ownerOpenId}></at> ${notifyBody}` : notifyBody;
+        scopedReply(notifyText, 'text', turnId, { uuid: requestUuid }).catch((err: any) => {
+          logger.debug(`[${t}] Failed to deliver rate-limit notification: ${err?.message ?? err}`);
+        });
+      }
     }
 
     // 先认领五分钟去重窗口，再异步解析接手 Bot 的身份
@@ -34972,6 +35127,25 @@ function setupWorkerHandlers(
       hasPendingFork: Boolean(ds.session.pendingForkSession),
       restartInFlight: isSessionRestartInFlight(ds),
       sessionAccountId: ds.antigravityAccountId ?? ds.session.antigravityAccountId,
+      sessionId: ds.session.sessionId,
+      quotaBucket: limit.kind,
+      accountQuotaAggregator: getAntigravityAccountQuotaAggregator(),
+      notifyAccountExhaustedOnce: ({ accountId, quotaBucket, resetAtMs }) => {
+        logger.warn(
+          `[${t}] Antigravity account exhausted (aggregated ops alert): `
+          + `account=${accountId} bucket=${quotaBucket} resetAt=${resetAtMs ?? 'unknown'}`,
+        );
+        emitSessionLifecycleHook(ds, 'session.requires_attention', {
+          reason: 'antigravity_account_exhausted',
+          message: `account=${accountId} bucket=${quotaBucket}`,
+        });
+      },
+      onAccountRecovered: ({ accountId, clearedCount }) => {
+        logger.info(
+          `[${t}] Antigravity account exhaustion cleared after switch `
+          + `(account=${accountId}, cleared=${clearedCount})`,
+        );
+      },
       screenTurnId: provenTurn,
       lastCliInputTurnId: provenTurn ? ds.lastCliInputTurnId : undefined,
       lastMessageAt: ds.lastMessageAt,
@@ -35055,6 +35229,8 @@ function setupWorkerHandlers(
           ds.usageLimitPersistPending = false;
           ds.rateLimitNotifiedKey = undefined;
           ds.antigravityExhaustedNotifiedKey = undefined;
+          getQuotaNotificationLedger().clearSession(ds.session.sessionId, prevAccount);
+          getQuotaNotificationLedger().clearSession(ds.session.sessionId, accountId);
           ds.quotaFallbackAttemptToken = undefined;
           ds.usageLimitTurnScope = undefined;
           if (ds.lastScreenStatus === 'limited') {
@@ -35253,29 +35429,62 @@ function setupWorkerHandlers(
       return;
     }
     const exhaustedNotifiedKey = cliUsageLimitEpisodeKey(limit) ?? limitKey;
+    if (effectiveCliId === 'antigravity' && isAntigravityNativeLimit(limit)
+      && (rotationDecision.outcome === 'disabled'
+        || rotationDecision.outcome === 'identity_unknown'
+        || rotationDecision.outcome === 'write_failed')) {
+      const accountId = ds.antigravityAccountId ?? ds.session.antigravityAccountId ?? 'default';
+      const aggregated = getAntigravityAccountQuotaAggregator().recordExhaustion({
+        accountId,
+        quotaBucket: limit.kind,
+        sessionId: ds.session.sessionId,
+        resetAtMs: limit.retryAtMs,
+        episodeKey: exhaustedNotifiedKey,
+      });
+      if (aggregated.shouldAlert) {
+        logger.warn(
+          `[${t}] Antigravity account exhausted (aggregated ops alert): `
+          + `account=${accountId} bucket=${limit.kind} resetAt=${aggregated.record.resetAtMs}`,
+        );
+        emitSessionLifecycleHook(ds, 'session.requires_attention', {
+          reason: 'antigravity_account_exhausted',
+          message: `account=${accountId} bucket=${limit.kind}`,
+        });
+      }
+    }
     if (rotationDecision.outcome === 'exhausted' && ds.antigravityExhaustedNotifiedKey !== exhaustedNotifiedKey) {
       ds.antigravityExhaustedNotifiedKey = exhaustedNotifiedKey;
-      let exhaustText: string;
-      if (rotationDecision.reason === 'turn_budget_exhausted') {
-        exhaustText = tr('worker.agy_rotate.turn_budget_exhausted', {}, loc);
-      } else {
-        const enabledCount = rotationDecision.enabledCount ?? inspectAntigravityAccounts().enabledCount;
-        const remainingMs = rotationDecision.earliestRecoveryMs !== undefined
-          ? Math.max(0, rotationDecision.earliestRecoveryMs - Date.now())
-          : undefined;
-        exhaustText = remainingMs !== undefined && remainingMs > 0
-          ? tr('worker.agy_rotate.exhausted', {
-              count: String(enabledCount),
-              recovery: formatAntigravityCooldown(remainingMs, loc),
-            }, loc)
-          : tr('worker.agy_rotate.exhausted_no_eta', {
-              count: String(enabledCount),
-            }, loc);
-      }
-      logger.warn(`[${t}] Antigravity account pool exhausted (${rotationDecision.reason})`);
-      scopedReply(exhaustText, 'text', turnId).catch((err: any) => {
-        logger.debug(`[${t}] Failed to deliver antigravity exhaustion notice: ${err?.message ?? err}`);
+      const exhaustGate = decideAuxNoticeDelivery({
+        ds,
+        turnId,
+        dataDir: config.session.dataDir,
+        auxUiSuppressed: managedAuxUiSuppressed(turnId, undefined),
       });
+      if (!exhaustGate.allowed) {
+        logger.info(`[${t}] Suppressed antigravity pool-exhausted chat notice for turn=${turnId ?? 'none'} (reason=${exhaustGate.reason})`);
+      } else {
+        let exhaustText: string;
+        if (rotationDecision.reason === 'turn_budget_exhausted') {
+          exhaustText = tr('worker.agy_rotate.turn_budget_exhausted', {}, loc);
+        } else {
+          const enabledCount = rotationDecision.enabledCount ?? inspectAntigravityAccounts().enabledCount;
+          const remainingMs = rotationDecision.earliestRecoveryMs !== undefined
+            ? Math.max(0, rotationDecision.earliestRecoveryMs - Date.now())
+            : undefined;
+          exhaustText = remainingMs !== undefined && remainingMs > 0
+            ? tr('worker.agy_rotate.exhausted', {
+                count: String(enabledCount),
+                recovery: formatAntigravityCooldown(remainingMs, loc),
+              }, loc)
+            : tr('worker.agy_rotate.exhausted_no_eta', {
+                count: String(enabledCount),
+              }, loc);
+        }
+        logger.warn(`[${t}] Antigravity account pool exhausted (${rotationDecision.reason})`);
+        scopedReply(exhaustText, 'text', turnId).catch((err: any) => {
+          logger.debug(`[${t}] Failed to deliver antigravity exhaustion notice: ${err?.message ?? err}`);
+        });
+      }
     } else if (rotationDecision.outcome === 'write_failed') {
       logger.error(`[${t}] Antigravity account rotation write failed: ${rotationDecision.error}`);
     } else if (rotationDecision.outcome === 'identity_unknown') {
@@ -43575,6 +43784,31 @@ function setupWorkerHandlers(
         // Older workers still send the 90s message. Keep the attention hook
         // above, but only the daemon's per-turn timer can post a quiet notice.
         if (msg.kind === 'codex_app_no_progress') break;
+        // Unified origin gate for startup-timeout warnings and generic
+        // un-kinded notices. Logs and lifecycle hooks above stay intact; only
+        // proven human IM / explicit owner_actor / explicitly public schedule
+        // turns post into the business chat.
+        if (msg.kind === 'first_prompt_timeout' || msg.kind === undefined) {
+          const gate = decideAuxNoticeDelivery({
+            ds,
+            turnId: msg.turnId,
+            dataDir: config.session.dataDir,
+            auxUiSuppressed: managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt),
+          });
+          if (!gate.allowed) {
+            logger.info(
+              `[${t}] Suppressed ${msg.kind ?? 'user_notify'} chat notice `
+              + `for turn=${msg.turnId ?? 'none'} (reason=${gate.reason})`,
+            );
+            break;
+          }
+          if (msg.kind === 'first_prompt_timeout' && !claimFirstPromptTimeoutNotice(ds, msg.turnId!)) {
+            logger.info(
+              `[${t}] Deduplicated first_prompt_timeout notice for turn=${msg.turnId}`,
+            );
+            break;
+          }
+        }
         try {
           // An unsubmitted input with a readable screen goes out as a card with
           // the bottom of the terminal; everything else stays plain text.

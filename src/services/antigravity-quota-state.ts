@@ -647,3 +647,149 @@ export function createAntigravityQuotaStateMachine(): AntigravityQuotaStateMachi
     }),
   };
 }
+
+export interface AccountQuotaExhaustionRecord {
+  readonly accountId: string;
+  readonly quotaBucket: string;
+  readonly firstSeenAtMs: number;
+  resetAtMs: number;
+  deferredWakeCount: number;
+  readonly affectedSessionIds: Set<string>;
+  readonly episodeKeys: Set<string>;
+}
+
+export interface RecordAccountExhaustionInput {
+  accountId: string;
+  quotaBucket: string;
+  sessionId?: string;
+  resetAtMs?: number;
+  episodeKey?: string;
+  nowMs?: number;
+}
+
+export interface AccountExhaustionResolution {
+  clearedCount: number;
+  affectedSessionIds: string[];
+  deferredWakeCount: number;
+}
+
+export interface AntigravityAccountQuotaAggregator {
+  recordExhaustion(input: RecordAccountExhaustionInput): {
+    shouldAlert: boolean;
+    record: AccountQuotaExhaustionRecord;
+  };
+  shouldMergeBackgroundWake(input: {
+    accountId: string;
+    quotaBucket: string;
+    nowMs?: number;
+  }): { merge: false } | { merge: true; retryAtMs: number; deferredWakeCount: number };
+  isExhausted(input: {
+    accountId: string;
+    quotaBucket: string;
+    nowMs?: number;
+  }): AccountQuotaExhaustionRecord | undefined;
+  resolveAccount(accountId: string, quotaBucket?: string): AccountExhaustionResolution;
+  noteAccountSwitch(input: {
+    fromAccountId?: string;
+    toAccountId: string;
+    quotaBucket?: string;
+  }): AccountExhaustionResolution;
+  reset(): void;
+}
+
+export const DEFAULT_ACCOUNT_EXHAUSTION_MERGE_WINDOW_MS = 60_000;
+export const DEFAULT_ACCOUNT_EXHAUSTION_COOLDOWN_MS = 5 * 60_000;
+
+/** Host-scoped aggregator that collapses concurrent exhaustion events for the
+ *  same `(accountId, quotaBucket)` into one operator alert, briefly merges
+ *  non-urgent background wakes (preserving their queues), and clears once on
+ *  account switch or verified recovery. */
+export function createAntigravityAccountQuotaAggregator(opts: {
+  mergeWindowMs?: number;
+  defaultCooldownMs?: number;
+} = {}): AntigravityAccountQuotaAggregator {
+  const mergeWindowMs = Math.max(1, opts.mergeWindowMs ?? DEFAULT_ACCOUNT_EXHAUSTION_MERGE_WINDOW_MS);
+  const defaultCooldownMs = Math.max(1, opts.defaultCooldownMs ?? DEFAULT_ACCOUNT_EXHAUSTION_COOLDOWN_MS);
+  const active = new Map<string, AccountQuotaExhaustionRecord>();
+
+  const makeKey = (accountId: string, quotaBucket: string): string =>
+    `${accountId.trim() || 'default'}|${quotaBucket.trim() || 'usage'}`;
+
+  const getActive = (key: string, nowMs: number): AccountQuotaExhaustionRecord | undefined => {
+    const existing = active.get(key);
+    if (!existing) return undefined;
+    if (nowMs >= existing.resetAtMs) {
+      active.delete(key);
+      return undefined;
+    }
+    return existing;
+  };
+
+  const clearMatching = (accountId: string, quotaBucket?: string): AccountExhaustionResolution => {
+    const acct = accountId.trim() || 'default';
+    const bucket = quotaBucket?.trim();
+    let clearedCount = 0;
+    const affected = new Set<string>();
+    let deferredWakeCount = 0;
+    for (const [key, rec] of active) {
+      if (rec.accountId !== acct) continue;
+      if (bucket !== undefined && rec.quotaBucket !== bucket) continue;
+      active.delete(key);
+      clearedCount += 1;
+      deferredWakeCount += rec.deferredWakeCount;
+      for (const sid of rec.affectedSessionIds) affected.add(sid);
+    }
+    return { clearedCount, affectedSessionIds: [...affected], deferredWakeCount };
+  };
+
+  return {
+    recordExhaustion({ accountId, quotaBucket, sessionId, resetAtMs, episodeKey, nowMs = Date.now() }) {
+      const acct = accountId.trim() || 'default';
+      const bucket = quotaBucket.trim() || 'usage';
+      const key = makeKey(acct, bucket);
+      const validReset = typeof resetAtMs === 'number' && Number.isFinite(resetAtMs) && resetAtMs > nowMs
+        ? resetAtMs
+        : undefined;
+      const existing = getActive(key, nowMs);
+      if (existing) {
+        if (sessionId) existing.affectedSessionIds.add(sessionId);
+        if (episodeKey) existing.episodeKeys.add(episodeKey);
+        if (validReset !== undefined && validReset > existing.resetAtMs) {
+          existing.resetAtMs = validReset;
+        }
+        return { shouldAlert: false, record: existing };
+      }
+      const record: AccountQuotaExhaustionRecord = {
+        accountId: acct,
+        quotaBucket: bucket,
+        firstSeenAtMs: nowMs,
+        resetAtMs: validReset ?? (nowMs + defaultCooldownMs),
+        deferredWakeCount: 0,
+        affectedSessionIds: new Set(sessionId ? [sessionId] : []),
+        episodeKeys: new Set(episodeKey ? [episodeKey] : []),
+      };
+      active.set(key, record);
+      return { shouldAlert: true, record };
+    },
+    shouldMergeBackgroundWake({ accountId, quotaBucket, nowMs = Date.now() }) {
+      const existing = getActive(makeKey(accountId, quotaBucket), nowMs);
+      if (!existing) return { merge: false };
+      const retryAtMs = Math.min(existing.resetAtMs, existing.firstSeenAtMs + mergeWindowMs);
+      if (nowMs >= retryAtMs) return { merge: false };
+      existing.deferredWakeCount += 1;
+      return { merge: true, retryAtMs, deferredWakeCount: existing.deferredWakeCount };
+    },
+    isExhausted({ accountId, quotaBucket, nowMs = Date.now() }) {
+      return getActive(makeKey(accountId, quotaBucket), nowMs);
+    },
+    resolveAccount(accountId, quotaBucket) {
+      return clearMatching(accountId, quotaBucket);
+    },
+    noteAccountSwitch({ toAccountId, quotaBucket }) {
+      return clearMatching(toAccountId, quotaBucket);
+    },
+    reset() {
+      active.clear();
+    },
+  };
+}

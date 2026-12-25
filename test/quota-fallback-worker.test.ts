@@ -329,8 +329,20 @@ describe('daemon quota fallback handoff', () => {
     setup(sessionReply);
     const worker = fakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 });
-    const oldTopic = { rootMessageId: 'om_old_topic', turnId: TURN, updatedAt: new Date().toISOString() };
-    const currentTopic = { rootMessageId: 'om_current_topic', turnId: 'om_current_turn', updatedAt: oldTopic.updatedAt };
+    const oldTopic = {
+      rootMessageId: 'om_old_topic',
+      turnId: TURN,
+      senderOpenId: 'ou_owner',
+      participants: [{ openId: 'ou_owner', isBot: false }],
+      updatedAt: new Date().toISOString(),
+    };
+    const currentTopic = {
+      rootMessageId: 'om_current_topic',
+      turnId: 'om_current_turn',
+      senderOpenId: 'ou_owner',
+      participants: [{ openId: 'ou_owner', isBot: false }],
+      updatedAt: oldTopic.updatedAt,
+    };
     ds.session.replyTargets = { [TURN]: oldTopic, [currentTopic.turnId]: currentTopic };
     __testOnly_setupWorkerHandlers(ds, worker);
     const turnId = source === 'current' ? currentTopic.turnId : TURN;

@@ -194,6 +194,11 @@ describe('non-agy usage-limit dedup and turn-scoped transient 429 cooldowns', ()
       usageLimit: expiredTurn1,
       usageLimitTurnScope: computeUsageLimitTurnScope('turn-1', undefined, 0),
       rateLimitNotifiedKey: usageLimitStateKey(expiredTurn1),
+      activeInteractiveTurn: {
+        turnId: 'turn-2',
+        caller: { requestLarkAppId: app, requestUserOpenId: 'ou_owner', senderType: 'user' },
+        userPrompt: 'retry',
+      },
     };
     setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
     cleanups.push(() => setActiveSessionsRegistry(new Map()));
@@ -335,6 +340,11 @@ describe('non-agy usage-limit dedup and turn-scoped transient 429 cooldowns', ()
       session, larkAppId: app, chatId: session.chatId, chatType: 'group', scope: 'chat',
       worker, workerPort: 9997, workerReady: true, cliReady: true,
       spawnedAt: nowMs - 10_000, lastMessageAt: nowMs - 5_000, lastCliInputTurnId: 'turn-1',
+      activeInteractiveTurn: {
+        turnId: 'turn-1',
+        caller: { requestLarkAppId: app, requestUserOpenId: 'ou_owner', senderType: 'user' },
+        userPrompt: 'check',
+      },
     };
     setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
     cleanups.push(() => setActiveSessionsRegistry(new Map()));
