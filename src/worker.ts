@@ -47445,10 +47445,14 @@ function persistAndPublishDurableClaudeReceipt(receipt: ManagedClaudeSteerReceip
   }
   const saved = receipt.nativeReceipt;
   if (!saved) return;
-  acknowledgeNativeInputConsumed(receipt.item.turnId, 'claude_transcript_user_record', saved.nativeSessionId,
-    saved.nativeTurnId, receipt.item.dispatchAttempt,
-    saved.hostTurnId ? { hostTurnId: saved.hostTurnId, hostDispatchAttempt: saved.hostDispatchAttempt } : undefined,
-    claudeTranscriptFoldedIntoRunningTurn);
+  const host = saved.hostTurnId ? { hostTurnId: saved.hostTurnId, hostDispatchAttempt: saved.hostDispatchAttempt } : undefined;
+  if (claudeTranscriptFoldedIntoRunningTurn) {
+    acknowledgeNativeInputConsumed(receipt.item.turnId, 'claude_transcript_user_record', saved.nativeSessionId,
+      saved.nativeTurnId, receipt.item.dispatchAttempt, host, true);
+  } else {
+    acknowledgeNativeInputConsumed(receipt.item.turnId, 'claude_transcript_user_record', saved.nativeSessionId,
+      saved.nativeTurnId, receipt.item.dispatchAttempt, host);
+  }
   commitConsumedClaudeSteer(receipt);
 }
 
