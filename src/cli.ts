@@ -8833,12 +8833,14 @@ async function cmdSessionSwitchBackend(argv: string[]): Promise<void> {
 }
 
 async function cmdSessionRestart(argv: string[]): Promise<void> {
-  const usage = '用法: botmux session restart <session-id> [--silent]';
+  const usage = '用法: botmux session restart <session-id> [--silent] [--respawn-worker]';
   if (argv.includes('--help') || argv.includes('-h')) {
     console.log(usage);
     return;
   }
-  const ids = argv.filter(arg => arg !== '--silent');
+  const silent = argv.includes('--silent');
+  const respawnWorker = argv.includes('--respawn-worker');
+  const ids = argv.filter(arg => arg !== '--silent' && arg !== '--respawn-worker');
   if (ids.length !== 1 || ids[0].startsWith('-')) throw new Error(usage);
   const session = loadSessions().get(ids[0]);
   if (session?.status !== 'active' || !session.larkAppId) throw new Error('未找到活跃会话');
@@ -8848,7 +8850,10 @@ async function cmdSessionRestart(argv: string[]): Promise<void> {
     `/api/sessions/${encodeURIComponent(session.sessionId)}/restart`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ silent: argv.includes('--silent') }),
+      body: JSON.stringify({
+        silent,
+        ...(respawnWorker ? { respawnWorker: true } : {}),
+      }),
     }, loadDaemonIpcSecret());
   const body = await response.json() as { ok?: boolean; message?: string; error?: string };
   if (!response.ok || !body.ok) throw new Error(body.message ?? body.error ?? `HTTP ${response.status}`);
@@ -10385,7 +10390,7 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
   start       启动 daemon，并启动 mode=auto 的插件 service
               可用 --companion-secret-file <绝对路径> --companion-bot <appId> 开启封闭本机 Companion API
   stop        停止 daemon（默认不停止插件 service；--with-plugin 显式停止 mode=auto 的插件 service）
-  session restart <session-id> [--silent]  重启单个会话，--silent 跳过飞书通知
+  session restart <session-id> [--silent] [--respawn-worker]  重启单个会话；--silent 跳过飞书通知，--respawn-worker 保存未写输入并重建 worker
   restart     重启 daemon（同样接受 --companion-secret-file / --companion-bot；--with-plugin 显式先停再启动 auto service）
   deployment identity|verify --json
               查询构建身份或执行本机配置的部署前验证；必选测试失败时拒绝启动、重启或切换全局命令

@@ -365,6 +365,15 @@ describe('usage-limit sticky state self-heal', () => {
     vi.setSystemTime(new Date(2026, 9, 1));
     const worker = makeFakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 });
+    ds.currentTurnId = 'om_limit_turn_1';
+    ds.session.replyTargets = {
+      om_limit_turn_1: {
+        rootMessageId: 'om_root',
+        senderOpenId: 'ou_owner',
+        participants: [{ openId: 'ou_owner', isBot: false }],
+        updatedAt: new Date().toISOString(),
+      },
+    };
     __testOnly_setupWorkerHandlers(ds, worker);
     const oldBanner = '⚠ Individual quota reached. Resets in 1m.\nError ID: initial\n────\n>\n────\n';
     const detected = detectCliUsageLimit(oldBanner);
@@ -947,6 +956,15 @@ describe('usage-limit sticky state self-heal', () => {
     session.ownerOpenId = 'ou_owner';
     sessionStore.updateSession(session);
     const ds = makeDs({ session, worker, workerPort: 9999 });
+    ds.currentTurnId = 'om_replace_turn_1';
+    ds.session.replyTargets = {
+      om_replace_turn_1: {
+        rootMessageId: 'om_replace_ep',
+        senderOpenId: 'ou_owner',
+        participants: [{ openId: 'ou_owner', isBot: false }],
+        updatedAt: new Date().toISOString(),
+      },
+    };
     __testOnly_setupWorkerHandlers(ds, worker);
 
     const nowMs = Date.now();
@@ -961,6 +979,7 @@ describe('usage-limit sticky state self-heal', () => {
     });
     expect(replies).toHaveLength(1);
 
+    // Same reset window deduplicates the second chat notice while updating active episode metadata.
     await dispatch(worker, {
       type: 'screen_update',
       content: 'quota B',
@@ -970,7 +989,20 @@ describe('usage-limit sticky state self-heal', () => {
         source: 'antigravity-native-log', nativeEpisodeKey: 'log:E1125 00:00:09.000000',
       },
     });
-    expect(replies).toHaveLength(2);
+    expect(replies).toHaveLength(1);
     expect(ds.usageLimit?.nativeEpisodeKey).toBe('log:E1125 00:00:09.000000');
+
+    // A distinct reset window notifies again.
+    await dispatch(worker, {
+      type: 'screen_update',
+      content: 'quota C',
+      status: 'limited',
+      usageLimit: {
+        limited: true, kind: 'usage', retryAtMs: nowMs + 7_200_000, retryLabel: '2h', retryReady: false,
+        source: 'antigravity-native-log', nativeEpisodeKey: 'log:E1125 01:00:00.000000',
+      },
+    });
+    expect(replies).toHaveLength(2);
+    expect(ds.usageLimit?.nativeEpisodeKey).toBe('log:E1125 01:00:00.000000');
   });
 });

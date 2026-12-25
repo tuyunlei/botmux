@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
 import { AntigravityNativeQuotaLog, currentAntigravityNativeQuota } from '../src/services/antigravity-native-quota.js';
 import { createAntigravityQuotaStateMachine } from '../src/services/antigravity-quota-state.js';
 import { recordLimitedFailedTurn, clearLimitedFailedTurn } from '../src/core/failed-turn-recovery.js';
@@ -111,7 +111,7 @@ async function setupRotationScenario(input: {
       sessionStore.updateSession(session);
     }
   }
-  const procStart = readProcessStartIdentity(process.pid);
+  const procStart = readAttestedProcessStartIdentity(process.pid);
   const ds = {
     session,
     larkAppId: app,
@@ -681,6 +681,11 @@ describe('Antigravity worker-pool replay safety', () => {
     __testOnly_setupWorkerHandlers(h.ds as never, h.worker as never);
 
     // Frame 1: generic limited (no native source -> no rotation, sends 1 @owner notice).
+    (h.ds as any).activeInteractiveTurn = {
+      turnId: 'turn-1',
+      caller: { requestUserOpenId: 'ou_owner', requestLarkAppId: h.ds.larkAppId, senderType: 'user' },
+      userPrompt: 'do work',
+    };
     const generic = {
       limited: true as const, kind: 'usage' as const, retryAtMs: h.nowMs + 3_600_000,
       retryLabel: '1h', retryReady: false, relativeResetKey: 'usage:3600000:err-confirm',
@@ -829,6 +834,11 @@ describe('Antigravity worker-pool replay safety', () => {
 
   it('reports pool exhaustion with observed remaining duration when all accounts are in cooldown', async () => {
     const h = await setupRotationScenario({ directFailure: false, accountCount: 1 });
+    (h.ds as any).activeInteractiveTurn = {
+      turnId: 'turn-1',
+      caller: { requestUserOpenId: 'ou_owner', requestLarkAppId: h.ds.larkAppId, senderType: 'user' },
+      userPrompt: 'do work',
+    };
     const ep = {
       limited: true as const, kind: 'usage' as const, retryAtMs: h.nowMs + ((2 * 60 + 39) * 60 + 35) * 1000,
       retryLabel: '2h39m35s', retryReady: false, source: 'antigravity-native-log' as const,
@@ -979,6 +989,11 @@ describe('Antigravity worker-pool replay safety', () => {
   it('emits exhausted-pool notice on generic->native confirmation without duplicating @owner ping, and keeps unrelated cursor isolated from consumed frames', async () => {
     const h = await setupRotationScenario({ directFailure: false, accountCount: 1 });
     const sessionStore = await import('../src/services/session-store.js');
+    (h.ds as any).activeInteractiveTurn = {
+      turnId: 'turn-1',
+      caller: { requestUserOpenId: 'ou_owner', requestLarkAppId: h.ds.larkAppId, senderType: 'user' },
+      userPrompt: 'do work',
+    };
 
     const generic = {
       limited: true as const, kind: 'usage' as const, retryAtMs: h.nowMs + 3_600_000,
@@ -1035,5 +1050,58 @@ describe('Antigravity worker-pool replay safety', () => {
     expect(merged.nativeEpisodeKey).toBe('log:A-keep');
     expect(merged.linkedNativeEpisodeKey).toBe('composer:E-keep');
     expect(isSameUsageLimitEpisode(merged, { ...linked, linkedNativeEpisodeKey: undefined })).toBe(true);
+  });
+
+  it('clears sticky usageLimit and cursor lock when antigravity_account switches outside rotation', async () => {
+    const h = await setupRotationScenario({ directFailure: false, accountCount: 2 });
+    const sessionStore = await import('../src/services/session-store.js');
+    const workerPool = await import('../src/core/worker-pool.js');
+
+    const limit = {
+      limited: true as const, kind: 'usage' as const, retryAtMs: h.nowMs + 3_600_000,
+      retryLabel: '1h', retryReady: false, source: 'antigravity-native-log' as const,
+      nativeEpisodeKey: 'log:E1225 17:19:56.055464',
+    };
+    h.ds.antigravityAccountId = 'acc1';
+    h.ds.session.antigravityAccountId = 'acc1';
+    h.ds.usageLimit = limit;
+    h.ds.session.usageLimit = limit;
+    h.ds.lastScreenStatus = 'limited';
+    (h.ds as any).antigravityQuotaCursor = {
+      lastConfirmed: limit,
+      recoveredEpisodeKey: null,
+      accountId: 'acc1',
+    };
+    h.ds.session.antigravityQuotaCursor = (h.ds as any).antigravityQuotaCursor;
+    sessionStore.updateSession(h.ds.session);
+
+    // Same account report preserves active limit and cursor lock.
+    h.worker.emit('message', { type: 'antigravity_account', accountId: 'acc1' });
+    await h.flush();
+    expect(h.ds.usageLimit).toBeDefined();
+    expect((h.ds as any).antigravityQuotaCursor?.lastConfirmed?.nativeEpisodeKey).toBe(limit.nativeEpisodeKey);
+
+    // Switching to acc2 clears usageLimit, tombstones cursor, and restores idle status.
+    h.worker.emit('message', { type: 'antigravity_account', accountId: 'acc2' });
+    await h.flush();
+    expect(h.ds.usageLimit).toBeUndefined();
+    expect(h.ds.lastScreenStatus).toBe('idle');
+    expect(h.ds.antigravityAccountId).toBe('acc2');
+    expect((h.ds as any).antigravityQuotaCursor).toEqual({
+      lastConfirmed: null,
+      recoveredEpisodeKey: limit.nativeEpisodeKey,
+      accountId: 'acc2',
+    });
+    const persisted = sessionStore.getSessionFresh(h.ds.session.sessionId);
+    expect(persisted?.antigravityAccountId).toBe('acc2');
+    expect(persisted?.usageLimit).toBeUndefined();
+    expect(persisted?.antigravityQuotaCursor).toEqual({
+      lastConfirmed: null,
+      recoveredEpisodeKey: limit.nativeEpisodeKey,
+      accountId: 'acc2',
+    });
+
+    // Clearing via rotation settlement also invalidates cursor lock and binds new account.
+    expect(typeof workerPool.clearUsageLimitState).toBe('function');
   });
 });

@@ -7294,6 +7294,113 @@ describe('POST /api/sessions/:sessionId/restart', () => {
     expect(await res.json()).toMatchObject({ ok: false });
     findSpy.mockRestore();
   });
+
+  it('decides worker respawn cleanly from explicit flag or stalled flush state', () => {
+    expect(workerPool.shouldRespawnWorkerForRestart({ hasLiveWorker: false, respawnWorkerRequested: true, flushStalled: true })).toBe(false);
+    expect(workerPool.shouldRespawnWorkerForRestart({ hasLiveWorker: true })).toBe(false);
+    expect(workerPool.shouldRespawnWorkerForRestart({ hasLiveWorker: true, respawnWorkerRequested: true })).toBe(true);
+    expect(workerPool.shouldRespawnWorkerForRestart({ hasLiveWorker: true, flushStalled: true })).toBe(true);
+  });
+
+  it('rejects non-boolean respawnWorker options with 400', async () => {
+    const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
+      session: { sessionId: 's-bad-opt', cliId: 'codex' },
+      worker: { send: vi.fn(), killed: false },
+      adoptedFrom: undefined,
+    } as any);
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/s-bad-opt/restart`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ respawnWorker: 'yes' }),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ ok: false, error: 'invalid_restart_options' });
+    } finally {
+      findSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    { label: 'explicit respawnWorker flag', body: { respawnWorker: true }, stall: false },
+    { label: 'auto-escalated stalled flush', body: {}, stall: true },
+  ])('retires the live worker and revives through requestSessionRestart ($label)', async ({ body, stall }) => {
+    const send = vi.fn();
+    const worker = { send, killed: false } as any;
+    const ds = {
+      session: { sessionId: 's-respawn', cliId: 'antigravity' },
+      worker,
+      adoptedFrom: undefined,
+      hasHistory: true,
+    } as any;
+    if (stall) {
+      workerPool.recordWorkerFlushWatchdog(worker, {
+        elapsedMs: 31_000,
+        phase: 'prepare-turn-input',
+        headTurnId: 't-stuck',
+      });
+    }
+    const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    const retireSpy = vi.spyOn(workerPool, 'retireWorkerForRespawn').mockImplementation(async target => {
+      target.worker = null;
+      workerPool.clearWorkerFlushWatchdog(worker);
+      return { retired: true, exited: true };
+    });
+    const restartSpy = vi.spyOn(workerPool, 'requestSessionRestart')
+      .mockReturnValue({ attemptId: 'attempt-respawn', joined: false });
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/s-respawn/restart`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        ok: true,
+        sessionId: 's-respawn',
+        cliId: 'antigravity',
+        revived: true,
+        workerRespawned: true,
+      });
+      expect(retireSpy).toHaveBeenCalledWith(ds, stall ? 'stalled_flush_respawn' : 'operator_respawn_worker');
+      expect(restartSpy).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      workerPool.clearWorkerFlushWatchdog(worker);
+      findSpy.mockRestore();
+      retireSpy.mockRestore();
+      restartSpy.mockRestore();
+    }
+  });
+
+  it('returns 502 worker_retire_timeout when the wedged worker refuses to exit', async () => {
+    const worker = { send: vi.fn(), killed: false } as any;
+    const ds = {
+      session: { sessionId: 's-wedge', cliId: 'antigravity' },
+      worker,
+      adoptedFrom: undefined,
+    } as any;
+    const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    const retireSpy = vi.spyOn(workerPool, 'retireWorkerForRespawn').mockResolvedValue({ retired: true, exited: false });
+    const restartSpy = vi.spyOn(workerPool, 'requestSessionRestart');
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/s-wedge/restart`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ respawnWorker: true }),
+      });
+      expect(res.status).toBe(502);
+      expect(await res.json()).toMatchObject({ ok: false, error: 'worker_retire_timeout' });
+      expect(restartSpy).not.toHaveBeenCalled();
+    } finally {
+      findSpy.mockRestore();
+      retireSpy.mockRestore();
+      restartSpy.mockRestore();
+    }
+  });
 });
 
 describe('POST /api/sessions/:sessionId/wake', () => {

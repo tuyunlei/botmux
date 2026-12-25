@@ -3208,7 +3208,7 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // too: they may name a queued execution, but never assert that it has started.
   // The PTY log also belongs to the worker and can fill while its CLI is closing.
   // Side-question results also belong to the worker, without a main-session execution.
-  if (msg.type === 'codex_app_btw_result' || (msg.type === 'error' && msg.workflowLogLimit) || msg.type === 'cli_input_backlog' || msg.type === 'worker_queue_state' || msg.type === 'protected_mcp_call_hold' || msg.type === 'failed_turn_rewind'
+  if (msg.type === 'codex_app_btw_result' || (msg.type === 'error' && msg.workflowLogLimit) || msg.type === 'cli_input_backlog' || msg.type === 'worker_queue_state' || msg.type === 'worker_flush_watchdog' || msg.type === 'protected_mcp_call_hold' || msg.type === 'failed_turn_rewind'
     || msg.type === 'type_ahead_queued' || msg.type === 'type_ahead_delivered' || msg.type === 'type_ahead_turn_dropped'
     || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'steer_progress' || msg.type === 'queued_activation_submitted'
     || msg.type === 'turn_input_superseded' || msg.type === 'turn_native_anchor'
@@ -6574,6 +6574,62 @@ function revokePromptReadiness(opts?: { preserveTraexStartupEvidence?: boolean }
 let promptReadyEdges = 0;
 /** Mutex for async flushPending — prevents concurrent flush loops. */
 let isFlushing = false;
+const TURN_INPUT_PREPARE_TIMEOUT_MS = 30_000;
+const FLUSH_WATCHDOG_MS = 30_000;
+let flushPhase = 'idle';
+let flushHeadTurnId = '-';
+let flushStartedAtMs: number | undefined;
+let flushWatchdogTimer: ReturnType<typeof setTimeout> | undefined;
+let flushWatchdogReported = false;
+let activeAntigravityAccountId: string | undefined;
+
+function startFlushWatchdog(headTurnIdValue: string): void {
+  if (flushWatchdogTimer !== undefined) {
+    clearTimeout(flushWatchdogTimer);
+    flushWatchdogTimer = undefined;
+  }
+  flushStartedAtMs = Date.now();
+  flushHeadTurnId = headTurnIdValue;
+  flushPhase = 'entering';
+  flushWatchdogReported = false;
+  flushWatchdogTimer = setTimeout(() => {
+    flushWatchdogTimer = undefined;
+    if (!isFlushing) return;
+    flushWatchdogReported = true;
+    const elapsedMs = Date.now() - (flushStartedAtMs ?? Date.now());
+    log(
+      `WARN flushPending watchdog: isFlushing held for ${elapsedMs}ms `
+      + `(phase=${flushPhase}, headTurnId=${flushHeadTurnId}, pending=${pendingMessages.length})`,
+    );
+    send({
+      type: 'worker_flush_watchdog',
+      stalled: true,
+      elapsedMs,
+      phase: flushPhase,
+      headTurnId: flushHeadTurnId,
+    });
+  }, FLUSH_WATCHDOG_MS);
+  flushWatchdogTimer.unref?.();
+}
+
+function noteFlushPhase(phase: string, headTurnIdValue?: string): void {
+  flushPhase = phase;
+  if (headTurnIdValue !== undefined) flushHeadTurnId = headTurnIdValue;
+}
+
+function stopFlushWatchdog(): void {
+  if (flushWatchdogTimer !== undefined) {
+    clearTimeout(flushWatchdogTimer);
+    flushWatchdogTimer = undefined;
+  }
+  flushStartedAtMs = undefined;
+  flushPhase = 'idle';
+  flushHeadTurnId = '-';
+  if (flushWatchdogReported) {
+    flushWatchdogReported = false;
+    send({ type: 'worker_flush_watchdog', stalled: false });
+  }
+}
 /** The queued input flushPending took and is writing or settling right now. */
 let cliSubmissionInFlight: {
   item: PendingCliInput;
@@ -17157,6 +17213,7 @@ function classifyUsageLimitWithNativeEvidence(
       ...(outputActive !== undefined ? { outputActive } : {}),
       supportsReadyFooterQuota: supportsAntigravityReadyFooterQuota(lastInitConfig?.cliVersion),
       ...(nativeLogQuota ? { nativeLogQuota } : {}),
+      ...(activeAntigravityAccountId ? { accountId: activeAntigravityAccountId } : {}),
     });
     if (classified.detectedThisTurn) {
       usageLimitTracker.noteTurnDetected();
@@ -48567,6 +48624,9 @@ async function flushPending(): Promise<void> {
   // rejected them as submit_impossible and dropped the dequeued items (#3484).
   const serialRemoteTurns = effectiveBackendType === 'remote-runner';
   isFlushing = true;
+  if (typeof startFlushWatchdog === 'function') {
+    startFlushWatchdog(pendingMessages[0]?.turnId ?? '-');
+  }
   // Mutable: the stale-steer rollback path re-enters the head gates after an
   // async await and refreshes this to the readiness observed then (a
   // prompt-ready edge accepted during settle may have been swallowed by the
@@ -49284,6 +49344,9 @@ async function flushPending(): Promise<void> {
         const generation = cliSpawnGeneration;
         const readiness = promptReadinessRevision;
         const webGeneration = webTerminalInputGeneration;
+        if (typeof noteFlushPhase === 'function') {
+          noteFlushPhase('prepare-turn-input', catalogAdmissionHead.turnId);
+        }
         turnInput = await prepareWorkerTurnInput(lastInitConfig, catalogAdmissionHead.turnId,
           catalogAdmissionHead.dispatchAttempt, catalogAdmissionHead.content);
         if (closeRequested || backend !== contextBackend || generation !== cliSpawnGeneration
@@ -50844,6 +50907,9 @@ async function flushPending(): Promise<void> {
                 steerReceipt = attempt;
               };
               const terminal = async () => {
+              if (typeof noteFlushPhase === 'function') {
+                noteFlushPhase('writing-input', item.turnId ?? '-');
+              }
               const terminalReceipt = await writeAdapter.writeInput(
               frozenInputHandle,
               msg,
@@ -52310,6 +52376,7 @@ async function flushPending(): Promise<void> {
   } finally {
     if (cliSubmissionInFlight) settleSubmission(cliSubmissionInFlight.item);
     isFlushing = false;
+    if (typeof stopFlushWatchdog === 'function') stopFlushWatchdog();
     // A terminal can arrive while the inner drain holds this mutex; its direct
     // re-drive is swallowed. Preserve the last retry when this uncommitted drain
     // exits, including a post-terminal fence refusal in the inner loop.
@@ -62705,12 +62772,15 @@ async function spawnCliBody(
     }
     if (spawnedAntigravityAccountReport && antigravitySpawnStoreOptions
       && !('isReattach' in spawnBackend && spawnBackend.isReattach === true)) {
+      const confirmedAccountId = confirmAntigravitySpawnAccount(
+        antigravitySpawnStoreOptions,
+        spawnedAntigravityAccountReport.accountId,
+      );
+      activeAntigravityAccountId = confirmedAccountId ?? undefined;
+      antigravityQuotaState.noteAccount(confirmedAccountId);
       send({
         type: 'antigravity_account',
-        accountId: confirmAntigravitySpawnAccount(
-          antigravitySpawnStoreOptions,
-          spawnedAntigravityAccountReport.accountId,
-        ),
+        accountId: confirmedAccountId,
         ...(activeRestartAttemptId ? { attemptId: activeRestartAttemptId } : {}),
       });
     }
@@ -70612,6 +70682,7 @@ function turnInputFilesReadable(cfg: Extract<DaemonToWorker, { type: 'init' }>):
 async function prepareWorkerTurnInput(
   cfg: Extract<DaemonToWorker, { type: 'init' }>, turnId: string,
   dispatchAttempt: number | undefined, writeText: string,
+  timeoutMs?: number,
 ): Promise<TurnInputResult> {
   if (!cfg.pluginTurnContext || cfg.promptInjection === 'none'
     || (typeof isRecallTurnId === 'function' && isRecallTurnId(turnId))) return EMPTY_TURN_INPUT;
@@ -70631,17 +70702,35 @@ async function prepareWorkerTurnInput(
     const inlineBudgetMs = cfg.inlineInputBudgetMs ?? cliAdapter?.inlineInputBudgetMs;
     const estimatedInputMs = backend && cliAdapter?.estimateInputMs
       ? cliAdapter.estimateInputMs(writeText, adapterInputHandle(backend)) : undefined;
+    const effectiveTimeoutMs = timeoutMs ?? (typeof TURN_INPUT_PREPARE_TIMEOUT_MS === 'number'
+      ? TURN_INPUT_PREPARE_TIMEOUT_MS
+      : 30_000);
     const value = await new Promise<string>(resolve => {
       const fallback = JSON.stringify(unavailable);
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (text: string) => {
         if (!pendingTurnInput.has(requestId)) return;
         pendingTurnInput.delete(requestId);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
         process.off('disconnect', onDisconnect);
         resolve(typeof text === 'string' && parseTurnInputResult(text) ? text : fallback);
       };
       const onDisconnect = () => finish(fallback);
       pendingTurnInput.set(requestId, finish);
       process.once('disconnect', onDisconnect);
+      if (Number.isFinite(effectiveTimeoutMs) && effectiveTimeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (!pendingTurnInput.has(requestId)) return;
+          if (typeof log === 'function') {
+            log(`WARN turn_input_request timed out after ${effectiveTimeoutMs}ms (turnId=${turnId}, requestId=${requestId.slice(0, 8)}); falling back to unavailable`);
+          }
+          finish(fallback);
+        }, effectiveTimeoutMs);
+        timer.unref?.();
+      }
       try {
         if (!process.connected) return finish(fallback);
         send({ type: 'turn_input_request', requestId, turnId, dispatchAttempt, transport: {
@@ -70690,8 +70779,8 @@ function send(msg: WorkerToDaemon, origin?: CapturedSessionOrigin, callback?: (e
     return;
   }
   // Once init is done, every message goes out behind the backlog it was sent under.
-  if (publishedCliInputBacklog !== undefined && msg.type !== 'cli_input_backlog' && msg.type !== 'worker_queue_state') publishCliInputBacklog();
-  if (publishedWorkerQueueState !== undefined && msg.type !== 'worker_queue_state' && msg.type !== 'cli_input_backlog') publishWorkerQueueState();
+  if (publishedCliInputBacklog !== undefined && msg.type !== 'cli_input_backlog' && msg.type !== 'worker_queue_state' && msg.type !== 'worker_flush_watchdog') publishCliInputBacklog();
+  if (publishedWorkerQueueState !== undefined && msg.type !== 'worker_queue_state' && msg.type !== 'cli_input_backlog' && msg.type !== 'worker_flush_watchdog') publishWorkerQueueState();
   if (closeRequested && msg.type === 'final_output') {
     log('Dropped final_output after close fence');
     return;
@@ -72331,10 +72420,12 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       if (typeof restoreManagedClaudeSteerAttempts === 'function') restoreManagedClaudeSteerAttempts(msg);
       resetFollowUpReplyStateForInit();
       resetFoldBackgroundUpdatesStateForInit();
+      activeAntigravityAccountId = msg.cliId === 'antigravity' ? msg.antigravityAccountId : undefined;
       antigravityQuotaState.restore({
         history: msg.antigravityQuotaHistory,
         activeQuota: msg.antigravityActiveQuota,
         cursor: msg.antigravityQuotaCursor,
+        ...(activeAntigravityAccountId ? { accountId: activeAntigravityAccountId } : {}),
       });
       activeTransientRateLimit = undefined;
       kimiCacheExpiryAutoCompact = msg.kimiCacheExpiryAutoCompact === true;

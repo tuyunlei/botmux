@@ -3138,6 +3138,7 @@ type DaemonToWorkerBase =
       antigravityQuotaHistory?: readonly CliUsageLimitState[];
       antigravityActiveQuota?: CliUsageLimitState;
       antigravityQuotaCursor?: import('./services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor;
+      antigravityAccountId?: string;
     }
     & { reconcileQueuedActivation?: import('./services/queued-activation-reconcile.js').ReconcileQueuedActivationHint }
   /** `model` rides along on every turn for the SAME reason the restart IPC carries
@@ -3667,6 +3668,10 @@ export type WorkerToDaemonBase =
    *  coalesced message count) and earliest entry `enqueuedAt` (epoch ms, or
    *  null when empty / untimestamped). */
   | { type: 'worker_queue_state'; pendingCount: number; oldestEnqueuedAt: number | null; queueHandoffId?: string }
+  /** Diagnostic edge emitted only when `flushPending` holds `isFlushing` past
+   *  the watchdog threshold, and cleared when that flush exits. */
+  | { type: 'worker_flush_watchdog'; stalled: true; elapsedMs: number; phase?: string; headTurnId?: string }
+  | { type: 'worker_flush_watchdog'; stalled: false }
   /** Native write observation, not an admission or completion receipt.
    * rawWithFollowUp marks the slash write before its bundled prompt, which may share the same id. */
   | { type: 'turn_execution_started'; turnId: string; dispatchAttempt?: number; startedAtMs: number; rawWithFollowUp?: true }

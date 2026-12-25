@@ -129,8 +129,8 @@ import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-prog
 import { executionDisplayTurnId, sessionExecutionActivity, sessionExecutionSource } from './session-execution-activity.js';
 import { streamCardExecutionLabel } from './stream-card-activity.js';
 import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './session-waiting.js';
-import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog } from './cli-input-backlog.js';
-export { recordWorkerCliInputBacklog } from './cli-input-backlog.js';
+import { clearWorkerCliInputBacklog, clearWorkerFlushWatchdog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog, recordWorkerFlushWatchdog } from './cli-input-backlog.js';
+export { clearWorkerFlushWatchdog, getWorkerFlushWatchdog, recordWorkerCliInputBacklog, recordWorkerFlushWatchdog } from './cli-input-backlog.js';
 import { clearWorkerQueueState, composeSessionQueueState, recordWorkerQueueState } from './session-queue-state.js';
 import { sessionCloseBusyState, type SessionCloseBusyState } from './session-close-busy.js';
 import { hasQueuedCardCommand } from './card-command-queue-state.js';
@@ -269,7 +269,7 @@ import {
   createQuotaNotificationLedger,
   decideAuxNoticeDelivery,
 } from './aux-notice-gate.js';
-import { createAntigravityAccountQuotaAggregator } from '../services/antigravity-quota-state.js';
+import { createAntigravityAccountQuotaAggregator, invalidateAntigravityQuotaCursorForAccountSwitch } from '../services/antigravity-quota-state.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER, type WorkerStderrRing } from './worker-stderr-ring.js';
 import * as sessionStore from '../services/session-store.js';
 import { bindActiveTaskRunAnchor, clearActiveTaskRunAnchor, getScheduleAuthorityRecord } from './scheduler.js';
@@ -13208,6 +13208,46 @@ export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void
   }
 }
 
+export function shouldRespawnWorkerForRestart(opts: {
+  hasLiveWorker: boolean;
+  respawnWorkerRequested?: boolean;
+  flushStalled?: boolean;
+}): boolean {
+  if (!opts.hasLiveWorker) return false;
+  return Boolean(opts.respawnWorkerRequested || opts.flushStalled);
+}
+
+/** Retire a live worker process so its SIGTERM handler persists unwritten
+ *  inputs, then wait (bounded by the kill backstop) for the process to exit
+ *  before the caller starts a replacement worker via `requestSessionRestart`. */
+export async function retireWorkerForRespawn(
+  ds: DaemonSession,
+  reason: string,
+  waitTimeoutMs: number = WORKER_SIGKILL_BACKSTOP_MS + 500,
+): Promise<{ retired: boolean; exited: boolean }> {
+  const w = ds.worker;
+  if (!w || w.killed) return { retired: false, exited: true };
+  retireWorkerProcessOnly(ds, reason);
+  if (w.exitCode !== null || w.signalCode !== null || typeof w.once !== 'function') {
+    return { retired: true, exited: true };
+  }
+  const exited = await new Promise<boolean>(resolve => {
+    let settled = false;
+    const finish = (value: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      w.off?.('exit', onExit);
+      resolve(value);
+    };
+    const onExit = (): void => finish(true);
+    const timer = setTimeout(() => finish(w.exitCode !== null || w.signalCode !== null), waitTimeoutMs);
+    timer.unref?.();
+    w.once('exit', onExit);
+  });
+  return { retired: true, exited };
+}
+
 function clearTransferWorkerState(
   ds: DaemonSession,
   worker: ChildProcess | null,
@@ -22628,6 +22668,7 @@ function settleWorkerCliInputBacklog(
   options: { notify: boolean; ownedByDeliveryTracker: ReadonlySet<string> },
 ): void {
   const backlog = clearWorkerCliInputBacklog(worker);
+  clearWorkerFlushWatchdog(worker);
   const turnId = backlog?.writingTurnId;
   const dispatchAttempt = backlog?.writingDispatchAttempt;
   clearWorkerQueueState(worker);
@@ -32831,6 +32872,9 @@ function forkWorkerPrepared(
       ...((ds.antigravityQuotaCursor ?? ds.session.antigravityQuotaCursor) !== undefined
         ? { antigravityQuotaCursor: ds.antigravityQuotaCursor ?? ds.session.antigravityQuotaCursor }
         : {}),
+      ...((ds.antigravityAccountId ?? ds.session.antigravityAccountId) !== undefined
+        ? { antigravityAccountId: ds.antigravityAccountId ?? ds.session.antigravityAccountId }
+        : {}),
     } : {}),
     cliRuntime: agentCfg.cliRuntime,
     cliPathOverride: agentCfg.cliPathOverride,
@@ -35180,6 +35224,8 @@ function setupWorkerHandlers(
         const prevConsumed = ds.session.consumedAntigravityQuotaKeys;
         const prevHistory = ds.antigravityQuotaHistory;
         const prevSessionHistory = ds.session.antigravityQuotaHistory;
+        const prevCursor = ds.antigravityQuotaCursor;
+        const prevSessionCursor = ds.session.antigravityQuotaCursor;
         const prevLimit = ds.usageLimit;
         const prevSessionLimit = ds.session.usageLimit;
 
@@ -35191,6 +35237,14 @@ function setupWorkerHandlers(
 
         ds.antigravityAccountId = accountId;
         ds.session.antigravityAccountId = accountId;
+        const nextCursor = invalidateAntigravityQuotaCursorForAccountSwitch(
+          prevCursor ?? prevSessionCursor,
+          accountId,
+        );
+        if (nextCursor) {
+          ds.antigravityQuotaCursor = nextCursor;
+          ds.session.antigravityQuotaCursor = nextCursor;
+        }
         ds.session.consumedAntigravityQuotaKeys = appendConsumedAntigravityQuotaKeys(
           prevConsumed,
           episodesToConsume,
@@ -35213,6 +35267,8 @@ function setupWorkerHandlers(
           ds.session.consumedAntigravityQuotaKeys = prevConsumed;
           ds.antigravityQuotaHistory = prevHistory;
           ds.session.antigravityQuotaHistory = prevSessionHistory;
+          ds.antigravityQuotaCursor = prevCursor;
+          ds.session.antigravityQuotaCursor = prevSessionCursor;
           ds.usageLimit = prevLimit;
           ds.session.usageLimit = prevSessionLimit;
           logger.warn(`[${t}] Failed to settle account/usage limit after antigravity rotation: ${err?.message ?? err}`);
@@ -37049,6 +37105,23 @@ function setupWorkerHandlers(
             // a different id while still reporting the current queue contents.
             ds.queueHandoff = undefined;
           }
+        }
+        break;
+      }
+      case 'worker_flush_watchdog': {
+        if (ds.worker !== worker) break;
+        if (msg.stalled) {
+          recordWorkerFlushWatchdog(worker, {
+            elapsedMs: msg.elapsedMs,
+            ...(msg.phase ? { phase: msg.phase } : {}),
+            ...(msg.headTurnId ? { headTurnId: msg.headTurnId } : {}),
+          });
+          logger.warn(
+            `[${t}] Worker flush watchdog stalled for ${msg.elapsedMs}ms `
+            + `(phase=${msg.phase ?? 'unknown'}, headTurnId=${msg.headTurnId ?? '-'})`,
+          );
+        } else {
+          clearWorkerFlushWatchdog(worker);
         }
         break;
       }
@@ -39185,8 +39258,58 @@ function setupWorkerHandlers(
           ds.antigravityRotation.workerReportedAccountId = msg.accountId;
           break;
         }
+        const prevAccountId = ds.antigravityAccountId
+          ?? ds.session.antigravityAccountId
+          ?? (ds.antigravityQuotaCursor ?? ds.session.antigravityQuotaCursor)?.accountId;
         const observedAccountId = msg.accountId ?? undefined;
+        const accountChanged = Boolean(
+          prevAccountId
+          && observedAccountId
+          && prevAccountId !== observedAccountId,
+        );
+        const prevCursor = ds.antigravityQuotaCursor;
+        const prevSessionCursor = ds.session.antigravityQuotaCursor;
+        const prevSessionAccount = ds.session.antigravityAccountId;
+        const nextCursor = accountChanged
+          ? invalidateAntigravityQuotaCursorForAccountSwitch(
+            prevCursor ?? prevSessionCursor,
+            observedAccountId,
+          )
+          : undefined;
         ds.antigravityAccountId = observedAccountId;
+        if (accountChanged && observedAccountId !== undefined) {
+          if (nextCursor) {
+            ds.antigravityQuotaCursor = nextCursor;
+            ds.session.antigravityQuotaCursor = nextCursor;
+          }
+          ds.session.antigravityAccountId = observedAccountId;
+          let clearedLimit = false;
+          if (ds.usageLimit) {
+            try {
+              clearUsageLimitState(ds);
+              clearedLimit = true;
+            } catch (err: any) {
+              ds.antigravityQuotaCursor = prevCursor;
+              ds.session.antigravityQuotaCursor = prevSessionCursor;
+              ds.session.antigravityAccountId = prevSessionAccount;
+              logger.warn(`[${t}] Failed to clear usage limit on Antigravity account switch: ${err?.message ?? err}`);
+              break;
+            }
+          }
+          if (!clearedLimit) {
+            sessionStore.updateSession(ds.session);
+          }
+          getAntigravityAccountQuotaAggregator().noteAccountSwitch({
+            fromAccountId: prevAccountId,
+            toAccountId: observedAccountId,
+          });
+          if (ds.lastScreenStatus === 'limited') {
+            ds.lastScreenStatus = 'idle';
+            stampIdleSinceAt(ds, 'limited');
+            publishWaitingStateChange(ds);
+          }
+          break;
+        }
         if (ds.session.antigravityAccountId !== observedAccountId) {
           ds.session.antigravityAccountId = observedAccountId;
           sessionStore.updateSession(ds.session);
@@ -52238,6 +52361,9 @@ function forkAdoptWorkerUnmetered(
       antigravityActiveQuota: ds.usageLimit,
       ...((ds.antigravityQuotaCursor ?? ds.session.antigravityQuotaCursor) !== undefined
         ? { antigravityQuotaCursor: ds.antigravityQuotaCursor ?? ds.session.antigravityQuotaCursor }
+        : {}),
+      ...((ds.antigravityAccountId ?? ds.session.antigravityAccountId) !== undefined
+        ? { antigravityAccountId: ds.antigravityAccountId ?? ds.session.antigravityAccountId }
         : {}),
     } : {}),
     codexProfile: agentCfg.codexProfile,

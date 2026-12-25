@@ -477,7 +477,7 @@ import {
   updateTaskWithOptionalPrecondition,
   type SchedulePreconditionMutation,
 } from './schedule-precondition-config.js';
-import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
+import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getWorkerFlushWatchdog, retireWorkerForRespawn, shouldRespawnWorkerForRestart, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
 import { legacyTMatesResidualForRow } from './legacy-tmates.js';
 import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import { QODER_PERMISSION_MODES, normalizeQoderModeInput } from '../services/qoder-live-notifications.js';
@@ -5563,15 +5563,16 @@ ipcRoute('POST', '/api/sessions/:sessionId/mode', async (req, res, params) => {
 });
 
 ipcRoute('POST', '/api/sessions/:sessionId/restart', async (req, res, params) => {
-  const body = await readJsonBodyOrBadJson<{ silent?: boolean }>(req, res, 1024);
+  const body = await readJsonBodyOrBadJson<{ silent?: boolean; respawnWorker?: boolean }>(req, res, 1024);
   if (body === BAD_JSON) return;
   if (!body || typeof body !== 'object' || Array.isArray(body)
-    || (body.silent !== undefined && typeof body.silent !== 'boolean')) {
+    || (body.silent !== undefined && typeof body.silent !== 'boolean')
+    || (body.respawnWorker !== undefined && typeof body.respawnWorker !== 'boolean')) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_restart_options' });
   }
   const initial = findActiveBySessionId(params.sessionId);
   if (!initial) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
-  return withBotTurnMutation(initial.larkAppId, () => {
+  return withBotTurnMutation(initial.larkAppId, async () => {
   const ds = findActiveBySessionId(params.sessionId);
   if (!ds) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
   if (isSessionTransferring(ds)) {
@@ -5611,6 +5612,46 @@ ipcRoute('POST', '/api/sessions/:sessionId/restart', async (req, res, params) =>
   }
   const cliId = ds.session.cliId ?? 'unknown';
   const sessionId = params.sessionId;
+  const hasLiveWorker = Boolean(ds.worker && !ds.worker.killed);
+  const flushStall = getWorkerFlushWatchdog(ds);
+  const respawnForRestart = shouldRespawnWorkerForRestart({
+    hasLiveWorker,
+    respawnWorkerRequested: body.respawnWorker === true,
+    flushStalled: flushStall !== undefined,
+  });
+  if (respawnForRestart) {
+    if (flushStall && body.respawnWorker !== true) {
+      logger.warn(
+        `[restart] Escalating session ${sessionId} restart to worker respawn after stalled flush `
+        + `(elapsedMs=${flushStall.elapsedMs}, phase=${flushStall.phase ?? 'unknown'}, headTurnId=${flushStall.headTurnId ?? '-'})`,
+      );
+    }
+    const retired = await retireWorkerForRespawn(
+      ds,
+      body.respawnWorker === true ? 'operator_respawn_worker' : 'stalled_flush_respawn',
+    );
+    if (retired.retired && !retired.exited) {
+      return jsonRes(res, 502, { ok: false, error: 'worker_retire_timeout' });
+    }
+    const current = findActiveBySessionId(sessionId);
+    if (!current) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+    if (isSessionTransferring(current)) {
+      return jsonRes(res, 409, { ok: false, error: 'session_transferring' });
+    }
+    if (isSessionRestartInFlight(current)) {
+      return jsonRes(res, 409, {
+        ok: false,
+        error: 'restart_in_progress',
+        message: t('cmd.restart.busy', undefined, localeForBot(current.larkAppId)),
+      });
+    }
+    const restart = requestSessionRestart(current, dashboardRestartObserver(current, body.silent === true), { allowUnconfirmedActivationReplay: true });
+    if (!restart) return jsonRes(res, 409, { ok: false, error: 'session_transferring' });
+    if (restart.startFailure) {
+      return jsonRes(res, 502, { ok: false, error: ipcErrorText(restart.startFailure.error) });
+    }
+    return jsonRes(res, 200, { ok: true, sessionId, cliId, revived: true, workerRespawned: true });
+  }
   // Live worker → in-place CLI restart (kills the CLI, respawns with --resume);
   // 捎带最新 per-bot env：dashboard 改完 env 后重启才真正生效（与 /restart 同逻辑）。
   // Worker gone but the session still active (idle-suspended over the per-bot
@@ -5622,7 +5663,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/restart', async (req, res, params) =>
   // workerReady fence (#1863); and a worker-less restart first tears down a
   // still-alive pane, so the revive is a real relaunch rather than a reattach
   // to the wedged CLI — and its result can update the status card.
-  const revived = !ds.worker || ds.worker.killed;
+  const revived = !hasLiveWorker;
   const restart = requestSessionRestart(ds, dashboardRestartObserver(ds, body.silent === true), { allowUnconfirmedActivationReplay: true });
   if (!restart) return jsonRes(res, 409, { ok: false, error: 'session_transferring' });
   if (restart.startFailure) {

@@ -3,6 +3,7 @@ import {
   createAntigravityAccountQuotaAggregator,
   createAntigravityQuotaStateMachine,
   deriveLegacyAntigravityQuotaCursor,
+  invalidateAntigravityQuotaCursorForAccountSwitch,
 } from '../src/services/antigravity-quota-state.js';
 import type { AntigravityNativeQuotaRefusal } from '../src/services/antigravity-native-quota.js';
 import { createUsageLimitTracker } from '../src/utils/usage-limit-tracker.js';
@@ -691,5 +692,138 @@ describe('createAntigravityAccountQuotaAggregator', () => {
       accountId: 'acc-old', quotaBucket: 'usage', sessionId: 's3', resetAtMs: T0 + 120_000, nowMs: T0 + 70_000,
     }).shouldAlert).toBe(true);
     expect(agg.isExhausted({ accountId: 'acc-old', quotaBucket: 'usage', nowMs: T0 + 120_000 })).toBeUndefined();
+  });
+
+  it('invalidates retained lastConfirmed on account switch across restore, classify, and noteAccount', () => {
+    const sm = createAntigravityQuotaStateMachine();
+    const nativeA = logRefusal('E1225 17:19:56.055464', '1h', 1);
+    const banner = `${QUOTA_LINE('1h')}\nError ID: err-acct${FOOTER_READY}`;
+    const bannerNoFooter = `${QUOTA_LINE('1h')}\nError ID: err-acct${FOOTER_LESS}`;
+
+    sm.beginTurn('', T0);
+    const initial = sm.classify({
+      screen: bannerNoFooter,
+      nativeViewportCaptured: true,
+      runtimeStatus: 'idle',
+      supportsReadyFooterQuota: true,
+      nativeLogQuota: nativeA,
+      accountId: 'acc1',
+      nowMs: T0,
+    });
+    expect(initial.status).toBe('limited');
+    const savedCursor = sm.exportCursor();
+    expect(savedCursor.accountId).toBe('acc1');
+    expect(savedCursor.lastConfirmed?.nativeEpisodeKey).toBe(nativeA.nativeEpisodeKey);
+
+    // Same account restore keeps ready-footer retention active.
+    const sameAccount = createAntigravityQuotaStateMachine();
+    sameAccount.restore({ history: sm.exportHistory(), activeQuota: initial.usageLimit, cursor: savedCursor, accountId: 'acc1' });
+    const retained = sameAccount.classify({
+      screen: banner,
+      nativeViewportCaptured: true,
+      runtimeStatus: 'idle',
+      supportsReadyFooterQuota: true,
+      accountId: 'acc1',
+      nowMs: T0 + 60_000,
+    });
+    expect(retained.status).toBe('limited');
+
+    // Different account restore invalidates lastConfirmed and tombstones the old episode.
+    const switchedRestore = createAntigravityQuotaStateMachine();
+    switchedRestore.restore({ history: sm.exportHistory(), activeQuota: initial.usageLimit, cursor: savedCursor, accountId: 'acc2' });
+    expect(switchedRestore.exportCursor()).toMatchObject({
+      lastConfirmed: null,
+      recoveredEpisodeKey: nativeA.nativeEpisodeKey,
+      accountId: 'acc2',
+    });
+    const afterRestore = switchedRestore.classify({
+      screen: banner,
+      nativeViewportCaptured: true,
+      runtimeStatus: 'idle',
+      supportsReadyFooterQuota: true,
+      accountId: 'acc2',
+      nowMs: T0 + 60_000,
+    });
+    expect(afterRestore.status).toBe('idle');
+    expect(afterRestore.usageLimitRecovery).toBe('antigravity-ready-composer');
+
+    // Old native log episode from acc1 stays suppressed, while a new episode on acc2 still fires.
+    const nativeB = logRefusal('E1225 18:45:00.000000', '2h', 2);
+    const bannerB = `${QUOTA_LINE('2h')}\nError ID: err-b${FOOTER_LESS}`;
+    const suppressedOld = switchedRestore.classify({
+      screen: bannerNoFooter,
+      nativeViewportCaptured: true,
+      runtimeStatus: 'idle',
+      supportsReadyFooterQuota: true,
+      nativeLogQuota: nativeA,
+      accountId: 'acc2',
+      nowMs: T0 + 61_000,
+    });
+    expect(suppressedOld.status).toBe('idle');
+    const newEpisode = switchedRestore.classify({
+      screen: bannerB,
+      nativeViewportCaptured: true,
+      runtimeStatus: 'idle',
+      supportsReadyFooterQuota: true,
+      nativeLogQuota: nativeB,
+      accountId: 'acc2',
+      nowMs: T0 + 62_000,
+    });
+    expect(newEpisode.status).toBe('limited');
+    expect(switchedRestore.exportCursor().accountId).toBe('acc2');
+
+    // Switching accounts in classify() and noteAccount() clears stale lock immediately.
+    const classifySwitch = createAntigravityQuotaStateMachine();
+    classifySwitch.restore({ history: sm.exportHistory(), activeQuota: initial.usageLimit, cursor: savedCursor });
+    const recoveredOnClassify = classifySwitch.classify({
+      screen: banner,
+      nativeViewportCaptured: true,
+      runtimeStatus: 'idle',
+      supportsReadyFooterQuota: true,
+      accountId: 'acc2',
+      nowMs: T0 + 70_000,
+    });
+    expect(recoveredOnClassify.status).toBe('idle');
+    expect(classifySwitch.exportCursor()).toMatchObject({
+      lastConfirmed: null,
+      recoveredEpisodeKey: nativeA.nativeEpisodeKey,
+      accountId: 'acc2',
+    });
+
+    const noteSwitch = createAntigravityQuotaStateMachine();
+    noteSwitch.restore({ history: sm.exportHistory(), activeQuota: initial.usageLimit, cursor: savedCursor });
+    expect(noteSwitch.noteAccount('acc1')).toBe(false);
+    expect(noteSwitch.noteAccount('acc2')).toBe(true);
+    expect(noteSwitch.noteAccount('acc2')).toBe(false);
+    expect(noteSwitch.exportCursor()).toMatchObject({
+      lastConfirmed: null,
+      recoveredEpisodeKey: nativeA.nativeEpisodeKey,
+      accountId: 'acc2',
+    });
+
+    // Legacy cursor without accountId stays valid on first account binding, then clears on switch.
+    const legacyCursor = { lastConfirmed: initial.usageLimit!, recoveredEpisodeKey: null, retiredNativeLogKeys: ['log:retired-1'] };
+    const legacy = createAntigravityQuotaStateMachine();
+    legacy.restore({ cursor: legacyCursor, accountId: 'acc1' });
+    expect(legacy.classify({
+      screen: banner,
+      nativeViewportCaptured: true,
+      runtimeStatus: 'idle',
+      supportsReadyFooterQuota: true,
+      accountId: 'acc1',
+      nowMs: T0 + 10_000,
+    }).status).toBe('limited');
+    expect(legacy.noteAccount('acc2')).toBe(true);
+    expect(invalidateAntigravityQuotaCursorForAccountSwitch(legacyCursor, 'acc2')).toEqual({
+      lastConfirmed: null,
+      recoveredEpisodeKey: nativeA.nativeEpisodeKey,
+      retiredNativeLogKeys: ['log:retired-1'],
+      accountId: 'acc2',
+    });
+    expect(invalidateAntigravityQuotaCursorForAccountSwitch(undefined, 'acc2')).toBeUndefined();
+    expect(invalidateAntigravityQuotaCursorForAccountSwitch(
+      { lastConfirmed: null, recoveredEpisodeKey: 'log:x', accountId: 'acc2' },
+      'acc2',
+    )).toBeUndefined();
   });
 });
