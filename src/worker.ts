@@ -56317,7 +56317,7 @@ async function spawnCliBody(
     ownerChooserLastRecoveryRequest = undefined;
     usageLimitTracker.beginTurn(currentUsageLimitSnapshot());
     claudeQuotaRuntime = `${claudeQuotaWorkerInstance}:${spawnGeneration}`;
-    sendClaudeQuota({ kind: 'observe', runtime: claudeQuotaRuntime });
+    if (typeof sendClaudeQuota === 'function') sendClaudeQuota({ kind: 'observe', runtime: claudeQuotaRuntime });
   }
   bytedcliColdSandboxGeneration = undefined;
   localProtectedMcpContainmentActiveCapabilityIds = [];
