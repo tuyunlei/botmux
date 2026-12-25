@@ -3032,7 +3032,7 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
   const producer = hasProducer ? new WorkerOutputJournal(dataDir, appId, session.sessionId) : undefined;
   const fileCopy = new Map(producer?.readPending().map(snapshot => [snapshot.id, snapshot] as const));
   if (fileCopy.size === 0 && !unsettled) return;
-  const removeProducerCopy = (record: OutputDeliveryRecord): void => {
+  const removeProducerCopy = (record: Pick<OutputDeliveryRecord, 'id' | 'fingerprint'>): void => {
     const copy = fileCopy.get(record.id);
     if (!copy || copy.fingerprint !== record.fingerprint || !owns()) return;
     try { producer?.remove(copy); }
@@ -3060,6 +3060,10 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
   for (const snapshot of fileCopy.values()) {
     const output = snapshot.output;
     if (output.sessionId !== session.sessionId || output.codexAppSettlement) continue;
+    if (isTriggerOutputSuppressed(ds, output)) {
+      removeProducerCopy(snapshot);
+      continue;
+    }
     const sink = journal.sink(session.sessionId, output.turnId);
     if (sink?.kind !== 'im' || !sink.answerRequired) continue;
     const recorded = journal.read(snapshot.id);
@@ -3109,6 +3113,7 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
     await coordinator.deliver(record, {
       owns,
       process: async (stored, control) => {
+        if (isTriggerOutputSuppressed(ds, stored.output)) return { status: 'suppressed' };
         if (control.record.sink.kind === 'im' && control.record.sink.recoverEmptyReply) {
           control = guardRecoveredImOutput(ds, control);
         }
