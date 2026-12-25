@@ -347,7 +347,7 @@ describe('streaming card 429 backoff and deliverFinalOutput #6060 compatibility 
     ds.session.ownerOpenId = 'ou_human_owner_001';
     ds.session.turnReplyContexts = {
       om_turn_6060: {
-        target: { mode: 'reply', anchorMessageId: 'om_root_stream', replyInThread: true },
+        target: { mode: 'thread', rootMessageId: 'om_root_stream' },
         requesterOpenId: 'ou_human_owner_001',
         requesterIsBot: false,
         replyTargetSenderOpenId: 'ou_human_owner_001',
@@ -446,7 +446,7 @@ describe('streaming card 429 backoff and deliverFinalOutput #6060 compatibility 
     ds.session.ownerOpenId = 'ou_human_owner_001';
     ds.session.turnReplyContexts = {
       om_turn_6060_u: {
-        target: { mode: 'reply', anchorMessageId: 'om_root_stream', replyInThread: true },
+        target: { mode: 'thread', rootMessageId: 'om_root_stream' },
         requesterOpenId: 'ou_human_owner_001',
         requesterIsBot: false,
         replyTargetSenderOpenId: 'ou_human_owner_001',
