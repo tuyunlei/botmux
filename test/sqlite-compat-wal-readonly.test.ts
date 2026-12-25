@@ -19,7 +19,7 @@ function runNativeBun(body: string): void {
   const source = `
     import assert from 'node:assert/strict';
     import { execFileSync } from 'node:child_process';
-    import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+    import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
     import { join } from 'node:path';
     import { Database } from 'bun:sqlite';
     import { openDatabaseSync, openDatabaseSyncNow, openDatabaseSyncOrThrow } from ${JSON.stringify(join(process.cwd(), 'src/services/sqlite-compat.ts'))};
@@ -225,6 +225,115 @@ describe.skipIf(!['darwin', 'linux'].includes(process.platform) || !hasSystemSql
           chmodSync(roDirDb, 0o644);
           chmodSync(roDirDb + '-wal', 0o644);
           chmodSync(roDirDb + '-shm', 0o644);
+        }
+
+        // 6. Healthy WAL database with uncheckpointed WAL frames + both sidecars:
+        //    read-only open -> SELECT -> close must NOT checkpoint or mutate main bytes / mtime / -wal size.
+        const healthyWal = join(directory, 'healthy-uncheckpointed.sqlite');
+        {
+          const writer = new Database(healthyWal);
+          writer.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT);');
+          const insert = writer.prepare('INSERT INTO t(body) VALUES (?)');
+          for (let i = 0; i < 16; i++) insert.run('row-' + i + '-' + 'x'.repeat(256));
+          // Keep an uncheckpointed WAL file with both sidecars intact by closing via another connection or leaving WAL frames.
+          const readerPin = new Database(healthyWal, { readonly: true });
+          readerPin.exec('BEGIN');
+          readerPin.prepare('SELECT count(*) FROM t').get();
+          writer.close(true);
+          readerPin.exec('ROLLBACK');
+          readerPin.close(true);
+        }
+        assert.equal(existsSync(healthyWal + '-wal'), true);
+        assert.equal(existsSync(healthyWal + '-shm'), true);
+        const walBefore = statSync(healthyWal + '-wal').size;
+        assert.ok(walBefore > 0, 'expected non-empty uncheckpointed -wal before read-only probe');
+        const mainBytesBefore = readFileSync(healthyWal);
+        const mainMtimeBefore = statSync(healthyWal).mtimeMs;
+        await new Promise(resolve => setTimeout(resolve, 25));
+        {
+          const ro = openDatabaseSyncOrThrow(healthyWal, { readOnly: true });
+          try {
+            const countRow = ro.prepare('SELECT count(*) AS n FROM t').get();
+            assert.deepEqual(countRow, { n: 16 });
+            assert.throws(() => ro.prepare("INSERT INTO t(body) VALUES ('forbidden')").run(), /readonly|SQLITE_READONLY/i);
+          } finally {
+            ro.close();
+          }
+        }
+        assert.equal(Buffer.compare(readFileSync(healthyWal), mainBytesBefore), 0, 'read-only close must not modify main db bytes');
+        assert.equal(statSync(healthyWal).mtimeMs, mainMtimeBefore, 'read-only close must not modify main db mtime');
+        assert.equal(statSync(healthyWal + '-wal').size, walBefore, 'read-only close must not checkpoint/truncate -wal');
+
+        // Also when only -shm is missing (non-empty -wal present in writable dir), native readonly must not checkpoint on close.
+        unlinkSync(healthyWal + '-shm');
+        const mainBytesBeforeNoShm = readFileSync(healthyWal);
+        const mainMtimeBeforeNoShm = statSync(healthyWal).mtimeMs;
+        await new Promise(resolve => setTimeout(resolve, 25));
+        {
+          const ro = openDatabaseSyncOrThrow(healthyWal, { readOnly: true });
+          try {
+            assert.deepEqual(ro.prepare('SELECT count(*) AS n FROM t').get(), { n: 16 });
+          } finally {
+            ro.close();
+          }
+        }
+        assert.equal(Buffer.compare(readFileSync(healthyWal), mainBytesBeforeNoShm), 0);
+        assert.equal(statSync(healthyWal).mtimeMs, mainMtimeBeforeNoShm);
+        assert.equal(statSync(healthyWal + '-wal').size, walBefore);
+
+        // 7. Symlink in writable dir pointing to a read-only dir (0o555) WAL DB without sidecars -> realpath detects ro dir and falls back to immutable.
+        const roTargetDir = join(directory, 'ro-symlink-target');
+        mkdirSync(roTargetDir);
+        const roTargetDb = join(roTargetDir, 'target.sqlite');
+        {
+          const writer = new Database(roTargetDb);
+          writer.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x TEXT); INSERT INTO t VALUES ('via-symlink');");
+          writer.close(true);
+        }
+        stripWalSidecarsWithSystemSqlite(roTargetDb);
+        const linkPath = join(directory, 'link-to-ro.sqlite');
+        symlinkSync(roTargetDb, linkPath);
+        chmodSync(roTargetDb, 0o444);
+        chmodSync(roTargetDir, 0o555);
+        try {
+          const db = openDatabaseSyncOrThrow(linkPath, { readOnly: true });
+          try {
+            assert.deepEqual(db.prepare('SELECT x FROM t').all(), [{ x: 'via-symlink' }]);
+            assert.throws(() => db.prepare("INSERT INTO t VALUES ('bad')").run(), /readonly|SQLITE_READONLY/i);
+          } finally {
+            db.close();
+          }
+        } finally {
+          chmodSync(roTargetDir, 0o755);
+          chmodSync(roTargetDb, 0o644);
+        }
+
+        // 8. Read-only directory (0o555) with lone orphan -shm and missing -wal -> immutable fallback still succeeds.
+        const roOrphanDir = join(directory, 'ro-orphan-shm');
+        mkdirSync(roOrphanDir);
+        const roOrphanDb = join(roOrphanDir, 'orphan.sqlite');
+        {
+          const writer = new Database(roOrphanDb);
+          writer.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x TEXT); INSERT INTO t VALUES ('orphan-shm-ok');");
+          writer.close(true);
+        }
+        stripWalSidecarsWithSystemSqlite(roOrphanDb);
+        writeFileSync(roOrphanDb + '-shm', Buffer.alloc(32768));
+        chmodSync(roOrphanDb, 0o444);
+        chmodSync(roOrphanDb + '-shm', 0o444);
+        chmodSync(roOrphanDir, 0o555);
+        try {
+          const db = openDatabaseSyncOrThrow(roOrphanDb, { readOnly: true });
+          try {
+            assert.deepEqual(db.prepare('SELECT x FROM t').all(), [{ x: 'orphan-shm-ok' }]);
+            assert.throws(() => db.prepare("INSERT INTO t VALUES ('bad')").run(), /readonly|SQLITE_READONLY/i);
+          } finally {
+            db.close();
+          }
+        } finally {
+          chmodSync(roOrphanDir, 0o755);
+          chmodSync(roOrphanDb, 0o644);
+          chmodSync(roOrphanDb + '-shm', 0o644);
         }
       `);
     }, 90_000);

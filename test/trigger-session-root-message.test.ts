@@ -2456,7 +2456,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
       expect(opts.codexAppApplicationContext).toBe(prompt);
     });
 
-    it('fails closed for peer triggers without trustedHostPeer or with mismatched chatId', async () => {
+    it('fails closed for peer triggers without trustedHostPeer or with mismatched/empty chatId', async () => {
       const { ds, send } = liveDs(CHAT);
       const peerReq: TriggerRequest = {
         source: { type: 'peer', connectorId: 'agents-bridge', requestId: 'req_peer_denied' },
@@ -2476,6 +2476,17 @@ describe('triggerSessionTurn rootMessageId target', () => {
         { larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]), trustedHostPeer: true },
       );
       expect(mismatchedChat).toMatchObject({ ok: false, errorCode: 'chat_not_allowed' });
+
+      // Explicit empty string chatId must fail closed instead of falling through
+      // to `"" ?? ds.chatId` and synthesizing an http_async_* virtual chatId.
+      for (const options of [undefined, { asyncReturnSessionId: true as const }]) {
+        const emptyChat = await triggerSessionTurn(
+          { ...peerReq, target: { kind: 'turn', sessionId: 'sess_existing', chatId: '' }, ...(options ? { options } : {}) },
+          { larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]), trustedHostPeer: true },
+        );
+        expect(emptyChat).toMatchObject({ ok: false, errorCode: 'chat_not_allowed' });
+        expect(emptyChat.target?.chatId).toBeUndefined();
+      }
       expect(send).not.toHaveBeenCalled();
     });
   });

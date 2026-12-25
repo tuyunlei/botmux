@@ -358,7 +358,7 @@ export function isTrustedPayloadRequest(req: TriggerRequest): boolean {
 /** Whether a trusted payload addressed by explicit sessionId may land in a
  * session living in `sessionChatId`. Exported for tests. */
 export function trustedPayloadSessionInScope(requestChatId: string | undefined, sessionChatId: string): boolean {
-  if (requestChatId) return sessionChatId === requestChatId;
+  if (requestChatId !== undefined) return sessionChatId === requestChatId;
   return sessionChatId.startsWith('http_async_') || sessionChatId.startsWith('http_wait_');
 }
 
@@ -2078,7 +2078,7 @@ async function dispatchSessionTurn(
   if (ds && req.target.sessionId && isTrustedPayloadRequest(req)) {
     const trustedHostPeerAllowed = req.source.type === 'peer'
       && deps.trustedHostPeer === true
-      && (!req.target.chatId || req.target.chatId === ds.chatId);
+      && (req.target.chatId === undefined || req.target.chatId === ds.chatId);
     if (!trustedHostPeerAllowed && !trustedPayloadSessionInScope(req.target.chatId, ds.chatId)) {
       return {
         ok: false,

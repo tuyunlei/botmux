@@ -25,7 +25,7 @@
  * an async barrier — see skill-feedback-store.ts). Both engines are synchronous.
  */
 
-import { accessSync, closeSync, constants as fsConstants, existsSync, openSync, readSync, statSync } from 'node:fs';
+import { accessSync, closeSync, constants as fsConstants, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -122,6 +122,14 @@ function hasNonEmptyFile(filePath: string): boolean {
   }
 }
 
+function resolveRealPath(filePath: string): string {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return resolve(filePath);
+  }
+}
+
 /**
  * Wrap a `bun:sqlite` Database in the DatabaseSyncLike shape. Bun's API is nearly
  * identical; adapt option names at open time and finalize outstanding prepared
@@ -151,16 +159,25 @@ function wrapBunDatabase(db: BunDatabaseHandle): DatabaseSyncLike {
  * Bun's `{ readonly: true }` throws `SQLITE_CANTOPEN` (errno 14) on the first
  * statement when opening a WAL-mode database whose `-wal`/`-shm` sidecars were
  * removed (for example after an external `sqlite3` connection closed cleanly).
- * For existing WAL files opened read-only:
- *  - In a writable directory, open existing-only (`{ create: false }`) and
- *    immediately set `PRAGMA query_only = ON` so SQLite can attach/rebuild WAL
- *    shared state while rejecting every mutating statement with `SQLITE_READONLY`.
- *  - In a read-only directory where `-shm` is absent and no non-empty `-wal`
- *    holds uncheckpointed frames, fall back to a `file:...?mode=ro&immutable=1`
- *    URI so reads still succeed without writing to the directory.
- * Missing, non-file, corrupt, non-WAL, `:memory:`, and URI paths keep the
- * native `{ readonly: true }` contract unchanged (fail-closed, never creating
- * empty files).
+ *
+ * Read-only strategy:
+ *  - When both `-wal` and `-shm` already exist (the normal healthy WAL fast
+ *    path), or when `-wal` exists in a writable directory, open natively with
+ *    `{ readonly: true }` so closing the reader never triggers a WAL checkpoint
+ *    or mutates the main database file's bytes/`mtime` and the hot path incurs
+ *    no header/PRAGMA overhead.
+ *  - Otherwise, if the resolved target is an existing WAL file:
+ *    - In a writable real parent directory (where `-wal` is missing), open
+ *      existing-only (`{ create: false }`) and immediately set
+ *      `PRAGMA query_only = ON` so SQLite can rebuild WAL shared state while
+ *      rejecting every mutating SQL statement with `SQLITE_READONLY`.
+ *    - In a read-only real parent directory where either sidecar is missing and
+ *      no non-empty `-wal` holds uncheckpointed frames, fall back to a
+ *      `file:...?mode=ro&immutable=1` URI so reads still succeed without writing
+ *      to the directory.
+ *  - Missing, non-file, corrupt, non-WAL, `:memory:`, and URI paths keep the
+ *    native `{ readonly: true }` contract unchanged (fail-closed, never
+ *    creating empty files).
  */
 function openBunDatabase(DatabaseCtor: BunDatabaseCtor, path: string, opts: OpenOptions): DatabaseSyncLike {
   if (!opts.readOnly) {
@@ -168,27 +185,37 @@ function openBunDatabase(DatabaseCtor: BunDatabaseCtor, path: string, opts: Open
     // explicit `undefined` second arg ("options argument must be an object").
     return wrapBunDatabase(new DatabaseCtor(path));
   }
-  if (path && path !== ':memory:' && !path.startsWith('file:') && isWalSqliteFile(path)) {
-    const resolvedPath = resolve(path);
-    if (isWritableDirectory(dirname(resolvedPath))) {
-      try {
-        const db = new DatabaseCtor(path, { create: false });
-        try {
-          db.exec('PRAGMA query_only = ON');
-          return wrapBunDatabase(db);
-        } catch (err) {
-          try { db.close(true); } catch { /* ignore */ }
-          throw err;
-        }
-      } catch {
-        // Fall through to read-only fallback below if create:false fails
-        // (e.g. concurrent chmod or read-only filesystem).
-      }
-    }
+  if (path && path !== ':memory:' && !path.startsWith('file:')) {
+    const resolvedPath = resolveRealPath(path);
+    const hasWal = existsSync(`${resolvedPath}-wal`);
     const hasShm = existsSync(`${resolvedPath}-shm`);
-    if (!hasShm && !hasNonEmptyFile(`${resolvedPath}-wal`)) {
-      const immutableUri = `${pathToFileURL(resolvedPath).href}?mode=ro&immutable=1`;
-      return wrapBunDatabase(new DatabaseCtor(immutableUri, { readonly: true }));
+    if (hasWal && hasShm) {
+      return wrapBunDatabase(new DatabaseCtor(path, { readonly: true }));
+    }
+    if (isWalSqliteFile(resolvedPath)) {
+      const dirWritable = isWritableDirectory(dirname(resolvedPath));
+      if (hasWal && dirWritable) {
+        return wrapBunDatabase(new DatabaseCtor(path, { readonly: true }));
+      }
+      if (dirWritable) {
+        try {
+          const db = new DatabaseCtor(resolvedPath, { create: false });
+          try {
+            db.exec('PRAGMA query_only = ON');
+            return wrapBunDatabase(db);
+          } catch (err) {
+            try { db.close(true); } catch { /* ignore */ }
+            throw err;
+          }
+        } catch {
+          // Fall through to read-only fallback below if create:false fails
+          // (e.g. concurrent chmod or read-only filesystem).
+        }
+      }
+      if ((!hasWal || !hasShm) && !hasNonEmptyFile(`${resolvedPath}-wal`)) {
+        const immutableUri = `${pathToFileURL(resolvedPath).href}?mode=ro&immutable=1`;
+        return wrapBunDatabase(new DatabaseCtor(immutableUri, { readonly: true }));
+      }
     }
   }
   return wrapBunDatabase(new DatabaseCtor(path, { readonly: true }));

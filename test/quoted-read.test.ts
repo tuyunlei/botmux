@@ -1,5 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
-import { assertQuotedDetailAllowed, readQuotedMessages } from '../src/cli/quoted-read.js';
+import {
+  assertQuotedDetailAllowed,
+  buildMergeForwardRefetchOptions,
+  isSessionMessageReadChatLocked,
+  readQuotedMessages,
+} from '../src/cli/quoted-read.js';
 import { createContextLookupGuard } from '../src/services/context-lookup-guard.js';
 
 function deps() {
@@ -139,6 +144,46 @@ describe('quoted read execution', () => {
     await expect(assertQuotedDetailAllowed('om_foreign_mf', detail, {
       isChatBlocked: chatId => chatId === 'oc_other',
     })).rejects.toMatchObject({ exitCode: 1 });
+  });
+
+  it('locks personal assistant sessions to the current chat even under normal policy for both history and quoted', async () => {
+    expect(isSessionMessageReadChatLocked({ policy: 'normal' })).toBe(false);
+    expect(isSessionMessageReadChatLocked({ policy: 'on-demand' })).toBe(true);
+    expect(isSessionMessageReadChatLocked({ policy: 'normal', remoteRunnerSessionTool: true })).toBe(true);
+    expect(isSessionMessageReadChatLocked({ policy: 'normal', assistantOwnerOpenId: 'ou_owner' })).toBe(true);
+
+    const guard = createContextLookupGuard({
+      chatId: 'oc_assistant_dm',
+      readState: () => ({ policy: 'normal' }),
+    });
+    const chatLocked = isSessionMessageReadChatLocked({
+      policy: guard.policy,
+      assistantOwnerOpenId: 'ou_owner',
+    });
+    const access = {
+      currentChatId: chatLocked ? 'oc_assistant_dm' : undefined,
+      isChatBlocked: guard.isChatBlocked,
+    };
+
+    // Container inside the assistant's own chat with a cross-chat forwarded card is allowed,
+    // while secondary sub-card refetch against another user's DM is blocked.
+    const forwardedFromOtherDm = {
+      items: [
+        { message_id: 'om_mf', msg_type: 'merge_forward', chat_id: 'oc_assistant_dm', body: { content: '{}' } },
+        { message_id: 'om_sub_card', upper_message_id: 'om_mf', msg_type: 'interactive', chat_id: 'oc_other_user_dm', body: { content: '{}' } },
+      ],
+    };
+    await expect(assertQuotedDetailAllowed('om_mf', forwardedFromOtherDm, access)).resolves.toMatchObject({ message_id: 'om_mf' });
+    const refetchOptions = buildMergeForwardRefetchOptions(access);
+    expect(await refetchOptions!.canRefetchSubMessage!('oc_assistant_dm')).toBe(true);
+    expect(await refetchOptions!.canRefetchSubMessage!('oc_other_user_dm')).toBe(false);
+    expect(await refetchOptions!.canRefetchSubMessage!(undefined)).toBe(false);
+
+    // Direct container in another user's DM is refused with exitCode 2 even when policy is normal.
+    const foreignContainer = {
+      items: [{ message_id: 'om_other_mf', msg_type: 'merge_forward', chat_id: 'oc_other_user_dm', body: { content: '{}' } }],
+    };
+    await expect(assertQuotedDetailAllowed('om_other_mf', foreignContainer, access)).rejects.toMatchObject({ exitCode: 2 });
   });
 
   it('fails closed when policy is installed but the detail lacks a real chat id', async () => {

@@ -3,6 +3,7 @@ import { agentTimeZone } from '../services/agent-time-zone.js';
 import { getQuotedMessageDetail, renderQuotedMessage, type ExpandMergeForwardFn, type ResolveMergedCardFn, type RenderedQuotedMessage } from './quoted-render.js';
 import { mapHistoryReads } from './history-read.js';
 import { withMessageReadContext } from '../im/lark/message-read-context.js';
+import type { MergeForwardOptions } from '../im/lark/merge-forward.js';
 import type { MessageResource } from '../im/lark/message-parser.js';
 import type { LarkAttachment } from '../types.js';
 
@@ -28,6 +29,33 @@ export interface QuotedDetailAccessOptions {
   currentChatId?: string;
   /** Authoritative per-chat policy check for the queried container (and non-merge-forward items). */
   isChatBlocked?: (chatId: string | undefined) => boolean | Promise<boolean>;
+}
+
+/** Whether a CLI message-read command (`botmux quoted` / `botmux history`) must
+ *  lock container lookups and secondary sub-card refetches to the session chat. */
+export function isSessionMessageReadChatLocked(input: {
+  policy: 'normal' | 'on-demand' | 'strict';
+  assistantOwnerOpenId?: string;
+  remoteRunnerSessionTool?: boolean;
+}): boolean {
+  return input.policy === 'on-demand'
+    || Boolean(input.remoteRunnerSessionTool)
+    || Boolean(input.assistantOwnerOpenId);
+}
+
+/** Build the `MergeForwardOptions` secondary refetch guard aligned with
+ *  `currentChatId` and `isChatBlocked`. */
+export function buildMergeForwardRefetchOptions(
+  options: QuotedDetailAccessOptions,
+): MergeForwardOptions | undefined {
+  if (options.currentChatId === undefined && !options.isChatBlocked) return undefined;
+  return {
+    canRefetchSubMessage: async (originChatId?: string) => {
+      if (options.currentChatId !== undefined && originChatId !== options.currentChatId) return false;
+      if (options.isChatBlocked && await options.isChatBlocked(originChatId)) return false;
+      return true;
+    },
+  };
 }
 
 export async function assertMessageOriginsAllowed(
@@ -146,19 +174,12 @@ export async function readQuotedMessages(
     const results = await mapHistoryReads(options.messageIds, async messageId => {
       try {
         const { detail, format } = await getQuotedMessageDetail(appId, messageId, deps.getMessageDetail);
-        const rawMessage = await assertQuotedDetailAllowed(messageId, detail, {
+        const detailAccess: QuotedDetailAccessOptions = {
           currentChatId: options.currentChatId,
           isChatBlocked: deps.isChatBlocked,
-        });
-        const mergeForwardOptions = options.currentChatId !== undefined || deps.isChatBlocked
-          ? {
-              canRefetchSubMessage: async (originChatId?: string) => {
-                if (options.currentChatId !== undefined && originChatId !== options.currentChatId) return false;
-                if (deps.isChatBlocked && await deps.isChatBlocked(originChatId)) return false;
-                return true;
-              },
-            }
-          : undefined;
+        };
+        const rawMessage = await assertQuotedDetailAllowed(messageId, detail, detailAccess);
+        const mergeForwardOptions = buildMergeForwardRefetchOptions(detailAccess);
         const message: QuotedReadMessage = await renderQuotedMessage(
           appId, rawMessage, deps.expandMergeForward, deps.resolveMergedCard, detail, undefined, format, mergeForwardOptions,
         );

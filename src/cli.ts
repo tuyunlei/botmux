@@ -81,7 +81,13 @@ import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptio
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { runProtectedHostSessionToolRead } from './services/protected-session-tool-read.js';
-import { assertMessageOriginsAllowed, assertQuotedDetailAllowed, readQuotedMessages } from './cli/quoted-read.js';
+import {
+  assertMessageOriginsAllowed,
+  assertQuotedDetailAllowed,
+  buildMergeForwardRefetchOptions,
+  isSessionMessageReadChatLocked,
+  readQuotedMessages,
+} from './cli/quoted-read.js';
 import { getQuotedMessageDetail } from './cli/quoted-render.js';
 import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir, userInfo } from 'node:os';
@@ -12497,20 +12503,23 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // Only a window that actually retains Dashboard rows is a mixed result;
       // the tail can squeeze all Dashboard items out, leaving Feishu only.
       const dashboardInWindow = Boolean(window?.dashboard.length);
+      const historyChatLocked = isSessionMessageReadChatLocked({
+        policy: lookup.policy,
+        assistantOwnerOpenId: (s as any).assistantOwnerOpenId,
+      });
+      const historyDetailAccess = {
+        currentChatId: historyChatLocked ? s.chatId : undefined,
+        isChatBlocked: lookup.isChatBlocked,
+      };
       const readFeishu = (feishuRaw: typeof raw) => readHistoryMessages(appId, feishuRaw, readOptions, withCardJson, {
         expandMergeForward: async (botId, messageId, parsed, numberer) => {
           const { detail, format } = await getQuotedMessageDetail(botId, messageId, getMessageDetail);
-          await assertQuotedDetailAllowed(messageId, detail, {
-            currentChatId: lookup.policy === 'on-demand' ? s.chatId : undefined,
-            isChatBlocked: lookup.isChatBlocked,
-          });
+          await assertQuotedDetailAllowed(messageId, detail, historyDetailAccess);
           lookup.checkCurrent();
-          return expandMergeForward(botId, messageId, parsed, numberer, detail, format, {
-            canRefetchSubMessage: async (originChatId) => {
-              if (lookup.policy === 'on-demand' && originChatId !== s.chatId) return false;
-              return !(await lookup.isChatBlocked(originChatId));
-            },
-          });
+          return expandMergeForward(
+            botId, messageId, parsed, numberer, detail, format,
+            buildMergeForwardRefetchOptions(historyDetailAccess),
+          );
         },
         resolveMergedCard: resolveMergedCardContent,
       });
@@ -12647,7 +12656,11 @@ async function cmdQuoted(rest: string[]): Promise<void> {
   const lookup = await authorizeContextLookup(sid, quotedSession.chatId);
   // 个人助理模式：引用只能引本会话所在群的消息（message_id 是全局的，不限就能读到
   // bot 所在任何群/私聊里别人的消息）。
-  const chatLocked = lookup.policy === 'on-demand' || remoteRunnerSessionTool || Boolean((quotedSession as any).assistantOwnerOpenId);
+  const chatLocked = isSessionMessageReadChatLocked({
+    policy: lookup.policy,
+    remoteRunnerSessionTool,
+    assistantOwnerOpenId: (quotedSession as any).assistantOwnerOpenId,
+  });
 
   const { getMessageDetail } = await import('./im/lark/client.js');
   const { expandMergeForward } = await import('./im/lark/merge-forward.js');

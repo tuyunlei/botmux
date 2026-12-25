@@ -292,7 +292,7 @@ export async function dispatchTriggerRequest(
       error: connectorAgent ? 'target daemon does not support webhook agent selection; upgrade it before using this connector'
         : webhookUser
         ? 'target daemon does not support verified user webhooks; upgrade it before sending these requests'
-        : 'target daemon does not support runAs/options.workingDir/actorUnionId; upgrade it before using these fields',
+        : 'target daemon does not support runAs/options.workingDir/actorUnionId/peer; upgrade it before using these fields',
     }), { status: 503, headers: { 'content-type': 'application/json' } });
     parsed = await upstream.json() as TriggerResponse;
   }
