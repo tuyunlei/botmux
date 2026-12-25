@@ -195,7 +195,7 @@ describe('Claude transcript native input consumption receipt', () => {
     });
     q.ingest([{ type: 'user', uuid: 'native-input', message: { role: 'user', content: submitted } }], transcript);
     expect(h.acknowledgeNativeInputConsumed).toHaveBeenCalledExactlyOnceWith(
-      'om_turn', 'claude_transcript_user_record', '0f3c1d2e-aaaa-bbbb-cccc-1234567890ab', undefined, 1,
+      'om_turn', 'claude_transcript_user_record', '0f3c1d2e-aaaa-bbbb-cccc-1234567890ab', 'native-input', 1,
     );
   });
 
