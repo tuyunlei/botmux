@@ -40,7 +40,7 @@ export function resolveThreadReplyCodexAppSteerPolicy(
   if (ds && isSerialGroupInput(ds, caller)) return {};
   const policy = codexAppAdmissionPolicy(facts, caller?.requestUserOpenId, trigger);
   if (!ds || codexAppFollowUpModeState(ds)?.mode !== 'queue') return policy;
-  if (facts.isForeignBot && facts.explicitBotSteer) return policy;
+  if (facts.explicitBotSteer) return policy;
   return policy.codexAppSteerable ? { codexAppReceiveSteer: true } : {};
 }
 

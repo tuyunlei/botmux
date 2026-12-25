@@ -1,14 +1,7 @@
 /**
- * Group background is prepared the same way for every turn source, and
- * delegated turns carry their sourceMessageId on delivery receipts.
- *
- * A turn started by an agents-bridge/trigger delivery, a dispatch receipt or a
- * scheduled fire used to receive "Group history is unavailable" because only a
- * Feishu message turn prepared a bundle. Input assembly now freezes the
- * background from the journal for any turn not prepared at admission, with the
- * same renderer, window, budget and delivered coverage, so a message that was
- * only recorded (not addressed to the bot) reaches the next turn exactly once,
- * whichever source starts that turn.
+ * Under progress-only group context (#5961), no turn source injects cached
+ * history message bodies; turns receive only progress metadata/hints while
+ * delegated turns still carry their sourceMessageId on delivery receipts.
  *
  * Run: bun x vitest run --project unit test/group-context-all-sources.test.ts
  */
@@ -30,15 +23,14 @@ import * as sessionStore from '../src/services/session-store.js';
 import { setGroupContextSettings } from '../src/services/group-context-settings-store.js';
 import { upsertGroupContextMessage, _resetGroupContextStoreForTest } from '../src/services/group-context-store.js';
 import {
-  bindGroupContextWorkerGeneration, confirmGroupContextNativeInput, hasPreparedGroupContext,
-  readGroupContextDeliveryBinding, readPreparedGroupContext, getDeliveredGroupContextSeqs,
+  bindGroupContextWorkerGeneration, hasPreparedGroupContext,
+  readGroupContextDeliveryBinding, readPreparedGroupContext,
 } from '../src/services/group-context-delivery-store.js';
 import { groupContextEpoch, commitGroupContextDispatchIntoPayload } from '../src/services/group-context-prompt.js';
 import {
   prepareTurnGroupBackground, groupContextConversationForSession, turnGroupBackgroundRequest, freezeGroupContextForTurn,
 } from '../src/services/group-context-runtime.js';
-import { readGroupContextAuthorOrigin, observeAcknowledgedGroupPublication } from '../src/services/group-context-publication.js';
-import { createLocalGroupContextFreezer, type GroupContextPreparationDeps } from '../src/services/group-context.js';
+import { isNonBackgroundCommand } from '../src/services/group-context.js';
 import { buildFollowUpCliInput, buildGroupContextBridgeInput } from '../src/core/session-manager.js';
 import { receiptOptionsForSend } from '../src/cli/send-dispatch.js';
 import {
@@ -93,90 +85,67 @@ function say(messageId: string, text: string, createTime: number, routing: { con
   return upsertGroupContextMessage(APP, { messageId, chatId: CHAT, senderId: 'ou_user', senderType: 'user', senderName: 'Alice', msgType: 'text', text, createTime, resourceRefs: [], sourceAppId: APP, ...routing });
 }
 
-const occurrences = (text: string, needle: string) => text.split(needle).length - 1;
-
-/** What the worker pool does at the real delivery boundary, then the native
- * input receipt for that exact turn. */
-function deliver(turnId: string, content: string): string {
-  const epoch = groupContextEpoch(SESSION, NATIVE, 'codex', turnId);
-  const bound = readGroupContextDeliveryBinding(APP, CHAT, turnId, dataDir, epoch);
-  expect(bound).toBeDefined();
-  const reserved = bindGroupContextWorkerGeneration(bound!, 1, dataDir)!;
-  const payload = { content };
-  commitGroupContextDispatchIntoPayload(payload, { ...reserved, workerGeneration: 1 }, dataDir);
-  expect(confirmGroupContextNativeInput(reserved, { kind: 'codex_history_match' }, dataDir)).toBe(true);
-  return payload.content;
-}
-
 const followUp = (turnId: string, prompt: string) => buildFollowUpCliInput(prompt, SESSION, {
   larkAppId: APP, chatId: CHAT, turnId, cliId: 'codex',
 });
 
-describe('every turn source assembles the same group background', () => {
-  it('an agents-bridge turn carries a recorded-only human message exactly once, and never again', () => {
-    const answer = say('om_answer', '不用，上游服务可以先不管', T0 + 1_000);
+describe('every turn source uses progress-only group background (#5961)', () => {
+  it('an agents-bridge turn omits raw history bodies and emits only the progress hint', () => {
+    say('om_answer', '不用，上游服务可以先不管', T0 + 1_000);
     const first = followUp('trg_receipt_1', 'worker 回执：元数据超限报告已结算');
     expect(first.content).not.toContain(UNAVAILABLE);
-    expect(occurrences(first.content, '不用，上游服务可以先不管')).toBe(1);
-    expect(first.content).toContain('om_answer');
-    // The history block precedes the turn's own task and is marked untrusted background.
-    expect(first.content).toMatch(/<shared_group_context trust="untrusted"[\s\S]*不用，上游服务可以先不管[\s\S]*<\/shared_group_context>/);
-    const sent = deliver('trg_receipt_1', first.content);
-    expect(occurrences(sent, '不用，上游服务可以先不管')).toBe(1);
-    expect(getDeliveredGroupContextSeqs(APP, CHAT, SESSION, groupContextEpoch(SESSION, NATIVE, 'codex', 'trg_receipt_1'), dataDir)).toContain(answer.seq);
+    expect(first.content).not.toContain('不用，上游服务可以先不管');
+    expect(first.content).not.toContain('om_answer');
+    expect(first.content).not.toContain('<shared_group_context trust="untrusted"');
+    expect(first.content).toContain('<shared_group_context>');
 
     const second = followUp('trg_receipt_2', 'PR 合并通知');
     expect(second.content).not.toContain('不用，上游服务可以先不管');
     expect(second.content).not.toContain(UNAVAILABLE);
   });
 
-  it('coverage is shared across sources: a later Feishu message turn does not repeat what a trigger turn delivered', async () => {
+  it('keeps both trigger and Feishu message turns free of cached bodies', async () => {
     say('om_answer', '不用，上游服务可以先不管', T0 + 1_000);
-    deliver('trg_receipt_1', followUp('trg_receipt_1', '回执').content);
+    const first = followUp('trg_receipt_1', '回执');
+    expect(first.content).not.toContain('不用，上游服务');
     say('om_new', '另外看下看板', T0 + 3_000);
     const prepared = await prepareTurnGroupBackground({
       appId: APP, chatId: CHAT, turnId: 'om_next_at', query: '怎么样了', createTime: T0 + 4_000,
       conversation: { scope: 'main' }, session: { sessionId: SESSION, nativeSessionId: NATIVE, cliId: 'codex' },
     });
-    expect(prepared?.body).toContain('另外看下看板');
+    expect(prepared?.progress).toBeDefined();
+    expect(prepared?.includedSeqs).toEqual([]);
+    expect(prepared?.body).not.toContain('另外看下看板');
     expect(prepared?.body).not.toContain('不用，上游服务');
     const native = followUp('om_next_at', '怎么样了');
-    expect(occurrences(native.content, '另外看下看板')).toBe(1);
+    expect(native.content).not.toContain('另外看下看板');
     expect(native.content).not.toContain('不用，上游服务');
   });
 
-  it('a trigger turn binds delivery for author coverage and plugin turn-input group_history', async () => {
+  it('a trigger turn prepares and binds a progress snapshot without storing raw message bodies', async () => {
     say('om_answer', '先暂停发布', T0 + 1_000);
+    const prepared = await prepareTurnGroupBackground({
+      appId: APP, chatId: CHAT, turnId: 'trg_author_1', query: '任务回执', createTime: T0 + 2_000,
+      conversation: { scope: 'main' }, session: { sessionId: SESSION, nativeSessionId: NATIVE, cliId: 'codex' },
+    });
+    expect(prepared?.progress).toBeDefined();
+    expect(prepared?.includedSeqs).toEqual([]);
+    expect(prepared?.body).not.toContain('先暂停发布');
+
     const first = followUp('trg_author_1', '任务回执');
-    deliver('trg_author_1', first.content);
-
-    // Plugin turn-input reads the committed dispatch body via the same delivery binding.
+    const epoch = groupContextEpoch(SESSION, NATIVE, 'codex', 'trg_author_1');
+    const bound = readGroupContextDeliveryBinding(APP, CHAT, 'trg_author_1', dataDir, epoch);
+    expect(bound?.sessionId).toBe(SESSION);
+    bindGroupContextWorkerGeneration(bound!, 1, dataDir);
+    const payload = { content: first.content };
+    commitGroupContextDispatchIntoPayload(payload, { ...bound!, workerGeneration: 1 }, dataDir);
     expect(hasPreparedGroupContext(APP, CHAT, 'trg_author_1', dataDir)).toBe(true);
-    const binding = readGroupContextDeliveryBinding(APP, CHAT, 'trg_author_1', dataDir);
-    expect(binding?.sessionId).toBe(SESSION);
-    const dispatchBody = readPreparedGroupContext(APP, CHAT, 'trg_author_1', dataDir, binding?.epoch)?.dispatch?.body;
-    expect(dispatchBody).toContain('先暂停发布');
-
-    // A reply published during that trigger turn records native author coverage,
-    // so the next turn does not re-inject the session's own reply as foreign history.
-    const authorOrigin = readGroupContextAuthorOrigin({
-      appId: APP, chatId: CHAT, sessionId: SESSION, turnId: 'trg_author_1',
-      nativeSessionId: NATIVE, cliId: 'codex', workerGeneration: 1,
-    }, dataDir);
-    expect(authorOrigin).toBeDefined();
-    await observeAcknowledgedGroupPublication(APP, {
-      message_id: 'om_bot_reply_1', chat_id: CHAT, msg_type: 'text',
-      body: { content: JSON.stringify({ text: '好的，已暂停发布。' }) },
-      sender: { id: APP, sender_type: 'app' },
-      create_time: String(T0 + 2_000),
-    }, authorOrigin);
-
-    const next = followUp('trg_author_2', '后续回执');
-    expect(next.content).not.toContain('好的，已暂停发布。');
-    expect(next.content).not.toContain('先暂停发布');
+    const dispatchBody = readPreparedGroupContext(APP, CHAT, 'trg_author_1', dataDir, bound?.epoch)?.dispatch?.body;
+    expect(dispatchBody).not.toContain('先暂停发布');
+    expect(payload.content).not.toContain('先暂停发布');
   });
 
-  it('a trigger turn prepared at admission and one frozen at assembly carry the same window', async () => {
+  it('admission prepares progress metadata while local history freezing is disabled', async () => {
     say('om_a', '先安排蒸汽火车', T0 + 1_000);
     say('om_b', '更正：取消蒸汽火车，保留瀑布', T0 + 2_000);
     const facts = {
@@ -185,22 +154,21 @@ describe('every turn source assembles the same group background', () => {
     };
     const admitted = await prepareTurnGroupBackground({ ...facts, turnId: 'trg_admitted' });
     const frozen = freezeGroupContextForTurn(turnGroupBackgroundRequest({ ...facts, turnId: 'trg_frozen' }));
-    expect(frozen?.includedSeqs).toEqual(admitted?.includedSeqs);
-    // The admitted one re-checked Feishu in this process, so the frozen one
-    // adds no journal gap of its own; both report the same health gaps.
-    expect(frozen?.incomplete).toBe(admitted?.incomplete);
-    expect(frozen?.body).not.toContain('history_not_rechecked');
-    expect(frozen?.body.replace(/trg_frozen/g, '')).toBe(admitted?.body.replace(/trg_admitted/g, ''));
+    expect(admitted?.progress).toBeDefined();
+    expect(admitted?.includedSeqs).toEqual([]);
+    expect(admitted?.body).not.toContain('蒸汽火车');
+    expect(frozen).toBeUndefined();
   });
 
-  it('a topic session freezes only its own topic', () => {
+  it('a topic session does not inject raw topic or lobby bodies', () => {
     say('om_topic', 'TOPIC_STARTER', T0 + 1_000);
     say('om_reply', 'OWN_TOPIC', T0 + 2_000, { conversationScope: 'thread', rootId: 'om_topic', threadId: 'omt_topic' });
     say('om_lobby', 'LOBBY_PRIVATE', T0 + 3_000);
     saveSessionRow({ scope: 'thread', rootMessageId: 'om_topic', larkThreadId: 'omt_topic' });
     const built = followUp('trg_topic', '回执');
-    expect(built.content).toContain('OWN_TOPIC');
-    expect(built.content).toContain('TOPIC_STARTER');
+    expect(built.content).not.toContain(UNAVAILABLE);
+    expect(built.content).not.toContain('OWN_TOPIC');
+    expect(built.content).not.toContain('TOPIC_STARTER');
     expect(built.content).not.toContain('LOBBY_PRIVATE');
   });
 
@@ -271,63 +239,16 @@ describe('session conversation', () => {
   });
 });
 
-describe('local freezer', () => {
-  const row = (messageId: string, text: string, seq: number) => ({
-    messageId, text, seq, createTime: '100', chatId: 'oc_room', senderId: 'ou_user',
-    senderType: 'user' as const, msgType: 'text', conversationScope: 'main' as const,
-  });
-  function fixture(overrides: Partial<GroupContextPreparationDeps> & { journalGap?: () => string | undefined } = {}) {
-    let prepared: any;
-    const writes: any[] = [];
-    const freeze = createLocalGroupContextFreezer({
-      settings: () => ({ enabled: true, maxContextChars: 12_000 }),
-      readPrepared: () => prepared,
-      writePrepared: value => { writes.push(value); return (prepared ??= value); },
-      readLocal: () => ({ messages: [row('om_1', 'covered', 1), row('om_2', 'fresh', 2)], incomplete: false }),
-      deliveredSeqs: () => [1],
-      now: () => 250,
-      ...overrides,
-    });
-    return { freeze, writes, setPrepared: (value: any) => { prepared = value; } };
-  }
-  const request = { appId: 'cli_a', chatId: 'oc_room', turnId: 'trg_1', query: '', createTime: 200, scope: 'main' as const, sessionId: 's', epoch: 'e' };
+describe('slash commands in progress-only group background assembly', () => {
+  it('classifies model-turn slash commands separately from control commands without injecting raw bodies', () => {
+    expect(isNonBackgroundCommand('/resume-chat 请按最新进展继续', { cliId: 'codex' })).toBe(false);
+    expect(isNonBackgroundCommand('/compact', { cliId: 'codex' })).toBe(true);
+    expect(isNonBackgroundCommand('/context-sharing off', { cliId: 'codex' })).toBe(true);
 
-  it('renders only what this conversation was not yet given', () => {
-    const { freeze } = fixture();
-    const result = freeze(request);
-    expect(result?.body).toContain('fresh');
-    expect(result?.body).not.toContain('covered');
-    expect(result?.includedSeqs).toEqual([2]);
-    expect(result?.incomplete).toBe(false);
-  });
-
-  it('reuses a bundle prepared at admission and writes nothing', () => {
-    const { freeze, writes, setPrepared } = fixture();
-    setPrepared({ ...request, body: 'ADMITTED', includedSeqs: [], throughSeq: 0, incomplete: false, createdAt: 1 });
-    expect(freeze(request)?.body).toBe('ADMITTED');
-    expect(writes).toEqual([]);
-  });
-
-  it('marks a journal that may lag the chat as incomplete instead of hiding it', () => {
-    const { freeze } = fixture({ journalGap: () => 'history_not_rechecked' });
-    const result = freeze(request);
-    expect(result?.incomplete).toBe(true);
-    expect(result?.body).toContain('history_not_rechecked');
-    expect(result?.body).toContain('fresh');
-  });
-
-  it('does nothing when sharing is off or the chat is not a group', () => {
-    expect(fixture({ settings: () => ({ enabled: false, maxContextChars: 1 }) }).freeze(request)).toBeUndefined();
-    expect(fixture().freeze({ ...request, chatId: 'http_async_1' })).toBeUndefined();
-  });
-});
-
-describe('slash commands in local group background assembly', () => {
-  it('freezes group background for model-turn slash commands like /resume-chat while skipping control commands', () => {
     say('om_bg_slash', '架构组确认：主网迁移周五晚上切流', T0 + 1_000);
     const resumeTurn = followUp('om_resume_1', '/resume-chat 请按最新进展继续');
     expect(resumeTurn.content).not.toContain(UNAVAILABLE);
-    expect(resumeTurn.content).toContain('架构组确认：主网迁移周五晚上切流');
+    expect(resumeTurn.content).not.toContain('架构组确认：主网迁移周五晚上切流');
 
     const compactTurn = followUp('om_compact_1', '/compact');
     expect(compactTurn.content).not.toContain('架构组确认：主网迁移周五晚上切流');
