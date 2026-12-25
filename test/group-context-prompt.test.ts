@@ -40,11 +40,11 @@ describe('group background input lookup', () => {
 
 
   it('renders old frozen metadata at dispatch and leaves the stored replay intact', async () => {
-    await setGroupContextSettings('oc_room', { enabled: true }, dataDir);
+    await setGroupContextSettings('cli_a', 'oc_room', { enabled: true }, dataDir);
     const epoch = '1796734231098';
     const body = '<shared_group_context>\n<message seq="4" create_time="' + epoch
       + '"><quote>Reference number ' + epoch + '</quote></message>\n</shared_group_context>';
-    writePreparedGroupContext({ ...input, createdAt: Date.now(), body, includedSeqs: [4], throughSeq: 4, incomplete: false }, dataDir);
+    writePreparedGroupContext({ ...input, progress: { scope: 'main', base: null, time: Date.now(), generation: '', advance: false }, createdAt: Date.now(), body, includedSeqs: [4], throughSeq: 4, incomplete: false }, dataDir);
     expect(groupContextForPrompt(input, dataDir)?.body).toMatch(/create_time="\d{4}-\d{2}-\d{2}T\d\d:\d\d:\d\d[+-]\d\d:\d\d"/);
     const payload = { content: body };
     expect(commitGroupContextDispatchIntoPayload(payload, input, dataDir)?.dispatched.includedSeqs).toEqual([4]);
