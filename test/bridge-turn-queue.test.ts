@@ -1743,7 +1743,9 @@ describe('BridgeTurnQueue', () => {
         const { started, q } = play([raw], expected);
         expect(started).toHaveBeenCalledExactlyOnceWith(
           expect.objectContaining({ turnId: 'om_input_0', dispatchAttempt: 1 }),
-          { fullContentMatch: false, exactContentMatch: true },
+          mode === 'absorbed'
+            ? { fullContentMatch: false, exactContentMatch: true, claudeTranscriptFoldedIntoRunningTurn: true }
+            : { fullContentMatch: false, exactContentMatch: true },
         );
         const ready = q.drainEmittable({ explicitTerminalOnly: true });
         expect(ready.map(turn => turn.turnId)).toEqual(mode === 'absorbed' ? ['host', 'om_input_0'] : ['om_input_0']);
