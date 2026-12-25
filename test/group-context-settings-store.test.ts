@@ -89,15 +89,42 @@ describe('group context settings store', () => {
     writeFileSync(globalPath, JSON.stringify({ groupContextDefaultEnabled: true }));
     const defaults = {
       enabled: true,
+      mode: 'progress' as const,
+      allowHistoryLookup: true,
+      progressGeneration: 'upgrade:',
+      progressGenerationSeq: 0,
       maxContextChars: 24_000,
       retentionDays: 30,
       maxMessages: 10_000,
     };
     expect(getGroupContextSettings('app_one', 'oc_new', dir)).toEqual(defaults);
-    await expect(setGroupContextSettings('oc_tuned', { maxMessages: 500 }, dir))
+    expect(groupContextReadPolicy('app_two', 'oc_new', dir)).toBe('on-demand');
+    await expect(setGroupContextSettings('app_two', 'oc_tuned', { maxMessages: 500 }, dir))
       .resolves.toEqual({ ...defaults, maxMessages: 500 });
-    await setGroupContextSettings('oc_disabled', { enabled: false }, dir);
-    expect(getGroupContextSettings('app_two', 'oc_disabled', dir)).toEqual({ ...defaults, enabled: false });
+    const strict = await setGroupContextSettings('app_two', 'oc_strict', { enabled: true, allowHistoryLookup: false }, dir);
+    expect(strict).toMatchObject({
+      enabled: true,
+      mode: 'progress',
+      allowHistoryLookup: false,
+      maxContextChars: 24_000,
+      retentionDays: 30,
+      maxMessages: 10_000,
+    });
+    expect(strict.progressGeneration).not.toBe('upgrade:');
+    expect(strict.progressGenerationSeq).toBeGreaterThan(0);
+    expect(groupContextReadPolicy('app_two', 'oc_strict', dir)).toBe('strict');
+    await setGroupContextSettings('app_two', 'oc_disabled', { enabled: false }, dir);
+    const disabled = getGroupContextSettings('app_two', 'oc_disabled', dir);
+    expect(disabled).toMatchObject({
+      enabled: false,
+      maxContextChars: 24_000,
+      retentionDays: 30,
+      maxMessages: 10_000,
+    });
+    expect(disabled.progressGeneration).not.toBe('upgrade:');
+    expect(disabled.progressGenerationSeq).toBeGreaterThan(0);
+    expect(groupContextReadPolicy('app_two', 'oc_disabled', dir)).toBe('normal');
+    expect(getGroupContextSettings('app_one', 'oc_disabled', dir)).toEqual(defaults);
     expect(getGroupContextSettings('app_two', 'oc_new', dir)).toEqual(defaults);
     expect(getGroupContextSettings('app_two', 'om_not_a_group', dir).enabled).toBe(false);
   });
