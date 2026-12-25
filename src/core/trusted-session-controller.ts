@@ -37,7 +37,7 @@ export function resolveThreadReplyCodexAppSteerPolicy(
   facts: Parameters<typeof computeCodexAppSteerable>[0],
 ): ReturnType<typeof codexAppSteerFields> {
   if ((ds && isSerialGroupInput(ds, caller)) || !computeCodexAppSteerable(facts)) return {};
-  if (facts.isForeignBot && facts.explicitBotSteer) return { codexAppSteerable: true };
+  if (facts.explicitBotSteer) return { codexAppSteerable: true };
   return ds && codexAppFollowUpModeState(ds)?.mode === 'queue'
     ? { codexAppReceiveSteer: true } : { codexAppSteerable: true };
 }

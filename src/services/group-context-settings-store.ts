@@ -263,7 +263,7 @@ export async function setGroupContextSettings(
       let result!: GroupContextSettings;
       await withFileLock(path, async () => {
         const registry = readRegistry(path);
-        const previous = effectiveSettings(registry.configs[chatId] ?? unconfiguredGroupSettings(patch.enabled));
+        const previous = effectiveSettings(registry.configs[chatId] ?? unconfiguredGroupSettings());
         result = { ...previous, ...patch };
         if (result.enabled) result.mode = 'progress';
         const lookupChanged = (previous.allowHistoryLookup === true) !== (result.allowHistoryLookup === true);
