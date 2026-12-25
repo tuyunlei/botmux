@@ -12,6 +12,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   BackendOutageCoordinator,
+  DEFAULT_BACKEND_OUTAGE_TIMINGS,
   recoveryEligibility,
   type BackendOutageDeps,
   type BackendOutageTimings,
@@ -71,6 +72,12 @@ function harness(opts: {
   app?: string;
   clock?: ManualClock;
   server?: { serverUp: boolean };
+  /** Default `turnInFlight` for `lose()` calls in this harness. Card-lifecycle
+   *  tests below opt into `true` with `cardGraceMs: 0`; noise-suppression tests
+   *  explicitly test `false` and the default grace window. */
+  defaultTurnInFlight?: boolean;
+  /** Keep the production default `cardGraceMs` instead of zeroing it. */
+  keepDefaultCardGrace?: boolean;
   /** Called as a restart starts (e.g. its new-session brings the server up). */
   onRestart?: (id: string) => void;
   serverUpFn?: (socketName: string | undefined, backend: 'tmux' | 'hc') => Promise<boolean>;
@@ -131,7 +138,11 @@ function harness(opts: {
     summarize: summary => { summaries.push(summary); },
     log: () => {},
   };
-  const coordinator = new BackendOutageCoordinator<Session>(deps, { gatherJitterMs: 0, ...opts.timings });
+  const coordinator = new BackendOutageCoordinator<Session>(deps, {
+    gatherJitterMs: 0,
+    ...(opts.keepDefaultCardGrace ? {} : { cardGraceMs: 0 }),
+    ...opts.timings,
+  });
   const session = (id: string): Session => {
     let s = sessions.get(id);
     if (!s) {
@@ -146,7 +157,7 @@ function harness(opts: {
     kind: 'gone',
     cliName: 'Codex',
     title: 'topic',
-    turnInFlight: false,
+    turnInFlight: opts.defaultTurnInFlight ?? true,
     canPark: true,
     silent: false,
     ...over,
@@ -877,5 +888,214 @@ describe('hc core outages', () => {
     await h.clock.advance(0);
     expect(asked).toEqual(['hc']);
     expect(h.restarts.map(r => r.sessionId)).toEqual(['h1', 'h2']);
+  });
+});
+
+describe('idle silence, card grace window, and host/daemon shutdown', () => {
+  it('default card grace window exceeds the maximum gather window', () => {
+    expect(DEFAULT_BACKEND_OUTAGE_TIMINGS.cardGraceMs)
+      .toBeGreaterThanOrEqual(DEFAULT_BACKEND_OUTAGE_TIMINGS.gatherMs + DEFAULT_BACKEND_OUTAGE_TIMINGS.gatherJitterMs);
+  });
+
+  it('posts zero chat cards for idle sessions across recovery, failure, and dormant resume, while keeping restarts and owner summary', async () => {
+    const h = harness({
+      serverUp: false,
+      defaultTurnInFlight: false,
+      keepDefaultCardGrace: true,
+      timings: { serverBackoffMs: [5_000] },
+    });
+    for (const id of ['idle-1', 'idle-2', 'idle-3']) h.lose(id, { turnInFlight: false });
+    await h.clock.advance(3_000);
+    expect(h.posts).toEqual([]);
+    expect(h.patches).toEqual([]);
+    expect(h.restarts.map(r => r.sessionId)).toEqual(['idle-1']);
+
+    // idle-1 recovers, idle-2 goes dormant, idle-3 fails CLI recovery on a healthy server.
+    h.state.serverUp = true;
+    h.session('idle-2').eligibility = 'dormant';
+    h.settleRestart('idle-1', 'succeeded');
+    await h.clock.advance(0);
+    expect(h.restarts.map(r => r.sessionId)).toEqual(['idle-1', 'idle-3']);
+    h.settleRestart('idle-3', 'failed');
+    await h.clock.advance(0);
+    h.settleRestart('idle-3', 'failed');
+    await h.clock.advance(0);
+    await h.clock.advance(DEFAULT_BACKEND_OUTAGE_TIMINGS.cardGraceMs + 60_000);
+    await h.coordinator.cardsSettled();
+
+    // Still zero chat cards — even for the failed idle session and dormant resume.
+    expect(h.posts).toEqual([]);
+    expect(h.patches).toEqual([]);
+    expect(h.giveUps).toEqual([{ sessionId: 'idle-3', keepTerminal: true }]);
+    expect(h.summaries).toHaveLength(1);
+    expect(h.summaries[0]!.members.map(m => [m.sessionId, m.state])).toEqual([
+      ['idle-1', 'recovered'],
+      ['idle-2', 'dormant'],
+      ['idle-3', 'failed'],
+    ]);
+
+    // Later resume of dormant idle-2 must not fabricate a phantom recovered card.
+    h.session('idle-2').eligibility = 'now';
+    h.coordinator.onPromptReady('idle-2');
+    await h.clock.advance(0);
+    await h.coordinator.cardsSettled();
+    expect(h.posts).toEqual([]);
+    expect(h.patches).toEqual([]);
+  });
+
+  it('defers the chat card for an in-flight session and posts zero cards if recovery succeeds inside the grace window', async () => {
+    const grace = DEFAULT_BACKEND_OUTAGE_TIMINGS.cardGraceMs;
+    const h = harness({ serverUp: true, keepDefaultCardGrace: true });
+    h.lose('busy-1', { turnInFlight: true });
+    await h.clock.advance(0);
+    expect(h.posts).toEqual([]);
+
+    // Restart runs after gatherMs, and notice absorption before a card exists
+    // must not spuriously create a card.
+    await h.clock.advance(3_000);
+    expect(h.restarts.map(r => r.sessionId)).toEqual(['busy-1']);
+    expect(h.coordinator.absorbNotice('busy-1', 'interrupted note')).toBe(false);
+    expect(h.posts).toEqual([]);
+
+    // Recovers before the grace window expires.
+    await h.clock.advance(grace - 3_001);
+    h.settleRestart('busy-1', 'succeeded');
+    await h.clock.advance(10_000);
+    await h.coordinator.cardsSettled();
+    expect(h.posts).toEqual([]);
+    expect(h.patches).toEqual([]);
+
+    // Owner summary still records the recovered episode.
+    await h.clock.advance(60_000);
+    expect(h.summaries).toHaveLength(1);
+    expect(h.summaries[0]!.members[0]).toMatchObject({ sessionId: 'busy-1', state: 'recovered', turnInFlight: true });
+  });
+
+  it('posts one card once the grace window elapses while still unrecovered, then patches it in place on recovery', async () => {
+    const grace = DEFAULT_BACKEND_OUTAGE_TIMINGS.cardGraceMs;
+    const h = harness({ serverUp: false, keepDefaultCardGrace: true });
+    h.lose('busy-1', { turnInFlight: true });
+    await h.clock.advance(grace - 1);
+    expect(h.posts).toEqual([]);
+
+    await h.clock.advance(1);
+    await h.coordinator.cardsSettled();
+    expect(h.posts).toHaveLength(1);
+    expect(h.shown('busy-1')?.state).toBe('recovering');
+
+    // Now that a card is posted, notices fold into it without creating a second card.
+    expect(h.coordinator.absorbNotice('busy-1', 'folded notice')).toBe(true);
+    h.state.serverUp = true;
+    h.settleRestart('busy-1', 'succeeded');
+    await h.clock.advance(0);
+    await h.coordinator.cardsSettled();
+    expect(h.posts).toHaveLength(1);
+    expect(h.shown('busy-1')).toMatchObject({ state: 'recovered', notices: ['folded notice'] });
+  });
+
+  it('posts a failure card immediately when an in-flight session fails before the grace window expires', async () => {
+    const grace = DEFAULT_BACKEND_OUTAGE_TIMINGS.cardGraceMs;
+    const h = harness({ serverUp: true, keepDefaultCardGrace: true, timings: { memberMaxAttempts: 1 } });
+    h.lose('busy-1', { turnInFlight: true });
+    await h.clock.advance(3_000);
+    expect(h.posts).toEqual([]);
+
+    h.settleRestart('busy-1', 'failed');
+    await h.clock.advance(0);
+    await h.coordinator.cardsSettled();
+    expect(h.posts).toHaveLength(1);
+    expect(h.shown('busy-1')).toMatchObject({ state: 'failed', failure: 'cli_failed' });
+
+    // Advancing past the grace window must not duplicate the card.
+    await h.clock.advance(grace + 1_000);
+    await h.coordinator.cardsSettled();
+    expect(h.posts).toHaveLength(1);
+  });
+
+  it('suppressForShutdown cancels pending grace timers, LiveCard retries, restarts, and summaries, and clearShutdownSuppression restores handling', async () => {
+    const grace = DEFAULT_BACKEND_OUTAGE_TIMINGS.cardGraceMs;
+    const h = harness({ serverUp: false, keepDefaultCardGrace: true });
+    // Session 1 has a pending grace timer; session 2 already posted a card whose patch is retrying.
+    h.lose('pending-grace', { turnInFlight: true });
+    await h.clock.advance(grace - 1_000);
+    expect(h.posts).toEqual([]);
+
+    h.coordinator.suppressForShutdown();
+    expect(h.coordinator.isShutdownSuppressed()).toBe(true);
+
+    // Late server loss during shutdown is silently absorbed.
+    h.lose('late-shutdown', { turnInFlight: true });
+    await h.clock.advance(grace + 120_000);
+    await h.coordinator.cardsSettled();
+    expect(h.posts).toEqual([]);
+    expect(h.patches).toEqual([]);
+    expect(h.summaries).toEqual([]);
+    expect(h.clock.pending()).toBe(0);
+
+    // Also verify LiveCard retry cancellation during shutdown.
+    h.coordinator.clearShutdownSuppression();
+    expect(h.coordinator.isShutdownSuppressed()).toBe(false);
+    h.faults.patchFailures = 2;
+    h.state.serverUp = true;
+    h.lose('retrying-card', { turnInFlight: true });
+    await h.clock.advance(grace);
+    await h.coordinator.cardsSettled();
+    expect(h.posts).toHaveLength(1);
+    const patchesBefore = h.patches.length;
+    h.settleRestart('retrying-card', 'succeeded');
+    await h.clock.advance(0);
+    await h.coordinator.cardsSettled();
+    // Patch failed once and queued a retry timer; shutdown must cancel it.
+    h.coordinator.suppressForShutdown();
+    await h.clock.advance(60_000);
+    await h.coordinator.cardsSettled();
+    expect(h.patches.length).toBe(patchesBefore);
+    expect(h.clock.pending()).toBe(0);
+  });
+
+  it('hostShutdown silently cold-parks sessions without cards, restarts, or summaries, and tears down an open episode', async () => {
+    const h = harness({
+      serverUp: false,
+      keepDefaultCardGrace: true,
+      timings: { hostShutdownQuietMs: 60_000 },
+    });
+    const hcSocket = '/tmp/hc/botmux.sock';
+    // s1 opens an episode without hostShutdown; s2 reports hostShutdown moments later.
+    h.lose('s1', { backend: 'hc', socketName: hcSocket, kind: 'gone', turnInFlight: true });
+    h.session('closed-s').eligibility = 'never';
+    h.lose('s2', { backend: 'hc', socketName: hcSocket, kind: 'gone', turnInFlight: true, hostShutdown: true });
+    h.lose('closed-s', { backend: 'hc', socketName: hcSocket, kind: 'gone', turnInFlight: true, hostShutdown: true });
+    // s3 arrives 500ms later without hostShutdown (socket EOF race) inside the quiet window.
+    await h.clock.advance(500);
+    h.lose('s3', { backend: 'hc', socketName: hcSocket, kind: 'unreachable', turnInFlight: true });
+
+    await h.clock.advance(59_000);
+    await h.coordinator.cardsSettled();
+    expect(h.posts).toEqual([]);
+    expect(h.patches).toEqual([]);
+    expect(h.restarts).toEqual([]);
+    expect(h.summaries).toEqual([]);
+    expect(h.giveUps).toEqual([
+      { sessionId: 's1', keepTerminal: false },
+      { sessionId: 's2', keepTerminal: false },
+      { sessionId: 's3', keepTerminal: false },
+    ]);
+
+    // After the quiet window expires, a real outage on that core recovers normally.
+    await h.clock.advance(2_000);
+    h.state.serverUp = true;
+    h.lose('s4', { backend: 'hc', socketName: hcSocket, kind: 'gone', turnInFlight: false });
+    await h.clock.advance(3_000);
+    expect(h.restarts.map(r => r.sessionId)).toEqual(['s4']);
+  });
+
+  it('prioritizes in-flight sessions ahead of idle sessions when pumping restarts', async () => {
+    const h = harness({ serverUp: true, keepDefaultCardGrace: true, timings: { maxConcurrentRestarts: 2 } });
+    h.lose('idle-a', { turnInFlight: false });
+    h.lose('idle-b', { turnInFlight: false });
+    h.lose('idle-c', { turnInFlight: false });
+    h.lose('busy-z', { turnInFlight: true });
+    await h.clock.advance(3_000);
+    expect(h.restarts.map(r => r.sessionId)).toEqual(['busy-z', 'idle-a']);
   });
 });

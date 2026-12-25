@@ -1,7 +1,8 @@
 /**
  * Unified turn-origin gate and stable-window deduplication for auxiliary
  * user-visible notices (quota/rate-limit alerts, 90s startup-timeout warnings,
- * and generic un-kinded `user_notify` messages).
+ * backend-outage status cards, restart-interruption notices, and generic
+ * un-kinded `user_notify` messages).
  *
  * Fail-closed contract: only turns backed by a real human IM message, an
  * explicit `owner_actor` request, or an explicitly public (`silent === false`)

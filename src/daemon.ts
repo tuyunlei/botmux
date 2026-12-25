@@ -841,6 +841,8 @@ import {
   scheduleUsageLimitPersistenceRetry,
   resolveSessionEnvForSession,
   rawInputFenceFor,
+  suppressBackendOutageForShutdown,
+  resumeBackendOutageAfterShutdownAbort,
 } from './core/worker-pool.js';
 import { notePromptCacheKeepaliveTurnStarted, runPromptCacheKeepaliveSweep, statuslineContextTokens } from './core/prompt-cache-keepalive.js';
 import { IDLE_AUTO_COMPACT_DEFAULT_MINUTES, idleAutoCompactNoticeAllowed, idleAutoCompactInFlight, idleAutoCompactTurnStarting, invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, followIdleAutoCompactDefault, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
@@ -47465,6 +47467,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     daemonShuttingDown = true;
+    // Silence pending and future backend-outage cards/timers synchronously
+    // before any await so a shutdown race with hc/tmux cannot spam chats.
+    suppressBackendOutageForShutdown();
     // No authorization-ready poll may admit new work during remote drain or
     // worker teardown. Disposal is synchronous and precedes every await.
     platformAuthorizationContinuation.close();
@@ -47489,6 +47494,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       setSessionLifecycleShutdown(false);
       shuttingDown = false;
       daemonShuttingDown = false;
+      resumeBackendOutageAfterShutdownAbort();
       syncPrimaryInboxClaims();
       logger.error(`Daemon remains online: ${initialShutdownFleet.error}`);
       return;
@@ -47689,6 +47695,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       setSessionLifecycleShutdown(false);
       shuttingDown = false;
       daemonShuttingDown = false;
+      resumeBackendOutageAfterShutdownAbort();
       syncPrimaryInboxClaims();
       logger.error(`Daemon remains online: ${reason}`);
     };
@@ -48103,6 +48110,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     if (!mutationResult.acquired) {
       shuttingDown = false;
       daemonShuttingDown = false;
+      resumeBackendOutageAfterShutdownAbort();
       syncPrimaryInboxClaims();
       logger.error(
         `Daemon remains online: could not acquire exclusive shutdown mutation lease `

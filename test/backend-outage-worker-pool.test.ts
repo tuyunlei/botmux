@@ -121,7 +121,10 @@ import {
   setActiveSessionsRegistry,
   isSessionLifecycleInFlight,
   retireWorkerProcessOnly,
+  suppressBackendOutageForShutdown,
+  resumeBackendOutageAfterShutdownAbort,
 } from '../src/core/worker-pool.js';
+import { __testOnly_resetTriggerTurns, rememberTriggerTurn } from '../src/core/turn-origin.js';
 import { updateMessage } from '../src/im/lark/client.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 
@@ -136,7 +139,11 @@ function makeFakeWorker() {
   return w;
 }
 
-function makeDs(sessionId: string, worker: any): DaemonSession {
+function makeDs(sessionId: string, worker: any, opts: {
+  screenStatus?: 'working' | 'idle';
+  humanTurnId?: string | null;
+} = {}): DaemonSession {
+  const humanTurnId = opts.humanTurnId === undefined ? `om_human_${sessionId}` : opts.humanTurnId;
   return {
     session: {
       sessionId,
@@ -148,6 +155,16 @@ function makeDs(sessionId: string, worker: any): DaemonSession {
       updatedAt: Date.now(),
       pid: null,
       chatType: 'group',
+      ...(humanTurnId ? {
+        replyTargets: {
+          [humanTurnId]: {
+            rootMessageId: `om_root_${sessionId}`,
+            senderOpenId: 'ou_human',
+            participants: [{ openId: 'ou_human', isBot: false }],
+            updatedAt: new Date().toISOString(),
+          },
+        },
+      } : {}),
     },
     worker,
     workerPort: null,
@@ -161,7 +178,8 @@ function makeDs(sessionId: string, worker: any): DaemonSession {
     hasHistory: true,
     displayMode: 'hidden',
     lastScreenContent: '',
-    lastScreenStatus: 'working',
+    lastScreenStatus: opts.screenStatus ?? 'working',
+    ...(humanTurnId ? { currentTurnId: humanTurnId, lastScreenTurnId: humanTurnId } : {}),
     currentTurnTitle: 'Test task',
   } as unknown as DaemonSession;
 }
@@ -198,7 +216,7 @@ describe('daemon: a lost tmux server is one backend outage', () => {
     serverUp = false;
     __testOnly_resetBackendOutage(
       { serverUp: async () => serverUp },
-      { gatherMs: 30, serverBackoffMs: [30, 30], summarySettleMs: 60 },
+      { gatherMs: 30, cardGraceMs: 0, serverBackoffMs: [30, 30], summarySettleMs: 60 },
     );
     initWorkerPool({
       sessionReply: sessionReplyMock,
@@ -417,7 +435,7 @@ describe('daemon: a lost tmux server is one backend outage', () => {
   }
 
   it('an old episode alone does not corroborate a clean exit after its other members go cold', async () => {
-    __testOnly_resetBackendOutage({ serverUp: async () => serverUp }, { gatherMs: 30, serverBackoffMs: [30, 30], summarySettleMs: 1_000 });
+    __testOnly_resetBackendOutage({ serverUp: async () => serverUp }, { gatherMs: 30, cardGraceMs: 0, serverBackoffMs: [30, 30], summarySettleMs: 1_000 });
     const [a, b, ...others] = sessions;
     serverUp = true;
     for (const other of others) (other.ds.session as any).persistentBackendTarget = { backendType: 'tmux', socketName: 'elsewhere' };
@@ -489,7 +507,7 @@ describe('daemon: a lost tmux server is one backend outage', () => {
   it('a late prompt does not clear deliberate suspension or claim recovery', async () => {
     __testOnly_resetBackendOutage(
       { serverUp: async () => true },
-      { gatherMs: 20, gatherJitterMs: 0, serverBackoffMs: [30, 30], summarySettleMs: 1_000 },
+      { gatherMs: 20, gatherJitterMs: 0, cardGraceMs: 0, serverBackoffMs: [30, 30], summarySettleMs: 1_000 },
     );
     const [{ ds, worker }, ...others] = sessions;
     for (const other of others.slice(1)) (other.ds.session as any).persistentBackendTarget = { backendType: 'tmux', socketName: 'elsewhere' };
@@ -513,7 +531,7 @@ describe('daemon: a lost tmux server is one backend outage', () => {
   it('a real resume after the owner summary still updates the dormant card', async () => {
     __testOnly_resetBackendOutage(
       { serverUp: async () => true },
-      { gatherMs: 20, gatherJitterMs: 0, serverBackoffMs: [30, 30], summarySettleMs: 60 },
+      { gatherMs: 20, gatherJitterMs: 0, cardGraceMs: 0, serverBackoffMs: [30, 30], summarySettleMs: 60 },
     );
     const [{ ds, worker }, ...others] = sessions;
     for (const other of others.slice(1)) (other.ds.session as any).persistentBackendTarget = { backendType: 'tmux', socketName: 'elsewhere' };
@@ -567,7 +585,7 @@ describe('daemon: a lost hc core is one backend outage', () => {
     mkdirSync(join(root, 'herdr-core'));
     socket = join(root, 'herdr-core', 'botmux.sock');
     // The production serverUp: a connect-only `server.status` on the socket.
-    __testOnly_resetBackendOutage({}, { gatherMs: 30, gatherJitterMs: 0, canaryServerPollMs: 20, serverBackoffMs: [30, 30, 30], summarySettleMs: 60 });
+    __testOnly_resetBackendOutage({}, { gatherMs: 30, gatherJitterMs: 0, cardGraceMs: 0, canaryServerPollMs: 20, serverBackoffMs: [30, 30, 30], summarySettleMs: 60 });
     initWorkerPool({
       sessionReply: sessionReplyMock,
       notifyOwner: notifyOwnerMock,
@@ -633,5 +651,236 @@ describe('daemon: a lost hc core is one backend outage', () => {
     expect(summary).toContain('hc core「botmux」');
     expect(summary).toContain('已恢复 2 个');
     expect(textReplies()).toEqual([]);
+  });
+});
+
+describe('daemon: outage noise suppression, host_shutdown, daemon shutdown, and restart_interruption gate', () => {
+  const hcSocket = '/tmp/bo-noise/botmux.sock';
+  const hcLost = (extra: Record<string, unknown> = {}) => ({
+    type: 'claude_exit',
+    code: null,
+    signal: null,
+    canParkDiagnostic: true,
+    backendLost: { backend: 'hc', kind: 'gone', socketName: hcSocket, ...extra },
+  });
+
+  function setupSession(id: string, opts: Parameters<typeof makeDs>[2] = {}) {
+    const worker = makeFakeWorker();
+    const ds = makeDs(id, worker, opts);
+    (ds.session as any).persistentBackendTarget = { backendType: 'hc', sessionName: `bmx-${id}`, hcSession: 'botmux', socket: hcSocket };
+    __testOnly_setupWorkerHandlers(ds, worker);
+    return { ds, worker };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    restartCounts.clear();
+    __testOnly_resetRestartCoordinator();
+    __testOnly_resetTriggerTurns();
+    initWorkerPool({
+      sessionReply: sessionReplyMock,
+      notifyOwner: notifyOwnerMock,
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 2,
+      closeSession: vi.fn(),
+    } as any);
+  });
+
+  afterEach(() => {
+    __testOnly_resetBackendOutage();
+    __testOnly_resetTriggerTurns();
+    setActiveSessionsRegistry(undefined);
+  });
+
+  it('suppresses chat cards for idle sessions while silently recovering and still notifying owner once', async () => {
+    __testOnly_resetBackendOutage(
+      { serverUp: async () => true },
+      { gatherMs: 20, gatherJitterMs: 0, cardGraceMs: 20, serverBackoffMs: [20], summarySettleMs: 40 },
+    );
+    const idle = setupSession('idle-hc', { screenStatus: 'idle', humanTurnId: null });
+    setActiveSessionsRegistry(new Map([[activeSessionKey(idle.ds), idle.ds]]));
+
+    idle.worker.emit('message', hcLost());
+    await waitFor(() => restartsOf(idle.worker).length === 1, 'idle background restart');
+    idle.worker.emit('message', {
+      type: 'restart_result', attemptId: restartsOf(idle.worker)[0].attemptId, status: 'succeeded', category: 'prompt_ready',
+    });
+    await waitFor(() => notifyOwnerMock.mock.calls.length === 1, 'owner summary');
+
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+    expect(updateMessage).not.toHaveBeenCalled();
+  });
+
+  it('gates in-flight outage cards through aux-notice-gate (internal trigger & silent schedule stay silent)', async () => {
+    __testOnly_resetBackendOutage(
+      { serverUp: async () => false },
+      { gatherMs: 20, gatherJitterMs: 0, cardGraceMs: 0, serverBackoffMs: [30], summarySettleMs: 50 },
+    );
+    const triggerSess = setupSession('trig-hc', { screenStatus: 'working', humanTurnId: null });
+    rememberTriggerTurn('trg_bridge_1', 'plugin');
+    triggerSess.ds.currentTurnId = 'trg_bridge_1';
+    triggerSess.ds.lastScreenTurnId = 'trg_bridge_1';
+
+    const silentSchedTurn = 'schedule:task9:11111111-1111-1111-1111-111111111111';
+    const schedSess = setupSession('sched-hc', { screenStatus: 'working', humanTurnId: null });
+    schedSess.ds.session.scheduledRuns = { [silentSchedTurn]: { turnId: silentSchedTurn, silent: true } as any };
+    schedSess.ds.currentTurnId = silentSchedTurn;
+    schedSess.ds.lastScreenTurnId = silentSchedTurn;
+
+    setActiveSessionsRegistry(new Map([
+      [activeSessionKey(triggerSess.ds), triggerSess.ds],
+      [activeSessionKey(schedSess.ds), schedSess.ds],
+    ]));
+
+    triggerSess.worker.emit('message', { ...hcLost(), turnId: 'trg_bridge_1' });
+    schedSess.worker.emit('message', { ...hcLost(), turnId: silentSchedTurn });
+    await flush();
+    await new Promise(r => setTimeout(r, 50));
+
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+    expect(restartsOf(triggerSess.worker).length + restartsOf(schedSess.worker).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('defers in-flight human outage cards across the grace window: fast recovery posts zero cards, slow recovery posts one', async () => {
+    let serverUp = true;
+    __testOnly_resetBackendOutage(
+      { serverUp: async () => serverUp },
+      { gatherMs: 15, gatherJitterMs: 0, cardGraceMs: 90, serverBackoffMs: [30], summarySettleMs: 1_000 },
+    );
+    const fast = setupSession('fast-human', { screenStatus: 'working' });
+    setActiveSessionsRegistry(new Map([[activeSessionKey(fast.ds), fast.ds]]));
+
+    fast.worker.emit('message', { ...hcLost(), turnId: 'om_human_fast-human' });
+    await waitFor(() => restartsOf(fast.worker).length === 1, 'fast recovery restart');
+    fast.worker.emit('message', {
+      type: 'restart_result', attemptId: restartsOf(fast.worker)[0].attemptId, status: 'succeeded', category: 'prompt_ready',
+    });
+    await new Promise(r => setTimeout(r, 120));
+    expect(repliesTo('fast-human')).toEqual([]);
+
+    // Slow outage outlasting cardGraceMs posts one card and patches it to recovered.
+    serverUp = false;
+    __testOnly_resetBackendOutage(
+      { serverUp: async () => serverUp },
+      { gatherMs: 15, gatherJitterMs: 0, cardGraceMs: 40, serverBackoffMs: [200], summarySettleMs: 1_000 },
+    );
+    const slow = setupSession('slow-human', { screenStatus: 'working' });
+    setActiveSessionsRegistry(new Map([[activeSessionKey(slow.ds), slow.ds]]));
+
+    slow.worker.emit('message', { ...hcLost(), turnId: 'om_human_slow-human' });
+    await flush();
+    expect(repliesTo('slow-human')).toEqual([]);
+    await waitFor(() => repliesTo('slow-human').length === 1, 'card after grace window');
+
+    serverUp = true;
+    await waitFor(() => restartsOf(slow.worker).length === 1, 'slow canary');
+    slow.worker.emit('message', {
+      type: 'restart_result', attemptId: restartsOf(slow.worker)[0].attemptId, status: 'succeeded', category: 'prompt_ready',
+    });
+    await waitFor(() => vi.mocked(updateMessage).mock.calls.some(c => String(c[2]).includes('已恢复')), 'patched recovered');
+    expect(repliesTo('slow-human')).toHaveLength(1);
+  });
+
+  it('cold-parks silently on hc host_shutdown without cards or restarts even for an in-flight human turn', async () => {
+    __testOnly_resetBackendOutage(
+      { serverUp: async () => false },
+      { gatherMs: 15, gatherJitterMs: 0, cardGraceMs: 0, serverBackoffMs: [20], summarySettleMs: 40 },
+    );
+    const busy = setupSession('shutdown-human', { screenStatus: 'working' });
+    setActiveSessionsRegistry(new Map([[activeSessionKey(busy.ds), busy.ds]]));
+
+    busy.worker.emit('message', { ...hcLost({ hostShutdown: true }), turnId: 'om_human_shutdown-human' });
+    await flush();
+    await new Promise(r => setTimeout(r, 80));
+
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+    expect(notifyOwnerMock).not.toHaveBeenCalled();
+    expect(restartsOf(busy.worker)).toEqual([]);
+    expect(busy.ds.session.suspendedColdResume).toBe(true);
+    expect(busy.worker.send.mock.calls.map((c: any[]) => c[0])).toContainEqual({ type: 'park_diagnostic', terminal: false });
+  });
+
+  it('suppressBackendOutageForShutdown cancels pending grace cards and restarts, and abort rollback restores handling', async () => {
+    __testOnly_resetBackendOutage(
+      { serverUp: async () => false },
+      { gatherMs: 40, gatherJitterMs: 0, cardGraceMs: 40, serverBackoffMs: [40], summarySettleMs: 50 },
+    );
+    const busy = setupSession('sigterm-human', { screenStatus: 'working' });
+    setActiveSessionsRegistry(new Map([[activeSessionKey(busy.ds), busy.ds]]));
+
+    busy.worker.emit('message', { ...hcLost(), turnId: 'om_human_sigterm-human' });
+    await flush();
+    suppressBackendOutageForShutdown();
+    await new Promise(r => setTimeout(r, 120));
+
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+    expect(notifyOwnerMock).not.toHaveBeenCalled();
+    expect(restartsOf(busy.worker)).toEqual([]);
+
+    // After a shutdown abort rollback, future outages recover normally again.
+    resumeBackendOutageAfterShutdownAbort();
+    const afterAbort = setupSession('after-abort', { screenStatus: 'idle', humanTurnId: null });
+    setActiveSessionsRegistry(new Map([[activeSessionKey(afterAbort.ds), afterAbort.ds]]));
+    afterAbort.worker.emit('message', hcLost());
+    await waitFor(() => restartsOf(afterAbort.worker).length === 1, 'restart after shutdown abort rollback');
+  });
+
+  it('gates restart_interruption notices through aux-notice-gate (allows human & public schedule; silences trigger, silent schedule, bot, unknown, shutdown)', async () => {
+    __testOnly_resetBackendOutage({}, { gatherMs: 30, gatherJitterMs: 0, cardGraceMs: 1_000, summarySettleMs: 1_000 });
+    const s = setupSession('ri-sess', { screenStatus: 'idle', humanTurnId: 'om_human_ri' });
+    const pubTurn = 'schedule:task_pub:11111111-1111-1111-1111-111111111111';
+    const silTurn = 'schedule:task_sil:22222222-2222-2222-2222-222222222222';
+    s.ds.session.scheduledRuns = {
+      [pubTurn]: { turnId: pubTurn, silent: false } as any,
+      [silTurn]: { turnId: silTurn, silent: true } as any,
+    };
+    (s.ds.session.replyTargets as any).om_bot_ri = {
+      rootMessageId: 'om_root_ri-sess',
+      senderOpenId: 'ou_peer_bot',
+      participants: [{ openId: 'ou_peer_bot', isBot: true }],
+      updatedAt: new Date().toISOString(),
+    };
+    rememberTriggerTurn('trg_ri_internal', 'plugin');
+    setActiveSessionsRegistry(new Map([[activeSessionKey(s.ds), s.ds]]));
+
+    // Internal trigger, silent schedule, bot dispatch, and unknown origin stay silent.
+    for (const turnId of ['trg_ri_internal', silTurn, 'om_bot_ri', 'unknown_turn_id', undefined]) {
+      s.ds.currentTurnId = undefined;
+      s.worker.emit('message', {
+        type: 'user_notify',
+        kind: 'restart_interruption',
+        ...(turnId ? { turnId } : {}),
+        message: '⚠️ 会话刚刚重启，重启前的工作被中断',
+      });
+    }
+    await flush();
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+
+    // Real human IM turn and public schedule turn are delivered.
+    s.worker.emit('message', {
+      type: 'user_notify',
+      kind: 'restart_interruption',
+      turnId: 'om_human_ri',
+      message: '⚠️ 会话刚刚重启（human）',
+    });
+    s.worker.emit('message', {
+      type: 'user_notify',
+      kind: 'restart_interruption',
+      turnId: pubTurn,
+      message: '⚠️ 会话刚刚重启（public schedule）',
+    });
+    await flush();
+    expect(textReplies()).toHaveLength(2);
+
+    // Suppressed during daemon shutdown even for a real human turn.
+    suppressBackendOutageForShutdown();
+    s.worker.emit('message', {
+      type: 'user_notify',
+      kind: 'restart_interruption',
+      turnId: 'om_human_ri',
+      message: '⚠️ 会话刚刚重启（shutdown）',
+    });
+    await flush();
+    expect(textReplies()).toHaveLength(2);
   });
 });

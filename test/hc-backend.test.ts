@@ -847,15 +847,42 @@ describe('exit', () => {
   });
 
   it.each([
-    ['holder_lost', 'replaced'],
-    ['stopped_by_restart', 'replaced'],
-    ['server_stop', 'gone'],
-    ['host_shutdown', 'gone'],
-  ] as const)('counts %s as the core losing the terminal (%s), keyed by its socket', async (reason, kind) => {
+    ['holder_lost', 'replaced', undefined],
+    ['stopped_by_restart', 'replaced', undefined],
+    ['server_stop', 'gone', undefined],
+    ['host_shutdown', 'gone', true],
+  ] as const)('counts %s as the core losing the terminal (%s), keyed by its socket', async (reason, kind, hostShutdown) => {
     const { backend, stream } = await running();
     stream.end({ reason, exit_code: null, signal: 1, finished_ms: 1 });
     expect(backend.exitedBecauseServerReplaced()).toBe(true);
-    expect(backend.exitedBecauseServerLost()).toEqual({ backend: 'hc', kind, socketName: TARGET.socket });
+    expect(backend.exitedBecauseServerLost()).toEqual({
+      backend: 'hc',
+      kind,
+      socketName: TARGET.socket,
+      ...(hostShutdown ? { hostShutdown: true } : {}),
+    });
+  });
+
+  it('propagates hostShutdown via subscription finished event and finished-terminal reattach', async () => {
+    const { backend, client } = await running();
+    client.sub!.emit('finished', { reason: 'host_shutdown', exit_code: null, signal: 15, finished_ms: 1 });
+    expect(backend.exitedBecauseServerLost()).toEqual({
+      backend: 'hc',
+      kind: 'gone',
+      socketName: TARGET.socket,
+      hostShutdown: true,
+    });
+
+    syncCalls.length = 0;
+    syncAnswers['terminal.get'] = () => ({ ok: true, value: record({ state: 'finished', reason: 'host_shutdown', exit_code: null, signal: 15 }) });
+    const reattach = backendFor({ sessionId: SID, isReattach: true });
+    reattach.spawn('/usr/bin/claude', [], spawnOpts());
+    expect(reattach.exitedBecauseServerLost()).toEqual({
+      backend: 'hc',
+      kind: 'gone',
+      socketName: TARGET.socket,
+      hostShutdown: true,
+    });
   });
 
   it.each(['exited', 'killed', 'signaled'])('reports no server loss for a program that ended %s', async reason => {

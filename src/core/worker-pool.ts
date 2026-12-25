@@ -15094,6 +15094,22 @@ function goneServerCorroborated(ds: DaemonSession, socketName: string | undefine
  *  the per-session crash loop (see backend-outage-coordinator.ts). */
 let backendOutage = new BackendOutageCoordinator<DaemonSession>(backendOutageDeps());
 
+/** Silence pending and future backend-outage cards/restarts when the daemon
+ *  enters shutdown (SIGTERM / SIGINT / supervisor shutdown). */
+export function suppressBackendOutageForShutdown(): void {
+  backendOutage.suppressForShutdown();
+}
+
+/** Re-enable backend-outage handling if a daemon shutdown preflight aborts and
+ *  the daemon stays online. */
+export function resumeBackendOutageAfterShutdownAbort(): void {
+  backendOutage.clearShutdownSuppression();
+}
+
+export function isBackendOutageShutdownSuppressed(): boolean {
+  return backendOutage.isShutdownSuppressed();
+}
+
 /** Test seam: a fresh coordinator, optionally with fake I/O and timings. */
 export function __testOnly_resetBackendOutage(
   overrides: Partial<BackendOutageDeps<DaemonSession>> = {},
@@ -42627,9 +42643,23 @@ function setupWorkerHandlers(
           logger.info(`[${t}] Ignored claude_exit from predecessor restart episode ${msg.episode}`);
           break;
         }
-        // Read before any later step can move the screen state.
+        // Read before any later step can move the screen state or clear
+        // activeInteractiveTurn / lastScreenTurnId / latestSilentScheduledTurn.
         const turnRunningAtExit = ds.lastScreenStatus === 'working';
         const idleAtExit = ds.lastScreenStatus === 'idle';
+        const exitTurnId = msg.turnId
+          ?? ds.lastScreenTurnId
+          ?? ds.activeInteractiveTurn?.turnId
+          ?? (sessionHasLiveTurn(ds) ? ds.currentTurnId : undefined);
+        const exitOutageGate = msg.backendLost && turnRunningAtExit
+          ? decideAuxNoticeDelivery({
+              ds,
+              turnId: exitTurnId,
+              dataDir: config.session.dataDir,
+              auxUiSuppressed: managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
+                || (exitTurnId !== msg.turnId && managedAuxUiSuppressed(exitTurnId, msg.dispatchAttempt)),
+            })
+          : undefined;
         // A replacement Claude process can repaint working → idle without a model request.
         // Reset the old stretch/arm/retry on every confirmed current-process exit, even
         // while a compact claim is unsettled: keep that inFlight claim and its turnId
@@ -42971,18 +43001,28 @@ function setupWorkerHandlers(
         if (msg.backendLost && serverLost) {
           logger.warn(
             `[${t}] ${sessionCliDisplayName(ds, botCfg)} lost its ${lostBackend === 'hc' ? 'hc core' : 'tmux server'} `
-            + `(${msg.backendLost.kind}); handing it to the backend outage recovery`,
+            + `(${msg.backendLost.kind}${msg.backendLost.hostShutdown ? ', host_shutdown' : ''}); handing it to the backend outage recovery`,
           );
+          const suppressOutageCard = suppressExitUi
+            || Boolean(msg.backendLost.hostShutdown)
+            || !turnRunningAtExit
+            || !(exitOutageGate?.allowed);
+          if (turnRunningAtExit && !suppressExitUi && !msg.backendLost.hostShutdown && exitOutageGate && !exitOutageGate.allowed) {
+            logger.info(
+              `[${t}] Suppressed backend outage chat card for turn=${exitTurnId ?? 'none'} (reason=${exitOutageGate.reason})`,
+            );
+          }
           backendOutage.onServerLost(ds, ds.session.sessionId, {
             larkAppId: ds.larkAppId,
             ...(lostBackend === 'hc' ? { backend: 'hc' as const } : {}),
             ...(msg.backendLost.socketName !== undefined ? { socketName: msg.backendLost.socketName } : {}),
             kind: msg.backendLost.kind,
+            ...(msg.backendLost.hostShutdown ? { hostShutdown: true } : {}),
             cliName: sessionCliDisplayName(ds, botCfg),
             title: ds.session.title || ds.currentTurnTitle || '',
             turnInFlight: turnRunningAtExit,
             canPark: !!msg.canParkDiagnostic,
-            silent: suppressExitUi,
+            silent: suppressOutageCard,
           });
           break;
         }
@@ -44073,11 +44113,37 @@ function setupWorkerHandlers(
             message: msg.message,
           });
         }
-        // What a resumed CLI lost to a backend outage goes on the topic's one
-        // outage status card instead of a separate message.
-        if (msg.kind === 'restart_interruption'
-            && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
-            && backendOutage.absorbNotice(ds.session.sessionId, msg.message)) break;
+        // Unified turn-origin gate for restart_interruption notices: only a
+        // proven human IM / owner_actor / explicitly public schedule turn may
+        // surface into the business chat (folded into a posted outage card when
+        // one exists, otherwise posted as text). Logs and lifecycle hooks above
+        // stay intact for internal/silent turns.
+        if (msg.kind === 'restart_interruption') {
+          if (backendOutage.isShutdownSuppressed()) {
+            logger.info(`[${t}] Suppressed restart_interruption chat notice during daemon shutdown`);
+            break;
+          }
+          const gateTurnId = msg.turnId
+            ?? deploymentContinuationAuthority(ds)?.turnId
+            ?? (sessionHasLiveTurn(ds) ? ds.currentTurnId : undefined);
+          const gate = decideAuxNoticeDelivery({
+            ds,
+            turnId: gateTurnId,
+            dataDir: config.session.dataDir,
+            auxUiSuppressed: managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
+              || (gateTurnId !== msg.turnId && managedAuxUiSuppressed(gateTurnId, msg.dispatchAttempt)),
+          });
+          if (!gate.allowed) {
+            logger.info(
+              `[${t}] Suppressed restart_interruption chat notice `
+              + `for turn=${gateTurnId ?? 'none'} (reason=${gate.reason})`,
+            );
+            break;
+          }
+          // What a resumed CLI lost to a backend outage goes on the topic's one
+          // outage status card instead of a separate message.
+          if (backendOutage.absorbNotice(ds.session.sessionId, msg.message)) break;
+        }
         // The card already asks about this dialog. Fork agents and sessions
         // without the hook get no card and keep this notice.
         if (msg.kind === 'claude_permission_prompt') {

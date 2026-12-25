@@ -124,8 +124,11 @@ export interface ServerLossReport {
   turnInFlight: boolean;
   /** The worker can keep a diagnostic shell if recovery gives up. */
   canPark: boolean;
-  /** No IM transport for this session's auxiliary UI (silent / apiOnly). */
+  /** No IM transport for this session's auxiliary UI (silent / apiOnly / gated). */
   silent: boolean;
+  /** The host itself is shutting down (e.g. hc `host_shutdown`): silently
+   *  cold-park without posting chat cards or starting recovery restarts. */
+  hostShutdown?: boolean;
 }
 
 /** Whether a member may be restarted right now: `later` = not now, ask again
@@ -220,6 +223,13 @@ export interface BackendOutageTimings {
   cardRetryDelaysMs: readonly number[];
   /** A topic's card is reused (patched) by a later episode within this time. */
   cardReuseMs: number;
+  /** Grace window before posting the first chat card for an eligible in-flight
+   *  session. If recovery succeeds or shutdown/host_shutdown begins inside
+   *  this window, no chat card is posted at all. */
+  cardGraceMs: number;
+  /** Quiet window after an explicit `host_shutdown` report on a server, during
+   *  which sibling losses on the same server are also cold-parked silently. */
+  hostShutdownQuietMs: number;
 }
 
 export const DEFAULT_BACKEND_OUTAGE_TIMINGS: BackendOutageTimings = {
@@ -237,6 +247,8 @@ export const DEFAULT_BACKEND_OUTAGE_TIMINGS: BackendOutageTimings = {
   timedOutGraceMs: 120_000,
   cardRetryDelaysMs: [2_000, 5_000, 15_000],
   cardReuseMs: 10 * 60_000,
+  cardGraceMs: 18_000,
+  hostShutdownQuietMs: 60_000,
 };
 
 let cardSerial = 0;
@@ -251,6 +263,7 @@ class LiveCard<S> {
   private flushedVersion = 0;
   private retries = 0;
   private retryTimer: unknown;
+  private cancelled = false;
   private chain: Promise<void> = Promise.resolve();
   /** One uuid per card we mean to post; a replacement card gets a new one. */
   private uuid: string;
@@ -263,12 +276,22 @@ class LiveCard<S> {
   }
 
   update(ref: S, view: () => OutageCardView, now: number): void {
+    if (this.cancelled) return;
     this.ref = ref;
     this.view = view;
     this.version += 1;
     this.retries = 0;
     this.lastUpdatedAt = now;
     this.enqueue();
+  }
+
+  /** Permanently cancel any pending post/patch/retry for shutdown teardown. */
+  cancel(): void {
+    this.cancelled = true;
+    if (this.retryTimer !== undefined) {
+      this.deps.clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
   }
 
   /** Resolves once every update requested so far has been attempted (tests). */
@@ -282,10 +305,12 @@ class LiveCard<S> {
   }
 
   private enqueue(): void {
+    if (this.cancelled) return;
     this.chain = this.chain.then(() => this.flush()).catch(() => undefined);
   }
 
   private retryLater(): void {
+    if (this.cancelled) return;
     const delay = this.timings.cardRetryDelaysMs[this.retries];
     if (delay === undefined || this.retryTimer !== undefined) return;
     this.retries += 1;
@@ -296,7 +321,7 @@ class LiveCard<S> {
   }
 
   private async flush(): Promise<void> {
-    if (this.flushedVersion === this.version) return;
+    if (this.cancelled || this.flushedVersion === this.version) return;
     const target = this.version;
     const json = this.deps.render(this.ref, this.view());
     if (this.messageId) {
@@ -305,6 +330,7 @@ class LiveCard<S> {
         this.flushedVersion = target;
         return;
       } catch (err) {
+        if (this.cancelled) return;
         this.deps.log(`outage card patch failed: ${err instanceof Error ? err.message : String(err)}`);
         if (!this.deps.patchIsFinal?.(err)) {
           this.retryLater();
@@ -315,11 +341,14 @@ class LiveCard<S> {
         this.uuid = this.newUuid();
       }
     }
+    if (this.cancelled) return;
     try {
       this.messageId = await this.deps.post(this.ref, json, this.uuid);
+      if (this.cancelled) return;
       if (this.messageId) this.flushedVersion = target;
       else this.retryLater();
     } catch (err) {
+      if (this.cancelled) return;
       this.deps.log(`outage card post failed: ${err instanceof Error ? err.message : String(err)}`);
       this.retryLater();
     }
@@ -354,6 +383,12 @@ interface Member<S> {
   externalRecoveryUntil?: number;
   /** When its restart timed out (summary grace). */
   timedOutAt?: number;
+  /** Whether a chat card has actually been posted for this member during the
+   *  current episode (idle, gated, and grace-suppressed members keep false). */
+  cardPosted: boolean;
+  /** Deferred timer before creating the first chat card for an eligible
+   *  in-flight member. */
+  cardGraceTimer?: unknown;
 }
 
 interface DormantMember<S> {
@@ -402,19 +437,70 @@ export class BackendOutageCoordinator<S> {
    *  information for an authorized later resume to update the original card. */
   private readonly dormant = new Map<string, DormantMember<S>>();
   private readonly lossHistory = new Map<string, number[]>();
+  /** Server keys that recently reported explicit `host_shutdown`, mapped to
+   *  the epoch ms until which sibling losses on that server stay cold-parked. */
+  private readonly hostShutdownObservedUntil = new Map<string, number>();
+  private shutdownSuppressed = false;
   private readonly timings: BackendOutageTimings;
 
   constructor(private readonly deps: BackendOutageDeps<S>, timings: Partial<BackendOutageTimings> = {}) {
     this.timings = { ...DEFAULT_BACKEND_OUTAGE_TIMINGS, ...timings };
   }
 
+  /** Synchronously silence all pending/future outage cards, recovery restarts,
+   *  and summaries when the daemon enters shutdown (`SIGTERM` / `SIGINT`). */
+  suppressForShutdown(): void {
+    this.shutdownSuppressed = true;
+    for (const card of this.cards.values()) card.cancel();
+    this.cards.clear();
+    for (const episode of this.episodes.values()) {
+      episode.generation += 1;
+      episode.downProbe = undefined;
+      this.clearTimers(episode);
+      for (const member of episode.members.values()) this.cancelCardGrace(member);
+    }
+    this.episodes.clear();
+    this.membership.clear();
+    this.dormant.clear();
+  }
+
+  /** Re-enable outage handling if a daemon shutdown preflight was aborted and
+   *  the daemon remains online. */
+  clearShutdownSuppression(): void {
+    this.shutdownSuppressed = false;
+  }
+
+  isShutdownSuppressed(): boolean {
+    return this.shutdownSuppressed;
+  }
+
   /** A session's CLI exit was its server being lost. Always absorbed: the
    *  caller must not run its crash-loop accounting or post exit notices. */
   onServerLost(ref: S, sessionId: string, report: ServerLossReport): void {
-    this.dormant.delete(sessionId);
     const now = this.deps.now();
     const backend = report.backend ?? 'tmux';
     const key = episodeKey(report.larkAppId, backend, report.socketName);
+    if (this.shutdownSuppressed) {
+      this.deps.log(
+        `session ${sessionId.slice(0, 8)} lost ${backend} ${serverLabel(report.socketName, backend)} `
+        + `(${report.kind}) during daemon shutdown; suppressed`,
+      );
+      return;
+    }
+
+    const quietUntil = this.hostShutdownObservedUntil.get(key);
+    if (quietUntil !== undefined && now >= quietUntil) {
+      this.hostShutdownObservedUntil.delete(key);
+    }
+    if (report.hostShutdown === true || (quietUntil !== undefined && now < quietUntil)) {
+      if (report.hostShutdown === true) {
+        this.hostShutdownObservedUntil.set(key, now + this.timings.hostShutdownQuietMs);
+      }
+      this.handleHostShutdownLoss(key, ref, sessionId, backend, report.socketName);
+      return;
+    }
+
+    this.dormant.delete(sessionId);
     let episode = this.episodes.get(key);
     if (!episode) {
       episode = {
@@ -440,8 +526,14 @@ export class BackendOutageCoordinator<S> {
 
     let member = episode.members.get(sessionId);
     if (member) {
+      const prevCardAllowed = member.report.turnInFlight && !member.report.silent && !member.report.hostShutdown;
+      const nextCardAllowed = report.turnInFlight && !report.silent && !report.hostShutdown;
       member.ref = ref;
-      member.report = { ...report, turnInFlight: member.report.turnInFlight || report.turnInFlight };
+      member.report = {
+        ...report,
+        turnInFlight: member.report.turnInFlight || report.turnInFlight,
+        silent: !(prevCardAllowed || nextCardAllowed) && (member.report.silent || report.silent),
+      };
       member.token += 1;
       member.restartPending = false;
       member.settling = false;
@@ -454,7 +546,7 @@ export class BackendOutageCoordinator<S> {
     } else {
       member = {
         sessionId, ref, report, state: 'interrupted', attempts: 0, token: 0, notices: [],
-        canary: false, canaryCount: 0, restartPending: false, settling: false,
+        canary: false, canaryCount: 0, restartPending: false, settling: false, cardPosted: false,
       };
       episode.members.set(sessionId, member);
       this.membership.set(sessionId, key);
@@ -463,11 +555,14 @@ export class BackendOutageCoordinator<S> {
 
     if (history.length > this.timings.maxLossesPerWindow) {
       // Bounded like the crash loop: a session that keeps losing its server is
-      // not restarted forever. One card says so; the next user message tries
-      // again. The OUTAGE goes on for everyone else.
+      // not restarted forever. An eligible in-flight session gets a failure
+      // card; idle / gated sessions cold-park silently. The OUTAGE goes on for
+      // everyone else.
       this.fail(member, 'repeated');
-    } else {
+    } else if (member.cardPosted) {
       this.renderCard(member);
+    } else {
+      this.armCardGrace(episode, member);
     }
 
     // The report says what the server looked like when this pane was found
@@ -505,10 +600,13 @@ export class BackendOutageCoordinator<S> {
     return true;
   }
 
-  /** Fold a notice for a session of a live episode into its card. */
+  /** Fold a notice for a session of a live episode into its already-posted
+   *  outage card. Never creates a new card for idle, gated, or grace-deferred
+   *  members (returns false so eligible callers can fall back to text). */
   absorbNotice(sessionId: string, text: string): boolean {
+    if (this.shutdownSuppressed) return false;
     const member = this.liveMember(sessionId);
-    if (!member || member.report.silent) return false;
+    if (!member || !member.cardPosted || member.report.silent) return false;
     const trimmed = text.trim();
     if (!trimmed) return true;
     if (!member.notices.includes(trimmed)) member.notices.push(trimmed);
@@ -521,6 +619,7 @@ export class BackendOutageCoordinator<S> {
    *  resumed, a late timed-out start), the session is back and must not be
    *  restarted again by the outage. */
   onPromptReady(sessionId: string): void {
+    if (this.shutdownSuppressed) return;
     const member = this.liveMember(sessionId);
     if (!member) {
       this.onDormantPromptReady(sessionId);
@@ -535,6 +634,7 @@ export class BackendOutageCoordinator<S> {
   /** A prompt after the restart episode closed can update a dormant card only
    *  after forkWorker / parked in-place retry authorized the resume. */
   private onDormantPromptReady(sessionId: string): void {
+    if (this.shutdownSuppressed) return;
     const dormant = this.dormant.get(sessionId);
     if (!dormant) return;
     const eligibility = this.deps.eligible(dormant.ref);
@@ -566,12 +666,18 @@ export class BackendOutageCoordinator<S> {
 
   /** Test seam: drop every episode and timer. */
   reset(): void {
-    for (const episode of this.episodes.values()) this.clearTimers(episode);
+    this.shutdownSuppressed = false;
+    for (const card of this.cards.values()) card.cancel();
+    for (const episode of this.episodes.values()) {
+      this.clearTimers(episode);
+      for (const member of episode.members.values()) this.cancelCardGrace(member);
+    }
     this.episodes.clear();
     this.membership.clear();
     this.cards.clear();
     this.dormant.clear();
     this.lossHistory.clear();
+    this.hostShutdownObservedUntil.clear();
   }
 
   // ─── episode state machine ───────────────────────────────────────────────
@@ -670,7 +776,13 @@ export class BackendOutageCoordinator<S> {
           deferred = true;
           continue;
         }
-        if (!candidate || member.canaryCount < candidate.canaryCount) candidate = member;
+        if (
+          !candidate
+          || member.canaryCount < candidate.canaryCount
+          || (member.canaryCount === candidate.canaryCount && member.report.turnInFlight && !candidate.report.turnInFlight)
+        ) {
+          candidate = member;
+        }
       }
       if (!candidate) {
         if (deferred) {
@@ -716,11 +828,15 @@ export class BackendOutageCoordinator<S> {
     }, this.timings.canaryServerPollMs);
   }
 
-  /** Restart waiting members while the server is up, a few at a time. */
+  /** Restart waiting members while the server is up, a few at a time.
+   *  In-flight sessions go ahead of idle ones so active user turns recover
+   *  fastest (ideally before the card grace window elapses). */
   private pump(episode: Episode<S>): void {
     if (episode.phase !== 'up') return;
     let deferred = false;
-    for (const member of episode.members.values()) {
+    const ordered = [...episode.members.values()]
+      .sort((a, b) => Number(b.report.turnInFlight) - Number(a.report.turnInFlight));
+    for (const member of ordered) {
       if (inFlight(episode) >= this.timings.maxConcurrentRestarts) break;
       if (member.state !== 'interrupted') continue;
       const eligibility = this.deps.eligible(member.ref);
@@ -765,6 +881,7 @@ export class BackendOutageCoordinator<S> {
   }
 
   private async onRestartSettled(member: Member<S>, token: number, status: RecoveryRestartStatus): Promise<void> {
+    if (this.shutdownSuppressed) return;
     if (member.token !== token || member.state !== 'recovering' || !member.restartPending) return;
     const episode = this.episodes.get(this.membership.get(member.sessionId) ?? '');
     if (!episode || episode.members.get(member.sessionId) !== member) return;
@@ -858,6 +975,7 @@ export class BackendOutageCoordinator<S> {
   }
 
   private markRecovered(episode: Episode<S>, member: Member<S>): void {
+    this.cancelCardGrace(member);
     member.token += 1;
     member.restartPending = false;
     member.settling = false;
@@ -925,6 +1043,7 @@ export class BackendOutageCoordinator<S> {
   }
 
   private fail(member: Member<S>, reason: OutageFailureReason, opts: { giveUp?: boolean } = {}): void {
+    this.cancelCardGrace(member);
     member.token += 1;
     member.restartPending = false;
     member.settling = false;
@@ -932,7 +1051,7 @@ export class BackendOutageCoordinator<S> {
     member.externalRecoveryUntil = undefined;
     member.state = 'failed';
     member.failure = reason;
-    this.renderCard(member);
+    this.renderCard(member, { allowCreate: true });
     if (opts.giveUp !== false && reason !== 'restart_refused') {
       try {
         // A parked diagnostic shell needs a server; never boot one for it
@@ -959,15 +1078,16 @@ export class BackendOutageCoordinator<S> {
   }
 
   private stop(member: Member<S>, state: 'stopped' | 'dormant'): void {
+    this.cancelCardGrace(member);
     member.token += 1;
     member.restartPending = false;
     member.settling = false;
     member.canary = false;
     member.externalRecoveryUntil = undefined;
     member.state = state;
-    // A closed topic needs no further card; only correct one already posted.
-    // A sleeping one is still the user's: tell it how it comes back.
-    if (state === 'dormant' || this.cards.has(member.sessionId)) this.renderCard(member);
+    // Never create a brand-new card for a closed or sleeping topic; only
+    // update a card that was already posted in this episode.
+    if (member.cardPosted) this.renderCard(member);
   }
 
   private maybeSettle(episode: Episode<S>): void {
@@ -1000,7 +1120,8 @@ export class BackendOutageCoordinator<S> {
     }
     const members = [...episode.members.values()];
     for (const member of members) {
-      if (member.state === 'dormant') {
+      this.cancelCardGrace(member);
+      if (member.state === 'dormant' && member.cardPosted) {
         this.dormant.set(member.sessionId, {
           ref: member.ref,
           report: member.report,
@@ -1055,8 +1176,89 @@ export class BackendOutageCoordinator<S> {
     }
   }
 
-  private renderCard(member: Member<S>): void {
-    if (member.report.silent) return;
+  private isCardEligible(member: Member<S>): boolean {
+    return !this.shutdownSuppressed
+      && !member.report.silent
+      && !member.report.hostShutdown
+      && member.report.turnInFlight;
+  }
+
+  private armCardGrace(episode: Episode<S>, member: Member<S>): void {
+    if (member.cardPosted || member.cardGraceTimer !== undefined || !this.isCardEligible(member)) return;
+    if (this.timings.cardGraceMs <= 0) {
+      this.renderCard(member, { allowCreate: true });
+      return;
+    }
+    member.cardGraceTimer = this.deps.setTimeout(() => {
+      member.cardGraceTimer = undefined;
+      if (this.shutdownSuppressed) return;
+      if (this.episodes.get(episode.key) !== episode || episode.members.get(member.sessionId) !== member) return;
+      if (member.state !== 'interrupted' && member.state !== 'recovering') return;
+      if (!this.isCardEligible(member)) return;
+      this.renderCard(member, { allowCreate: true });
+    }, this.timings.cardGraceMs);
+  }
+
+  private cancelCardGrace(member: Member<S>): void {
+    if (member.cardGraceTimer === undefined) return;
+    this.deps.clearTimeout(member.cardGraceTimer);
+    member.cardGraceTimer = undefined;
+  }
+
+  private handleHostShutdownLoss(
+    key: string,
+    ref: S,
+    sessionId: string,
+    backend: OutageBackend,
+    socketName: string | undefined,
+  ): void {
+    this.dormant.delete(sessionId);
+    this.deps.log(
+      `session ${sessionId.slice(0, 8)} lost ${backend} ${serverLabel(socketName, backend)} `
+      + '(host_shutdown); cold-parking silently without cards or restarts',
+    );
+    const parked = new Set<string>();
+    const episode = this.episodes.get(key);
+    if (episode) {
+      episode.generation += 1;
+      episode.downProbe = undefined;
+      this.clearTimers(episode);
+      this.episodes.delete(key);
+      for (const member of episode.members.values()) {
+        if (this.membership.get(member.sessionId) === key) this.membership.delete(member.sessionId);
+        this.cancelCardGrace(member);
+        this.cards.get(member.sessionId)?.cancel();
+        this.cards.delete(member.sessionId);
+        if (member.state === 'interrupted' || member.state === 'recovering') {
+          this.coldParkForHostShutdown(member.ref, member.sessionId);
+          parked.add(member.sessionId);
+        }
+      }
+    }
+    if (!parked.has(sessionId)) {
+      this.cards.get(sessionId)?.cancel();
+      this.cards.delete(sessionId);
+      this.coldParkForHostShutdown(ref, sessionId);
+    }
+  }
+
+  private coldParkForHostShutdown(ref: S, sessionId: string): void {
+    const eligibility = this.deps.eligible(ref);
+    if (eligibility === 'never' || eligibility === 'dormant') return;
+    try {
+      this.deps.giveUp(ref, { keepTerminal: false });
+    } catch (err) {
+      this.deps.log(`host-shutdown cold-park of ${sessionId.slice(0, 8)} failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private renderCard(member: Member<S>, opts: { allowCreate?: boolean } = {}): void {
+    if (this.shutdownSuppressed) return;
+    if (!member.cardPosted) {
+      if (!opts.allowCreate || !this.isCardEligible(member)) return;
+      this.cancelCardGrace(member);
+      member.cardPosted = true;
+    }
     const now = this.deps.now();
     let card = this.cards.get(member.sessionId);
     if (card && now - card.lastUpdatedAt >= this.timings.cardReuseMs) card = undefined;

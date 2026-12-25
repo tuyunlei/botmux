@@ -331,6 +331,8 @@ export class HcBackend implements SessionBackend {
   private terminalEnded = false;
   /** Set when the terminal ended with its core rather than on its own. */
   private serverLossAtExit: HcServerLossKind | undefined;
+  /** True when the core explicitly reported `reason === 'host_shutdown'`. */
+  private hostShutdownAtExit = false;
   private pendingExit: { code: number | null; signal: string | null } | null = null;
   private readonly dataCbs: Array<(data: string) => void> = [];
   private readonly exitCbs: Array<(code: number | null, signal: string | null) => void> = [];
@@ -455,9 +457,14 @@ export class HcBackend implements SessionBackend {
    * `unreachable`). The core's socket lets the daemon fold every session
    * that lost the same core into ONE outage, apart from any tmux server's.
    */
-  exitedBecauseServerLost(): { backend: 'hc'; kind: HcServerLossKind; socketName: string } | undefined {
+  exitedBecauseServerLost(): { backend: 'hc'; kind: HcServerLossKind; socketName: string; hostShutdown?: true } | undefined {
     if (!this.exited || this.serverLossAtExit === undefined) return undefined;
-    return { backend: 'hc', kind: this.serverLossAtExit, socketName: this.target.socket };
+    return {
+      backend: 'hc',
+      kind: this.serverLossAtExit,
+      socketName: this.target.socket,
+      ...(this.hostShutdownAtExit ? { hostShutdown: true } : {}),
+    };
   }
 
   /** Detach only: the terminal and its program keep running. */
@@ -627,6 +634,7 @@ export class HcBackend implements SessionBackend {
         this.exited = true;
         this.terminalEnded = true;
         this.serverLossAtExit = 'replaced';
+        this.hostShutdownAtExit = false;
         this.fireExit(1, null);
         throw new Error(`hc 终端 ${name} 已不存在（${this.target.socket}），无法重新连接`);
       }
@@ -649,6 +657,7 @@ export class HcBackend implements SessionBackend {
     this.terminalEnded = true;
     const end = endOf(record);
     this.serverLossAtExit = serverLossFor(end.reason);
+    this.hostShutdownAtExit = end.reason === 'host_shutdown';
     const removed = hcCallSync(core, 'terminal.rm', { terminal: record.address }, GET_TIMEOUT_MS);
     if (!removed.ok && removed.kind !== 'not_found') {
       process.stderr.write(`[hc-backend] could not remove finished terminal ${record.address}: ${removed.message}\n`);
@@ -1085,6 +1094,7 @@ export class HcBackend implements SessionBackend {
     this.exited = true;
     this.terminalEnded = true;
     this.serverLossAtExit = serverLoss;
+    this.hostShutdownAtExit = end?.reason === 'host_shutdown';
     const client = this.client;
     const address = this.address;
     this.teardown(end !== null);

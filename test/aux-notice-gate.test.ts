@@ -396,4 +396,59 @@ describe('worker-pool auxiliary notice gating integration', () => {
     await flush();
     expect(replies.filter(r => r.type === 'text')).toHaveLength(1);
   });
+
+  it('gates restart_interruption and backend-outage notices against durable turns.sqlite trigger vs human provenance', async () => {
+    const { ds, worker, replies, flush, recordTurn } = await setupPoolHarness();
+    const { __testOnly_resetBackendOutage } = await import('../src/core/worker-pool.js');
+    __testOnly_resetBackendOutage(
+      { serverUp: async () => false },
+      { gatherMs: 20, gatherJitterMs: 0, cardGraceMs: 0, serverBackoffMs: [50], summarySettleMs: 500 },
+    );
+    cleanups.push(() => __testOnly_resetBackendOutage());
+
+    recordTurn('trg_durable_ri', 'trigger');
+    recordTurn('om_durable_human_ri', 'lark', 'user');
+
+    // Internal trigger carrying topic root in replyTargets must still be blocked by durable turns.sqlite.
+    ds.session.replyTargets = {
+      trg_durable_ri: {
+        rootMessageId: 'om_aux_root',
+        senderOpenId: 'ou_owner',
+        participants: [{ openId: 'ou_owner', isBot: false }],
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    worker.emit('message', {
+      type: 'user_notify',
+      kind: 'restart_interruption',
+      turnId: 'trg_durable_ri',
+      message: '⚠️ 会话刚刚重启（内部触发）',
+    });
+    await flush();
+    expect(replies).toEqual([]);
+
+    // Durable human turn is delivered.
+    worker.emit('message', {
+      type: 'user_notify',
+      kind: 'restart_interruption',
+      turnId: 'om_durable_human_ri',
+      message: '⚠️ 会话刚刚重启（真人消息）',
+    });
+    await flush();
+    expect(replies.filter(r => r.type === 'text')).toHaveLength(1);
+
+    // Same durable turns.sqlite check applies to in-flight backend-outage cards.
+    ds.lastScreenStatus = 'working';
+    ds.currentTurnId = 'trg_durable_ri';
+    ds.lastScreenTurnId = 'trg_durable_ri';
+    worker.emit('message', {
+      type: 'claude_exit',
+      code: null,
+      signal: null,
+      turnId: 'trg_durable_ri',
+      backendLost: { backend: 'hc', kind: 'gone', socketName: '/tmp/aux-gate/botmux.sock' },
+    });
+    await flush();
+    expect(replies.filter(r => r.type === 'interactive')).toEqual([]);
+  });
 });
