@@ -18,7 +18,6 @@ import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { freezeTurnHook, readTurnHook, recordTurnMessage } from '../src/core/plugins/turn-input/store.js';
 import { applyTurnInput, parseTurnInputResult, redactRecalledTurnInput } from '../src/core/plugins/turn-input/contract.js';
 import { invalidateTurnInputFile, invalidateTurnMessageFile, renderTurnInputFileReference, writeTurnInputFile } from '../src/core/plugins/turn-input/files.js';
-import { buildGroupContextBlock, renderedGroupContextMessageIds } from '../src/services/group-context-render.js';
 import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import { replaceQueuedCliInputMembers } from '../src/utils/pending-input-queue.js';
 import { finalizeRawCommandDelivery } from '../src/core/raw-command-writer.js';
@@ -692,16 +691,16 @@ it('drops an opaque old Router section even if one line has a recognizable react
 
 it('registers the 65th emitted history source independently of the Router hint budget', () => {
   const { store, input } = staged('long-history', 'later-turn');
-  const history = buildGroupContextBlock(Array.from({ length: 65 }, (_, index) => ({
-    seq: index + 1, messageId: 'om_row_' + index, senderType: 'user', senderId: 'ou_user',
-    text: index === 64 ? 'withdrawn tail' : 'ordinary', chatId: input.chatId,
-    conversationScope: 'main' as const, msgType: 'text', createTime: '1795555000000',
-  })), { scope: 'main', maxContextChars: 24_000 });
-  expect(history.text).toContain('withdrawn tail');
-  expect(renderedGroupContextMessageIds(history.text, 64)).not.toContain('om_row_64');
-  store.stageMany(renderedGroupContextMessageIds(history.text).map(messageId => ({ ...input, messageId, context: true })));
+  const renderedGroupContextMessageIds = loadWorkerPoolFunction<(body: string, limit?: number) => string[]>('renderedGroupContextMessageIds', {});
+  const historyText = '<shared_group_context trust="untrusted" scope="main">\n'
+    + Array.from({ length: 65 }, (_, index) =>
+      `<message seq="${index + 1}" message_id="om_row_${index}" create_time="1795555000000" sender_id="ou_user" sender_type="user">${index === 64 ? 'withdrawn tail' : 'ordinary'}</message>`).join('\n')
+    + '\n</shared_group_context>';
+  expect(historyText).toContain('withdrawn tail');
+  expect(renderedGroupContextMessageIds(historyText, 64)).not.toContain('om_row_64');
+  store.stageMany(renderedGroupContextMessageIds(historyText).map(messageId => ({ ...input, messageId, context: true })));
   store.recall(input.chatId, 'om_row_64');
-  expect(redactGroupHistory(history.text, store.recalledContext(input.sessionId, input.turnId))).not.toContain('withdrawn tail');
+  expect(redactGroupHistory(historyText, store.recalledContext(input.sessionId, input.turnId))).not.toContain('withdrawn tail');
 });
 
 it('uses the same retained history in both input formats and invalidates the obsolete file', () => {
