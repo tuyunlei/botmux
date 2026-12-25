@@ -181,6 +181,7 @@ beforeEach(() => {
   vi.useRealTimers();
   vi.clearAllMocks();
   botConfig.silentTurnReactions = undefined;
+  vi.mocked(getBot).mockImplementation(() => defaultGetBot() as never);
   __testOnly_resetSessionLifecycleHooks();
 });
 
@@ -326,35 +327,41 @@ describe('worker-pool lifecycle hook integration', () => {
       botOpenId: 'ou_bot',
       botName: 'TestBot',
     });
-    const restoreGetBot = vi.mocked(getBot).mockImplementation(() => botWith() as never);
-
     const worker = makeFakeWorker();
-    const ds = makeDs({ worker });
+    const ds = makeDs({
+      worker,
+      currentTurnId: 'om_turn',
+      activeInteractiveTurn: { turnId: 'om_turn', caller: { openId: 'ou_user', senderType: 'user' } },
+    });
     __testOnly_setupWorkerHandlers(ds, worker);
 
-    // Muted: the attention hook still fires, but no Lark reply is sent.
-    vi.mocked(getBot).mockImplementation(() => botWith({ enabled: false }) as never);
-    worker.emit('message', { type: 'user_notify', kind: 'codex_app_no_progress', message: 'nudge stalled' });
-    await flush();
-    expect(emitHookEventMock).toHaveBeenCalledWith('session.requires_attention', expect.objectContaining({
-      reason: 'user_notify',
-      message: 'nudge stalled',
-    }));
-    expect(sessionReply).not.toHaveBeenCalled();
+    vi.mocked(getBot).mockImplementation(() => botWith() as never);
+    try {
+      // Muted: the attention hook still fires, but no Lark reply is sent.
+      vi.mocked(getBot).mockImplementation(() => botWith({ enabled: false }) as never);
+      worker.emit('message', { type: 'user_notify', kind: 'codex_app_no_progress', message: 'nudge stalled' });
+      await flush();
+      expect(emitHookEventMock).toHaveBeenCalledWith('session.requires_attention', expect.objectContaining({
+        reason: 'user_notify',
+        message: 'nudge stalled',
+      }));
+      expect(sessionReply).not.toHaveBeenCalled();
 
-    // A surviving older worker still sends the legacy event. Only the daemon timer may post.
-    vi.mocked(getBot).mockImplementation(() => botWith({ enabled: true }) as never);
-    worker.emit('message', { type: 'user_notify', kind: 'codex_app_no_progress', message: 'nudge delivered' });
-    await flush();
-    expect(sessionReply).not.toHaveBeenCalled();
+      // A surviving older worker still sends the legacy event. Only the daemon timer may post.
+      vi.mocked(getBot).mockImplementation(() => botWith({ enabled: true }) as never);
+      worker.emit('message', { type: 'user_notify', kind: 'codex_app_no_progress', message: 'nudge delivered' });
+      await flush();
+      expect(sessionReply).not.toHaveBeenCalled();
 
-    // Plain user_notify without the kind is never affected by the opt-out.
-    vi.mocked(getBot).mockImplementation(() => botWith({ enabled: false }) as never);
-    worker.emit('message', { type: 'user_notify', message: 'unrelated warning' });
-    await flush();
-    expect(sessionReply).toHaveBeenCalledTimes(1);
-
-    vi.mocked(getBot).mockImplementation(() => defaultGetBot() as never);
+      // Plain user_notify without the kind is never affected by the opt-out
+      // when attributed to a real human IM turn.
+      vi.mocked(getBot).mockImplementation(() => botWith({ enabled: false }) as never);
+      worker.emit('message', { type: 'user_notify', message: 'unrelated warning', turnId: 'om_turn' });
+      await flush();
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.mocked(getBot).mockImplementation(() => defaultGetBot() as never);
+    }
   });
 
   it('repaints the status card from current state when an input was not submitted', async () => {
@@ -368,7 +375,13 @@ describe('worker-pool lifecycle hook integration', () => {
     });
     const worker = makeFakeWorker();
     // The working→idle edge already happened; only its card PATCH was lost.
-    const ds = makeDs({ worker, workerReady: true, lastScreenStatus: 'idle', currentTurnId: 'om_turn' });
+    const ds = makeDs({
+      worker,
+      workerReady: true,
+      lastScreenStatus: 'idle',
+      currentTurnId: 'om_turn',
+      activeInteractiveTurn: { turnId: 'om_turn', caller: { openId: 'ou_user', senderType: 'user' } },
+    });
     __testOnly_setupWorkerHandlers(ds, worker);
 
     worker.emit('message', { type: 'user_notify', message: 'plain warning', turnId: 'om_turn' });
