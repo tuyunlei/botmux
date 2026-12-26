@@ -1899,7 +1899,7 @@ describe('normal CLI send reply rendering snapshot', () => {
   it.concurrent.each([
     { name: 'home chat', args: [], shown: true },
     { name: '--chat-id elsewhere', args: ['--top-level', '--chat-id', 'oc_other'], shown: false },
-    { name: '--quote', args: ['--quote', 'om_foreign'], shown: false },
+    { name: '--quote', args: ['--quote', 'om_quoted'], shown: false },
   ])('shows context sharing status only in the home chat: $name', async ({ args, shown }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-send-sharing-'));
     const dataDir = join(root, 'data');
@@ -1917,6 +1917,7 @@ describe('normal CLI send reply rendering snapshot', () => {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
           BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+          BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify({ om_quoted: { chat_id: 'oc_test' } }),
           BOTMUX_DAEMON_IPC_PORT: '7951', BOTMUX_TEST_REPLY_RENDER_SNAPSHOT: JSON.stringify({
             usage: { context: null, tokens: null }, footerPreferences: {}, contextSharing: 'on',
           }) }, timeout: 30_000,

@@ -1,39 +1,13 @@
 import type { SubstituteTrigger } from '../types.js';
 
-/**
- * Codex App steer authorization (Blocking 1, decision A) from INBOUND SOURCE
- * FACTS only — the single source of truth shared by both admission twins
- * (handleNewTopicAdmitted + handleThreadReplyAdmitted), so a plain-human turn is
- * authorized identically whether it opens a new topic or continues one (R6/R7-B1).
- *
- * FAIL-CLOSED by construction (R7-B1): authorization requires either a POSITIVE
- * `humanSender` (senderType === 'user' AND not a known peer bot), or a known peer
- * bot carrying the explicit `@steer` directive. Both lanes must also have no
- * control-rewrite / dedicated-receiver signal. Anything not positively matched
- * by one of those lanes stays forced-serial.
- *
- * The operator switch `botToBotSerialInput` (global default ON, per-bot
- * tri-state override) relaxes ONLY the foreign-bot lane: when the effective
- * value is `false`, the daemon passes `allowForeignBotSteer: true`, so an
- * ordinary peer-bot message may enter the steerable lane exactly like a human
- * message (the switch-off semantics: bots are treated as humans on steer-capable
- * runtimes). Every safety gate below — adopted sessions, foreign-bot substitute triggers,
- * control rewrites, message listeners, VC meeting receivers/origins and
- * cross-chat follow-ups — still independently forces serial, and the explicit
- * `@steer` directive remains the default-on lane's positive key.
- */
+// Ordinary turns share a single steering policy. Only an explicit substitute
+// mention from a verified human may join a scoped substitute conversation.
 interface SteerFacts {
   humanSender: boolean;
   adopted: boolean;
   isForeignBot: boolean;
   isBotSenderType: boolean;
   explicitBotSteer: boolean;
-  /**
-   * Operator policy: the effective `botToBotSerialInput` for this bot is OFF,
-   * so a foreign bot's ordinary message is allowed to steer the active Codex
-   * App turn (same lane as a plain human). Defaults to false — absent callers
-   * keep the #4583 behaviour where only an explicit `@steer` cuts in.
-   */
   allowForeignBotSteer?: boolean;
   substituteTrigger: boolean;
   codexAppSubstituteSteer?: boolean;
@@ -49,14 +23,7 @@ export function computeCodexAppSteerable(facts: SteerFacts): boolean {
 }
 
 function eligibleForSteering(facts: SteerFacts): boolean {
-  const plainHuman = facts.humanSender
-    && !facts.isForeignBot
-    && !facts.isBotSenderType;
-  const foreignBotSteer = !facts.substituteTrigger && facts.isForeignBot
-    && (facts.explicitBotSteer === true || facts.allowForeignBotSteer === true);
-
-  return (!facts.substituteTrigger || plainHuman || foreignBotSteer)
-    && !facts.adopted
+  return !facts.adopted
     && !facts.controlRewrite
     && !facts.messageListener
     && !facts.vcMeetingReceiver
@@ -78,6 +45,7 @@ export function codexAppAdmissionPolicy(
   trigger?: SubstituteTrigger,
 ): CodexAppSteerPolicy {
   if (!facts.substituteTrigger) return computeCodexAppSteerable(facts) ? { codexAppSteerable: true } : {};
+  if (!facts.humanSender || facts.isBotSenderType) return {};
   if (facts.codexAppSubstituteSteer !== true || !trigger || !sender || !eligibleForSteering(facts)) return {};
   // The merge lane is scoped to inputs that actually mention the substitute
   // target, matching the documented "continuous @-mentions" contract. Mention-less
