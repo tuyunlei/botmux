@@ -190,13 +190,13 @@ describe('protected host relay through the real session-tool CLI', () => {
     }
   }, 40_000);
 
-  it('does not expand a foreign merge-forward child during on-demand history reads', async () => {
+  it('expands a forwarded snapshot from another chat inside an authorized history container', async () => {
     await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
     await setGroupContextSettings('oc_foreign', { enabled: true, mode: 'progress' }, dataDir);
     const result = completed(await run({ tool: 'history', limit: 20, scope: 'thread' }, { targetType: 'merge_forward' }));
     expect(result.exitCode, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout).retrieval.detailFailures).toContain('om_forward');
-    expect(result.stdout).not.toContain('FOREIGN_CHILD_BODY');
+    expect(JSON.parse(result.stdout).retrieval.detailFailures).not.toContain('om_forward');
+    expect(result.stdout).toContain('FOREIGN_CHILD_BODY');
   }, 30_000);
 
   it('drops pending reads when lookup is revoked and granted again before delivery', async () => {

@@ -202,7 +202,13 @@ describe.skipIf(!['darwin', 'linux'].includes(process.platform) || !hasSystemSql
         {
           const writer = new Database(roDirDb);
           writer.prepare("INSERT INTO t VALUES ('in-wal-frame')").run();
+          // Keep the writer from checkpointing and removing the sidecars on Linux.
+          const readerPin = new Database(roDirDb, { readonly: true });
+          readerPin.exec('BEGIN');
+          readerPin.prepare('SELECT count(*) FROM t').get();
           writer.close(true);
+          readerPin.exec('ROLLBACK');
+          readerPin.close(true);
         }
         assert.equal(existsSync(roDirDb + '-wal'), true);
         assert.equal(existsSync(roDirDb + '-shm'), true);
