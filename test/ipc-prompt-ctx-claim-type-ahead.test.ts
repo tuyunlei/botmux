@@ -454,6 +454,13 @@ it('never sends a queued wake to its old worker after a replacement has refused 
   let announceSecondRoute!: () => void;
   const secondRoute = new Promise<void>(resolve => { announceSecondRoute = resolve; });
   let awaitingSecondRoute = false;
+  const retryIntervalMs = 25;
+  let announceRetryTimers!: () => void;
+  const retryTimers = new Promise<void>(resolve => { announceRetryTimers = resolve; });
+  let timersScheduled = 0;
+  let announceRetryRoutes!: () => void;
+  const retryRoutes = new Promise<void>(resolve => { announceRetryRoutes = resolve; });
+  let routesRemaining = 0;
   const fixture = nativeWakeWorker(sessionId, index => (index === 0 ? undefined : 0), announceFirstSend);
   const { sent, sentAt } = fixture;
   vi.mocked(workerPool.findActiveBySessionId).mockImplementation((id: string) => {
@@ -461,6 +468,7 @@ it('never sends a queued wake to its old worker after a replacement has refused 
       awaitingSecondRoute = false;
       announceSecondRoute();
     }
+    if (id === sessionId && routesRemaining > 0 && --routesRemaining === 0) announceRetryRoutes();
     return fixture.ds;
   });
   const startedAt = Date.now();
@@ -478,10 +486,13 @@ it('never sends a queued wake to its old worker after a replacement has refused 
         return response;
       }, {
         retryForMs: NATIVE_WAKE_CLAIM_RETRY_MS,
-        retryIntervalMs: 25,
+        retryIntervalMs,
         retryErrorCodes: ['native_wake_worker_unconfirmed'],
         now: () => Date.now(),
-        sleep: ms => new Promise<void>(resolve => setTimeout(resolve, ms)),
+        sleep: ms => new Promise<void>(resolve => {
+          setTimeout(resolve, ms);
+          if (++timersScheduled === requestIds.length) announceRetryTimers();
+        }),
       });
     } finally {
       finishedAt = Date.now();
@@ -497,17 +508,21 @@ it('never sends a queued wake to its old worker after a replacement has refused 
 
   // Let both attempts join the original worker queue before retirement starts.
   await vi.advanceTimersByTimeAsync(NATIVE_WAKE_SYNC_WAIT_MS);
+  // Loopback HTTP runs on real time. Freeze fake time while the two responses
+  // are decoded, and again until both retry requests have reached the server.
+  await retryTimers;
   const replacement = Object.assign(new EventEmitter(), {
     connected: true, killed: false, send: vi.fn(),
   });
   fixture.ds.worker = replacement as unknown as import('../src/core/types.js').DaemonSession['worker'];
-  let allFinished = false;
-  void Promise.all(pending).then(() => { allFinished = true; });
-  for (let i = 0; i < 100 && !allFinished; i++) await vi.advanceTimersByTimeAsync(25);
+  routesRemaining = requestIds.length;
+  await vi.advanceTimersByTimeAsync(retryIntervalMs);
+  await retryRoutes;
+  await vi.advanceTimersByTimeAsync(NATIVE_WAKE_SYNC_WAIT_MS);
   const results = await Promise.all(pending);
   for (const result of results) {
     expect(result.statuses.at(-1)).toBe(503);
-    expect(result.errors.at(-1)).toBe('native_wake_worker_unavailable');
+    expect(result.errors).toEqual(['native_wake_worker_unconfirmed', 'native_wake_worker_unavailable']);
     expect(result.finishedAt).toBeLessThan(startedAt + NATIVE_WAKE_ATTEMPT_WINDOW_MS);
   }
 
