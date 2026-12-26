@@ -6,8 +6,16 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 vi.mock('../src/services/trigger-log-store.js', () => ({ appendTriggerLog: vi.fn() }));
 
 import { buildUntrustedEventPrompt } from '../src/core/trigger-session.js';
-import { validateTriggerRequest, TRIGGER_SOURCE_TYPES, WEBHOOK_WORKING_DIR_HEADER, HOST_ONLY_TRIGGER_SOURCE_TYPES, type TriggerRequest } from '../src/services/trigger-types.js';
+import {
+  validateTriggerRequest,
+  TRIGGER_SOURCE_TYPES,
+  TRUSTED_HOST_TRIGGER_SOURCE_TYPES,
+  WEBHOOK_WORKING_DIR_HEADER,
+  HOST_ONLY_TRIGGER_SOURCE_TYPES,
+  type TriggerRequest,
+} from '../src/services/trigger-types.js';
 import { dispatchTriggerRequest, handleDashboardTriggerApi, queryTriggerResult, rejectActorOnDeniedTrigger } from '../src/dashboard/trigger-api.js';
+import { decideApiTokenAuth } from '../src/dashboard/api-tokens.js';
 import { resolveDashboardRequestGate } from '../src/dashboard/request-identity.js';
 import { appendTriggerLog } from '../src/services/trigger-log-store.js';
 
@@ -329,7 +337,8 @@ describe('trigger request contract', () => {
   });
 
   it('accepts every known connector source type and rejects unknown ones', () => {
-    for (const type of TRIGGER_SOURCE_TYPES.filter(type => !HOST_ONLY_TRIGGER_SOURCE_TYPES.includes(type))) {
+    for (const type of TRIGGER_SOURCE_TYPES.filter(type =>
+      !HOST_ONLY_TRIGGER_SOURCE_TYPES.includes(type) && !TRUSTED_HOST_TRIGGER_SOURCE_TYPES.includes(type))) {
       const req = request();
       req.source = { ...req.source, type };
       expect(validateTriggerRequest(req).ok, type).toBe(true);
@@ -343,6 +352,19 @@ describe('trigger request contract', () => {
       if (!v.ok) {
         expect(v.status).toBe(400);
         expect(v.body.errorCode).toBe('bad_request');
+      }
+    }
+    // Trusted-host sources (`peer`) fail closed with 403 when allowHost is false.
+    for (const hostType of TRUSTED_HOST_TRIGGER_SOURCE_TYPES) {
+      const denied = request() as any;
+      denied.source = { ...denied.source, type: hostType };
+      denied.target = { kind: 'turn', sessionId: 'sess_1' };
+      denied.payloadTrusted = true;
+      const v = validateTriggerRequest(denied, false, false);
+      expect(v.ok, hostType).toBe(false);
+      if (!v.ok) {
+        expect(v.status).toBe(403);
+        expect(v.body.errorCode).toBe('actor_not_allowed');
       }
     }
   });
@@ -908,6 +930,194 @@ describe('dispatchTriggerRequest', () => {
     const res = await dispatchTriggerRequest(workflowReq('app1'), { proxyToDaemon });
     expect(res.status).toBe(502);
     expect(res.body).toMatchObject({ ok: false, errorCode: 'daemon_offline', error: 'connect ECONNREFUSED' });
+  });
+
+  it('auto-resolves omitted target.botId via ownerOf for turn requests with target.sessionId', async () => {
+    const proxyToDaemon = vi.fn(async () => Response.json({ ok: true, action: 'delivered', target: { kind: 'turn', sessionId: 'sess_auto' } }));
+    const ownerOf = vi.fn((sid: string) => (sid === 'sess_auto' ? ['app_owner'] : []));
+    const body: TriggerRequest = {
+      source: { type: 'webhook', requestId: 'req_auto' },
+      target: { kind: 'turn', sessionId: 'sess_auto' },
+      envelope: { format: 'text', sourceName: 'bridge', trusted: false, payload: 'hello' },
+    };
+    const res = await dispatchTriggerRequest(body, { proxyToDaemon, ownerOf });
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(ownerOf).toHaveBeenCalledWith('sess_auto');
+    expect(proxyToDaemon).toHaveBeenCalledWith('app_owner', '/api/trigger', expect.objectContaining({ method: 'POST' }));
+    // Resolved botId stays in Dashboard memory and is not mutated onto the request payload.
+    expect(JSON.parse(String(proxyToDaemon.mock.calls[0]![2].body)).target.botId).toBeUndefined();
+  });
+
+  it('fails closed with 404 when omitted target.botId matches 0 sessions and 409 when ambiguous', async () => {
+    const proxyToDaemon = vi.fn(async () => Response.json({ ok: true }));
+    const body: TriggerRequest = {
+      source: { type: 'webhook', requestId: 'req_missing' },
+      target: { kind: 'turn', sessionId: 'sess_missing' },
+      envelope: { format: 'text', sourceName: 'bridge', trusted: false, payload: 'hello' },
+    };
+
+    const missing = await dispatchTriggerRequest(body, { proxyToDaemon, ownerOf: () => undefined });
+    expect(missing.status).toBe(404);
+    expect(missing.body).toMatchObject({ ok: false, errorCode: 'session_not_found' });
+
+    const ambiguous = await dispatchTriggerRequest(body, { proxyToDaemon, ownerOf: () => ['app_a', 'app_b'] });
+    expect(ambiguous.status).toBe(409);
+    expect(ambiguous.body).toMatchObject({ ok: false, errorCode: 'target_required' });
+    expect(ambiguous.body.error).not.toContain('app_a');
+    expect(ambiguous.body.error).not.toContain('app_b');
+    expect(proxyToDaemon).not.toHaveBeenCalled();
+  });
+
+  it('keeps strict ownership checks when target.botId is explicitly provided', async () => {
+    const proxyToDaemon = vi.fn(async () => Response.json({ ok: true }));
+    const body: TriggerRequest = {
+      source: { type: 'webhook', requestId: 'req_explicit' },
+      target: { kind: 'turn', botId: 'app_wrong', sessionId: 'sess_owned_by_b' },
+      envelope: { format: 'text', sourceName: 'bridge', trusted: false, payload: 'hello' },
+    };
+
+    const mismatch = await dispatchTriggerRequest(body, { proxyToDaemon, ownerOf: () => ['app_real'] });
+    expect(mismatch.status).toBe(404);
+    expect(mismatch.body).toMatchObject({ ok: false, errorCode: 'session_not_found' });
+    expect(mismatch.body.error).not.toContain('app_real');
+    expect(proxyToDaemon).not.toHaveBeenCalled();
+
+    // Unknown in aggregator cache (e.g. SSE lag) still proxies strictly to the explicit botId.
+    const unknownInCache = await dispatchTriggerRequest(body, { proxyToDaemon, ownerOf: () => [] });
+    expect(unknownInCache.status).toBe(200);
+    expect(proxyToDaemon).toHaveBeenCalledWith('app_wrong', '/api/trigger', expect.objectContaining({ method: 'POST' }));
+
+    // Blank explicit botId fails closed instead of falling back to ownerOf.
+    const blankBot = await dispatchTriggerRequest(
+      { ...body, target: { kind: 'turn', botId: '   ', sessionId: 'sess_owned_by_b' } },
+      { proxyToDaemon, ownerOf: () => ['app_real'] },
+    );
+    expect(blankBot.status).toBe(400);
+    expect(blankBot.body).toMatchObject({ ok: false, errorCode: 'target_required' });
+  });
+});
+
+describe('trusted local peer bridge at the dashboard edge', () => {
+  const adminToken = 'fixture-admin-token';
+  const gateInput = { method: 'POST', pathname: '/api/trigger', hasTokenParam: false, publicReadOnly: true, activeToken: adminToken };
+  const platform = {
+    userId: 'fixture-user',
+    authSessionId: 'fixture-auth',
+    expiresAt: 100,
+    previewCapability: 'operate' as const,
+    canManageHost: true,
+  };
+
+  function peerRequest(overrides: Record<string, unknown> = {}) {
+    return {
+      source: { type: 'peer', connectorId: 'agents-bridge', requestId: 'req_peer_1' },
+      target: { kind: 'turn', sessionId: 'sess_peer_1' },
+      instruction: 'Review the peer message and decide whether to act.',
+      payloadTrusted: true,
+      envelope: {
+        format: 'text',
+        sourceName: 'agents-bridge',
+        trusted: false,
+        payload: '[Agent message through agents-bridge]\nHello peer',
+      },
+      options: { suppressFinalOutput: true, turnIdempotencyKey: 'peer-key-1' },
+      ...overrides,
+    };
+  }
+
+  async function postTrigger(
+    body: unknown,
+    allowOwnerActor: boolean,
+    ownerOf: (sid: string) => string | readonly string[] | undefined = sid => (sid === 'sess_peer_1' ? ['app_peer'] : []),
+    proxyToDaemon = vi.fn(async () => Response.json({ ok: true, action: 'delivered', target: { kind: 'turn', sessionId: 'sess_peer_1' } })),
+  ) {
+    const req = Readable.from([Buffer.from(JSON.stringify(body))]) as unknown as IncomingMessage;
+    const writeHead = vi.fn();
+    const end = vi.fn();
+    await handleDashboardTriggerApi(
+      req,
+      { writeHead, end } as unknown as ServerResponse,
+      { proxyToDaemon, ownerOf },
+      allowOwnerActor,
+    );
+    return { status: writeHead.mock.calls[0]?.[0], body: JSON.parse(end.mock.calls[0]?.[0]), proxyToDaemon };
+  }
+
+  it('routes a local administrator peer trigger through /api/trigger/host and resolves session owner automatically', async () => {
+    const gate = resolveDashboardRequestGate({ ...gateInput, identity: null, tokenFromRequest: adminToken });
+    expect(gate.allowOwnerActor).toBe(true);
+    const result = await postTrigger(peerRequest(), gate.allowOwnerActor);
+    expect(result).toMatchObject({ status: 200, body: { ok: true, action: 'delivered' } });
+    expect(result.proxyToDaemon).toHaveBeenCalledTimes(1);
+    const [botId, path, init] = result.proxyToDaemon.mock.calls[0]!;
+    expect([botId, path]).toEqual(['app_peer', '/api/trigger/host']);
+    const forwarded = JSON.parse(String(init.body));
+    expect(forwarded.source.type).toBe('peer');
+    expect(forwarded.payloadTrusted).toBe(true);
+    expect(forwarded.actor).toBeUndefined();
+    expect(forwarded.target.botId).toBeUndefined();
+  });
+
+  it('allows trigger:host API token but denies ordinary trigger token, platform co-manager, and H5', async () => {
+    const hostTokenDecision = decideApiTokenAuth({ method: 'POST', pathname: '/api/trigger', scopes: ['trigger:host'] });
+    expect(hostTokenDecision).toEqual({ kind: 'allow', allowOwnerActor: true });
+    const hostResult = await postTrigger(peerRequest(), hostTokenDecision.kind === 'allow' && hostTokenDecision.allowOwnerActor);
+    expect(hostResult.status).toBe(200);
+
+    const ordinaryTokenDecision = decideApiTokenAuth({ method: 'POST', pathname: '/api/trigger', scopes: ['trigger'] });
+    expect(ordinaryTokenDecision).toEqual({ kind: 'allow', allowOwnerActor: false });
+    const ordinaryResult = await postTrigger(peerRequest(), ordinaryTokenDecision.kind === 'allow' && ordinaryTokenDecision.allowOwnerActor);
+    expect(ordinaryResult).toMatchObject({ status: 403, body: { ok: false, errorCode: 'actor_not_allowed' } });
+    expect(ordinaryResult.proxyToDaemon).not.toHaveBeenCalled();
+
+    // Ordinary trigger token also cannot declare payloadTrusted directly on POST /api/trigger.
+    const ordinaryTrustedWebhook = await postTrigger({ ...request(), payloadTrusted: true }, false);
+    expect(ordinaryTrustedWebhook).toMatchObject({ status: 403, body: { ok: false, errorCode: 'actor_not_allowed' } });
+    expect(ordinaryTrustedWebhook.proxyToDaemon).not.toHaveBeenCalled();
+
+    for (const identity of [
+      { ...platform, kind: 'platform-dashboard' as const },
+      { ...platform, kind: 'feishu-h5' as const },
+    ]) {
+      const gate = resolveDashboardRequestGate({ ...gateInput, identity, tokenFromRequest: adminToken });
+      expect(gate.allowOwnerActor).toBe(false);
+      const denied = await postTrigger(peerRequest(), gate.allowOwnerActor);
+      expect(denied).toMatchObject({ status: 403, body: { ok: false, errorCode: 'actor_not_allowed' } });
+      expect(denied.proxyToDaemon).not.toHaveBeenCalled();
+    }
+  });
+
+  it('rejects invalid peer shapes, identity privilege combinations, and webhook connector routes', async () => {
+    for (const bad of [
+      peerRequest({ payloadTrusted: undefined }),
+      peerRequest({ payloadTrusted: false }),
+      peerRequest({ target: { kind: 'turn', botId: 'app_peer', chatId: 'oc_1' } }),
+      peerRequest({ target: { kind: 'workflow', botId: 'app_peer', workflowId: 'w', sessionId: 'sess_peer_1' } }),
+      peerRequest({ actor: 'owner', target: { kind: 'turn', botId: 'app_peer', sessionId: 'sess_peer_1' }, envelope: { format: 'text', sourceName: 'agents-bridge', trusted: false } }),
+      peerRequest({ runAs: 'ou_person', target: { kind: 'turn', botId: 'app_peer', sessionId: 'sess_peer_1' }, envelope: { format: 'text', sourceName: 'agents-bridge', trusted: false } }),
+    ]) {
+      const result = await postTrigger(bad, true);
+      expect(result.status).toBe(400);
+      expect(result.body.errorCode).toBe('bad_request');
+      expect(result.proxyToDaemon).not.toHaveBeenCalled();
+    }
+
+    // Defense in depth: webhook connector paths can never smuggle source.type=peer.
+    const proxyToDaemon = vi.fn(async () => Response.json({ ok: true }));
+    const smuggled = await dispatchTriggerRequest(
+      peerRequest({ target: { kind: 'turn', botId: 'app_peer', sessionId: 'sess_peer_1' } }) as TriggerRequest,
+      { proxyToDaemon },
+      undefined,
+      { email: 'person@example.com' },
+    );
+    expect(smuggled).toMatchObject({ status: 403, body: { ok: false, errorCode: 'actor_not_allowed' } });
+    expect(proxyToDaemon).not.toHaveBeenCalled();
+
+    // Old daemon without /api/trigger/host fails closed with 503 daemon_upgrade_required.
+    const oldDaemon = vi.fn(async () => Response.json({ error: 'not_found' }, { status: 404 }));
+    const upgradeRes = await postTrigger(peerRequest(), true, () => ['app_peer'], oldDaemon);
+    expect(upgradeRes).toMatchObject({ status: 503, body: { ok: false, errorCode: 'daemon_upgrade_required' } });
   });
 });
 

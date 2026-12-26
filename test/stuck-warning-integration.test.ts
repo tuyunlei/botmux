@@ -1132,7 +1132,13 @@ describe('stuck-page card content and result reporting (integration)', () => {
   });
 
   it('user_notify without a screen tail stays plain text', async () => {
-    const { fakeWorker } = setup();
+    const { fakeWorker } = setup({
+      activeInteractiveTurn: {
+        turnId: 'turn_1',
+        caller: { requestLarkAppId: 'app_test', requestUserOpenId: 'ou_user', senderType: 'user' },
+        userPrompt: 'test prompt',
+      },
+    });
     fakeWorker.emit('message', { type: 'user_notify', message: 'not confirmed', kind: 'input_not_submitted', turnId: 'turn_1' });
     fakeWorker.emit('message', { type: 'user_notify', message: 'other notice', screenTail: 'ignored', turnId: 'turn_1' });
     await flush();

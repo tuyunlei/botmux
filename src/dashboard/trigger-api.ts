@@ -5,7 +5,14 @@ import type { ConnectorAgent } from '../core/agent-template-selector.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { TriggerRequest, TriggerResponse, WebhookWorkingDirAuthority } from '../services/trigger-types.js';
-import { hasTriggerHostOption, hasTriggerIdentityClaim, validateTriggerRequest, WEBHOOK_WORKING_DIR_HEADER } from '../services/trigger-types.js';
+import {
+  hasTrustedPeerSource,
+  hasTriggerHostOption,
+  hasTriggerIdentityClaim,
+  hasTriggerPayloadTrusted,
+  validateTriggerRequest,
+  WEBHOOK_WORKING_DIR_HEADER,
+} from '../services/trigger-types.js';
 import {
   appendTriggerLog,
   type TriggerLogRequest,
@@ -41,10 +48,89 @@ export function newTriggerId(): string {
   return `trg_${randomUUID()}`;
 }
 
+export type TriggerSessionOwnerResolver = (
+  sessionId: string,
+) => string | readonly string[] | undefined;
+
 export type TriggerApiDeps = {
   proxyToDaemon: (larkAppId: string, daemonPath: string, init: RequestInit) => Promise<Response>;
+  ownerOf?: TriggerSessionOwnerResolver;
   peerRouter?: TriggerPeerRouter;
 };
+
+function normalizeSessionOwners(raw: string | readonly string[] | undefined): string[] {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed ? [trimmed] : [];
+  }
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (trimmed) seen.add(trimmed);
+  }
+  return [...seen];
+}
+
+function resolveTriggerTargetBotId(
+  body: TriggerRequest,
+  ownerOf?: TriggerSessionOwnerResolver,
+): { ok: true; botId: string } | { ok: false; status: number; body: TriggerResponse } {
+  const rawBotId = body.target.botId;
+  const explicitBotId = typeof rawBotId === 'string' ? rawBotId.trim() : '';
+  const sessionId = typeof body.target.sessionId === 'string' ? body.target.sessionId.trim() : '';
+
+  if (rawBotId !== undefined) {
+    if (!explicitBotId) {
+      return {
+        ok: false,
+        status: 400,
+        body: { ok: false, errorCode: 'target_required', error: `${body.target.kind} target requires target.botId` },
+      };
+    }
+    if (body.target.kind === 'turn' && sessionId && ownerOf) {
+      const knownOwners = normalizeSessionOwners(ownerOf(sessionId));
+      if (knownOwners.length > 0 && !knownOwners.includes(explicitBotId)) {
+        return {
+          ok: false,
+          status: 404,
+          body: { ok: false, errorCode: 'session_not_found', error: `active session not found: ${sessionId}` },
+        };
+      }
+    }
+    return { ok: true, botId: explicitBotId };
+  }
+
+  if (body.target.kind === 'turn' && sessionId && ownerOf) {
+    const owners = normalizeSessionOwners(ownerOf(sessionId));
+    if (owners.length === 1) {
+      return { ok: true, botId: owners[0]! };
+    }
+    if (owners.length > 1) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          errorCode: 'target_required',
+          error: `session owner is ambiguous for ${sessionId}; specify target.botId explicitly`,
+        },
+      };
+    }
+    return {
+      ok: false,
+      status: 404,
+      body: { ok: false, errorCode: 'session_not_found', error: `active session not found: ${sessionId}` },
+    };
+  }
+
+  return {
+    ok: false,
+    status: 400,
+    body: { ok: false, errorCode: 'target_required', error: `${body.target.kind} target requires target.botId` },
+  };
+}
 
 export type TriggerDispatchLogContext = {
   createdAt?: string;
@@ -118,23 +204,31 @@ export async function dispatchTriggerRequest(
   connectorAgent?: ConnectorAgent,
   webhookWorkingDir: WebhookWorkingDirAuthority = false,
 ): Promise<{ status: number; body: TriggerResponse }> {
-  // Both turn and workflow are proxied by botId to the owning daemon. Requests
-  // carrying host-only fields use /api/trigger/host, and requests carrying
-  // actorUnionId use /api/trigger/owner-union, so older daemons 404 rather than
-  // silently dropping them; the daemon IPC handler dispatches turn vs workflow.
-  const botId = body.target.botId;
-  if (!botId) {
-    return {
-      status: 400,
-      body: { ok: false, errorCode: 'target_required', error: `${body.target.kind} target requires target.botId` },
-    };
+  // Both turn and workflow are proxied by botId to the owning daemon. Turn
+  // requests with target.sessionId and omitted target.botId resolve ownership
+  // via deps.ownerOf (fail-closed on missing or ambiguous owners). Requests
+  // carrying host-only fields or trusted local peer sources use
+  // /api/trigger/host, and requests carrying actorUnionId use
+  // /api/trigger/owner-union, so older daemons 404 rather than silently
+  // dropping them; the daemon IPC handler dispatches turn vs workflow.
+  const resolvedTarget = resolveTriggerTargetBotId(body, deps.ownerOf);
+  if (!resolvedTarget.ok) {
+    return { status: resolvedTarget.status, body: resolvedTarget.body };
   }
+  const botId = resolvedTarget.botId;
 
   const hasEnv = body.options?.env !== undefined;
-  const hostFields = body.runAs !== undefined || body.options?.workingDir !== undefined || hasEnv;
+  const peerSource = body.source.type === 'peer';
+  const hostFields = body.runAs !== undefined || body.options?.workingDir !== undefined || hasEnv || peerSource;
   const ownerUnion = body.actorUnionId !== undefined;
   const webhookWorkingDirMarked = webhookWorkingDir === true || typeof webhookWorkingDir === 'object';
   const deferredWebhookWorkingDir = typeof webhookWorkingDir === 'object' ? webhookWorkingDir : undefined;
+  if (peerSource && (webhookUser || connectorAgent || webhookWorkingDirMarked)) {
+    return {
+      status: 403,
+      body: { ok: false, errorCode: 'actor_not_allowed', error: 'peer trigger source is not allowed on webhook connector routes' },
+    };
+  }
   // This route is deliberately new: an older daemon must 404 instead of
   // accepting a webhook directory through the pre-existing generic host route
   // and silently dropping the existing-session conflict check.
@@ -198,7 +292,7 @@ export async function dispatchTriggerRequest(
       error: connectorAgent ? 'target daemon does not support webhook agent selection; upgrade it before using this connector'
         : webhookUser
         ? 'target daemon does not support verified user webhooks; upgrade it before sending these requests'
-        : 'target daemon does not support runAs/options.workingDir/actorUnionId; upgrade it before using these fields',
+        : 'target daemon does not support runAs/options.workingDir/actorUnionId/peer; upgrade it before using these fields',
     }), { status: 503, headers: { 'content-type': 'application/json' } });
     parsed = await upstream.json() as TriggerResponse;
   }
@@ -253,8 +347,13 @@ export async function handleDashboardTriggerApi(
     return jsonRes(res, 400, { ok: false, errorCode: 'bad_json', error });
   }
 
-  if (!allowOwnerActor && (hasTriggerIdentityClaim(raw) || hasTriggerHostOption(raw))) {
-    return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed', error: 'actor, runAs, and options.workingDir require the local Dashboard administrator token or trigger:host scope' });
+  if (!allowOwnerActor && (
+    hasTriggerIdentityClaim(raw)
+    || hasTriggerHostOption(raw)
+    || hasTrustedPeerSource(raw)
+    || hasTriggerPayloadTrusted(raw)
+  )) {
+    return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed', error: 'actor, runAs, options.workingDir, peer source, and payloadTrusted require the local Dashboard administrator token or trigger:host scope' });
   }
   const valid = validateTriggerRequest(raw, false, allowOwnerActor);
   if (!valid.ok) return jsonRes(res, valid.status, valid.body);

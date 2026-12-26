@@ -184,7 +184,7 @@ it('tells the owner at once when the spent attempt left nothing queued and no tu
       getSessionWorkingDir: () => process.cwd(), getActiveCount: () => 1, closeSession: vi.fn(),
     });
     const session = sessionStore.createSession('oc_fixture', 'om_fixture', 'fixture', 'group', 'chat');
-    session.scheduledRuns = { [turnId]: { taskId, runId: 'run-1', turnId, trigger: 'scheduler' } };
+    session.scheduledRuns = { [turnId]: { taskId, runId: 'run-1', turnId, trigger: 'scheduler', silent: false } };
     session.workerGeneration = 1;
     const worker = Object.assign(new EventEmitter(), {
       killed: false, send: vi.fn(), kill: vi.fn(), pid: 0, stdout: new EventEmitter(), stderr: new EventEmitter(),

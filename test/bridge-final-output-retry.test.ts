@@ -8624,6 +8624,11 @@ describe('Worker turn_terminal routing', () => {
     await Promise.resolve();
     expect(sessionReply).not.toHaveBeenCalled();
 
+    ds.activeInteractiveTurn = {
+      turnId: 'normal-turn',
+      caller: { requestLarkAppId: ds.larkAppId, requestUserOpenId: 'ou_user', senderType: 'user' },
+      userPrompt: 'normal prompt',
+    };
     (ds.worker as any).emit('message', {
       type: 'user_notify', message: 'normal warning', turnId: 'normal-turn',
     } satisfies Extract<WorkerToDaemon, { type: 'user_notify' }>);
@@ -8676,6 +8681,11 @@ describe('Worker turn_terminal routing', () => {
     await Promise.resolve();
     expect(sessionReply).not.toHaveBeenCalled();
 
+    ds.activeInteractiveTurn = {
+      turnId: 'om_normal_after_restart',
+      caller: { requestLarkAppId: ds.larkAppId, requestUserOpenId: 'ou_user', senderType: 'user' },
+      userPrompt: 'ordinary prompt',
+    };
     (ds.worker as any).emit('message', {
       type: 'user_notify', message: 'ordinary notice', turnId: 'om_normal_after_restart',
     } satisfies Extract<WorkerToDaemon, { type: 'user_notify' }>);
@@ -8684,7 +8694,7 @@ describe('Worker turn_terminal routing', () => {
     expect(sessionReply.mock.calls[0][1]).toBe('ordinary notice');
   });
 
-  it('keeps an internal receipt private after human interruption while preserving progress and later replies', async () => {
+  it('keeps the interrupted trigger receipt and generic notice private while allowing later human progress and replies', async () => {
     const ds = makeDs();
     ds.suppressedTriggerFinalTurns = new Map([['trg_background', Date.now()]]);
     const sessionReply = vi.fn(async () => 'om_reply');
@@ -8702,7 +8712,17 @@ describe('Worker turn_terminal routing', () => {
 
     emit({ type: 'user_notify', message: 'Background task completed', turnId: 'om_second_update' });
     await Promise.resolve();
-    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(sessionReply).not.toHaveBeenCalled();
+
+    // Replacing the trigger envelope is distinct from starting a new human turn.
+    ds.activeInteractiveTurn = {
+      turnId: 'om_later_question',
+      caller: { requestLarkAppId: ds.larkAppId, requestUserOpenId: 'ou_user', senderType: 'user' },
+      userPrompt: 'A later question',
+    };
+    emit({ type: 'user_notify', message: 'Checking the answer', turnId: 'om_later_question' });
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(1));
+    expect(sessionReply.mock.calls[0][1]).toBe('Checking the answer');
     emit({ type: 'final_output', sessionId: ds.session.sessionId,
       content: 'Answer to a later question', lastUuid: 'later-answer', turnId: 'om_later_question' });
     await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(2));
@@ -8710,10 +8730,8 @@ describe('Worker turn_terminal routing', () => {
     expect(sessionReply.mock.calls.some(call => String(call[1]).includes('TASK_RESULT'))).toBe(false);
   });
 
-  it('drops only the final_output of a suppressed trigger turn while other turns and its aux UI stay loud', async () => {
+  it('suppresses trigger final output and generic warnings without muting unrelated replies', async () => {
     const ds = makeDs();
-    // A loud connector opted into suppressFinalOutput; trigger-session armed this
-    // exact turn id (parallel to silentScheduledTurns but final-only).
     ds.suppressedTriggerFinalTurns = new Map([['trg_alert', Date.now()]]);
     const sessionReply = vi.fn(async () => 'om_reply');
     initWorkerPool({
@@ -8732,26 +8750,23 @@ describe('Worker turn_terminal routing', () => {
     await Promise.resolve();
     expect(sessionReply).not.toHaveBeenCalled();
 
-    // … but its auxiliary UI (user_notify/streaming) is NOT suppressed: unlike
-    // schedule-silent, trigger suppression only gates final_output, so the live
-    // status/notify channel still reaches the topic.
+    // An unclassified worker warning still belongs to the internal trigger.
     (ds.worker as any).emit('message', {
-      type: 'user_notify', message: 'trigger warning still shows', turnId: 'trg_alert',
+      type: 'user_notify', message: 'background warning', turnId: 'trg_alert',
     } satisfies Extract<WorkerToDaemon, { type: 'user_notify' }>);
     await Promise.resolve();
-    expect(sessionReply).toHaveBeenCalledTimes(1);
-    expect(sessionReply.mock.calls[0][1]).toBe('trigger warning still shows');
+    expect(sessionReply).not.toHaveBeenCalled();
 
-    // … and an unrelated turn on the same session keeps its final_output loud.
+    // An unrelated turn on the same session keeps its final_output loud.
     // Durable IPC admission is completion-based, not a fixed wall-clock bound.
     const otherTurn = {
       type: 'final_output', sessionId: ds.session.sessionId,
       content: 'human turn answer', lastUuid: 'human-uuid', turnId: 'other-turn',
     } satisfies Extract<WorkerToDaemon, { type: 'final_output' }>;
     (ds.worker as any).emit('message', otherTurn);
-    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(2));
-    expect(sessionReply.mock.calls[1][1]).toContain('human turn answer');
-    expect(sessionReply.mock.calls[1][4]).toBe('other-turn');
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(1));
+    expect(sessionReply.mock.calls[0][1]).toContain('human turn answer');
+    expect(sessionReply.mock.calls[0][4]).toBe('other-turn');
   });
 
   it.each([

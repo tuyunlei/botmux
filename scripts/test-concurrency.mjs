@@ -17,9 +17,10 @@
  * 环境变量：
  *   BOTMUX_TEST_GATE=0            关闭闸（worker 数仍按下面的规则算）
  *   BOTMUX_TEST_SLOTS=<n>         名额数，默认 max(1, floor(cpus / 16))
- *   BOTMUX_TEST_MAX_WORKERS=<n>   vitest maxWorkers，默认 min(16, floor(cpus / slots))
+ *   BOTMUX_TEST_MAX_WORKERS=<n>   vitest maxWorkers，Linux 默认 min(16, floor(cpus / slots))，macOS 默认 min(3, floor(cpus / 4))
  *   BOTMUX_TEST_GATE_MIN_FILES=<n> vitest 选中多少个文件起算「大批量」，默认 50
  *   BOTMUX_TEST_SLOT_DIR=<dir>    名额锁文件目录，默认 /tmp/botmux-test-slots
+ *   BOTMUX_ALLOW_FULL_MACOS_TEST=1  允许在非 CI macOS 上运行大批量/全量测试（默认拒绝）
  *
  * 显式传 `--maxWorkers` 时以命令行为准（vitest 自身的优先级）。
  */
@@ -29,8 +30,10 @@ import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 
 export const DEFAULT_SLOT_DIR = '/tmp/botmux-test-slots';
+export const MACOS_ALLOW_FULL_TEST_ENV = 'BOTMUX_ALLOW_FULL_MACOS_TEST';
 const CORES_PER_SLOT = 16;
 const MAX_WORKERS_CAP = 16;
+const MACOS_MAX_WORKERS_CAP = 3;
 const DEFAULT_MIN_FILES = 50;
 /** flock 拿不到锁时的退出码（-E），与 flock 自身的错误码区分开。 */
 const FLOCK_BUSY_EXIT = 75;
@@ -56,16 +59,41 @@ export function resolveTestConcurrency({
   platform = process.platform,
 } = {}) {
   if (isCiEnv(env)) {
-    return { ci: true, gated: false, slots: undefined, maxWorkers: undefined, minFiles: undefined, slotDir: undefined };
+    return { ci: true, gated: false, slots: undefined, maxWorkers: undefined, minFiles: undefined, slotDir: undefined, macosFullSuiteBlocked: false };
   }
+  const isMac = platform === 'darwin';
   const slots = positiveInt(env.BOTMUX_TEST_SLOTS) ?? Math.max(1, Math.floor(cpus / CORES_PER_SLOT));
-  const maxWorkers = positiveInt(env.BOTMUX_TEST_MAX_WORKERS)
-    ?? Math.max(1, Math.min(MAX_WORKERS_CAP, Math.floor(cpus / slots)));
+  const defaultMaxWorkers = isMac
+    ? Math.max(1, Math.min(MACOS_MAX_WORKERS_CAP, Math.floor(cpus / 4)))
+    : Math.max(1, Math.min(MAX_WORKERS_CAP, Math.floor(cpus / slots)));
+  const maxWorkers = positiveInt(env.BOTMUX_TEST_MAX_WORKERS) ?? defaultMaxWorkers;
   const minFiles = positiveInt(env.BOTMUX_TEST_GATE_MIN_FILES) ?? DEFAULT_MIN_FILES;
   // flock(1) 是 util-linux 的；macOS / Windows 没有，闸只在 Linux 上开。
   const gated = platform === 'linux' && env.BOTMUX_TEST_GATE !== '0';
   const slotDir = env.BOTMUX_TEST_SLOT_DIR?.trim() || DEFAULT_SLOT_DIR;
-  return { ci: false, gated, slots, maxWorkers, minFiles, slotDir };
+  const macosFullSuiteBlocked = isMac && env[MACOS_ALLOW_FULL_TEST_ENV] !== '1';
+  return { ci: false, gated, slots, maxWorkers, minFiles, slotDir, macosFullSuiteBlocked };
+}
+
+/**
+ * 纯函数：在非 CI 的共享 macOS 开发机上默认拒绝大批量/全量测试（≥ minFiles）。
+ * 定向测试（少量文件）、CI 或显式设置 BOTMUX_ALLOW_FULL_MACOS_TEST=1 时放行。
+ */
+export function checkMacosFullSuiteGuard(
+  fileCount,
+  concurrency = resolveTestConcurrency(),
+) {
+  if (concurrency.ci || !concurrency.macosFullSuiteBlocked) return { allowed: true };
+  const minFiles = concurrency.minFiles ?? DEFAULT_MIN_FILES;
+  if (fileCount < minFiles) return { allowed: true };
+  return {
+    allowed: false,
+    message:
+      `[test-guard] 已拦截在共享 macOS 上直接运行大批量/全量测试（共 ${fileCount} 个文件，阈值 ${minFiles}）。\n`
+      + `请改用定向测试文件，例如：BOTMUX_TEST_MAX_WORKERS=2 npx vitest run --project unit <file...>\n`
+      + `全量回归请推送到 fork 的 GitHub Actions CI 执行。\n`
+      + `如确需在本机放行，请显式设置 ${MACOS_ALLOW_FULL_TEST_ENV}=1。`,
+  };
 }
 
 function unrefChild(child) {
@@ -196,6 +224,8 @@ let pending;
  * 名额随本进程退出释放。
  */
 export function gateVitestRun(fileCount, concurrency = resolveTestConcurrency()) {
+  const macosGuard = checkMacosFullSuiteGuard(fileCount, concurrency);
+  if (!macosGuard.allowed) return Promise.reject(new Error(macosGuard.message));
   if (!concurrency.gated || fileCount < concurrency.minFiles) return Promise.resolve();
   pending ??= acquireTestSlot({
     slots: concurrency.slots,

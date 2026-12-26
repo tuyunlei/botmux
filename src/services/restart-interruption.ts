@@ -43,15 +43,40 @@ import { t } from '../i18n/index.js';
 /** Transient reason for one CLI restart; never stored in session config. */
 export type CliRestartCause = 'traex-auto-model' | 'antigravity-account-rotation' | 'antigravity-eligibility-recovery';
 
-/** Only a planned TraeX continuation resuming the requested native session
- *  or an automatic Antigravity account-rotation / eligibility-recovery restart
- *  (where the daemon owns turn replay) may skip interruption scanning. */
+/** Deliberate suspend reasons that park an idle/quota-managed session cleanly.
+ *  Cold-resuming after one of these must not fabricate a crash interruption. */
+export const CLEAN_SUSPEND_REASONS: ReadonlySet<string> = new Set([
+  'live_worker_cap',
+  'idle_ttl',
+  'manual_suspend',
+  'suspended_idle',
+  'idle_timeout',
+  'idle_spin',
+  'host_pressure',
+  'admission_memory',
+  'remote_idle_ttl',
+  'prompt_injection_update',
+  'cli_install_changed',
+]);
+
+export function isCleanSuspendReason(reason: string | undefined): boolean {
+  return typeof reason === 'string' && CLEAN_SUSPEND_REASONS.has(reason);
+}
+
+/** Only a planned TraeX continuation resuming the requested native session,
+ *  an automatic Antigravity account-rotation / eligibility-recovery restart
+ *  (where the daemon owns turn replay), or a cold resume following a clean
+ *  idle/cap/manual suspend may skip interruption scanning. */
 export function shouldSuppressRestartInterruptionScan(input: {
   restartCause?: CliRestartCause;
+  suspendedReason?: string;
   cliId: string;
   exactResumeSessionId?: string;
   effectiveCliSessionId?: string;
 }): boolean {
+  if (isCleanSuspendReason(input.suspendedReason)) {
+    return true;
+  }
   if (
     (input.restartCause === 'antigravity-account-rotation' || input.restartCause === 'antigravity-eligibility-recovery')
     && input.cliId === 'antigravity'

@@ -43,7 +43,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync }
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { availableParallelism, tmpdir as realTmpdir } from 'node:os';
-import { acquireTestSlot, resolveTestConcurrency } from './test-concurrency.mjs';
+import { acquireTestSlot, checkMacosFullSuiteGuard, resolveTestConcurrency } from './test-concurrency.mjs';
 import { resolveTmuxBinary, reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
 import { bunSuiteHash, collectBunTestFiles, createBunPostResultIdleMonitor, diffDeferredAllowlist, loadBunShardTimings, parseBunRunnerArgs, partitionBunTestFiles, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
 import { createDurationWeigher } from './duration-shards.mjs';
@@ -631,6 +631,13 @@ const executionDescription = (batchingEnabled
 // 本机整机并发闸（scripts/test-concurrency.mjs）：全量 bun test 与 vitest 大批量运行
 // 共用同一组名额；CI 与 self-check 不排队。名额随本进程退出释放。
 const gate = resolveTestConcurrency();
+if (!selfCheck) {
+  const macosGuard = checkMacosFullSuiteGuard(runnable.length, gate);
+  if (!macosGuard.allowed) {
+    console.error(macosGuard.message);
+    exitCleanly(2);
+  }
+}
 if (gate.gated && !selfCheck && runnable.length >= 50) {
   await acquireTestSlot({ slots: gate.slots, slotDir: gate.slotDir, label: `bun test ${runnable.length} files` });
 }

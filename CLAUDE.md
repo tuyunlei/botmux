@@ -47,7 +47,7 @@ bun run build:bun            # 打自包含单文件二进制（scripts/build-bu
 
 **单测里不碰真实 systemd。** vitest unit 项目和 bun 腿另挂 systemd 围栏（`test/helpers/systemd-fence.ts`）：测试进程自己调 `systemd-run`、`busctl`、`systemctl --user`（含 `env …`、`sh -c` 包装和绝对路径）就让该测试失败，被测代码吞掉异常也一样；子进程经 PATH 上的 shim 被拒（退出码 1）。scope / fleet-scope 代码一律注入 `run`、`readlink` 或 `pidNamespace` 假实现，不要为了测它去连真实 user manager——在独立 PID 命名空间里，交出去的 PID 会被宿主 systemd 解释成另一个进程。
 
-**本机测试有整机并发闸**（`scripts/test-concurrency.mjs`，接在 `vitest.config.ts` 的 sequencer 与 `scripts/run-bun-tests.mjs` 上）：vitest 选中 ≥50 个文件、或跑全量 `test:bun` 时，在 `/tmp/botmux-test-slots` 的 flock 名额上排队，整机同时最多 `核数/16` 份（64 核 = 4 份）；vitest 默认 `maxWorkers = min(16, 核数/名额)`。CI（`CI=true`）上两者都不生效，行为不变。看到 `[test-gate] 名额已满` 说明机器忙——别用 `BOTMUX_TEST_GATE=0` 绕过，定向测试（少量文件）本来就不排队；其余覆盖变量见脚本头注释。
+**本机测试有整机并发闸与共享 macOS 全量护栏**（`scripts/test-concurrency.mjs`，接在 `vitest.config.ts` 的 sequencer 与 `scripts/run-bun-tests.mjs` 上）：Linux 上 vitest 选中 ≥50 个文件或跑全量 `test:bun` 时，在 `/tmp/botmux-test-slots` 的 flock 名额上排队，整机同时最多 `核数/16` 份（64 核 = 4 份），默认 `maxWorkers = min(16, 核数/名额)`；**非 CI 的共享 macOS（`darwin`）开发机严禁直接运行无文件参数的 `bun run test` 或 ≥50 个文件的大批量测试**，默认 `maxWorkers = min(3, max(1, floor(核数/4)))`（推荐显式传 `BOTMUX_TEST_MAX_WORKERS=2`），大批量测试默认拒绝退出并提示改跑定向文件或推送 fork GitHub Actions CI（确需放行时显式设 `BOTMUX_ALLOW_FULL_MACOS_TEST=1`）。CI（`CI=true`）上两者都不生效，行为不变。看到 `[test-gate] 名额已满` 说明机器忙——别用 `BOTMUX_TEST_GATE=0` 绕过，定向测试（少量文件）本来就不排队；其余覆盖变量见脚本头注释。
 
 worktree 里也能直接用 bun，且**不额外占依赖体积**——只要不跑 install（见下节）。实测在「源码 + `node_modules` symlink 到 canonical」的 worktree 里，`bun src/cli.ts`、`bun run build`、`tsc`、`vitest`、`build:bun`（内嵌 herdr-core 与 canvas 经 symlink 解析，不复制）以及编出二进制跑 smoke 六项，全部正常。
 
@@ -179,7 +179,7 @@ daemon 两条入口（`handleNewTopicAdmitted` / `handleThreadReplyAdmitted`）�
 
 - 标题与 commit message 同格式：`type(scope): 中文描述`
 - 描述用**中文说明**：改了什么、为什么、影响面（涉及哪些模块/会话类型）
-- 附**实际测试验证**：贴出跑过的命令和关键结果（`bun run build`、`bun run test`、相关 e2e），不要只写「应该没问题」；需要 live 验证的先 `bun run switch:here && bun run daemon:restart` 在飞书里实测并注明结果
+- 附**实际测试验证**：贴出跑过的命令和关键结果（如 `bun run typecheck`、定向测试文件与 CI 全量 `bun run test` 结果；**共享 macOS 本机禁止直接跑无文件参数的 `bun run test`**，应使用 `BOTMUX_TEST_MAX_WORKERS=2` 跑改动相关的定向测试文件，全量单测交由 fork GitHub Actions CI 执行），不要只写「应该没问题」；需要 live 验证的先 `bun run switch:here && bun run daemon:restart` 在飞书里实测并注明结果
 - UI 类改动（飞书卡片 / dashboard / web 终端）附**截图示意**，让 reviewer 不用跑代码就能看到效果
 - **不写飞书群内真人名字，也不写机器人协作花名/内部 review 编排**：commit message 与 PR 标题/描述进的是**公开 git 历史**，读者不需要知道群里谁参与、谁审的。① 不出现群成员真名——验证描述用中性客观表述（如「矮视口下成员/机器人行都能滚动可见」，而不是「某某/某某两行成员」）；② 不出现 `@Codex`、`Codex 复审`、`双审`、`首审`、`双审收敛` 这类多 bot 协作花名，验证只陈述**做了什么验证、结果如何**的客观事实，不写「谁审的」。（`Co-authored-by` git 署名 trailer 属正常署名规范，不在此列。）
 

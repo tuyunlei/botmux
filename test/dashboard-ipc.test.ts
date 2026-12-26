@@ -7294,6 +7294,185 @@ describe('POST /api/sessions/:sessionId/restart', () => {
     expect(await res.json()).toMatchObject({ ok: false });
     findSpy.mockRestore();
   });
+
+  it('decides worker respawn cleanly from explicit flag or stalled flush state', () => {
+    expect(workerPool.shouldRespawnWorkerForRestart({ hasLiveWorker: false, respawnWorkerRequested: true, flushStalled: true })).toBe(false);
+    expect(workerPool.shouldRespawnWorkerForRestart({ hasLiveWorker: true })).toBe(false);
+    expect(workerPool.shouldRespawnWorkerForRestart({ hasLiveWorker: true, respawnWorkerRequested: true })).toBe(true);
+    expect(workerPool.shouldRespawnWorkerForRestart({ hasLiveWorker: true, flushStalled: true })).toBe(true);
+  });
+
+  it('rejects non-boolean respawnWorker options with 400', async () => {
+    const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
+      session: { sessionId: 's-bad-opt', cliId: 'codex' },
+      worker: { send: vi.fn(), killed: false },
+      adoptedFrom: undefined,
+    } as any);
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/s-bad-opt/restart`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ respawnWorker: 'yes' }),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ ok: false, error: 'invalid_restart_options' });
+    } finally {
+      findSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    { label: 'explicit respawnWorker flag', body: { respawnWorker: true }, stall: false },
+    { label: 'auto-escalated stalled flush', body: {}, stall: true },
+  ])('retires the live worker and revives through requestSessionRestart ($label)', async ({ body, stall }) => {
+    const send = vi.fn();
+    const worker = { send, killed: false } as any;
+    const ds = {
+      session: { sessionId: 's-respawn', cliId: 'antigravity' },
+      worker,
+      adoptedFrom: undefined,
+      hasHistory: true,
+    } as any;
+    if (stall) {
+      workerPool.recordWorkerFlushWatchdog(worker, {
+        elapsedMs: 31_000,
+        phase: 'prepare-turn-input',
+        headTurnId: 't-stuck',
+      });
+    }
+    const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    const retireSpy = vi.spyOn(workerPool, 'retireWorkerForRespawn').mockImplementation(async target => {
+      target.worker = null;
+      workerPool.clearWorkerFlushWatchdog(worker);
+      return { retired: true, exited: true };
+    });
+    const restartSpy = vi.spyOn(workerPool, 'requestSessionRestart')
+      .mockReturnValue({ attemptId: 'attempt-respawn', joined: false });
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/s-respawn/restart`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        ok: true,
+        sessionId: 's-respawn',
+        cliId: 'antigravity',
+        revived: true,
+        workerRespawned: true,
+      });
+      expect(retireSpy).toHaveBeenCalledWith(ds, stall ? 'stalled_flush_respawn' : 'operator_respawn_worker');
+      expect(restartSpy).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      workerPool.clearWorkerFlushWatchdog(worker);
+      findSpy.mockRestore();
+      retireSpy.mockRestore();
+      restartSpy.mockRestore();
+    }
+  });
+
+  it('returns 502 worker_retire_timeout when the wedged worker refuses to exit', async () => {
+    const worker = { send: vi.fn(), killed: false } as any;
+    const ds = {
+      session: { sessionId: 's-wedge', cliId: 'antigravity' },
+      worker,
+      adoptedFrom: undefined,
+    } as any;
+    const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    const retireSpy = vi.spyOn(workerPool, 'retireWorkerForRespawn').mockResolvedValue({ retired: true, exited: false });
+    const restartSpy = vi.spyOn(workerPool, 'requestSessionRestart');
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/s-wedge/restart`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ respawnWorker: true }),
+      });
+      expect(res.status).toBe(502);
+      expect(await res.json()).toMatchObject({ ok: false, error: 'worker_retire_timeout' });
+      expect(restartSpy).not.toHaveBeenCalled();
+    } finally {
+      findSpy.mockRestore();
+      retireSpy.mockRestore();
+      restartSpy.mockRestore();
+    }
+  });
+
+  it('keeps the respawn exit barrier across timed-out retries until the old worker emits exit', async () => {
+    registerBot({
+      larkAppId: 'barrier-app',
+      larkAppSecret: 'secret',
+      cliId: 'antigravity',
+    });
+    const { EventEmitter } = await import('node:events');
+    const worker = Object.assign(new EventEmitter(), {
+      killed: false,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      pid: 99123,
+      send: vi.fn(),
+      kill: vi.fn(() => true),
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+    }) as any;
+    const ds = {
+      larkAppId: 'barrier-app',
+      chatId: 'oc_barrier',
+      scope: 'thread',
+      session: { sessionId: 's-barrier', rootMessageId: 'om_barrier', cliId: 'antigravity', status: 'active' },
+      worker,
+      adoptedFrom: undefined,
+      hasHistory: true,
+    } as any;
+    const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    const restartSpy = vi.spyOn(workerPool, 'requestSessionRestart')
+      .mockReturnValue({ attemptId: 'attempt-after-exit', joined: false });
+    try {
+      // First retire times out while the process stays alive (no 'exit' emitted).
+      const first = await workerPool.retireWorkerForRespawn(ds, 'operator_respawn_worker', 30);
+      expect(first).toEqual({ retired: true, exited: false });
+      expect(ds.worker).toBeNull();
+      expect(workerPool.hasRespawnExitBarrier('s-barrier')).toBe(true);
+
+      // Even with ds.worker === null, a retry must still wait on the barrier and refuse to spawn.
+      const second = await workerPool.retireWorkerForRespawn(ds, 'operator_respawn_worker', 30);
+      expect(second).toEqual({ retired: true, exited: false });
+
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const blocked = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/s-barrier/restart`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(blocked.status).toBe(502);
+      expect(await blocked.json()).toMatchObject({ ok: false, error: 'worker_retire_timeout' });
+      expect(restartSpy).not.toHaveBeenCalled();
+
+      // Normal cold fork entry is also blocked while the barrier holds.
+      expect(workerPool.forkWorker(ds, 'hello', { resume: true, turnId: 'om_blocked' })).toBe(false);
+
+      // Once the old process actually exits, the barrier lifts and restart proceeds cleanly.
+      worker.exitCode = 0;
+      worker.emit('exit', 0, null);
+      expect(workerPool.hasRespawnExitBarrier('s-barrier')).toBe(false);
+      const allowed = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/s-barrier/restart`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(allowed.status).toBe(200);
+      expect(await allowed.json()).toMatchObject({ ok: true, sessionId: 's-barrier', revived: true });
+      expect(restartSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      workerPool.__testOnly_clearRespawnExitBarriers();
+      findSpy.mockRestore();
+      restartSpy.mockRestore();
+    }
+  });
 });
 
 describe('POST /api/sessions/:sessionId/wake', () => {
@@ -16027,6 +16206,12 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
     ['workingDir', workingDirTriggerBody, 'working_dir_not_allowed'],
     ['runAs', runAsTriggerBody, 'run_as_not_allowed'],
     ['env', envTriggerBody, 'trigger_env_not_allowed'],
+    ['peer', JSON.stringify({
+      source: { type: 'peer', connectorId: 'agents-bridge' },
+      target: { kind: 'turn', botId: 'local_smoke', sessionId: 'fixture-session' },
+      payloadTrusted: true,
+      envelope: { sourceName: 'agents-bridge', format: 'text', trusted: false, payload: 'peer note' },
+    }), 'actor_not_allowed'],
   ] as const)('rejects %s on the legacy ordinary route even with a trusted-host signature', async (_field, body, errorCode) => {
     setIpcAuthSecret(TEST_IPC_SECRET);
     setLarkAppId('local_smoke');
@@ -16041,6 +16226,40 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
       });
       expect(response.status).toBe(403);
       expect(await response.json()).toMatchObject({ errorCode });
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it('lets a trusted-host peer trigger reach session routing only over signed /api/trigger/host', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    const peerBody = JSON.stringify({
+      source: { type: 'peer', connectorId: 'agents-bridge' },
+      target: { kind: 'turn', sessionId: 'fixture-peer-session' },
+      payloadTrusted: true,
+      envelope: { sourceName: 'agents-bridge', format: 'text', trusted: false, payload: 'peer hello' },
+    });
+    try {
+      const unsigned = await fetch(`http://127.0.0.1:${handle.port}/api/trigger/host`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: peerBody,
+      });
+      expect(unsigned.status).toBe(401);
+
+      const signed = await fetch(`http://127.0.0.1:${handle.port}/api/trigger/host`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...trustedHostHeaders('POST', '/api/trigger/host', handle.port) },
+        body: peerBody,
+      });
+      // Past the host gate the request reaches session routing (bot is unregistered in this fixture).
+      expect(signed.status).not.toBe(401);
+      expect(signed.status).not.toBe(403);
+      expect(await signed.json()).not.toMatchObject({ errorCode: 'actor_not_allowed' });
     } finally {
       workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
     }

@@ -59,6 +59,7 @@ import * as sessionStore from '../src/services/session-store.js';
 import { noteTurnReceived } from '../src/daemon.js';
 import {
   initWorkerPool,
+  __testOnly_resetAuxNoticeState,
   __testOnly_setupWorkerHandlers,
   clearUsageLimitState,
   resetUsageLimitForNewTurn,
@@ -85,6 +86,18 @@ function makeDs(over: Partial<DaemonSession> = {}, app = APP_CARD_OFF): DaemonSe
   const ds = { session, larkAppId: app, chatId: 'oc_x', scope: 'chat', ...over } as unknown as DaemonSession;
   setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
   return ds;
+}
+
+/** Attach a verified human turn origin so tests of notification mechanics
+ *  (copy, latch, card patching, clear/replay) pass the fail-closed source gate. */
+function markHumanTurn(ds: DaemonSession, turnId = 'om_human_default'): string {
+  const sender = ds.session.ownerOpenId ?? 'ou_user_fallback';
+  ds.activeInteractiveTurn = {
+    turnId,
+    caller: { requestLarkAppId: ds.larkAppId, requestUserOpenId: sender, senderType: 'user' },
+    userPrompt: 'test prompt',
+  };
+  return turnId;
 }
 
 function makeFakeWorker() {
@@ -134,6 +147,7 @@ describe('rate-limit proactive notification', () => {
   afterEach(() => vi.useRealTimers());
   beforeEach(() => {
     vi.clearAllMocks();
+    __testOnly_resetAuxNoticeState();
     process.env.SESSION_DATA_DIR = mkdtempSync(join(tmpdir(), 'botmux-ratelimit-'));
     sessionStore.init(APP_CARD_OFF);
     registerBot({
@@ -160,16 +174,18 @@ describe('rate-limit proactive notification', () => {
     setupPool(sessionReply);
     const worker = makeFakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 });
+    const turnId = markHumanTurn(ds, 'om_rl_1');
     __testOnly_setupWorkerHandlers(ds, worker);
 
     const limit = rateLimitState();
-    worker.emit('message', { type: 'screen_update', content: 'busy', status: 'working' });
+    worker.emit('message', { type: 'screen_update', content: 'busy', status: 'working', turnId });
     await flush();
     worker.emit('message', {
       type: 'screen_update',
       content: '429 Too Many Requests',
       status: 'limited',
       usageLimit: limit,
+      turnId,
     });
     await flush();
 
@@ -227,6 +243,7 @@ describe('rate-limit proactive notification', () => {
     setupPool(sessionReply);
     const worker = makeFakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 });
+    const turnId = markHumanTurn(ds, 'om_rl_usage');
     __testOnly_setupWorkerHandlers(ds, worker);
 
     worker.emit('message', {
@@ -234,6 +251,7 @@ describe('rate-limit proactive notification', () => {
       content: 'usage limit reached',
       status: 'limited',
       usageLimit: rateLimitState({ kind: 'usage', retryLabel: '10:40 PM' }),
+      turnId,
     });
     await flush();
 
@@ -248,13 +266,14 @@ describe('rate-limit proactive notification', () => {
     setupPool(sessionReply);
     const worker = makeFakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 });
+    const turnId = markHumanTurn(ds, 'om_rl_dedup');
     __testOnly_setupWorkerHandlers(ds, worker);
 
     const limit = rateLimitState();
-    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit });
+    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit, turnId });
     await flush();
     // 同一 episode 的重复帧（status 已 limited，key 相同）
-    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit });
+    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit, turnId });
     await flush();
 
     expect(textReplies(sessionReply)).toHaveLength(1);
@@ -265,17 +284,18 @@ describe('rate-limit proactive notification', () => {
     setupPool(sessionReply);
     const worker = makeFakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 });
+    const turnId = markHumanTurn(ds, 'om_rl_latch');
     __testOnly_setupWorkerHandlers(ds, worker);
 
     const limit = rateLimitState();
-    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit });
+    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit, turnId });
     await flush();
     expect(textReplies(sessionReply)).toHaveLength(1);
 
     // 模拟不经过 clearUsageLimitState 的状态重投影（episode 未结束、key 未变）：
     // 边沿再次出现，但 latch 必须挡住重复通知。
     ds.lastScreenStatus = 'working';
-    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit });
+    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit, turnId });
     await flush();
 
     expect(textReplies(sessionReply)).toHaveLength(1);
@@ -287,10 +307,11 @@ describe('rate-limit proactive notification', () => {
     setupPool(sessionReply);
     const worker = makeFakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 });
+    const turnId = markHumanTurn(ds, 'om_rl_clear');
     __testOnly_setupWorkerHandlers(ds, worker);
 
     const limit = rateLimitState();
-    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit });
+    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit, turnId });
     await flush();
     expect(textReplies(sessionReply)).toHaveLength(1);
 
@@ -302,7 +323,7 @@ describe('rate-limit proactive notification', () => {
     // 生产中 clearUsageLimitState 伴随 status 离开 limited（working 帧 self-heal），
     // 这里显式重投影以模拟下一帧的边沿。
     ds.lastScreenStatus = 'working';
-    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit });
+    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit, turnId });
     await flush();
 
     expect(textReplies(sessionReply)).toHaveLength(2);
@@ -313,22 +334,23 @@ describe('rate-limit proactive notification', () => {
     setupPool(sessionReply);
     const worker = makeFakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 });
+    const turnId = markHumanTurn(ds, 'om_rl_heal');
     __testOnly_setupWorkerHandlers(ds, worker);
 
     const limit = rateLimitState();
-    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit });
+    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit, turnId });
     await flush();
     expect(textReplies(sessionReply)).toHaveLength(1);
 
     // CLI 恢复工作：working 帧无新鲜 usageLimit → resolveUsageAwareScreenStatus
     // 内部调 clearUsageLimitState 自愈（latch 一并复位）。
-    worker.emit('message', { type: 'screen_update', content: 'working output continues', status: 'working' });
+    worker.emit('message', { type: 'screen_update', content: 'working output continues', status: 'working', turnId });
     await flush();
     expect(ds.usageLimit).toBeUndefined();
     expect(ds.rateLimitNotifiedKey).toBeUndefined();
 
     // 再次命中限流（即使 key 与上次相同）→ 新 episode，重新通知。
-    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit });
+    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit, turnId });
     await flush();
     expect(textReplies(sessionReply)).toHaveLength(2);
   });
@@ -339,6 +361,7 @@ describe('rate-limit proactive notification', () => {
     const worker = makeFakeWorker();
     // APP_CARD_OFF 注册了 disableStreamingCard:true
     const ds = makeDs({ worker, workerPort: 9999 }, APP_CARD_OFF);
+    const turnId = markHumanTurn(ds, 'om_rl_cardoff');
     __testOnly_setupWorkerHandlers(ds, worker);
 
     worker.emit('message', {
@@ -346,6 +369,7 @@ describe('rate-limit proactive notification', () => {
       content: '429 Too Many Requests',
       status: 'limited',
       usageLimit: rateLimitState(),
+      turnId,
     });
     await flush();
 
@@ -358,6 +382,7 @@ describe('rate-limit proactive notification', () => {
     setupPool(sessionReply);
     const worker = makeFakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 }, APP_CARD_ON);
+    const turnId = markHumanTurn(ds, 'om_rl_cardon');
     __testOnly_setupWorkerHandlers(ds, worker);
 
     worker.emit('message', {
@@ -365,6 +390,7 @@ describe('rate-limit proactive notification', () => {
       content: '429 Too Many Requests',
       status: 'limited',
       usageLimit: rateLimitState(),
+      turnId,
     });
     await flush();
 
@@ -413,6 +439,9 @@ describe('rate-limit proactive notification', () => {
     const ds = makeDs({ worker, workerPort: 9999 });
     __testOnly_setupWorkerHandlers(ds, worker);
     const emit = async (msg: Record<string, unknown>) => {
+      if (typeof msg.turnId === 'string' && !msg.turnId.startsWith('schedule:')) {
+        markHumanTurn(ds, msg.turnId);
+      }
       for (const listener of worker.listeners('message')) await listener(msg);
       await vi.advanceTimersByTimeAsync(0);
     };
@@ -441,6 +470,9 @@ describe('rate-limit proactive notification', () => {
     const ds = makeDs({ worker, workerPort: 9999 });
     __testOnly_setupWorkerHandlers(ds, worker);
     const emit = async (msg: Record<string, unknown>) => {
+      if (typeof msg.turnId === 'string' && !msg.turnId.startsWith('schedule:')) {
+        markHumanTurn(ds, msg.turnId);
+      }
       for (const listener of worker.listeners('message')) await listener(msg);
       await vi.advanceTimersByTimeAsync(0);
     };
@@ -464,6 +496,12 @@ describe('rate-limit proactive notification', () => {
       const ds = makeDs({ worker, workerPort: 9999 });
       __testOnly_setupWorkerHandlers(ds, worker);
       const emit = async (msg: Record<string, unknown>) => {
+        if (msg.type === 'screen_update' && typeof msg.turnId === 'string' && !msg.turnId.startsWith('schedule:')) {
+          markHumanTurn(ds, msg.turnId);
+        } else if (msg.type === 'screen_update' && msg.turnId === undefined) {
+          markHumanTurn(ds, 'om_rl_unattr');
+          msg = { ...msg, turnId: 'om_rl_unattr' };
+        }
         for (const listener of worker.listeners('message')) await listener(msg);
         await vi.advanceTimersByTimeAsync(0);
       };
@@ -580,9 +618,13 @@ describe('rate-limit proactive notification', () => {
       expect(ds.usageLimitClearedReplayKey).toBe(usageLimitStateKey(old));
 
       // 定时任务注入已在跑的会话：不走 resetUsageLimitForNewTurn，只有 worker 接下的回执。
-      await commit('schedule:task1:run1');
+      const publicScheduleTurn = 'schedule:task1:11111111-1111-1111-1111-111111111111';
+      ds.session.scheduledRuns = {
+        [publicScheduleTurn]: { turnId: publicScheduleTurn, silent: false } as any,
+      };
+      await commit(publicScheduleTurn);
       expect(ds.usageLimitClearedReplayKey).toBeUndefined();
-      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: old, turnId: 'schedule:task1:run1' });
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: old, turnId: publicScheduleTurn });
       expect(textReplies(sessionReply)).toHaveLength(2);
     });
 
@@ -870,6 +912,7 @@ describe('rate-limit proactive notification', () => {
     const worker = makeFakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 });
     ds.session.ownerOpenId = undefined;
+    const turnId = markHumanTurn(ds, 'om_rl_noowner');
     __testOnly_setupWorkerHandlers(ds, worker);
 
     worker.emit('message', {
@@ -877,6 +920,7 @@ describe('rate-limit proactive notification', () => {
       content: '429 Too Many Requests',
       status: 'limited',
       usageLimit: rateLimitState(),
+      turnId,
     });
     await flush();
 
@@ -946,10 +990,11 @@ describe('rate-limit proactive notification', () => {
     // 模拟 tmux/adopt restore：usageLimit 未持久化 → lastScreenStatus 留空，
     // 首个 limited 帧是 empty→limited 的假边沿；此时仍处重启静默窗口。
     const ds = makeDs({ worker, workerPort: 9999, suppressRecoveryCard: true });
+    const turnId = markHumanTurn(ds, 'om_rl_restart');
     __testOnly_setupWorkerHandlers(ds, worker);
 
     const limit = rateLimitState();
-    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit });
+    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit, turnId });
     await flush();
 
     // 不发通知（owner 已收到重启恢复 DM 摘要），也不写 latch。
@@ -960,7 +1005,7 @@ describe('rate-limit proactive notification', () => {
     // 闸门挂在 suppressRecoveryCard 上，不是永久静音。
     ds.suppressRecoveryCard = false;
     ds.lastScreenStatus = 'working';
-    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit });
+    worker.emit('message', { type: 'screen_update', content: '429', status: 'limited', usageLimit: limit, turnId });
     await flush();
 
     const texts = textReplies(sessionReply);

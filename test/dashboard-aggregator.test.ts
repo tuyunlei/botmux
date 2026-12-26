@@ -208,14 +208,23 @@ describe('Aggregator cache merge', () => {
     });
   });
 
-  it('ownerOf returns larkAppId for known sessionId', () => {
+  it('ownerOf returns larkAppId for known sessionId and ownersOf exposes cross-bot collisions', () => {
     const a = new Aggregator();
     a.applyEvent('appA', {
       type: 'session.spawned',
       body: { session: { sessionId: 's1', larkAppId: 'appA' } as any },
     });
     expect(a.ownerOf('s1')).toBe('appA');
+    expect(a.ownersOf('s1')).toEqual(['appA']);
     expect(a.ownerOf('nonexistent')).toBeUndefined();
+    expect(a.ownersOf('nonexistent')).toEqual([]);
+
+    // Same bot re-hydrating keeps a single owner; another bot claiming the same
+    // sessionId surfaces both owners so fail-closed routing rejects ambiguity.
+    a.hydrateSessions('appA', [{ sessionId: 's1', larkAppId: 'appA' } as any]);
+    expect(a.ownersOf('s1')).toEqual(['appA']);
+    a.hydrateSessions('appB', [{ sessionId: 's1', larkAppId: 'appB' } as any]);
+    expect(a.ownersOf('s1')).toEqual(['appA', 'appB']);
   });
 
   it('listeners receive events with larkAppId attached', () => {

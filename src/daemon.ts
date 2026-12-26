@@ -841,6 +841,8 @@ import {
   scheduleUsageLimitPersistenceRetry,
   resolveSessionEnvForSession,
   rawInputFenceFor,
+  suppressBackendOutageForShutdown,
+  resumeBackendOutageAfterShutdownAbort,
 } from './core/worker-pool.js';
 import { notePromptCacheKeepaliveTurnStarted, runPromptCacheKeepaliveSweep, statuslineContextTokens } from './core/prompt-cache-keepalive.js';
 import { IDLE_AUTO_COMPACT_DEFAULT_MINUTES, idleAutoCompactNoticeAllowed, idleAutoCompactInFlight, idleAutoCompactTurnStarting, invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, followIdleAutoCompactDefault, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
@@ -32119,7 +32121,7 @@ function durablePrimaryWorkerAdmission(
         // original fork returns. A later deferred signal means the re-entry
         // was durably parked behind another gate (for example device freeze),
         // so the Inbox claim no longer has to wait for that independent gate.
-        if (forkReturned && options.marginalReclaimScheduled === true) settle();
+        if (forkReturned && (options.marginalReclaimScheduled === true || options.overCapWakeDeferred === true)) settle();
         return;
       }
       settle();
@@ -32153,7 +32155,10 @@ function durablePrimaryWorkerAdmission(
     options,
     markForkReturned() { forkReturned = true; },
     async waitIfMarginal() {
-      if (options.marginalReclaimScheduled !== true || settled) return;
+      if ((options.marginalReclaimScheduled !== true && options.overCapWakeDeferred !== true) || settled) return;
+      const waitTimeoutMs = options.overCapWakeDeferred === true
+        ? Math.max(30_000, (options.overCapWakeRetryAfterMs ?? 0) + 15_000)
+        : 30_000;
       let timer: NodeJS.Timeout | undefined;
       try {
         await Promise.race([
@@ -32161,7 +32166,7 @@ function durablePrimaryWorkerAdmission(
           new Promise<never>((_resolve, reject) => {
             timer = setTimeout(() => {
               reject(new Error('durable primary worker admission did not settle'));
-            }, 30_000);
+            }, waitTimeoutMs);
             timer.unref?.();
           }),
         ]);
@@ -47462,6 +47467,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     daemonShuttingDown = true;
+    // Silence pending and future backend-outage cards/timers synchronously
+    // before any await so a shutdown race with hc/tmux cannot spam chats.
+    suppressBackendOutageForShutdown();
     // No authorization-ready poll may admit new work during remote drain or
     // worker teardown. Disposal is synchronous and precedes every await.
     platformAuthorizationContinuation.close();
@@ -47486,6 +47494,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       setSessionLifecycleShutdown(false);
       shuttingDown = false;
       daemonShuttingDown = false;
+      resumeBackendOutageAfterShutdownAbort();
       syncPrimaryInboxClaims();
       logger.error(`Daemon remains online: ${initialShutdownFleet.error}`);
       return;
@@ -47686,6 +47695,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       setSessionLifecycleShutdown(false);
       shuttingDown = false;
       daemonShuttingDown = false;
+      resumeBackendOutageAfterShutdownAbort();
       syncPrimaryInboxClaims();
       logger.error(`Daemon remains online: ${reason}`);
     };
@@ -48100,6 +48110,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     if (!mutationResult.acquired) {
       shuttingDown = false;
       daemonShuttingDown = false;
+      resumeBackendOutageAfterShutdownAbort();
       syncPrimaryInboxClaims();
       logger.error(
         `Daemon remains online: could not acquire exclusive shutdown mutation lease `

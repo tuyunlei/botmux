@@ -12,7 +12,9 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import {
+  MACOS_ALLOW_FULL_TEST_ENV,
   acquireTestSlot,
+  checkMacosFullSuiteGuard,
   gateVitestRun,
   resolveTestConcurrency,
 } from '../scripts/test-concurrency.mjs';
@@ -73,8 +75,21 @@ describe('resolveTestConcurrency', () => {
 
   it('BOTMUX_TEST_GATE=0 只关闸，worker 数照算；非 Linux 不开闸', () => {
     expect(resolveTestConcurrency({ env: { BOTMUX_TEST_GATE: '0' }, cpus: 64, platform: 'linux' }))
-      .toMatchObject({ gated: false, maxWorkers: 16 });
-    expect(resolveTestConcurrency({ env: {}, cpus: 64, platform: 'darwin' })).toMatchObject({ gated: false, maxWorkers: 16 });
+      .toMatchObject({ gated: false, maxWorkers: 16, macosFullSuiteBlocked: false });
+    expect(resolveTestConcurrency({ env: {}, cpus: 64, platform: 'darwin' }))
+      .toMatchObject({ gated: false, maxWorkers: 3, macosFullSuiteBlocked: true });
+    expect(resolveTestConcurrency({ env: {}, cpus: 12, platform: 'darwin' }))
+      .toMatchObject({ gated: false, maxWorkers: 3, macosFullSuiteBlocked: true });
+    expect(resolveTestConcurrency({ env: {}, cpus: 8, platform: 'darwin' }))
+      .toMatchObject({ gated: false, maxWorkers: 2, macosFullSuiteBlocked: true });
+    expect(resolveTestConcurrency({ env: {}, cpus: 1, platform: 'darwin' }))
+      .toMatchObject({ gated: false, maxWorkers: 1, macosFullSuiteBlocked: true });
+    expect(resolveTestConcurrency({ env: { BOTMUX_TEST_MAX_WORKERS: '2' }, cpus: 12, platform: 'darwin' }))
+      .toMatchObject({ gated: false, maxWorkers: 2, macosFullSuiteBlocked: true });
+    expect(resolveTestConcurrency({ env: { [MACOS_ALLOW_FULL_TEST_ENV]: '1' }, cpus: 12, platform: 'darwin' }))
+      .toMatchObject({ gated: false, maxWorkers: 3, macosFullSuiteBlocked: false });
+    expect(resolveTestConcurrency({ env: { CI: 'true' }, cpus: 12, platform: 'darwin' }))
+      .toMatchObject({ ci: true, gated: false, maxWorkers: undefined, macosFullSuiteBlocked: false });
   });
 });
 
@@ -164,7 +179,25 @@ describe('gateVitestRun', () => {
 
   it('关闸时大批量也不排队', async () => {
     const slotDir = join(tempDir(), 'slots');
-    await gateVitestRun(5000, { ci: false, gated: false, slots: 1, maxWorkers: 4, minFiles: 50, slotDir });
+    await gateVitestRun(5000, { ci: false, gated: false, slots: 1, maxWorkers: 4, minFiles: 50, slotDir, macosFullSuiteBlocked: false });
     expect(existsSync(slotDir)).toBe(false);
+  });
+
+  it('非 CI 的 macOS 默认拒绝大批量测试，定向测试/逃生变量/CI 均放行', async () => {
+    const macBlocked = resolveTestConcurrency({ env: {}, cpus: 12, platform: 'darwin' });
+    expect(checkMacosFullSuiteGuard(49, macBlocked)).toEqual({ allowed: true });
+    const rejected = checkMacosFullSuiteGuard(50, macBlocked);
+    expect(rejected.allowed).toBe(false);
+    expect(rejected.message).toContain(MACOS_ALLOW_FULL_TEST_ENV);
+    await expect(gateVitestRun(50, macBlocked)).rejects.toThrow(MACOS_ALLOW_FULL_TEST_ENV);
+    await expect(gateVitestRun(10, macBlocked)).resolves.toBeUndefined();
+
+    const macAllowed = resolveTestConcurrency({ env: { [MACOS_ALLOW_FULL_TEST_ENV]: '1' }, cpus: 12, platform: 'darwin' });
+    expect(checkMacosFullSuiteGuard(3000, macAllowed)).toEqual({ allowed: true });
+    await expect(gateVitestRun(3000, macAllowed)).resolves.toBeUndefined();
+
+    const macCi = resolveTestConcurrency({ env: { CI: 'true' }, cpus: 12, platform: 'darwin' });
+    expect(checkMacosFullSuiteGuard(3000, macCi)).toEqual({ allowed: true });
+    await expect(gateVitestRun(3000, macCi)).resolves.toBeUndefined();
   });
 });

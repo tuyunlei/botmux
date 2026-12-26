@@ -27,12 +27,15 @@ export interface AntigravityQuotaRecoveryCursor {
   readonly recoveredEpisodeKey: string | null;
   /** Native `log:*` episode keys retired by answered turns (bounded FIFO). */
   readonly retiredNativeLogKeys?: readonly string[];
+  /** Authenticated Antigravity account alias active when `lastConfirmed` was recorded. */
+  readonly accountId?: string;
 }
 
 export interface AntigravityQuotaRestoreInput {
   readonly history?: readonly CliUsageLimitState[];
   readonly activeQuota?: CliUsageLimitState;
   readonly cursor?: AntigravityQuotaRecoveryCursor;
+  readonly accountId?: string;
 }
 
 export interface AntigravityQuotaClassifyInput<S extends string = string> {
@@ -43,6 +46,7 @@ export interface AntigravityQuotaClassifyInput<S extends string = string> {
   /** True only for verified `agy >= 1.5.15` terminal sessions (never ACP). */
   readonly supportsReadyFooterQuota: boolean;
   readonly nativeLogQuota?: AntigravityNativeQuotaRefusal;
+  readonly accountId?: string;
   readonly nowMs?: number;
 }
 
@@ -56,6 +60,9 @@ export interface AntigravityQuotaClassifyResult<S extends string = string> {
 
 export interface AntigravityQuotaStateMachine {
   restore(input: AntigravityQuotaRestoreInput): void;
+  /** Record the currently authenticated Antigravity account. Returns true when
+   *  switching away from a different account invalidated a retained cursor lock. */
+  noteAccount(accountId: string | null | undefined): boolean;
   beginTurn(snapshot: string, nowMs?: number): void;
   /** Retire the current turn's native log refusal (e.g. when `agy` internally
    *  retried and answered without a new `HandleUserInput`) and arm answered-turn
@@ -113,6 +120,34 @@ function addBoundedSet<T>(set: Set<T>, value: T, limit = ANTIGRAVITY_QUOTA_HISTO
   }
 }
 
+function normalizeQuotaAccountId(accountId: string | null | undefined): string | undefined {
+  if (typeof accountId !== 'string') return undefined;
+  const trimmed = accountId.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** Clear any retained `lastConfirmed` lock when a session moves to a different
+ *  authenticated Antigravity account while preserving the episode tombstone so
+ *  a stale banner left in scrollback cannot re-trigger `limited`. */
+export function invalidateAntigravityQuotaCursorForAccountSwitch(
+  cursor: AntigravityQuotaRecoveryCursor | undefined,
+  nextAccountId: string | null | undefined,
+): AntigravityQuotaRecoveryCursor | undefined {
+  const normalized = normalizeQuotaAccountId(nextAccountId);
+  if (!normalized || !cursor) return undefined;
+  const prevAccount = normalizeQuotaAccountId(cursor.accountId);
+  if (!cursor.lastConfirmed && prevAccount === normalized) return undefined;
+  const recoveredEpisodeKey = cursor.lastConfirmed
+    ? (cliUsageLimitEpisodeKey(cursor.lastConfirmed) ?? cursor.recoveredEpisodeKey)
+    : cursor.recoveredEpisodeKey;
+  return {
+    lastConfirmed: null,
+    recoveredEpisodeKey,
+    ...(cursor.retiredNativeLogKeys?.length ? { retiredNativeLogKeys: [...cursor.retiredNativeLogKeys] } : {}),
+    accountId: normalized,
+  };
+}
+
 /** Derive a deterministic recovery cursor for legacy sessions persisted before
  *  `antigravityQuotaCursor` existed (zero schema migration). */
 export function deriveLegacyAntigravityQuotaCursor(
@@ -138,6 +173,7 @@ export function createAntigravityQuotaStateMachine(): AntigravityQuotaStateMachi
   let lastConfirmed: CliUsageLimitState | null = null;
   let lastConfirmedScreenComposerKey: string | undefined;
   let recoveredEpisodeKey: string | null = null;
+  let cursorAccountId: string | undefined;
   const composerLinks = new Map<string, string | 'unlinked'>();
   const unconfirmed = new Map<string, CliUsageLimitState>();
   const retiredNativeLogKeys = new Set<string>();
@@ -183,6 +219,30 @@ export function createAntigravityQuotaStateMachine(): AntigravityQuotaStateMachi
     }
   };
 
+  const invalidateForAccountSwitch = (nextAccountId: string): boolean => {
+    const hadConfirmed = lastConfirmed !== null;
+    if (lastConfirmed) {
+      recoveredEpisodeKey = cliUsageLimitEpisodeKey(lastConfirmed) ?? recoveredEpisodeKey;
+    }
+    lastConfirmed = null;
+    lastConfirmedScreenComposerKey = undefined;
+    unconfirmed.clear();
+    cursorAccountId = nextAccountId;
+    return hadConfirmed;
+  };
+
+  const noteAccount = (accountId: string | null | undefined): boolean => {
+    const incoming = normalizeQuotaAccountId(accountId);
+    if (!incoming) return false;
+    if (cursorAccountId && cursorAccountId !== incoming) {
+      return invalidateForAccountSwitch(incoming);
+    }
+    if (!cursorAccountId) {
+      cursorAccountId = incoming;
+    }
+    return false;
+  };
+
   const restore = (input: AntigravityQuotaRestoreInput): void => {
     history = input.history?.length ? [...input.history] : undefined;
     composerLinks.clear();
@@ -192,10 +252,25 @@ export function createAntigravityQuotaStateMachine(): AntigravityQuotaStateMachi
     turn = { answered: false };
 
     const cursor = input.cursor ?? deriveLegacyAntigravityQuotaCursor(input.activeQuota, history);
-    lastConfirmed = cursor.lastConfirmed;
-    recoveredEpisodeKey = cursor.recoveredEpisodeKey;
-    lastConfirmedScreenComposerKey = cliUsageLimitNativeKeys(lastConfirmed ?? undefined)
-      .find(k => k.startsWith('composer:'));
+    const savedAccountId = normalizeQuotaAccountId(cursor.accountId);
+    const incomingAccountId = normalizeQuotaAccountId(input.accountId);
+    const accountSwitched = Boolean(
+      savedAccountId && incomingAccountId && savedAccountId !== incomingAccountId,
+    );
+    if (accountSwitched) {
+      recoveredEpisodeKey = cursor.lastConfirmed
+        ? (cliUsageLimitEpisodeKey(cursor.lastConfirmed) ?? cursor.recoveredEpisodeKey)
+        : cursor.recoveredEpisodeKey;
+      lastConfirmed = null;
+      lastConfirmedScreenComposerKey = undefined;
+      cursorAccountId = incomingAccountId;
+    } else {
+      lastConfirmed = cursor.lastConfirmed;
+      recoveredEpisodeKey = cursor.recoveredEpisodeKey;
+      lastConfirmedScreenComposerKey = cliUsageLimitNativeKeys(lastConfirmed ?? undefined)
+        .find(k => k.startsWith('composer:'));
+      cursorAccountId = incomingAccountId ?? savedAccountId;
+    }
 
     if (cursor.retiredNativeLogKeys?.length) {
       for (const key of cursor.retiredNativeLogKeys) {
@@ -218,7 +293,8 @@ export function createAntigravityQuotaStateMachine(): AntigravityQuotaStateMachi
 
     const active = input.activeQuota;
     if (
-      active
+      !accountSwitched
+      && active
       && !isAntigravityNativeLimit(active)
       && active.kind === 'usage'
       && active.relativeResetKey
@@ -328,6 +404,14 @@ export function createAntigravityQuotaStateMachine(): AntigravityQuotaStateMachi
     const plain = stripAnsiScreenText(input.screen).replace(/\r\n/g, '\n');
     const nowMs = input.nowMs ?? Date.now();
     const now = new Date(nowMs);
+    const incomingAccountId = normalizeQuotaAccountId(input.accountId);
+    if (incomingAccountId) {
+      if (cursorAccountId && cursorAccountId !== incomingAccountId) {
+        invalidateForAccountSwitch(incomingAccountId);
+      } else if (!cursorAccountId && !lastConfirmed) {
+        cursorAccountId = incomingAccountId;
+      }
+    }
 
     if (isAntigravityWorkingScreen(plain)) {
       return { status: 'working' as S, detectedThisTurn: false };
@@ -589,6 +673,7 @@ export function createAntigravityQuotaStateMachine(): AntigravityQuotaStateMachi
       if (reconciled.relativeResetKey) unconfirmed.delete(reconciled.relativeResetKey);
       lastConfirmed = reconciled;
       lastConfirmedScreenComposerKey = screenComposerKey;
+      if (incomingAccountId) cursorAccountId = incomingAccountId;
       recoveredEpisodeKey = null;
       recordComposerLinkFromState(reconciled);
       recordRawBannerAssociationFromState(reconciled, screenComposerKey);
@@ -636,6 +721,7 @@ export function createAntigravityQuotaStateMachine(): AntigravityQuotaStateMachi
 
   return {
     restore,
+    noteAccount,
     beginTurn,
     noteTurnAnswered,
     classify,
@@ -644,6 +730,170 @@ export function createAntigravityQuotaStateMachine(): AntigravityQuotaStateMachi
       lastConfirmed,
       recoveredEpisodeKey,
       ...(retiredNativeLogKeys.size > 0 ? { retiredNativeLogKeys: [...retiredNativeLogKeys] } : {}),
+      ...(cursorAccountId !== undefined ? { accountId: cursorAccountId } : {}),
     }),
+  };
+}
+
+export interface AccountQuotaExhaustionRecord {
+  readonly accountId: string;
+  readonly quotaBucket: string;
+  readonly firstSeenAtMs: number;
+  resetAtMs: number;
+  deferredWakeCount: number;
+  readonly affectedSessionIds: Set<string>;
+  readonly episodeKeys: Set<string>;
+}
+
+export interface RecordAccountExhaustionInput {
+  accountId: string;
+  quotaBucket: string;
+  sessionId?: string;
+  resetAtMs?: number;
+  episodeKey?: string;
+  nowMs?: number;
+}
+
+export interface AccountExhaustionResolution {
+  clearedCount: number;
+  affectedSessionIds: string[];
+  deferredWakeCount: number;
+}
+
+export interface AntigravityAccountQuotaAggregator {
+  recordExhaustion(input: RecordAccountExhaustionInput): {
+    shouldAlert: boolean;
+    record: AccountQuotaExhaustionRecord;
+  };
+  /** Record a suppression hit inside the short per-account merge window
+   *  (telemetry only; callers own any queue/redrive scheduling). */
+  shouldMergeBackgroundWake(input: {
+    accountId: string;
+    quotaBucket: string;
+    nowMs?: number;
+  }): { merge: false } | { merge: true; retryAtMs: number; deferredWakeCount: number };
+  isExhausted(input: {
+    accountId: string;
+    quotaBucket: string;
+    nowMs?: number;
+  }): AccountQuotaExhaustionRecord | undefined;
+  resolveAccount(accountId: string, quotaBucket?: string): AccountExhaustionResolution;
+  /** Detach a switching session from its previous account's affected set
+   *  without clearing the target account's active exhaustion window. */
+  noteAccountSwitch(input: {
+    fromAccountId?: string;
+    toAccountId: string;
+    sessionId?: string;
+    quotaBucket?: string;
+  }): AccountExhaustionResolution;
+  reset(): void;
+}
+
+export const DEFAULT_ACCOUNT_EXHAUSTION_MERGE_WINDOW_MS = 60_000;
+export const DEFAULT_ACCOUNT_EXHAUSTION_COOLDOWN_MS = 5 * 60_000;
+
+/** Host-scoped aggregator that collapses concurrent exhaustion events for the
+ *  same `(accountId, quotaBucket)` into one operator alert, tracks short-window
+ *  suppression hits for non-urgent background wakes (telemetry only), and
+ *  clears only when verified recovery resolves that exact account and bucket. */
+export function createAntigravityAccountQuotaAggregator(opts: {
+  mergeWindowMs?: number;
+  defaultCooldownMs?: number;
+} = {}): AntigravityAccountQuotaAggregator {
+  const mergeWindowMs = Math.max(1, opts.mergeWindowMs ?? DEFAULT_ACCOUNT_EXHAUSTION_MERGE_WINDOW_MS);
+  const defaultCooldownMs = Math.max(1, opts.defaultCooldownMs ?? DEFAULT_ACCOUNT_EXHAUSTION_COOLDOWN_MS);
+  const active = new Map<string, AccountQuotaExhaustionRecord>();
+
+  const makeKey = (accountId: string, quotaBucket: string): string =>
+    `${accountId.trim() || 'default'}|${quotaBucket.trim() || 'usage'}`;
+
+  const getActive = (key: string, nowMs: number): AccountQuotaExhaustionRecord | undefined => {
+    const existing = active.get(key);
+    if (!existing) return undefined;
+    if (nowMs >= existing.resetAtMs) {
+      active.delete(key);
+      return undefined;
+    }
+    return existing;
+  };
+
+  const clearMatching = (accountId: string, quotaBucket?: string): AccountExhaustionResolution => {
+    const acct = accountId.trim() || 'default';
+    const bucket = quotaBucket?.trim();
+    let clearedCount = 0;
+    const affected = new Set<string>();
+    let deferredWakeCount = 0;
+    for (const [key, rec] of active) {
+      if (rec.accountId !== acct) continue;
+      if (bucket !== undefined && rec.quotaBucket !== bucket) continue;
+      active.delete(key);
+      clearedCount += 1;
+      deferredWakeCount += rec.deferredWakeCount;
+      for (const sid of rec.affectedSessionIds) affected.add(sid);
+    }
+    return { clearedCount, affectedSessionIds: [...affected], deferredWakeCount };
+  };
+
+  return {
+    recordExhaustion({ accountId, quotaBucket, sessionId, resetAtMs, episodeKey, nowMs = Date.now() }) {
+      const acct = accountId.trim() || 'default';
+      const bucket = quotaBucket.trim() || 'usage';
+      const key = makeKey(acct, bucket);
+      const validReset = typeof resetAtMs === 'number' && Number.isFinite(resetAtMs) && resetAtMs > nowMs
+        ? resetAtMs
+        : undefined;
+      const existing = getActive(key, nowMs);
+      if (existing) {
+        if (sessionId) existing.affectedSessionIds.add(sessionId);
+        if (episodeKey) existing.episodeKeys.add(episodeKey);
+        if (validReset !== undefined && validReset > existing.resetAtMs) {
+          existing.resetAtMs = validReset;
+        }
+        return { shouldAlert: false, record: existing };
+      }
+      const record: AccountQuotaExhaustionRecord = {
+        accountId: acct,
+        quotaBucket: bucket,
+        firstSeenAtMs: nowMs,
+        resetAtMs: validReset ?? (nowMs + defaultCooldownMs),
+        deferredWakeCount: 0,
+        affectedSessionIds: new Set(sessionId ? [sessionId] : []),
+        episodeKeys: new Set(episodeKey ? [episodeKey] : []),
+      };
+      active.set(key, record);
+      return { shouldAlert: true, record };
+    },
+    shouldMergeBackgroundWake({ accountId, quotaBucket, nowMs = Date.now() }) {
+      const existing = getActive(makeKey(accountId, quotaBucket), nowMs);
+      if (!existing) return { merge: false };
+      const retryAtMs = Math.min(existing.resetAtMs, existing.firstSeenAtMs + mergeWindowMs);
+      if (nowMs >= retryAtMs) return { merge: false };
+      existing.deferredWakeCount += 1;
+      return { merge: true, retryAtMs, deferredWakeCount: existing.deferredWakeCount };
+    },
+    isExhausted({ accountId, quotaBucket, nowMs = Date.now() }) {
+      return getActive(makeKey(accountId, quotaBucket), nowMs);
+    },
+    resolveAccount(accountId, quotaBucket) {
+      return clearMatching(accountId, quotaBucket);
+    },
+    noteAccountSwitch({ fromAccountId, toAccountId, sessionId, quotaBucket }) {
+      const fromAcct = normalizeQuotaAccountId(fromAccountId);
+      const toAcct = normalizeQuotaAccountId(toAccountId) ?? 'default';
+      if (fromAcct && sessionId && fromAcct !== toAcct) {
+        const bucket = quotaBucket?.trim();
+        for (const rec of active.values()) {
+          if (rec.accountId !== fromAcct) continue;
+          if (bucket !== undefined && rec.quotaBucket !== bucket) continue;
+          rec.affectedSessionIds.delete(sessionId);
+        }
+      }
+      // Switching into an account never proves that account has recovered:
+      // keep existing global exhaustion windows intact until resolveAccount().
+      return { clearedCount: 0, affectedSessionIds: [], deferredWakeCount: 0 };
+    },
+    reset() {
+      active.clear();
+    },
   };
 }

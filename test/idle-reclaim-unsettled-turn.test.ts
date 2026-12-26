@@ -210,7 +210,7 @@ function claudeReportsTerminals(): void {
 async function flush(): Promise<void> { await new Promise(resolve => setTimeout(resolve, 0)); }
 
 const cap = (sessions: Map<string, DaemonSession>, now?: number) =>
-  sweepIdleWorkers(sessions, now === undefined ? {} : { now });
+  sweepIdleWorkers(sessions, now === undefined ? { minDwellMs: 0 } : { now, minDwellMs: 0 });
 
 describe('automatic reclaim of a session whose last answer may still be on its way', () => {
   let enforceLiveSessionCap: ReturnType<typeof vi.fn>;

@@ -140,7 +140,7 @@ function overCapDaemon(opts: {
     sessionReply, getSessionWorkingDir: () => opts.workingDir, getActiveCount: () => activeSessions.size,
     closeSession: vi.fn(),
     enforceLiveSessionCap: () => {
-      if (opts.capSweep !== false) void sweepIdleWorkersAfterTurnDrain(APP, activeSessions, { maxLiveWorkers: 1 });
+      if (opts.capSweep !== false) void sweepIdleWorkersAfterTurnDrain(APP, activeSessions, { maxLiveWorkers: 1, minDwellMs: 0 });
     },
   } as any);
 

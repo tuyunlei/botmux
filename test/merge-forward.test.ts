@@ -266,6 +266,77 @@ describe('expandMergeForward: interactive cards via parent userCardContent', () 
     expect(getMessageDetailMock).toHaveBeenCalledTimes(3);
     expect(getMessageDetailMock).toHaveBeenNthCalledWith(3, 'app_test', 'om_card', { userCardContent: true });
   });
+
+  it('skips per-sub card refetch for restricted origin chats while preserving container snapshot expansion', async () => {
+    const initialDetail = {
+      items: [
+        { message_id: 'om_root', msg_type: 'merge_forward', chat_id: 'oc_current', body: { content: '{}' } },
+        {
+          message_id: 'om_card_restricted',
+          upper_message_id: 'om_root',
+          msg_type: 'interactive',
+          chat_id: 'oc_restricted',
+          sender: { id: 'ou_alice', sender_type: 'user' },
+          body: {
+            content: JSON.stringify({
+              title: 'Restricted Snapshot Card',
+              elements: [[{ tag: 'text', text: '请升级至最新版本客户端，以查看内容' }]],
+            }),
+          },
+        },
+        {
+          message_id: 'om_card_allowed',
+          upper_message_id: 'om_root',
+          msg_type: 'interactive',
+          chat_id: 'oc_current',
+          sender: { id: 'ou_bob', sender_type: 'user' },
+          body: {
+            content: JSON.stringify({
+              title: null,
+              elements: [[{ tag: 'text', text: '请升级至最新版本客户端，以查看内容' }]],
+            }),
+          },
+        },
+        {
+          message_id: 'om_text_cross',
+          upper_message_id: 'om_root',
+          msg_type: 'text',
+          chat_id: 'oc_restricted',
+          sender: { id: 'ou_alice', sender_type: 'user' },
+          body: { content: JSON.stringify({ text: 'forwarded text kept' }) },
+        },
+      ],
+    };
+    getMessageDetailMock.mockResolvedValueOnce({
+      items: [
+        {
+          message_id: 'om_card_allowed',
+          msg_type: 'interactive',
+          body: {
+            content: JSON.stringify({
+              schema: '2.0',
+              body: { elements: [{ tag: 'div', text: { content: '同群回查卡片正文' } }] },
+            }),
+          },
+        },
+      ],
+    });
+
+    const canRefetchSubMessage = vi.fn(async (chatId?: string) => chatId === 'oc_current');
+    const parsed = fakeParsed();
+    await expandMergeForward('app_test', 'om_root', parsed, createImgNumberer(), initialDetail, 'A', {
+      canRefetchSubMessage,
+    });
+
+    expect(parsed.msgType).toBe('merge_forward_expanded');
+    expect(parsed.content).toContain('Restricted Snapshot Card');
+    expect(parsed.content).toContain('同群回查卡片正文');
+    expect(parsed.content).toContain('forwarded text kept');
+    expect(canRefetchSubMessage).toHaveBeenCalledWith('oc_restricted');
+    expect(canRefetchSubMessage).toHaveBeenCalledWith('oc_current');
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(1);
+    expect(getMessageDetailMock).toHaveBeenCalledWith('app_test', 'om_card_allowed', { userCardContent: true });
+  });
 });
 
 describe('expandMergeForward: card_link from the second parent representation', () => {

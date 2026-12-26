@@ -36,6 +36,9 @@ import {
   reclaimIdleWorkersForAdmissionAfterTurnDrain,
   suspendSelectedIdleCandidatesAsync,
   DEFAULT_MAX_LIVE_WORKERS,
+  DEFAULT_LIVE_CAP_MIN_DWELL_MS,
+  DEFAULT_LIVE_CAP_MAX_EVICTIONS_PER_SWEEP,
+  createOverCapWakeLimiter,
 } from '../src/core/idle-worker-sweeper.js';
 import {
   __testOnly_resetBotTurnMutationGates,
@@ -100,7 +103,7 @@ describe.each([sweepIdleWorkers, sweepIdleWorkersAsync])('terminal viewers and t
     recordTerminalViewerPresence(watched.worker, true);
     expect(await sweep(sessions, { maxLiveWorkers: 1, now: now + 60_000 })).toEqual([]);
     recordTerminalViewerPresence(watched.worker, false);
-    expect(await sweep(sessions, { maxLiveWorkers: 1, now: now + 60_001 })).toEqual([
+    expect(await sweep(sessions, { maxLiveWorkers: 1, minDwellMs: 0, now: now + 60_001 })).toEqual([
       { sessionId: 'watched', reason: 'live_worker_cap' },
     ]);
   });
@@ -122,7 +125,7 @@ describe.each([sweepIdleWorkers, sweepIdleWorkersAsync])('terminal viewers and t
     holdTerminalWakeForHandshake(abandoned.worker, now - 1);
     recordTerminalViewerPresence(replaced.worker, true);
     replaced.worker = ds('new-process', 'tmux', now).worker;
-    expect(await sweep(new Map([['a', abandoned], ['r', replaced], ['b', busy]]), { maxLiveWorkers: 1, now })).toEqual([
+    expect(await sweep(new Map([['a', abandoned], ['r', replaced], ['b', busy]]), { maxLiveWorkers: 1, minDwellMs: 0, now })).toEqual([
       { sessionId: 'abandoned', reason: 'live_worker_cap' },
       { sessionId: 'replaced', reason: 'live_worker_cap' },
     ]);
@@ -1931,5 +1934,60 @@ describe('idle sweep generation token for auto-compact teardown (PR #4650 R2)', 
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('live-worker cap dwell cooldown, per-sweep cap, and over-cap wake limiter', () => {
+  it('protects freshly spawned workers from live_worker_cap while allowing older ones and idle_ttl', () => {
+    const fresh = ds('fresh', 'tmux', now - 34_000);
+    fresh.idleSinceAt = now - 30_000;
+    const settled = ds('settled', 'tmux', now - DEFAULT_LIVE_CAP_MIN_DWELL_MS - 60_000);
+    settled.idleSinceAt = now - DEFAULT_LIVE_CAP_MIN_DWELL_MS - 30_000;
+    const busy = ds('busy', 'tmux', now);
+    busy.lastScreenStatus = 'working';
+    const sessions = new Map([['f', fresh], ['s', settled], ['b', busy]]);
+
+    // Fresh worker (34s) is protected by dwell cooldown; settled worker is evicted.
+    expect(sweepIdleWorkers(sessions, { maxLiveWorkers: 1, now })).toEqual([
+      { sessionId: 'settled', reason: 'live_worker_cap' },
+    ]);
+    expect(fresh.worker).not.toBe(null);
+
+    // Still protected while under dwell cooldown even when still over cap.
+    expect(sweepIdleWorkers(sessions, { maxLiveWorkers: 1, now: now + 60_000 })).toEqual([]);
+    // Explicit idle_ttl bypasses live_worker_cap dwell cooldown.
+    expect(sweepIdleWorkers(sessions, { maxLiveWorkers: 1, idleTtlMs: 60_000, now: now + 60_000 })).toEqual([
+      { sessionId: 'fresh', reason: 'idle_ttl' },
+    ]);
+  });
+
+  it('bounds non-TTL live_worker_cap evictions per sweep pass', () => {
+    const sessions = new Map<string, any>();
+    for (let i = 0; i < 8; i++) {
+      const s = ds(`old-${i}`, 'tmux', now - (30 + i) * 60_000);
+      sessions.set(`old-${i}`, s);
+    }
+    const firstPass = sweepIdleWorkers(sessions, { maxLiveWorkers: 1, now });
+    expect(firstPass).toHaveLength(DEFAULT_LIVE_CAP_MAX_EVICTIONS_PER_SWEEP);
+    expect(firstPass.every(r => r.reason === 'live_worker_cap')).toBe(true);
+  });
+
+  it('staggers over-cap cold forks without consuming burst slots under the cap', () => {
+    const limiter = createOverCapWakeLimiter({ windowMs: 30_000, maxColdForksPerWindow: 2 });
+    // Under cap: never consumes slots and always allowed immediately.
+    for (let i = 0; i < 5; i++) {
+      expect(limiter.reserve('bot', 10, 15, 1_000)).toEqual({ allowed: true });
+    }
+    // At/over cap: first 2 allowed immediately, next 2 staggered into the next window.
+    expect(limiter.reserve('bot', 15, 15, 1_000)).toEqual({ allowed: true });
+    expect(limiter.reserve('bot', 16, 15, 1_000)).toEqual({ allowed: true });
+    const d1 = limiter.reserve('bot', 17, 15, 1_000);
+    const d2 = limiter.reserve('bot', 18, 15, 1_000);
+    const d3 = limiter.reserve('bot', 19, 15, 1_000);
+    expect(d1).toEqual({ allowed: false, retryAfterMs: 30_000 });
+    expect(d2).toEqual({ allowed: false, retryAfterMs: 30_000 });
+    expect(d3).toEqual({ allowed: false, retryAfterMs: 60_000 });
+    // After window elapses, fresh capacity opens.
+    expect(limiter.reserve('bot', 15, 15, 95_000)).toEqual({ allowed: true });
   });
 });

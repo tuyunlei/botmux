@@ -129,8 +129,8 @@ import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-prog
 import { executionDisplayTurnId, sessionExecutionActivity, sessionExecutionSource } from './session-execution-activity.js';
 import { streamCardExecutionLabel } from './stream-card-activity.js';
 import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './session-waiting.js';
-import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog } from './cli-input-backlog.js';
-export { recordWorkerCliInputBacklog } from './cli-input-backlog.js';
+import { clearWorkerCliInputBacklog, clearWorkerFlushWatchdog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog, recordWorkerFlushWatchdog } from './cli-input-backlog.js';
+export { clearWorkerFlushWatchdog, getWorkerFlushWatchdog, recordWorkerCliInputBacklog, recordWorkerFlushWatchdog } from './cli-input-backlog.js';
 import { clearWorkerQueueState, composeSessionQueueState, recordWorkerQueueState } from './session-queue-state.js';
 import { sessionCloseBusyState, type SessionCloseBusyState } from './session-close-busy.js';
 import { hasQueuedCardCommand } from './card-command-queue-state.js';
@@ -258,7 +258,18 @@ import { snapshotTaskContinuationSourceRegistry } from './task-continuation-call
 import { hasUnsentInputs, unsentInputJournalFile } from '../services/unsent-input-journal.js';
 import { checkWorkerAdmission, resolveWorkerAdmissionConfig, tierWorkerAdmission, type WorkerAdmissionDecision } from './worker-budget.js';
 import { MarginalAdmissionRescue } from './admission-reclaim.js';
-import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
+import {
+  createOverCapWakeLimiter,
+  DEFAULT_MAX_LIVE_WORKERS,
+  reclaimIdleWorkersForAdmissionAfterTurnDrain,
+  unsettledReplyHoldUntil,
+} from './idle-worker-sweeper.js';
+import {
+  claimFirstPromptTimeoutNotice,
+  createQuotaNotificationLedger,
+  decideAuxNoticeDelivery,
+} from './aux-notice-gate.js';
+import { createAntigravityAccountQuotaAggregator, invalidateAntigravityQuotaCursorForAccountSwitch } from '../services/antigravity-quota-state.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER, type WorkerStderrRing } from './worker-stderr-ring.js';
 import * as sessionStore from '../services/session-store.js';
 import { bindActiveTaskRunAnchor, clearActiveTaskRunAnchor, getScheduleAuthorityRecord } from './scheduler.js';
@@ -570,7 +581,7 @@ import {
 } from '../adapters/backend/session-backend-selector.js';
 import { isRemoteCliId, isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnWithOrigin, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
 import { isLegacyPtyBackend } from './backend-type.js';
-import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
+import { runDetachedBotTurnAdmission, withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
 import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota, resolveCostDisplay, DEFAULT_COST_DISPLAY, type CostDisplayMode } from '../bot-registry.js';
@@ -889,6 +900,46 @@ export function workerForkExecArgv(bun: boolean = Boolean(process.versions.bun))
  *  ds reference itself) is gone. Entries release on worker exit, so the map
  *  stays bounded by in-flight retirements. */
 const lifecycleRetiringBySessionId = new Map<string, Set<ChildProcess>>();
+/** Strict exit barrier for workers retired specifically to be respawned. Every
+ *  cold-fork and restart entry refuses to start a successor while any process
+ *  remains here; entries clear solely on the child's `exit` event. */
+const respawnExitBarriers = new Map<string, Set<ChildProcess>>();
+
+function registerRespawnExitBarrier(sessionId: string, worker: ChildProcess): void {
+  if (worker.exitCode !== null || worker.signalCode !== null) return;
+  let workers = respawnExitBarriers.get(sessionId);
+  if (!workers) {
+    workers = new Set();
+    respawnExitBarriers.set(sessionId, workers);
+  }
+  if (workers.has(worker)) return;
+  workers.add(worker);
+  if (typeof worker.once !== 'function') return;
+  worker.once('exit', () => {
+    const current = respawnExitBarriers.get(sessionId);
+    current?.delete(worker);
+    if (current?.size === 0) respawnExitBarriers.delete(sessionId);
+  });
+}
+
+export function hasRespawnExitBarrier(sessionId: string): boolean {
+  const workers = respawnExitBarriers.get(sessionId);
+  if (!workers || workers.size === 0) return false;
+  for (const worker of workers) {
+    if (worker.exitCode !== null || worker.signalCode !== null) {
+      workers.delete(worker);
+    }
+  }
+  if (workers.size === 0) {
+    respawnExitBarriers.delete(sessionId);
+    return false;
+  }
+  return true;
+}
+
+export function __testOnly_clearRespawnExitBarriers(): void {
+  respawnExitBarriers.clear();
+}
 
 type WorkerTurnInputWait = { turnId: string; lifecycle: AbortController; recall: AbortController };
 const workerTurnInputs = new WeakMap<ChildProcess, Set<WorkerTurnInputWait>>();
@@ -7676,6 +7727,9 @@ export function clearUsageLimitState(
   if (ds.session.claudeQuotaRecovery?.active
     && (!ds.session.cliId || ds.session.cliId === 'claude-code')) return;
   const previous = ds.usageLimit;
+  const prevHistory = ds.antigravityQuotaHistory;
+  const prevSessionHistory = ds.session.antigravityQuotaHistory;
+  const prevSessionLimit = ds.session.usageLimit;
   if (previous) rememberSessionAntigravityQuota(ds, previous);
   const prevFailed = ds.session.lastFailedTurn;
   const willClearFailed = Boolean(
@@ -7687,6 +7741,9 @@ export function clearUsageLimitState(
     persistStreamCardState(ds, { forceWrite: willClearFailed });
   } catch (error) {
     ds.usageLimit = previous;
+    ds.session.usageLimit = prevSessionLimit;
+    ds.antigravityQuotaHistory = prevHistory;
+    ds.session.antigravityQuotaHistory = prevSessionHistory;
     if (willClearFailed) ds.session.lastFailedTurn = prevFailed;
     throw error;
   }
@@ -7701,6 +7758,17 @@ export function clearUsageLimitState(
   // (even one with the same usageLimitStateKey) must notify the owner again.
   ds.rateLimitNotifiedKey = undefined;
   ds.antigravityExhaustedNotifiedKey = undefined;
+  const accountId = ds.antigravityAccountId ?? ds.session.antigravityAccountId;
+  getQuotaNotificationLedger().clearSession(ds.session.sessionId, accountId);
+  if (previous && isAntigravityNativeLimit(previous)) {
+    const resolved = getAntigravityAccountQuotaAggregator().resolveAccount(accountId ?? 'default', previous.kind);
+    if (resolved.clearedCount > 0) {
+      logger.info(
+        `[${tag(ds)}] Antigravity account quota exhaustion cleared on recovery `
+        + `(account=${accountId ?? 'default'}, bucket=${previous.kind}, mergedWakes=${resolved.deferredWakeCount})`,
+      );
+    }
+  }
   // Only the async ownership token is session-local. Cross-session duplicate
   // handoffs are suppressed by the source-bot five-minute event window.
   ds.quotaFallbackAttemptToken = undefined;
@@ -13186,6 +13254,88 @@ export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void
   }
 }
 
+export function shouldRespawnWorkerForRestart(opts: {
+  hasLiveWorker: boolean;
+  respawnWorkerRequested?: boolean;
+  flushStalled?: boolean;
+}): boolean {
+  if (!opts.hasLiveWorker) return false;
+  return Boolean(opts.respawnWorkerRequested || opts.flushStalled);
+}
+
+/** Retire a live worker process so its SIGTERM handler persists unwritten
+ *  inputs, then wait (bounded by the kill backstop) for the process to exit
+ *  before the caller starts a replacement worker via `requestSessionRestart`. */
+export async function retireWorkerForRespawn(
+  ds: DaemonSession,
+  reason: string,
+  waitTimeoutMs: number = WORKER_SIGKILL_BACKSTOP_MS + 500,
+): Promise<{ retired: boolean; exited: boolean }> {
+  const sessionId = ds.session.sessionId;
+  const w = ds.worker;
+  if (w && !w.killed) {
+    registerRespawnExitBarrier(sessionId, w);
+    retireWorkerProcessOnly(ds, reason);
+    if (w.exitCode !== null || w.signalCode !== null) {
+      const current = respawnExitBarriers.get(sessionId);
+      current?.delete(w);
+      if (current?.size === 0) respawnExitBarriers.delete(sessionId);
+    }
+  }
+  // Collect both the explicit respawn barrier and any still-alive retiring
+  // workers recorded for this session so retries after a timeout cannot bypass
+  // an unexited predecessor once `ds.worker` has been cleared.
+  const waitingSet = new Set<ChildProcess>();
+  for (const existing of respawnExitBarriers.get(sessionId) ?? []) {
+    if (existing.exitCode === null && existing.signalCode === null) {
+      waitingSet.add(existing);
+    }
+  }
+  for (const existing of retiringWorkersForSession(sessionId)) {
+    if (existing.exitCode === null && existing.signalCode === null) {
+      registerRespawnExitBarrier(sessionId, existing);
+      waitingSet.add(existing);
+    }
+  }
+  if (w && !w.killed && w.exitCode === null && w.signalCode === null) {
+    waitingSet.add(w);
+  }
+  const pending = [...waitingSet];
+  if (pending.length === 0) {
+    return { retired: Boolean(w && !w.killed), exited: true };
+  }
+  const waitable = pending.filter(child => typeof child.once === 'function');
+  if (waitable.length === 0) {
+    return { retired: true, exited: true };
+  }
+  const exited = await new Promise<boolean>(resolve => {
+    let settled = false;
+    const listeners = new Map<ChildProcess, () => void>();
+    const allExited = (): boolean => waitable.every(child => child.exitCode !== null || child.signalCode !== null);
+    const finish = (value: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      for (const [child, onExit] of listeners) {
+        child.off?.('exit', onExit);
+      }
+      listeners.clear();
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(allExited()), waitTimeoutMs);
+    timer.unref?.();
+    for (const child of waitable) {
+      const onExit = (): void => {
+        if (allExited()) finish(true);
+      };
+      listeners.set(child, onExit);
+      child.once('exit', onExit);
+    }
+    if (allExited()) finish(true);
+  });
+  return { retired: true, exited };
+}
+
 function clearTransferWorkerState(
   ds: DaemonSession,
   worker: ChildProcess | null,
@@ -14719,6 +14869,9 @@ export function requestSessionRestart(
       // successful restart. Not when the working directory is gone: forkWorker
       // refuses that start (and offers recovery), so killing the CLI first
       // would only lose it for nothing.
+      if (hasRespawnExitBarrier(ds.session.sessionId)) {
+        throw new Error('Previous worker is still exiting');
+      }
       const restartCwd = callbacks?.getSessionWorkingDir(ds);
       if (!restartCwd || existsSync(restartCwd)) {
         destroyLivePaneBeforeRestart(ds);
@@ -14940,6 +15093,22 @@ function goneServerCorroborated(ds: DaemonSession, socketName: string | undefine
 /** Every CLI exit caused by losing a shared tmux server goes here instead of
  *  the per-session crash loop (see backend-outage-coordinator.ts). */
 let backendOutage = new BackendOutageCoordinator<DaemonSession>(backendOutageDeps());
+
+/** Silence pending and future backend-outage cards/restarts when the daemon
+ *  enters shutdown (SIGTERM / SIGINT / supervisor shutdown). */
+export function suppressBackendOutageForShutdown(): void {
+  backendOutage.suppressForShutdown();
+}
+
+/** Re-enable backend-outage handling if a daemon shutdown preflight aborts and
+ *  the daemon stays online. */
+export function resumeBackendOutageAfterShutdownAbort(): void {
+  backendOutage.clearShutdownSuppression();
+}
+
+export function isBackendOutageShutdownSuppressed(): boolean {
+  return backendOutage.isShutdownSuppressed();
+}
 
 /** Test seam: a fresh coordinator, optionally with fake I/O and timings. */
 export function __testOnly_resetBackendOutage(
@@ -19186,6 +19355,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   // probes. See sweepIdleWorkers + restoreActiveSessions.
   ds.hasHistory = true;
   ds.session.suspendedColdResume = true;
+  ds.session.suspendedColdResumeReason = reason;
   // P1-13：suspend 会销毁 CLI 与其子进程，那一代 dev server 随之消失（端口号交还
   // 内核）。会话本身还活着，所以不会走 close 路径——预览必须在这里同步失效，否则
   // 「休眠中」的会话卡片仍然挂着一条指向空端口/别人进程的预览入口。
@@ -22605,6 +22775,7 @@ function settleWorkerCliInputBacklog(
   options: { notify: boolean; ownedByDeliveryTracker: ReadonlySet<string> },
 ): void {
   const backlog = clearWorkerCliInputBacklog(worker);
+  clearWorkerFlushWatchdog(worker);
   const turnId = backlog?.writingTurnId;
   const dispatchAttempt = backlog?.writingDispatchAttempt;
   clearWorkerQueueState(worker);
@@ -29378,6 +29549,15 @@ export type ForkWorkerOptions = {
    * attempted reclamation in its user notice. Never set from callers.
    */
   admissionReclaimedCount?: number;
+  /** Internal: set on a deferred over-cap cold-fork replay so it consumes its
+   *  reserved wake slot instead of re-entering the burst limiter. */
+  overCapWakeRetry?: boolean;
+  /** Internal out-flag set synchronously when an over-cap cold fork was
+   *  staggered so callers such as durable primary admission wait for the
+   *  replayed outcome instead of acknowledging early. */
+  overCapWakeDeferred?: boolean;
+  /** Internal out-field holding the staggered delay in ms for waiter bounds. */
+  overCapWakeRetryAfterMs?: number;
   /**
    * Internal out-flag, set synchronously when the call entered the marginal
    * memory band and its single reclaim/re-check re-entry is pending. The
@@ -29391,6 +29571,25 @@ export type ForkWorkerOptions = {
 };
 
 const marginalAdmissionRescue = new MarginalAdmissionRescue();
+let overCapWakeLimiter: ReturnType<typeof createOverCapWakeLimiter> | undefined;
+let quotaNotificationLedger: ReturnType<typeof createQuotaNotificationLedger> | undefined;
+let antigravityAccountQuotaAggregator: ReturnType<typeof createAntigravityAccountQuotaAggregator> | undefined;
+
+function getOverCapWakeLimiter() {
+  return (overCapWakeLimiter ??= createOverCapWakeLimiter());
+}
+function getQuotaNotificationLedger() {
+  return (quotaNotificationLedger ??= createQuotaNotificationLedger());
+}
+function getAntigravityAccountQuotaAggregator() {
+  return (antigravityAccountQuotaAggregator ??= createAntigravityAccountQuotaAggregator());
+}
+
+export function __testOnly_resetAuxNoticeState(): void {
+  quotaNotificationLedger?.reset();
+  antigravityAccountQuotaAggregator?.reset();
+  overCapWakeLimiter?.reset();
+}
 
 /**
  * Maintain the in-memory `idleSinceAt` stamp alongside a screen-status change:
@@ -30405,6 +30604,10 @@ function replaySharedThreadActivation(
     // forkReservedInitialSession deliberately observes this synchronous out-flag
     // by object identity; wrapping onAdmission must not detach that contract.
     if (replayOpts.marginalReclaimScheduled) opts.marginalReclaimScheduled = true;
+    if (replayOpts.overCapWakeDeferred) {
+      opts.overCapWakeDeferred = true;
+      opts.overCapWakeRetryAfterMs = replayOpts.overCapWakeRetryAfterMs;
+    }
     // Synchronous false (for example tail-only quarantine) and a synchronous
     // rejected result each need their own observable cleanup path.
     if (!started) releaseClaim();
@@ -30973,6 +31176,15 @@ function forkWorkerPrepared(
   promptPayload = prepareFollowUpReforkInput(ds, promptPayload, { targetDshRuntime });
   prompt = promptPayload.content;
 
+  if (!opts.reattachLiveBackend && hasRespawnExitBarrier(ds.session.sessionId)) {
+    logger.warn(`[${tag(ds)}] Refused cold fork while previous worker is still exiting (respawn barrier active)`);
+    opts.onAdmissionBlocked?.({
+      content: tr('worker.cold_resume_backend_waiting', {}, localeForBot(ds.larkAppId)),
+      ...(initTurnId ? { turnId: initTurnId } : {}),
+    });
+    reportAdmission('rejected');
+    return false;
+  }
   const recordedInspection = (ds.session.suspendedColdResume || ds.session.coldResumePreviousTmux)
     ? inspectRecordedSessionWorker(ds.session) : undefined;
   const recordedWorker = recordedInspection?.status ?? 'gone';
@@ -31396,6 +31608,117 @@ function forkWorkerPrepared(
     notifyBlocked(admission, opts.admissionReclaimedCount ?? 0);
     reportAdmission('rejected');
     return true;
+  }
+  const overCapActiveSessions = getActiveSessionsRegistry();
+  const configuredCap = botCfg.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
+  if (overCapActiveSessions
+    && configuredCap > 0
+    && !restartAttemptId
+    && !opts.reattachLiveBackend
+    && !isSharedAdoptSession(ds)
+    && (!ds.worker || ds.worker.killed)
+    && !ds.session.xpiSharedCwdAdmissionGroupId
+    && opts.deferDuringDeviceIsolation !== false
+    && !opts.overCapWakeRetry
+    && !opts.executionCapacityReceipt) {
+    let liveCount = 0;
+    for (const active of overCapActiveSessions.values()) {
+      if (active.worker && !active.worker.killed) liveCount += 1;
+    }
+    const wakeReservation = getOverCapWakeLimiter().reserve(ds.larkAppId, liveCount, configuredCap);
+    if (!wakeReservation.allowed) {
+      const { larkAppId } = ds;
+      const { sessionId } = ds.session;
+      const isCurrent = () => ds.larkAppId === larkAppId && ds.session.sessionId === sessionId
+        && findActiveBySessionId(sessionId) === ds;
+      const requiresDurableStage = prompt.length > 0 && !initDurablePrimaryInbox;
+      if (requiresDurableStage) {
+        if (!initTurnId) {
+          logger.warn(`[${tag(ds)}] Refused over-cap deferred cold fork without durable turnId`);
+          reportAdmission('rejected');
+          return false;
+        }
+        const alreadyStaged = ds.session.queuedActivationTurnId === initTurnId
+          || (ds.session.queuedActivationTail ?? []).some(entry => entry.turnId === initTurnId);
+        if (!alreadyStaged) {
+          const admitted = admitQueuedActivationTail(ds, {
+            userPrompt: prompt,
+            cliInput: promptPayload,
+            turnId: initTurnId,
+            ...(initEnqueuedAt !== undefined ? { enqueuedAt: initEnqueuedAt } : {}),
+            ...(initDispatchAttempt !== undefined ? { dispatchAttempt: initDispatchAttempt } : {}),
+          }, undefined, { codexAppInputGateFrozen: initCodexAppInputGateFrozen });
+          if (!admitted) {
+            reportAdmission('rejected');
+            return false;
+          }
+        }
+        if (!ds.session.queuedActivationPending) {
+          promoteQueuedActivationTail(ds, { send: false });
+        }
+      }
+      logger.info(
+        `[${tag(ds)}] Over-cap cold fork staggered by ${wakeReservation.retryAfterMs}ms `
+        + `(live=${liveCount}, cap=${configuredCap}, staged=${requiresDurableStage})`,
+      );
+      opts.overCapWakeDeferred = true;
+      opts.overCapWakeRetryAfterMs = wakeReservation.retryAfterMs;
+      reportAdmission('deferred');
+      const retryTimer = setTimeout(() => {
+        void runDetachedBotTurnAdmission(larkAppId, () => {
+          if (!isCurrent() || ds.session.status !== 'active' || isSessionTransferring(ds)) return;
+          if (hasRespawnExitBarrier(sessionId)) {
+            if (initTurnId) opts.onDeferredLaunchFailed?.(initTurnId, new Error('worker_retire_timeout'));
+            opts.onAdmission?.('rejected');
+            return;
+          }
+          if (requiresDurableStage && initTurnId) {
+            const stillStaged = ds.session.queuedActivationTurnId === initTurnId
+              || (ds.session.queuedActivationTail ?? []).some(entry => entry.turnId === initTurnId);
+            if (!stillStaged) {
+              opts.onAdmission?.('rejected');
+              return;
+            }
+          }
+          if (ds.worker && !ds.worker.killed) {
+            if (prompt.length > 0 && !requiresDurableStage) {
+              const routed = sendWorkerInput(ds, promptPayload, initTurnId, {
+                ...(initDispatchAttempt !== undefined ? { dispatchAttempt: initDispatchAttempt } : {}),
+                ...(initDurablePrimaryInbox ? { durablePrimaryInbox: true as const } : {}),
+                ...(initQueueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
+                ...initSteerPolicy,
+                ...(initTrustedCaller ? { trustedCaller: initTrustedCaller } : {}),
+                ...(initAtMostOnce ? { atMostOnce: true as const } : {}),
+              });
+              if (!routed && initTurnId) opts.onDeferredLaunchFailed?.(initTurnId);
+              opts.onAdmission?.(routed ? 'accepted' : 'rejected');
+            } else {
+              opts.onAdmission?.('accepted');
+            }
+            return;
+          }
+          const reentered = forkWorker(ds, promptInput, resumeOrTurnId, {
+            ...opts,
+            overCapWakeRetry: true,
+            overCapWakeDeferred: false,
+            overCapWakeRetryAfterMs: undefined,
+          });
+          if (!reentered) {
+            if (initTurnId) opts.onDeferredLaunchFailed?.(initTurnId);
+            opts.onAdmission?.('rejected');
+          }
+        }).catch(error => {
+          logger.error(
+            `[${tag(ds)}] Over-cap cold fork replay failed: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          if (initTurnId) opts.onDeferredLaunchFailed?.(initTurnId, error);
+          opts.onAdmission?.('rejected');
+        });
+      }, wakeReservation.retryAfterMs);
+      retryTimer.unref?.();
+      return true;
+    }
   }
   if (ds.session.sharedThreadOpening && !ds.session.existingAppServerEndpoint) {
     if (ds.session.cliId !== 'codex' || ds.session.cliSessionId || ds.worker
@@ -32211,9 +32534,11 @@ function forkWorkerPrepared(
     }
   }
 
-  // Re-establishing a worker ends the cold-resume-suspended state: clear the
-  // persisted marker so a future restart no longer treats this session's
-  // backing as a deliberate-missing (a genuine later zombie must still close).
+  // Re-establishing a worker ends the cold-resume-suspended state, but keep
+  // `suspendedColdResumeReason` persisted until the same-generation worker
+  // confirms consumption via `suspended_reason_consumed` so a spawn failure or
+  // daemon crash before init delivery cannot turn a clean suspend into a crash scan.
+  const coldResumeSuspendedReason = ds.session.suspendedColdResumeReason;
   if (ds.session.suspendedColdResume && !coldResumeTarget) {
     ds.session.suspendedColdResume = undefined;
     sessionStore.updateSession(ds.session);
@@ -32725,6 +33050,9 @@ function forkWorkerPrepared(
       ...((ds.antigravityQuotaCursor ?? ds.session.antigravityQuotaCursor) !== undefined
         ? { antigravityQuotaCursor: ds.antigravityQuotaCursor ?? ds.session.antigravityQuotaCursor }
         : {}),
+      ...((ds.antigravityAccountId ?? ds.session.antigravityAccountId) !== undefined
+        ? { antigravityAccountId: ds.antigravityAccountId ?? ds.session.antigravityAccountId }
+        : {}),
     } : {}),
     cliRuntime: agentCfg.cliRuntime,
     cliPathOverride: agentCfg.cliPathOverride,
@@ -32938,6 +33266,7 @@ function forkWorkerPrepared(
     ...(queuedActivationToken ? { queuedActivationToken } : {}),
     ...(reconcileQueuedActivation ? { reconcileQueuedActivation } : {}),
     resume,
+    ...(coldResumeSuspendedReason ? { suspendedReason: coldResumeSuspendedReason } : {}),
     // One-shot native fork intent (see Session.pendingForkSession). Only the
     // child's FIRST spawn resumes the SOURCE transcript (cliSessionId still
     // points at the parent's CLI id here) while forking forward into a new id;
@@ -34367,20 +34696,67 @@ function setupWorkerHandlers(
       ds.lastScreenStatus === 'limited'
       && !!ds.usageLimit
       && usageLimitStateKey(ds.usageLimit) === limitKey);
-    // The signed Codex App final already owns the user-facing notice and its delivery receipt.
-    if (limit.source !== 'codex-app-terminal' && ds.rateLimitNotifiedKey !== notifyKey) {
-      ds.rateLimitNotifiedKey = notifyKey;
-      const notifyBody = tr(
-        claudeQuotaNotice === 'queued' ? 'worker.claude_quota_queued'
-          : claudeQuotaNotice === 'refused' ? 'worker.claude_quota_refused' : limit.kind === 'usage' ? 'worker.rate_limit_notify.usage' : 'worker.rate_limit_notify.rate',
-        { cliName: sessionCliDisplayName(ds, botCfg), retryLabel: limit.retryLabel },
-        loc,
-      );
-      const ownerOpenId = ds.session.ownerOpenId;
-      const notifyText = ownerOpenId ? `<at id=${ownerOpenId}></at> ${notifyBody}` : notifyBody;
-      scopedReply(notifyText, 'text', turnId, { uuid: requestUuid }).catch((err: any) => {
-        logger.debug(`[${t}] Failed to deliver rate-limit notification: ${err?.message ?? err}`);
+    // Unified turn-origin gate: only real human IM turns, explicit owner_actor
+    // requests, or explicitly public schedules may post quota notices into the
+    // business chat. Internal bridge/observer/silent/router/unknown turns stay
+    // silent in chat while logging and updating dashboard attention hooks.
+    // Explicitly configured `quotaFallbackBot` handoff stays eligible for
+    // already-verified `codex-app-terminal` Lark sinks and acyclic Feishu
+    // bot-origin handoff chains (without posting any `@owner` alert).
+    const gate = decideAuxNoticeDelivery({
+      ds,
+      turnId,
+      dataDir: config.session.dataDir,
+      auxUiSuppressed: managedAuxUiSuppressed(turnId, undefined),
+    });
+    const allowFallbackOnly = !gate.allowed
+      && !managedAuxUiSuppressed(turnId, undefined)
+      && Boolean(botCfg.quotaFallbackBot?.enabled && botCfg.quotaFallbackBot.kinds.includes(limit.kind))
+      && (limit.source === 'codex-app-terminal' || gate.reason === 'internal_dispatch');
+    const accountId = ds.antigravityAccountId ?? ds.session.antigravityAccountId;
+    if (!gate.allowed && !allowFallbackOnly) {
+      if (sessionCliId(ds, botCfg) === 'antigravity' && isAntigravityNativeLimit(limit)) {
+        const merged = getAntigravityAccountQuotaAggregator().shouldMergeBackgroundWake({
+          accountId: accountId ?? 'default',
+          quotaBucket: limit.kind,
+        });
+        if (merged.merge) {
+          logger.info(
+            `[${t}] Quota exhaustion alert window active for account=${accountId ?? 'default'} `
+            + `bucket=${limit.kind} suppressedCount=${merged.deferredWakeCount} windowEndsAt=${merged.retryAtMs}`,
+          );
+        }
+      }
+      logger.info(`[${t}] Suppressed quota limit notice for turn=${turnId ?? 'none'} (reason=${gate.reason}, kind=${limit.kind})`);
+      emitSessionLifecycleHook(ds, 'session.requires_attention', {
+        reason: 'usage_limit',
+        message: `${limit.kind}:${limit.retryLabel}`,
       });
+      return;
+    }
+    // The signed Codex App final already owns the user-facing notice and its delivery receipt.
+    if (gate.allowed && limit.source !== 'codex-app-terminal' && ds.rateLimitNotifiedKey !== notifyKey) {
+      const claim = getQuotaNotificationLedger().claim({
+        sessionId: ds.session.sessionId,
+        accountId,
+        limit,
+      });
+      ds.rateLimitNotifiedKey = notifyKey;
+      if (!claim.allowed) {
+        logger.info(`[${t}] Deduplicated quota limit notice (reason=${claim.reason}, key=${claim.stableKey})`);
+      } else {
+        const notifyBody = tr(
+          claudeQuotaNotice === 'queued' ? 'worker.claude_quota_queued'
+            : claudeQuotaNotice === 'refused' ? 'worker.claude_quota_refused' : limit.kind === 'usage' ? 'worker.rate_limit_notify.usage' : 'worker.rate_limit_notify.rate',
+          { cliName: sessionCliDisplayName(ds, botCfg), retryLabel: limit.retryLabel },
+          loc,
+        );
+        const ownerOpenId = ds.session.ownerOpenId;
+        const notifyText = ownerOpenId ? `<at id=${ownerOpenId}></at> ${notifyBody}` : notifyBody;
+        scopedReply(notifyText, 'text', turnId, { uuid: requestUuid }).catch((err: any) => {
+          logger.debug(`[${t}] Failed to deliver rate-limit notification: ${err?.message ?? err}`);
+        });
+      }
     }
 
     // 先认领五分钟去重窗口，再异步解析接手 Bot 的身份
@@ -34972,6 +35348,25 @@ function setupWorkerHandlers(
       hasPendingFork: Boolean(ds.session.pendingForkSession),
       restartInFlight: isSessionRestartInFlight(ds),
       sessionAccountId: ds.antigravityAccountId ?? ds.session.antigravityAccountId,
+      sessionId: ds.session.sessionId,
+      quotaBucket: limit.kind,
+      accountQuotaAggregator: getAntigravityAccountQuotaAggregator(),
+      notifyAccountExhaustedOnce: ({ accountId, quotaBucket, resetAtMs }) => {
+        logger.warn(
+          `[${t}] Antigravity account exhausted (aggregated ops alert): `
+          + `account=${accountId} bucket=${quotaBucket} resetAt=${resetAtMs ?? 'unknown'}`,
+        );
+        emitSessionLifecycleHook(ds, 'session.requires_attention', {
+          reason: 'antigravity_account_exhausted',
+          message: `account=${accountId} bucket=${quotaBucket}`,
+        });
+      },
+      onAccountRecovered: ({ accountId, clearedCount }) => {
+        logger.info(
+          `[${t}] Antigravity account exhaustion cleared after switch `
+          + `(account=${accountId}, cleared=${clearedCount})`,
+        );
+      },
       screenTurnId: provenTurn,
       lastCliInputTurnId: provenTurn ? ds.lastCliInputTurnId : undefined,
       lastMessageAt: ds.lastMessageAt,
@@ -35006,6 +35401,8 @@ function setupWorkerHandlers(
         const prevConsumed = ds.session.consumedAntigravityQuotaKeys;
         const prevHistory = ds.antigravityQuotaHistory;
         const prevSessionHistory = ds.session.antigravityQuotaHistory;
+        const prevCursor = ds.antigravityQuotaCursor;
+        const prevSessionCursor = ds.session.antigravityQuotaCursor;
         const prevLimit = ds.usageLimit;
         const prevSessionLimit = ds.session.usageLimit;
 
@@ -35017,6 +35414,14 @@ function setupWorkerHandlers(
 
         ds.antigravityAccountId = accountId;
         ds.session.antigravityAccountId = accountId;
+        const nextCursor = invalidateAntigravityQuotaCursorForAccountSwitch(
+          prevCursor ?? prevSessionCursor,
+          accountId,
+        );
+        if (nextCursor) {
+          ds.antigravityQuotaCursor = nextCursor;
+          ds.session.antigravityQuotaCursor = nextCursor;
+        }
         ds.session.consumedAntigravityQuotaKeys = appendConsumedAntigravityQuotaKeys(
           prevConsumed,
           episodesToConsume,
@@ -35039,6 +35444,8 @@ function setupWorkerHandlers(
           ds.session.consumedAntigravityQuotaKeys = prevConsumed;
           ds.antigravityQuotaHistory = prevHistory;
           ds.session.antigravityQuotaHistory = prevSessionHistory;
+          ds.antigravityQuotaCursor = prevCursor;
+          ds.session.antigravityQuotaCursor = prevSessionCursor;
           ds.usageLimit = prevLimit;
           ds.session.usageLimit = prevSessionLimit;
           logger.warn(`[${t}] Failed to settle account/usage limit after antigravity rotation: ${err?.message ?? err}`);
@@ -35055,6 +35462,8 @@ function setupWorkerHandlers(
           ds.usageLimitPersistPending = false;
           ds.rateLimitNotifiedKey = undefined;
           ds.antigravityExhaustedNotifiedKey = undefined;
+          getQuotaNotificationLedger().clearSession(ds.session.sessionId, prevAccount);
+          getQuotaNotificationLedger().clearSession(ds.session.sessionId, accountId);
           ds.quotaFallbackAttemptToken = undefined;
           ds.usageLimitTurnScope = undefined;
           if (ds.lastScreenStatus === 'limited') {
@@ -35253,29 +35662,62 @@ function setupWorkerHandlers(
       return;
     }
     const exhaustedNotifiedKey = cliUsageLimitEpisodeKey(limit) ?? limitKey;
+    if (effectiveCliId === 'antigravity' && isAntigravityNativeLimit(limit)
+      && (rotationDecision.outcome === 'disabled'
+        || rotationDecision.outcome === 'identity_unknown'
+        || rotationDecision.outcome === 'write_failed')) {
+      const accountId = ds.antigravityAccountId ?? ds.session.antigravityAccountId ?? 'default';
+      const aggregated = getAntigravityAccountQuotaAggregator().recordExhaustion({
+        accountId,
+        quotaBucket: limit.kind,
+        sessionId: ds.session.sessionId,
+        resetAtMs: limit.retryAtMs,
+        episodeKey: exhaustedNotifiedKey,
+      });
+      if (aggregated.shouldAlert) {
+        logger.warn(
+          `[${t}] Antigravity account exhausted (aggregated ops alert): `
+          + `account=${accountId} bucket=${limit.kind} resetAt=${aggregated.record.resetAtMs}`,
+        );
+        emitSessionLifecycleHook(ds, 'session.requires_attention', {
+          reason: 'antigravity_account_exhausted',
+          message: `account=${accountId} bucket=${limit.kind}`,
+        });
+      }
+    }
     if (rotationDecision.outcome === 'exhausted' && ds.antigravityExhaustedNotifiedKey !== exhaustedNotifiedKey) {
       ds.antigravityExhaustedNotifiedKey = exhaustedNotifiedKey;
-      let exhaustText: string;
-      if (rotationDecision.reason === 'turn_budget_exhausted') {
-        exhaustText = tr('worker.agy_rotate.turn_budget_exhausted', {}, loc);
-      } else {
-        const enabledCount = rotationDecision.enabledCount ?? inspectAntigravityAccounts().enabledCount;
-        const remainingMs = rotationDecision.earliestRecoveryMs !== undefined
-          ? Math.max(0, rotationDecision.earliestRecoveryMs - Date.now())
-          : undefined;
-        exhaustText = remainingMs !== undefined && remainingMs > 0
-          ? tr('worker.agy_rotate.exhausted', {
-              count: String(enabledCount),
-              recovery: formatAntigravityCooldown(remainingMs, loc),
-            }, loc)
-          : tr('worker.agy_rotate.exhausted_no_eta', {
-              count: String(enabledCount),
-            }, loc);
-      }
-      logger.warn(`[${t}] Antigravity account pool exhausted (${rotationDecision.reason})`);
-      scopedReply(exhaustText, 'text', turnId).catch((err: any) => {
-        logger.debug(`[${t}] Failed to deliver antigravity exhaustion notice: ${err?.message ?? err}`);
+      const exhaustGate = decideAuxNoticeDelivery({
+        ds,
+        turnId,
+        dataDir: config.session.dataDir,
+        auxUiSuppressed: managedAuxUiSuppressed(turnId, undefined),
       });
+      if (!exhaustGate.allowed) {
+        logger.info(`[${t}] Suppressed antigravity pool-exhausted chat notice for turn=${turnId ?? 'none'} (reason=${exhaustGate.reason})`);
+      } else {
+        let exhaustText: string;
+        if (rotationDecision.reason === 'turn_budget_exhausted') {
+          exhaustText = tr('worker.agy_rotate.turn_budget_exhausted', {}, loc);
+        } else {
+          const enabledCount = rotationDecision.enabledCount ?? inspectAntigravityAccounts().enabledCount;
+          const remainingMs = rotationDecision.earliestRecoveryMs !== undefined
+            ? Math.max(0, rotationDecision.earliestRecoveryMs - Date.now())
+            : undefined;
+          exhaustText = remainingMs !== undefined && remainingMs > 0
+            ? tr('worker.agy_rotate.exhausted', {
+                count: String(enabledCount),
+                recovery: formatAntigravityCooldown(remainingMs, loc),
+              }, loc)
+            : tr('worker.agy_rotate.exhausted_no_eta', {
+                count: String(enabledCount),
+              }, loc);
+        }
+        logger.warn(`[${t}] Antigravity account pool exhausted (${rotationDecision.reason})`);
+        scopedReply(exhaustText, 'text', turnId).catch((err: any) => {
+          logger.debug(`[${t}] Failed to deliver antigravity exhaustion notice: ${err?.message ?? err}`);
+        });
+      }
     } else if (rotationDecision.outcome === 'write_failed') {
       logger.error(`[${t}] Antigravity account rotation write failed: ${rotationDecision.error}`);
     } else if (rotationDecision.outcome === 'identity_unknown') {
@@ -36840,6 +37282,36 @@ function setupWorkerHandlers(
             // a different id while still reporting the current queue contents.
             ds.queueHandoff = undefined;
           }
+        }
+        break;
+      }
+      case 'worker_flush_watchdog': {
+        if (ds.worker !== worker) break;
+        if (msg.stalled) {
+          recordWorkerFlushWatchdog(worker, {
+            elapsedMs: msg.elapsedMs,
+            ...(msg.phase ? { phase: msg.phase } : {}),
+            ...(msg.headTurnId ? { headTurnId: msg.headTurnId } : {}),
+          });
+          logger.warn(
+            `[${t}] Worker flush watchdog stalled for ${msg.elapsedMs}ms `
+            + `(phase=${msg.phase ?? 'unknown'}, headTurnId=${msg.headTurnId ?? '-'})`,
+          );
+        } else {
+          clearWorkerFlushWatchdog(worker);
+        }
+        break;
+      }
+      case 'suspended_reason_consumed': {
+        if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        const expected = ds.session.suspendedColdResumeReason;
+        if (!expected || msg.reason !== expected) break;
+        ds.session.suspendedColdResumeReason = undefined;
+        try {
+          sessionStore.updateSession(ds.session);
+        } catch (err: any) {
+          ds.session.suspendedColdResumeReason = expected;
+          logger.warn(`[${t}] Failed to clear consumed suspendedColdResumeReason: ${err?.message ?? err}`);
         }
         break;
       }
@@ -38976,11 +39448,100 @@ function setupWorkerHandlers(
           ds.antigravityRotation.workerReportedAccountId = msg.accountId;
           break;
         }
+        const prevRuntimeAccount = ds.antigravityAccountId;
+        const prevSessionAccount = ds.session.antigravityAccountId;
+        const prevCursor = ds.antigravityQuotaCursor;
+        const prevSessionCursor = ds.session.antigravityQuotaCursor;
+        const prevLimit = ds.usageLimit;
+        const prevSessionLimit = ds.session.usageLimit;
+        const prevHistory = ds.antigravityQuotaHistory;
+        const prevSessionHistory = ds.session.antigravityQuotaHistory;
+        const committedAccountId = prevSessionAccount
+          ?? (prevSessionCursor ?? prevCursor)?.accountId
+          ?? prevRuntimeAccount;
         const observedAccountId = msg.accountId ?? undefined;
+        const accountChanged = committedAccountId !== undefined
+          && observedAccountId !== undefined
+          && committedAccountId !== observedAccountId;
+        const cursorAccountMismatch = Boolean(
+          observedAccountId !== undefined
+          && (prevSessionCursor ?? prevCursor)?.accountId
+          && (prevSessionCursor ?? prevCursor)?.accountId !== observedAccountId,
+        );
+        const needsAtomicSwitch = Boolean(
+          observedAccountId !== undefined
+          && (accountChanged || cursorAccountMismatch),
+        );
+        if (needsAtomicSwitch && observedAccountId !== undefined) {
+          const nextCursor = invalidateAntigravityQuotaCursorForAccountSwitch(
+            prevCursor ?? prevSessionCursor,
+            observedAccountId,
+          );
+          ds.antigravityAccountId = observedAccountId;
+          ds.session.antigravityAccountId = observedAccountId;
+          if (nextCursor) {
+            ds.antigravityQuotaCursor = nextCursor;
+            ds.session.antigravityQuotaCursor = nextCursor;
+          }
+          if (prevLimit) {
+            rememberSessionAntigravityQuota(ds, prevLimit);
+            ds.session.antigravityQuotaHistory = ds.antigravityQuotaHistory ?? ds.session.antigravityQuotaHistory;
+            ds.usageLimit = undefined;
+            ds.session.usageLimit = undefined;
+          }
+          try {
+            sessionStore.updateSession(ds.session);
+          } catch (err: any) {
+            ds.antigravityAccountId = prevRuntimeAccount;
+            ds.session.antigravityAccountId = prevSessionAccount;
+            ds.antigravityQuotaCursor = prevCursor;
+            ds.session.antigravityQuotaCursor = prevSessionCursor;
+            ds.usageLimit = prevLimit;
+            ds.session.usageLimit = prevSessionLimit;
+            ds.antigravityQuotaHistory = prevHistory;
+            ds.session.antigravityQuotaHistory = prevSessionHistory;
+            logger.warn(`[${t}] Failed to settle Antigravity account switch: ${err?.message ?? err}`);
+            break;
+          }
+          if (prevLimit) {
+            cancelComposerRecoveryRetry(ds);
+            cancelUsageLimitPersistRetry(ds);
+            if (ds.usageLimitRetryTimer) {
+              clearTimeout(ds.usageLimitRetryTimer);
+              ds.usageLimitRetryTimer = undefined;
+            }
+            ds.usageLimitPersistPending = false;
+            ds.rateLimitNotifiedKey = undefined;
+            ds.antigravityExhaustedNotifiedKey = undefined;
+            ds.quotaFallbackAttemptToken = undefined;
+            ds.usageLimitTurnScope = undefined;
+            ds.usageLimitNativeOriginScope = undefined;
+            bumpStreamCardStatusRevision(ds);
+          }
+          getQuotaNotificationLedger().clearSession(ds.session.sessionId, prevSessionAccount ?? prevRuntimeAccount);
+          getQuotaNotificationLedger().clearSession(ds.session.sessionId, observedAccountId);
+          getAntigravityAccountQuotaAggregator().noteAccountSwitch({
+            fromAccountId: committedAccountId,
+            toAccountId: observedAccountId,
+            sessionId: ds.session.sessionId,
+          });
+          if (ds.lastScreenStatus === 'limited') {
+            ds.lastScreenStatus = 'idle';
+            stampIdleSinceAt(ds, 'limited');
+            publishWaitingStateChange(ds);
+          }
+          break;
+        }
         ds.antigravityAccountId = observedAccountId;
         if (ds.session.antigravityAccountId !== observedAccountId) {
           ds.session.antigravityAccountId = observedAccountId;
-          sessionStore.updateSession(ds.session);
+          try {
+            sessionStore.updateSession(ds.session);
+          } catch (err: any) {
+            ds.antigravityAccountId = prevRuntimeAccount;
+            ds.session.antigravityAccountId = prevSessionAccount;
+            logger.warn(`[${t}] Failed to persist Antigravity account id: ${err?.message ?? err}`);
+          }
         }
         break;
       }
@@ -42082,9 +42643,23 @@ function setupWorkerHandlers(
           logger.info(`[${t}] Ignored claude_exit from predecessor restart episode ${msg.episode}`);
           break;
         }
-        // Read before any later step can move the screen state.
+        // Read before any later step can move the screen state or clear
+        // activeInteractiveTurn / lastScreenTurnId / latestSilentScheduledTurn.
         const turnRunningAtExit = ds.lastScreenStatus === 'working';
         const idleAtExit = ds.lastScreenStatus === 'idle';
+        const exitTurnId = msg.turnId
+          ?? ds.lastScreenTurnId
+          ?? ds.activeInteractiveTurn?.turnId
+          ?? (sessionHasLiveTurn(ds) ? ds.currentTurnId : undefined);
+        const exitOutageGate = msg.backendLost && turnRunningAtExit
+          ? decideAuxNoticeDelivery({
+              ds,
+              turnId: exitTurnId,
+              dataDir: config.session.dataDir,
+              auxUiSuppressed: managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
+                || (exitTurnId !== msg.turnId && managedAuxUiSuppressed(exitTurnId, msg.dispatchAttempt)),
+            })
+          : undefined;
         // A replacement Claude process can repaint working → idle without a model request.
         // Reset the old stretch/arm/retry on every confirmed current-process exit, even
         // while a compact claim is unsettled: keep that inFlight claim and its turnId
@@ -42426,18 +43001,28 @@ function setupWorkerHandlers(
         if (msg.backendLost && serverLost) {
           logger.warn(
             `[${t}] ${sessionCliDisplayName(ds, botCfg)} lost its ${lostBackend === 'hc' ? 'hc core' : 'tmux server'} `
-            + `(${msg.backendLost.kind}); handing it to the backend outage recovery`,
+            + `(${msg.backendLost.kind}${msg.backendLost.hostShutdown ? ', host_shutdown' : ''}); handing it to the backend outage recovery`,
           );
+          const suppressOutageCard = suppressExitUi
+            || Boolean(msg.backendLost.hostShutdown)
+            || !turnRunningAtExit
+            || !(exitOutageGate?.allowed);
+          if (turnRunningAtExit && !suppressExitUi && !msg.backendLost.hostShutdown && exitOutageGate && !exitOutageGate.allowed) {
+            logger.info(
+              `[${t}] Suppressed backend outage chat card for turn=${exitTurnId ?? 'none'} (reason=${exitOutageGate.reason})`,
+            );
+          }
           backendOutage.onServerLost(ds, ds.session.sessionId, {
             larkAppId: ds.larkAppId,
             ...(lostBackend === 'hc' ? { backend: 'hc' as const } : {}),
             ...(msg.backendLost.socketName !== undefined ? { socketName: msg.backendLost.socketName } : {}),
             kind: msg.backendLost.kind,
+            ...(msg.backendLost.hostShutdown ? { hostShutdown: true } : {}),
             cliName: sessionCliDisplayName(ds, botCfg),
             title: ds.session.title || ds.currentTurnTitle || '',
             turnInFlight: turnRunningAtExit,
             canPark: !!msg.canParkDiagnostic,
-            silent: suppressExitUi,
+            silent: suppressOutageCard,
           });
           break;
         }
@@ -43528,11 +44113,37 @@ function setupWorkerHandlers(
             message: msg.message,
           });
         }
-        // What a resumed CLI lost to a backend outage goes on the topic's one
-        // outage status card instead of a separate message.
-        if (msg.kind === 'restart_interruption'
-            && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
-            && backendOutage.absorbNotice(ds.session.sessionId, msg.message)) break;
+        // Unified turn-origin gate for restart_interruption notices: only a
+        // proven human IM / owner_actor / explicitly public schedule turn may
+        // surface into the business chat (folded into a posted outage card when
+        // one exists, otherwise posted as text). Logs and lifecycle hooks above
+        // stay intact for internal/silent turns.
+        if (msg.kind === 'restart_interruption') {
+          if (backendOutage.isShutdownSuppressed()) {
+            logger.info(`[${t}] Suppressed restart_interruption chat notice during daemon shutdown`);
+            break;
+          }
+          const gateTurnId = msg.turnId
+            ?? deploymentContinuationAuthority(ds)?.turnId
+            ?? (sessionHasLiveTurn(ds) ? ds.currentTurnId : undefined);
+          const gate = decideAuxNoticeDelivery({
+            ds,
+            turnId: gateTurnId,
+            dataDir: config.session.dataDir,
+            auxUiSuppressed: managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
+              || (gateTurnId !== msg.turnId && managedAuxUiSuppressed(gateTurnId, msg.dispatchAttempt)),
+          });
+          if (!gate.allowed) {
+            logger.info(
+              `[${t}] Suppressed restart_interruption chat notice `
+              + `for turn=${gateTurnId ?? 'none'} (reason=${gate.reason})`,
+            );
+            break;
+          }
+          // What a resumed CLI lost to a backend outage goes on the topic's one
+          // outage status card instead of a separate message.
+          if (backendOutage.absorbNotice(ds.session.sessionId, msg.message)) break;
+        }
         // The card already asks about this dialog. Fork agents and sessions
         // without the hook get no card and keep this notice.
         if (msg.kind === 'claude_permission_prompt') {
@@ -43575,6 +44186,31 @@ function setupWorkerHandlers(
         // Older workers still send the 90s message. Keep the attention hook
         // above, but only the daemon's per-turn timer can post a quiet notice.
         if (msg.kind === 'codex_app_no_progress') break;
+        // Unified origin gate for startup-timeout warnings and generic
+        // un-kinded notices. Logs and lifecycle hooks above stay intact; only
+        // proven human IM / explicit owner_actor / explicitly public schedule
+        // turns post into the business chat.
+        if (msg.kind === 'first_prompt_timeout' || msg.kind === undefined) {
+          const gate = decideAuxNoticeDelivery({
+            ds,
+            turnId: msg.turnId,
+            dataDir: config.session.dataDir,
+            auxUiSuppressed: managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt),
+          });
+          if (!gate.allowed) {
+            logger.info(
+              `[${t}] Suppressed ${msg.kind ?? 'user_notify'} chat notice `
+              + `for turn=${msg.turnId ?? 'none'} (reason=${gate.reason})`,
+            );
+            break;
+          }
+          if (msg.kind === 'first_prompt_timeout' && !claimFirstPromptTimeoutNotice(ds, msg.turnId!)) {
+            logger.info(
+              `[${t}] Deduplicated first_prompt_timeout notice for turn=${msg.turnId}`,
+            );
+            break;
+          }
+        }
         try {
           // An unsubmitted input with a readable screen goes out as a card with
           // the bottom of the terminal; everything else stays plain text.
@@ -52004,6 +52640,9 @@ function forkAdoptWorkerUnmetered(
       antigravityActiveQuota: ds.usageLimit,
       ...((ds.antigravityQuotaCursor ?? ds.session.antigravityQuotaCursor) !== undefined
         ? { antigravityQuotaCursor: ds.antigravityQuotaCursor ?? ds.session.antigravityQuotaCursor }
+        : {}),
+      ...((ds.antigravityAccountId ?? ds.session.antigravityAccountId) !== undefined
+        ? { antigravityAccountId: ds.antigravityAccountId ?? ds.session.antigravityAccountId }
         : {}),
     } : {}),
     codexProfile: agentCfg.codexProfile,

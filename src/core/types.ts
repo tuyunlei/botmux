@@ -1381,6 +1381,8 @@ export interface DaemonSession {
    *  alerts so generic->native confirmation still surfaces pool exhaustion ETA
    *  once without duplicating the generic `@owner` ping. In-memory only. */
   antigravityExhaustedNotifiedKey?: string;
+  /** Real user turns that already emitted a `first_prompt_timeout` notice. In-memory only. */
+  firstPromptTimeoutNotifiedTurnKeys?: Set<string>;
   /** Unique claim for the current handoff attempt. Guards an asynchronous
    * target lookup from posting after this episode cleared and a same-key later
    * episode started. Cross-session duplicate events use a daemon-wide TTL. */

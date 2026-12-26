@@ -26,6 +26,14 @@ import { logger } from '../../utils/logger.js';
  */
 export type InitialDetailFormat = 'A' | 'B';
 
+export interface MergeForwardOptions {
+  /** Guard for secondary direct API refetches of degraded interactive
+   *  sub-cards (`getMessageDetail(appId, sub.message_id)`). Returning `false`
+   *  skips the direct refetch while keeping the container snapshot's existing
+   *  content intact so expansion is not blocked. */
+  canRefetchSubMessage?: (chatId?: string) => boolean | Promise<boolean>;
+}
+
 /**
  * Extract a useful one-liner from an AxiosError / generic error.
  * Lark's SDK rethrows AxiosError whose default toString just says
@@ -61,6 +69,7 @@ export async function fetchMergeForwardItems(
   rootMessageId: string,
   initialDetail?: { items?: any[] },
   initialDetailFormat?: InitialDetailFormat,
+  options?: MergeForwardOptions,
 ): Promise<any[]> {
   let detail: any = Array.isArray(initialDetail?.items)
     && initialDetail.items.some(item => item?.message_id === rootMessageId) ? initialDetail : undefined;
@@ -117,6 +126,13 @@ export async function fetchMergeForwardItems(
       .filter((m: any) => cardContentHasUpgradeFallback(m.body?.content ?? ''))
       .map(async (m: any) => {
         try {
+          if (options?.canRefetchSubMessage) {
+            const originChatId = typeof m.chat_id === 'string' && m.chat_id ? m.chat_id : undefined;
+            if (!(await options.canRefetchSubMessage(originChatId))) {
+              logger.debug(`[merge_forward] skipped per-sub card refetch for ${m.message_id}: origin chat restricted`);
+              return;
+            }
+          }
           const real = await getMessageDetail(larkAppId, m.message_id, { userCardContent: true });
           const content = real?.items?.[0]?.body?.content;
           if (content && !isPureCardUpgradeFallback(content)) {
@@ -177,8 +193,9 @@ export async function buildForwardedTree(
   maxDepth: number,
   initialDetail?: { items?: any[] },
   initialDetailFormat?: InitialDetailFormat,
+  options?: MergeForwardOptions,
 ): Promise<{ nodes: ForwardedNode[]; extraResources: MessageResource[] }> {
-  const allItems = await fetchMergeForwardItems(larkAppId, rootMessageId, initialDetail, initialDetailFormat);
+  const allItems = await fetchMergeForwardItems(larkAppId, rootMessageId, initialDetail, initialDetailFormat, options);
   const extraResources: MessageResource[] = [];
   const resourcesByKey = new Map<string, MessageResource & { fallbackMessageIds: string[] }>();
 
@@ -260,10 +277,11 @@ export async function expandMergeForward(
   numberer = createImgNumberer(),
   initialDetail?: { items?: any[] },
   initialDetailFormat?: InitialDetailFormat,
+  options?: MergeForwardOptions,
 ): Promise<{ extraResources: MessageResource[] }> {
   const MAX_DEPTH = 5;
   try {
-    const { nodes, extraResources } = await buildForwardedTree(larkAppId, messageId, numberer, MAX_DEPTH, initialDetail, initialDetailFormat);
+    const { nodes, extraResources } = await buildForwardedTree(larkAppId, messageId, numberer, MAX_DEPTH, initialDetail, initialDetailFormat, options);
     if (nodes.length === 0) return { extraResources };
     parsed.content = renderForwardedXml(nodes);
     parsed.msgType = 'merge_forward_expanded';

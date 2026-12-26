@@ -4003,4 +4003,60 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
     expect(created).toBeGreaterThan(userB);
     expect(drained.events[created]).toMatchObject({ logicalStep: 4 });
   });
+
+  it('clears open background tasks/subagents on system server-restart cleanup notice without leaving turnOpen stuck', () => {
+    const path = join(dir, 'server-restart-cleanup-system-message.jsonl');
+    const localConv = 'cccccccc-1111-2222-3333-444444444444';
+    const taskId = `${localConv}/task-42`;
+    const records = [
+      userRec(0, '启动后台任务', 0),
+      bgRunningRec(1, taskId, 'run watch', 1),
+      plannerRec(2, { content: '已在后台运行。' }, 2),
+      sysMsgRec(3, 'system', 'All your subagents and background tasks have been stopped due to server restart.', { offsetSec: 3 }),
+    ];
+    writeFileSync(path, records.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const beforeMs = Date.parse(ts(10));
+    const scan = drainAntigravityTranscriptForRestartScan(path, 0, beforeMs);
+    expect(antigravityRestartTurnOpen(scan, beforeMs)).toBe(false);
+    expect(scan.state.pendingTaskIds ?? []).toEqual([]);
+  });
+
+  it('clears open background tasks on unheaded [Notice] server-restart cleanup message', () => {
+    const path = join(dir, 'server-restart-cleanup-notice.jsonl');
+    const localConv = 'dddddddd-1111-2222-3333-444444444444';
+    const taskId = `${localConv}/task-77`;
+    const records = [
+      userRec(0, '跑后台任务', 0),
+      bgRunningRec(1, taskId, 'watch build', 1),
+      plannerRec(2, { content: '后台已开始。' }, 2),
+      {
+        step_index: 3,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        created_at: ts(3),
+        content: '<SYSTEM_MESSAGE>\n[Notice] All your subagents and background tasks have been stopped due to server restart.\n</SYSTEM_MESSAGE>',
+      },
+    ];
+    writeFileSync(path, records.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const beforeMs = Date.parse(ts(10));
+    const scan = drainAntigravityTranscriptForRestartScan(path, 0, beforeMs);
+    expect(antigravityRestartTurnOpen(scan, beforeMs)).toBe(false);
+    expect(scan.state.pendingTaskIds ?? []).toEqual([]);
+  });
+
+  it('ignores non-system messages quoting server restart text so live background waits are preserved', () => {
+    const path = join(dir, 'server-restart-cleanup-spoofed.jsonl');
+    const localConv = 'eeeeeeee-1111-2222-3333-444444444444';
+    const taskId = `${localConv}/task-88`;
+    const records = [
+      userRec(0, '跑后台任务', 0),
+      bgRunningRec(1, taskId, 'watch build', 1),
+      plannerRec(2, { content: '后台已开始。' }, 2),
+      sysMsgRec(3, 'subagent-1', 'Quoted log: All your subagents and background tasks have been stopped due to server restart.', { offsetSec: 3 }),
+    ];
+    writeFileSync(path, records.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const beforeMs = Date.parse(ts(10));
+    const scan = drainAntigravityTranscriptForRestartScan(path, 0, beforeMs);
+    expect(antigravityRestartTurnOpen(scan, beforeMs)).toBe(true);
+  });
 });

@@ -25,7 +25,10 @@
  * an async barrier — see skill-feedback-store.ts). Both engines are synchronous.
  */
 
+import { accessSync, closeSync, constants as fsConstants, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 /** The result of a mutating statement: both engines expose changes + rowid. */
 export interface RunResult {
@@ -66,17 +69,73 @@ function isBunRuntime(): boolean {
   return typeof Bun !== 'undefined';
 }
 
+type BunDatabaseHandle = {
+  exec(sql: string): void;
+  prepare(sql: string): { get(...p: unknown[]): unknown; run(...p: unknown[]): RunResult; all(...p: unknown[]): unknown[] };
+  close(throwOnError?: boolean): void;
+  readonly inTransaction: boolean;
+};
+
+type BunDatabaseCtor = new (
+  path: string,
+  options?: { readonly?: boolean; create?: boolean },
+) => BunDatabaseHandle;
+
+const SQLITE_HEADER_MAGIC = 'SQLite format 3\0';
+
+function isWalSqliteFile(filePath: string): boolean {
+  let fd: number | undefined;
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size < 20) return false;
+    fd = openSync(filePath, 'r');
+    const header = Buffer.allocUnsafe(20);
+    const bytesRead = readSync(fd, header, 0, 20, 0);
+    return bytesRead === 20
+      && header.subarray(0, 16).toString('latin1') === SQLITE_HEADER_MAGIC
+      && header[18] === 2
+      && header[19] === 2;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function isWritableDirectory(dirPath: string): boolean {
+  try {
+    accessSync(dirPath, fsConstants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasNonEmptyFile(filePath: string): boolean {
+  try {
+    const st = statSync(filePath);
+    return st.isFile() && st.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function resolveRealPath(filePath: string): string {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return resolve(filePath);
+  }
+}
+
 /**
  * Wrap a `bun:sqlite` Database in the DatabaseSyncLike shape. Bun's API is nearly
  * identical; adapt option names at open time and finalize outstanding prepared
  * statements at close so releasing the connection does not depend on GC.
  */
-function wrapBunDatabase(db: {
-  exec(sql: string): void;
-  prepare(sql: string): { get(...p: unknown[]): unknown; run(...p: unknown[]): RunResult; all(...p: unknown[]): unknown[] };
-  close(throwOnError?: boolean): void;
-  readonly inTransaction: boolean;
-}): DatabaseSyncLike {
+function wrapBunDatabase(db: BunDatabaseHandle): DatabaseSyncLike {
   return {
     get inTransaction() { return db.inTransaction; },
     exec: (sql) => db.exec(sql),
@@ -92,6 +151,110 @@ function wrapBunDatabase(db: {
     },
     close: () => db.close(true),
   };
+}
+
+/**
+ * Open a SQLite database via `bun:sqlite`.
+ *
+ * Bun's `{ readonly: true }` throws `SQLITE_CANTOPEN` (errno 14) on the first
+ * statement when opening a WAL-mode database whose `-wal`/`-shm` sidecars were
+ * removed (for example after an external `sqlite3` connection closed cleanly).
+ *
+ * Read-only strategy:
+ *  - When both `-wal` and `-shm` already exist (the normal healthy WAL fast
+ *    path), or when `-wal` exists in a writable directory, open natively with
+ *    `{ readonly: true }` so closing the reader never triggers a WAL checkpoint
+ *    or mutates the main database file's bytes/`mtime` and the hot path incurs
+ *    no header/PRAGMA overhead.
+ *  - Otherwise, if the resolved target is an existing WAL file:
+ *    - In a writable real parent directory (where `-wal` is missing), open
+ *      existing-only (`{ create: false }`) and immediately set
+ *      `PRAGMA query_only = ON` so SQLite can rebuild WAL shared state while
+ *      rejecting every mutating SQL statement with `SQLITE_READONLY`.
+ *    - In a read-only real parent directory where either sidecar is missing and
+ *      no non-empty `-wal` holds uncheckpointed frames, fall back to a
+ *      `file:...?mode=ro&immutable=1` URI so reads still succeed without writing
+ *      to the directory.
+ *  - Missing, non-file, corrupt, non-WAL, `:memory:`, and URI paths keep the
+ *    native `{ readonly: true }` contract unchanged (fail-closed, never
+ *    creating empty files).
+ */
+function openBunDatabase(DatabaseCtor: BunDatabaseCtor, path: string, opts: OpenOptions): DatabaseSyncLike {
+  if (!opts.readOnly) {
+    // Omit the options arg entirely when not read-only: both engines reject an
+    // explicit `undefined` second arg ("options argument must be an object").
+    return wrapBunDatabase(new DatabaseCtor(path));
+  }
+  if (path && path !== ':memory:' && !path.startsWith('file:')) {
+    const resolvedPath = resolveRealPath(path);
+    const hasWal = existsSync(`${resolvedPath}-wal`);
+    const hasShm = existsSync(`${resolvedPath}-shm`);
+    if (hasWal && hasShm) {
+      return wrapBunDatabase(new DatabaseCtor(path, { readonly: true }));
+    }
+    if (isWalSqliteFile(resolvedPath)) {
+      const dirWritable = isWritableDirectory(dirname(resolvedPath));
+      if (hasWal && dirWritable) {
+        return wrapBunDatabase(new DatabaseCtor(path, { readonly: true }));
+      }
+      if (dirWritable) {
+        try {
+          const db = new DatabaseCtor(resolvedPath, { create: false });
+          try {
+            db.exec('PRAGMA query_only = ON');
+            return wrapBunDatabase(db);
+          } catch (err) {
+            try { db.close(true); } catch { /* ignore */ }
+            throw err;
+          }
+        } catch {
+          // Fall through to read-only fallback below if create:false fails
+          // (e.g. concurrent chmod or read-only filesystem).
+        }
+      }
+      if ((!hasWal || !hasShm) && !hasNonEmptyFile(`${resolvedPath}-wal`)) {
+        const immutableUri = `${pathToFileURL(resolvedPath).href}?mode=ro&immutable=1`;
+        try {
+          return wrapBunDatabase(new DatabaseCtor(immutableUri, { readonly: true }));
+        } catch (err) {
+          // On Linux x64, bun:sqlite can reject `file:...?immutable=1` with
+          // SQLITE_CANTOPEN (errno 14) on a readable WAL DB in a 0o555 dir.
+          // Fall back to node:sqlite's DatabaseSync (honors SQLITE_OPEN_URI)
+          // and normalize null-prototype row objects to match bun:sqlite before
+          // failing closed with the original error.
+          try {
+            const require = createRequire(import.meta.url);
+            const { DatabaseSync } = requireNodeSqlite(require) as {
+              DatabaseSync: new (path: string, options?: { readOnly?: boolean }) => DatabaseSyncLike;
+            };
+            const db = new DatabaseSync(immutableUri, { readOnly: true });
+            const normalizeRow = (row: unknown): unknown => (
+              row && typeof row === 'object' && Object.getPrototypeOf(row) === null
+                ? { ...(row as Record<string, unknown>) }
+                : row
+            );
+            return {
+              get isTransaction() { return db.isTransaction; },
+              get inTransaction() { return db.inTransaction; },
+              exec: (sql) => db.exec(sql),
+              prepare: (sql) => {
+                const stmt = db.prepare(sql);
+                return {
+                  get: (...params) => normalizeRow(stmt.get(...params)),
+                  run: (...params) => stmt.run(...params),
+                  all: (...params) => stmt.all(...params).map(normalizeRow),
+                };
+              },
+              close: () => db.close(),
+            };
+          } catch {
+            throw err;
+          }
+        }
+      }
+    }
+  }
+  return wrapBunDatabase(new DatabaseCtor(path, { readonly: true }));
 }
 
 /**
@@ -131,9 +294,8 @@ function requireNodeSqlite(require: NodeRequire): unknown {
 function openWithLoadedEngine(path: string, opts: OpenOptions = {}): DatabaseSyncLike {
   const require = createRequire(import.meta.url);
   if (isBunRuntime()) {
-    const { Database } = require('bun:sqlite');
-    const db = opts.readOnly ? new Database(path, { readonly: true }) : new Database(path);
-    return wrapBunDatabase(db as never);
+    const { Database } = require('bun:sqlite') as { Database: BunDatabaseCtor };
+    return openBunDatabase(Database, path, opts);
   }
   const { DatabaseSync } = requireNodeSqlite(require) as {
     DatabaseSync: new (path: string, options?: { readOnly?: boolean }) => unknown;
@@ -168,11 +330,8 @@ export function sqliteEngineAvailable(): boolean {
 export async function openDatabaseSync(path: string, opts: OpenOptions = {}): Promise<DatabaseSyncLike> {
   if (isBunRuntime()) {
     // Dynamic specifier keeps `bun:sqlite` out of Node's static resolution too.
-    const { Database } = await import('bun:sqlite' as string);
-    // Omit the options arg entirely when not read-only: both engines reject an
-    // explicit `undefined` second arg ("options argument must be an object").
-    const db = opts.readOnly ? new Database(path, { readonly: true }) : new Database(path);
-    return wrapBunDatabase(db as never);
+    const { Database } = await import('bun:sqlite' as string) as { Database: BunDatabaseCtor };
+    return openBunDatabase(Database, path, opts);
   }
   const { DatabaseSync } = await import('node:sqlite');
   const db = opts.readOnly ? new DatabaseSync(path, { readOnly: true }) : new DatabaseSync(path);

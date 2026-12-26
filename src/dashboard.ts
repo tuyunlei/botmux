@@ -1366,7 +1366,14 @@ const terminalRouteRegistry = dashboardCoordinationRuntime?.mode === 'primary'
     })
   : undefined;
 const dispatchLocalTrigger: TriggerPeerRouterDeps['dispatchLocal'] = (request, logContext, webhookUser, connectorAgent, webhookWorkingDir) =>
-  dispatchTriggerRequest(request, { proxyToDaemon }, logContext, webhookUser, connectorAgent, webhookWorkingDir);
+  dispatchTriggerRequest(
+    request,
+    { proxyToDaemon, ownerOf: sid => aggregator.ownersOf(sid) },
+    logContext,
+    webhookUser,
+    connectorAgent,
+    webhookWorkingDir,
+  );
 const triggerPeerRouter = dashboardCoordinationRuntime?.mode === 'primary'
   && peerForwardConfig.enabled
   && peerForwardConfig.secret
@@ -7937,7 +7944,11 @@ const server = createServer(async (req, res) => {
       return handleDashboardTriggerApi(
         req,
         res,
-        { proxyToDaemon, ...(triggerPeerRouter ? { peerRouter: triggerPeerRouter } : {}) },
+        {
+          proxyToDaemon,
+          ownerOf: sid => aggregator.ownersOf(sid),
+          ...(triggerPeerRouter ? { peerRouter: triggerPeerRouter } : {}),
+        },
         allowOwnerActor,
       );
     }

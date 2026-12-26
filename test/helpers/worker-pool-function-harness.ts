@@ -1,4 +1,5 @@
 import { hasInternalTaskWorkerSession } from '../../src/services/internal-task-transport.js';
+import { clearWorkerFlushWatchdog } from '../../src/core/cli-input-backlog.js';
 import { normalizeReplyFooter, resolveReplyFooterPolicy } from '../../src/services/reply-footer.js';
 import { replyFooterPresentation } from '../../src/services/reply-card-render.js';
 import { resolveNamedSessionTitle } from '../../src/core/cli-auto-title.js';
@@ -137,6 +138,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // isWorkerReadyForSuspend (PR #5377) reads the restart coordinator fence;
   // scopes that do not model a restart have none in flight.
   if (key === 'isSessionRestartInFlight') return () => false;
+  // Respawn exit barriers are module-private state in worker-pool.ts; scopes
+  // that do not model a retiring predecessor worker have no active barrier.
+  if (key === 'hasRespawnExitBarrier') return () => false;
+  if (key === 'clearWorkerFlushWatchdog') return clearWorkerFlushWatchdog;
   if (typeof key === 'string' && key in WORKER_POOL_WEAK_CONTAINERS) {
     return scope[key] ??= WORKER_POOL_WEAK_CONTAINERS[key]();
   }

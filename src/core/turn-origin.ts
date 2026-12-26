@@ -88,6 +88,7 @@ export function isExternalTriggerTurn(turnId: string): boolean {
  *  outside: relays other daemons send to the same entry are not. */
 export function isExternallySubmittedTriggerSource(source: { type: string; connectorId?: string }): boolean {
   return source.type !== 'vc_meeting' && source.type !== 'headless' && source.type !== 'workflow'
+    && source.type !== 'peer'
     && source.connectorId !== REPORT_RELAY_CONNECTOR_ID;
 }
 

@@ -462,7 +462,7 @@ export interface SessionBackend {
    *  backend outage instead of N CLI crashes. `backend` names the server
    *  family (absent = tmux, whose `socketName` is the `-L` name; hc's is the
    *  core's socket path). */
-  exitedBecauseServerLost?(): { backend?: 'tmux' | 'hc'; kind: 'replaced' | 'gone' | 'unreachable'; socketName?: string } | undefined;
+  exitedBecauseServerLost?(): { backend?: 'tmux' | 'hc'; kind: 'replaced' | 'gone' | 'unreachable'; socketName?: string; hostShutdown?: boolean } | undefined;
   kill(): void;
   /** Permanently destroy the backing session (e.g. kill tmux session).
    *  Called only on explicit /close. Default: same as kill(). */

@@ -596,6 +596,51 @@ describe('signed single-hop peer trigger forwarding transport', () => {
     }
   });
 
+  it.each([true, false])('forwards trusted peer source only with signed host authority (%s)', async allowOwnerActor => {
+    const dispatched: TriggerRequest[] = [];
+    const handler = createPeerTriggerForwardHandler({
+      enabled: true,
+      secret: SECRET,
+      localReplicaId: 'replica-b',
+      isShuttingDown: () => false,
+      isDraining: () => false,
+      hasLocalLiveSession: () => false,
+      dispatchLocal: async request => {
+        dispatched.push(request);
+        return { status: 200, body: { ok: true } };
+      },
+    });
+    const { port } = await startServer(async (req, res) => {
+      await handler.handle(req, res, new URL(req.url ?? '/', 'http://127.0.0.1'));
+    });
+    const result = await forwardTriggerToPeer({
+      sourceReplicaId: 'replica-a',
+      target: { replicaId: 'replica-b', host: '127.0.0.1', port },
+      secret: SECRET,
+      payload: samplePayload({
+        allowOwnerActor,
+        request: sampleTriggerRequest({
+          source: { type: 'peer', connectorId: 'agents-bridge', requestId: 'req-peer-fwd' },
+          target: { kind: 'turn', sessionId: 'sess-peer-fwd' },
+          payloadTrusted: true,
+          envelope: { format: 'text', sourceName: 'agents-bridge', trusted: false, payload: 'peer hello' },
+        }),
+      }),
+    });
+    expect(result.kind).toBe('responded');
+    if (result.kind !== 'responded') throw new Error('peer did not return a signed response');
+    if (allowOwnerActor) {
+      expect(result.status).toBe(200);
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.source.type).toBe('peer');
+      expect(dispatched[0]?.payloadTrusted).toBe(true);
+    } else {
+      expect(result.status).toBe(403);
+      expect(result.body.errorCode).toBe('actor_not_allowed');
+      expect(dispatched).toHaveLength(0);
+    }
+  });
+
   it('classifies pre-connect ECONNREFUSED as unreachable, and timeout/reset/oversize as ambiguous', async () => {
     // Reject non-literal IP hostnames before dialing.
     const ssrfBlocked = await forwardTriggerToPeer({

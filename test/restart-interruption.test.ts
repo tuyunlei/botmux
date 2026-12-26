@@ -48,6 +48,31 @@ describe('shouldSuppressRestartInterruptionScan', () => {
         restartCause, cliId, exactResumeSessionId, effectiveCliSessionId,
       })).toBe(suppress);
     });
+
+  it.each([
+    'live_worker_cap',
+    'idle_ttl',
+    'manual_suspend',
+    'suspended_idle',
+    'idle_timeout',
+    'idle_spin',
+    'host_pressure',
+    'admission_memory',
+  ])('suppresses restart interruption scan after clean suspend reason %s', (suspendedReason) => {
+    expect(shouldSuppressRestartInterruptionScan({
+      suspendedReason,
+      cliId: 'antigravity',
+    })).toBe(true);
+    expect(shouldSuppressRestartInterruptionScan({
+      suspendedReason,
+      cliId: 'claude-code',
+    })).toBe(true);
+  });
+
+  it('keeps scanning for unknown or missing suspend reasons', () => {
+    expect(shouldSuppressRestartInterruptionScan({ suspendedReason: 'unexpected_crash', cliId: 'antigravity' })).toBe(false);
+    expect(shouldSuppressRestartInterruptionScan({ suspendedReason: undefined, cliId: 'antigravity' })).toBe(false);
+  });
 });
 
 describe('shouldSynthesizeJournalInterruption', () => {

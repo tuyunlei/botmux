@@ -6,10 +6,14 @@ import { validTriggerEnv } from './trigger-env.js';
  *  table (core/turn-origin) imports the same list. Adding a connector kind is
  *  therefore a one-line change here plus the CLI-side literal, and the K4
  *  consistency test fails until the CLI side catches up. */
-export const TRIGGER_SOURCE_TYPES = ['webhook', 'ui', 'workflow', 'schedule', 'vc_meeting', 'headless', 'plugin'] as const;
+export const TRIGGER_SOURCE_TYPES = ['webhook', 'ui', 'workflow', 'schedule', 'vc_meeting', 'headless', 'plugin', 'peer'] as const;
 /** Kinds only the host itself submits; the HTTP edge rejects them. A `plugin`
  *  turn is one a plugin proposed and the host accepted under its grant. */
 export const HOST_ONLY_TRIGGER_SOURCE_TYPES: readonly TriggerSourceType[] = ['plugin'];
+/** Kinds accepted over HTTP only from a trusted local host caller
+ *  (`allowOwnerActor` / `/api/trigger/host`), never from ordinary trigger tokens
+ *  or external webhook connectors. */
+export const TRUSTED_HOST_TRIGGER_SOURCE_TYPES: readonly TriggerSourceType[] = ['peer'];
 export type TriggerSourceType = typeof TRIGGER_SOURCE_TYPES[number];
 /** Connector id of the `botmux report` relay: a dispatched bot handing its
  *  result back to the source session through the ordinary trigger entry. */
@@ -90,8 +94,8 @@ export interface TriggerRequest {
   // the prompt builder renders it as a trusted directive above the event data.
   instruction?: string;
   /** Owner opt-in to rendering the payload as a trusted task. Set by the
-   * authenticated webhook connector or by the host for a granted plugin
-   * start. The trigger API validator only accepts it for webhook turns.
+   * authenticated webhook connector, by the host for a granted plugin start,
+   * or by a trusted local host peer bridge (`source.type: "peer"`).
    * The envelope itself retains `trusted: false` as a schema invariant. */
   payloadTrusted?: true;
   /** Trusted presentation chosen by the connector owner. Undefined keeps the
@@ -359,7 +363,17 @@ export function hasTriggerHostOption(raw: unknown): boolean {
   return Object.hasOwn(raw.options, 'workingDir') && raw.options.workingDir !== undefined;
 }
 
-export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false, allowEnv = false): { ok: true; request: TriggerRequest } | { ok: false; status: number; body: TriggerResponse } {
+/** True when a trigger payload claims the trusted local peer bridge source (`source.type === 'peer'`). */
+export function hasTrustedPeerSource(raw: unknown): boolean {
+  return isRecord(raw) && isRecord(raw.source) && raw.source.type === 'peer';
+}
+
+/** True when a trigger payload explicitly sets top-level `payloadTrusted`. */
+export function hasTriggerPayloadTrusted(raw: unknown): boolean {
+  return isRecord(raw) && Object.hasOwn(raw, 'payloadTrusted') && raw.payloadTrusted !== undefined;
+}
+
+export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false, allowHost = false): { ok: true; request: TriggerRequest } | { ok: false; status: number; body: TriggerResponse } {
   if (!isRecord(raw)) {
     return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'request body must be an object' } };
   }
@@ -373,6 +387,30 @@ export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false
     typeof raw.runAs !== 'string' || hasTriggerActor(raw) || target.kind !== 'turn' || !(target.chatId || target.sessionId) ||
     envelope.format !== 'botmux.webhook.v1' || envelope.trusted !== false || raw.payloadTrusted !== undefined)) {
     return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'expected a user-bound webhook event for an existing chat or session' } };
+  }
+  if (source.type === 'peer') {
+    if (!allowHost) {
+      return {
+        ok: false,
+        status: 403,
+        body: {
+          ok: false,
+          errorCode: 'actor_not_allowed',
+          error: 'peer trigger source requires the local Dashboard administrator token or trigger:host scope',
+        },
+      };
+    }
+    if (hasTriggerIdentityClaim(raw)) {
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          ok: false,
+          errorCode: 'bad_request',
+          error: 'peer trigger source cannot be combined with actor, actorUnionId, or runAs',
+        },
+      };
+    }
   }
   if (hasTriggerActor(raw)) {
     if (raw.actor !== 'owner' || Object.hasOwn(envelope, 'payload') || Object.hasOwn(envelope, 'rawText')) {
@@ -413,7 +451,9 @@ export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false
   if (typeof source.type !== 'string'
     || !(TRIGGER_SOURCE_TYPES as readonly string[]).includes(source.type)
     || (HOST_ONLY_TRIGGER_SOURCE_TYPES as readonly string[]).includes(source.type)) {
-    const accepted = TRIGGER_SOURCE_TYPES.filter(type => !HOST_ONLY_TRIGGER_SOURCE_TYPES.includes(type));
+    const accepted = TRIGGER_SOURCE_TYPES.filter(type =>
+      !HOST_ONLY_TRIGGER_SOURCE_TYPES.includes(type)
+      && (allowHost || !TRUSTED_HOST_TRIGGER_SOURCE_TYPES.includes(type)));
     return { ok: false, status: 400, body: {
       ok: false, errorCode: 'bad_request',
       error: `source.type must be one of ${accepted.join(', ')}`,
@@ -424,7 +464,7 @@ export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false
   }
   const options = isRecord(raw.options) ? raw.options : {};
   if (options.env !== undefined) {
-    if (!allowEnv) return { ok: false, status: 403, body: { ok: false, errorCode: 'trigger_env_not_allowed' } };
+    if (!allowHost) return { ok: false, status: 403, body: { ok: false, errorCode: 'trigger_env_not_allowed' } };
     if (!validTriggerEnv(options.env)) {
       return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'options.env must be a non-empty map of permitted environment names to strings' } };
     }
@@ -466,12 +506,20 @@ export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false
   if (target.kind === 'workflow' && typeof target.workflowId !== 'string') {
     return { ok: false, status: 400, body: { ok: false, errorCode: 'target_required', error: 'workflow target requires workflowId' } };
   }
+  if (source.type === 'peer' && (target.kind !== 'turn' || !hasSessionId)) {
+    return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'peer trigger source requires a turn target with sessionId' } };
+  }
   if (typeof envelope.sourceName !== 'string' || envelope.trusted !== false) {
     return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'envelope.sourceName is required and envelope.trusted must be false' } };
   }
+  if (source.type === 'peer' && raw.payloadTrusted !== true) {
+    return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'peer trigger source requires payloadTrusted: true' } };
+  }
   if (raw.payloadTrusted !== undefined
-    && (raw.payloadTrusted !== true || source.type !== 'webhook' || target.kind !== 'turn')) {
-    return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'payloadTrusted must be true and is only supported for webhook turn triggers' } };
+    && (raw.payloadTrusted !== true
+      || (source.type !== 'webhook' && source.type !== 'peer')
+      || target.kind !== 'turn')) {
+    return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'payloadTrusted must be true and is only supported for webhook or peer turn triggers' } };
   }
   if (raw.presentation !== undefined) {
     if (!isRecord(raw.presentation)) {

@@ -32,3 +32,37 @@ export function clearWorkerCliInputBacklog(worker: ChildProcess): WorkerCliInput
 export function hasReportedCliInputBacklog(ds: DaemonSession): boolean {
   return !!ds.worker && workerCliInputBacklogs.get(ds.worker)?.pending === true;
 }
+
+export interface WorkerFlushWatchdogState {
+  elapsedMs: number;
+  phase?: string;
+  headTurnId?: string;
+}
+
+const workerFlushWatchdogs = new WeakMap<ChildProcess, WorkerFlushWatchdogState>();
+
+export function recordWorkerFlushWatchdog(
+  worker: ChildProcess,
+  state: WorkerFlushWatchdogState | null,
+): void {
+  if (!state) {
+    workerFlushWatchdogs.delete(worker);
+    return;
+  }
+  workerFlushWatchdogs.set(worker, {
+    elapsedMs: state.elapsedMs,
+    ...(state.phase ? { phase: state.phase } : {}),
+    ...(state.headTurnId ? { headTurnId: state.headTurnId } : {}),
+  });
+}
+
+export function clearWorkerFlushWatchdog(worker: ChildProcess): WorkerFlushWatchdogState | undefined {
+  const previous = workerFlushWatchdogs.get(worker);
+  workerFlushWatchdogs.delete(worker);
+  return previous;
+}
+
+export function getWorkerFlushWatchdog(ds: DaemonSession): WorkerFlushWatchdogState | undefined {
+  if (!ds.worker || ds.worker.killed) return undefined;
+  return workerFlushWatchdogs.get(ds.worker);
+}
