@@ -38555,7 +38555,7 @@ async function handleThreadReplyAdmittedInner(
   const steerPolicy = ctx.secretaryOrigin ? {} : resolveThreadReplyCodexAppSteerPolicy(ds, threadTrustedCaller, {
     // Positive real-human gate (R7-B1 fail-closed): senderType must be 'user'.
     // isForeignBot already folds in the isKnownPeerBot cross-ref fallback.
-    humanSender: parsed.senderType === 'user',
+    humanSender: parsed.senderType === 'user' && !isForeignBot,
     adopted: !!ds?.adoptedFrom,
     isForeignBot,
     isBotSenderType,

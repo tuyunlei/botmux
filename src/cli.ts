@@ -19639,20 +19639,18 @@ async function cmdSend(
       replyTargetSenderOpenId,
     });
     if (suppressImplicitReplyTarget) effectiveQuoteTargetId = undefined;
-    // Late precision net for --quote the early gate accepted provisionally.
-    // Whether the quote survived resolution is the exact signal: thread scope
-    // drops it and a frozen per-turn target can supersede it. Do NOT compare the
-    // resolved root to s.rootMessageId — in chat scope rootMessageId is the chat
-    // id, so a frozen thread root would look like a different destination.
+    // A quote verified against a frozen thread is confined to that thread.
+    // It cannot choose between the session topic and the followed topic, even
+    // when the parent session has chat scope and its root ID is a chat ID.
     const quoteUsed = explicitQuote !== undefined;
-    const quoteEffective = effectiveQuoteTargetId !== undefined;
+    const quoteEffective = !!effectiveQuoteTargetId && !quoteThreadRoot;
     const anchorLanded = validateCrossThreadAnchorLanded({
       enabled: config.send.requireCrossThreadRouteDecision,
       exempt: routeGateExempt,
       crossChatOrigin: routeGateCrossChatOrigin,
       sessionScope: s.scope,
       sessionRootMessageId: s.rootMessageId,
-      explicitSessionChoice: toSession || sendTopLevel,
+      explicitSessionChoice: toSession || sendTopLevel || !!sendInto || !!overrideChatId,
       quoteUsed,
       quoteEffective,
     });

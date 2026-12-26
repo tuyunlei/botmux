@@ -240,11 +240,9 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
     expect(toSession.ledgerMarker?.targetRootMessageId).toBe('om_root');
   }, 60_000);
 
-  it('blocks thread-scope --quote as a route decision because quote is dropped and the send stays on the session topic', () => {
-    // P2 (Kimi review 6494179312): in thread scope resolveQuoteTarget returns
-    // null and the send targets om_root, so --quote must not satisfy the gate.
+  it('requires an explicit route for a thread-scope quote', () => {
     const res = runCapturedSend(
-      ['--quote', 'om_some_message', '--response-kind', 'final', '--no-mention', 'quote route'],
+      ['--quote', 'om_turn_cross', '--response-kind', 'final', '--no-mention', 'quote route'],
       sessionWithOrigin(sameChatOrigin),
     );
     expect(res.status, res.stderr).toBe(2);
@@ -252,17 +250,35 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
     expect(res.stderr).toContain('--reply-origin');
   }, 40_000);
 
-  it('late guard rejects a chat-scope --quote that frozen target resolution drops back to om_root (rootMessageId=chatId shape)', () => {
+  it('rejects a chat-scope quote bound to the session topic by its frozen target', () => {
     // Real chat-scope row can have rootMessageId === chatId (oc_test) while the
     // turn's frozen target is om_root. Comparing frozen root to s.rootMessageId
     // would wrongly read that as "moved". The exact signal is quote effectiveness.
     const res = runCapturedSend(
-      ['--quote', 'om_foreign_message', '--response-kind', 'final', '--no-mention', 'quote route'],
+      ['--quote', 'om_turn_cross', '--response-kind', 'final', '--no-mention', 'quote route'],
       { ...sessionWithOrigin(crossChatOrigin), scope: 'chat', chatId: 'oc_test', rootMessageId: 'oc_test' },
+      'om_turn_cross', {}, { BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify({
+        om_turn_cross: { chat_id: 'oc_test', thread_id: 'omt_root' },
+        om_root: { chat_id: 'oc_test', thread_id: 'omt_root' },
+      }) },
     );
     expect(res.status, res.stderr).toBe(2);
     expect(res.requests).toEqual([]);
     expect(res.stderr).toContain('--reply-origin');
+  }, 40_000);
+
+  it('honors an explicitly selected topic with a verified quote inside it', () => {
+    const res = runCapturedSend(
+      ['--into', 'om_followed_report', '--quote', 'om_turn_cross', '--response-kind', 'final', '--no-mention', 'quote route'],
+      { ...sessionWithOrigin(sameChatOrigin), scope: 'chat', rootMessageId: 'oc_test' },
+      'om_turn_cross', {}, { BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify({
+        om_turn_cross: { chat_id: 'oc_test', thread_id: 'omt_followed' },
+        om_followed_report: { chat_id: 'oc_test', thread_id: 'omt_followed' },
+      }) },
+    );
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.requests).toHaveLength(1);
+    expect(res.requests[0].path).toContain('/messages/om_turn_cross/reply');
   }, 40_000);
 
   it('rejects --voice --quote on a cross-thread turn before synthesis because the voice path ignores quote', () => {
@@ -270,7 +286,7 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
     // quote/guard path and never applies --quote. The early gate must reject the
     // quote-only decision before any audio synthesis or provider request.
     const res = runCapturedSend(
-      ['--voice', '--quote', 'om_foreign_message', '--response-kind', 'final', '--no-mention', 'voice quote route'],
+      ['--voice', '--quote', 'om_turn_cross', '--response-kind', 'final', '--no-mention', 'voice quote route'],
       { ...sessionWithOrigin(crossChatOrigin), scope: 'chat', chatId: 'oc_test', rootMessageId: 'oc_test' },
     );
     expect(res.status, res.stderr).toBe(2);
@@ -278,11 +294,7 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
     expect(res.stderr).toContain('--reply-origin');
   }, 40_000);
 
-  it('routes chat-scope foreign --quote to the quote message without an extra lookup and omits the unknown chat', () => {
-    // A foreign quote is a real route (the reply hits the quote endpoint), but
-    // its chat is not known locally. Do NOT add a provider GET on the hot path
-    // (the ordinary quote path pins exactly one request); omit targetChatId
-    // rather than record the nominal session chat.
+  it('credits a verified source quote as a detour without inventing a followed chat', () => {
     const origin = crossChatOrigin;
     const chatSession = {
       ownerOpenId: 'ou_owner',
@@ -292,29 +304,30 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
       },
     };
     const chatRes = runCapturedSend(
-      ['--quote', 'om_foreign_message', '--response-kind', 'final', '--no-mention', 'quote route'],
+      ['--quote', 'om_turn_cross', '--response-kind', 'final', '--no-mention', 'quote route'],
       chatSession,
       'om_turn_cross',
       { replyFooterEnabled: false },
+      { BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify({ om_turn_cross: { chat_id: 'oc_test' } }) },
     );
     expect(chatRes.status, chatRes.stderr).toBe(0);
     expect(chatRes.requests).toHaveLength(1);
-    expect(chatRes.requests[0].path).toContain('/messages/om_foreign_message/reply');
-    expect(chatRes.receipt?.targetRootMessageId).toBe('om_foreign_message');
+    expect(chatRes.requests[0].path).toContain('/messages/om_turn_cross/reply');
+    expect(chatRes.receipt?.targetRootMessageId).toBe('om_turn_cross');
     expect(chatRes.receipt?.targetChatId).toBeUndefined();
     // Marker credits the detour by kind + root; chat stays unknown (no nominal fallback).
     expect(chatRes.ledgerMarker?.deliveryKind).toBe('detoured_send');
-    expect(chatRes.ledgerMarker?.targetRootMessageId).toBe('om_foreign_message');
+    expect(chatRes.ledgerMarker?.targetRootMessageId).toBe('om_turn_cross');
     expect(chatRes.ledgerMarker?.targetChatId).toBeUndefined();
   }, 60_000);
 
   it('binds the known followed chat when --quote targets the frozen source root', () => {
-    const origin = crossChatOrigin;
+    const origin = sameChatOrigin;
     const chatSession = {
       ownerOpenId: 'ou_owner',
       scope: 'chat',
       turnReplyContexts: {
-        om_turn_cross: { target: { mode: 'plain' }, sourceMessageId: 'om_turn_cross', quoteTargetId: 'om_turn_cross', crossChatOrigin: origin },
+        om_turn_cross: { target: { mode: 'plain' }, sourceMessageId: origin.followedRootMessageId, quoteTargetId: 'om_turn_cross', crossChatOrigin: origin },
       },
     };
     const res = runCapturedSend(
@@ -322,6 +335,7 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
       chatSession,
       'om_turn_cross',
       { replyFooterEnabled: false },
+      { BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify({ [origin.followedRootMessageId]: { chat_id: origin.followedChatId } }) },
     );
     expect(res.status, res.stderr).toBe(0);
     expect(res.requests[0].path).toContain(`/messages/${origin.followedRootMessageId}/reply`);
@@ -329,7 +343,7 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
     expect(res.ledgerMarker?.targetChatId).toBe(origin.followedChatId);
   }, 60_000);
 
-  it('omits targetChatId on a NORMAL turn quoting a foreign message (no cross-thread origin)', () => {
+  it('omits targetChatId on a NORMAL turn quoting its verified source (no cross-thread origin)', () => {
     const normalChatSession = {
       ownerOpenId: 'ou_owner',
       scope: 'chat',
@@ -338,43 +352,36 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
       },
     };
     const res = runCapturedSend(
-      ['--quote', 'om_foreign_message', '--response-kind', 'final', '--no-mention', 'normal quote'],
+      ['--quote', 'om_normal_turn', '--response-kind', 'final', '--no-mention', 'normal quote'],
       normalChatSession,
       'om_normal_turn',
       { replyFooterEnabled: false },
+      { BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify({ om_normal_turn: { chat_id: 'oc_test' } }) },
     );
     expect(res.status, res.stderr).toBe(0);
     expect(res.requests).toHaveLength(1);
-    expect(res.requests[0].path).toContain('/messages/om_foreign_message/reply');
-    expect(res.receipt?.targetRootMessageId).toBe('om_foreign_message');
+    expect(res.requests[0].path).toContain('/messages/om_normal_turn/reply');
+    expect(res.receipt?.targetRootMessageId).toBe('om_normal_turn');
     expect(res.receipt?.targetChatId).toBeUndefined();
   }, 60_000);
 
-  it('omits targetChatId in receipt and marker when the quote chat cannot be resolved (no nominal fallback)', () => {
-    // P2: unknown quote chat must stay unknown; neither the receipt nor the
-    // ledger marker may record the nominal session chat as the landing.
-    const origin = crossChatOrigin;
-    const chatSession = {
-      ownerOpenId: 'ou_owner',
-      scope: 'chat',
-      turnReplyContexts: {
-        om_turn_cross: { target: { mode: 'plain' }, sourceMessageId: 'om_turn_cross', quoteTargetId: 'om_turn_cross', crossChatOrigin: origin },
-      },
-    };
+  it.each([
+    { quote: 'om_turn_cross', placement: undefined },
+    { quote: 'om_turn_cross', placement: { chat_id: 'oc_elsewhere' } },
+    { quote: 'om_unrelated', placement: { chat_id: 'oc_test' } },
+  ])('refuses unproven quote ownership or placement before crediting a final: %j', ({ quote, placement }) => {
     const res = runCapturedSend(
-      ['--quote', 'om_foreign_message', '--response-kind', 'final', '--no-mention', 'unknown chat quote'],
-      chatSession,
-      'om_turn_cross',
-      { replyFooterEnabled: false },
+      ['--quote', quote, '--response-kind', 'final', '--no-mention', 'unknown chat quote'],
+      { ownerOpenId: 'ou_owner', scope: 'chat', turnReplyContexts: {
+        om_turn_cross: { target: { mode: 'plain' }, sourceMessageId: 'om_turn_cross', crossChatOrigin },
+      } },
+      'om_turn_cross', { replyFooterEnabled: false },
+      { BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify({ [quote]: placement }) },
     );
-    expect(res.status, res.stderr).toBe(0);
-    expect(res.requests).toHaveLength(1);
-    expect(res.requests[0].path).toContain('/messages/om_foreign_message/reply');
-    expect(res.receipt?.targetChatId).toBeUndefined();
-    expect(res.ledgerMarker?.targetChatId).toBeUndefined();
-    // Root is still the quote anchor; classification stays a detour.
-    expect(res.ledgerMarker?.deliveryKind).toBe('detoured_send');
-    expect(res.ledgerMarker?.targetRootMessageId).toBe('om_foreign_message');
+    expect(res.status, res.stderr).toBe(2);
+    expect(res.requests).toEqual([]);
+    expect(res.receipt).toBeUndefined();
+    expect(res.ledgerMarker).toBeUndefined();
   }, 60_000);
 
   it('does not block card upsert preview fixed to the current session on a cross-thread turn', () => {

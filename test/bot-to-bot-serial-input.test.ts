@@ -306,6 +306,10 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
     expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...facts, codexAppSubstituteSteer: undefined }, trigger)).toEqual({});
     expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...facts, codexAppSubstituteSteer: false }, trigger)).toEqual({});
     expect(policy().codexAppSubstituteKey).toBeTruthy();
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller,
+      { ...facts, humanSender: false, isForeignBot: true, explicitBotSteer: true }, trigger)).toEqual({});
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller,
+      { ...facts, isBotSenderType: true }, trigger)).toEqual({});
     expect(policy().codexAppSteerable).toBeUndefined();
     expect(resolveThreadReplyCodexAppSteerPolicy(session, undefined, facts, trigger)).toEqual({});
     expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, { target: { name: 'Owner' } })).toEqual({});
