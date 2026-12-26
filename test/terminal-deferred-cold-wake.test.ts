@@ -192,7 +192,7 @@ describe('terminal cold wake through deferred memory admission', () => {
     ['sync', sweepIdleWorkers],
     // Inject only the async scheduler: setImmediate and fake-timer advancement
     // are not portable across both runners. Candidate rechecks and kill logic run.
-    ['async', (sessions: Map<string, DaemonSession>, opts: { maxLiveWorkers: number; now: number }) =>
+    ['async', (sessions: Map<string, DaemonSession>, opts: { maxLiveWorkers: number; now: number; minDwellMs?: number }) =>
       sweepIdleWorkersAsync(sessions, opts, () => Promise.resolve())],
   ] as const) {
     it(`${kind}: holds the actual deferred worker until the handshake expires`, async () => {
@@ -208,7 +208,7 @@ describe('terminal cold wake through deferred memory admission', () => {
       await finishTerminalPort(ds, pendingPort);
 
       expect(terminalViewerHoldsWorker(ds.worker, Date.now())).toBe(true);
-      expect(await sweep(sessions, { maxLiveWorkers: 1, now: Date.now() })).toEqual([]);
+      expect(await sweep(sessions, { maxLiveWorkers: 1, minDwellMs: 0, now: Date.now() })).toEqual([]);
 
       await vi.advanceTimersByTimeAsync(50_001);
       expect(terminalViewerHoldsWorker(ds.worker, Date.now())).toBe(false);
@@ -218,7 +218,7 @@ describe('terminal cold wake through deferred memory admission', () => {
       const expectedSuspended = kind === 'async'
         ? [{ sessionId: ds.session.sessionId, reason: 'live_worker_cap', workerGeneration: ds.workerGeneration }]
         : [{ sessionId: ds.session.sessionId, reason: 'live_worker_cap' }];
-      expect(await sweep(sessions, { maxLiveWorkers: 1, now: Date.now() })).toEqual(expectedSuspended);
+      expect(await sweep(sessions, { maxLiveWorkers: 1, minDwellMs: 0, now: Date.now() })).toEqual(expectedSuspended);
     });
   }
 });
@@ -295,7 +295,7 @@ describe('terminal hold request settlement', () => {
     expect(forkWorker(ds, '', true)).toBe(true);
     expect(spawner).toHaveBeenCalledOnce();
     expect(terminalViewerHoldsWorker(ds.worker, Date.now())).toBe(false);
-    expect(sweepIdleWorkers(sessions, { maxLiveWorkers: 1, now: Date.now() })).toEqual([
+    expect(sweepIdleWorkers(sessions, { maxLiveWorkers: 1, minDwellMs: 0, now: Date.now() })).toEqual([
       { sessionId: ds.session.sessionId, reason: 'live_worker_cap' },
     ]);
   });

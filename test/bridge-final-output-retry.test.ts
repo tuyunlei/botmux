@@ -8624,6 +8624,11 @@ describe('Worker turn_terminal routing', () => {
     await Promise.resolve();
     expect(sessionReply).not.toHaveBeenCalled();
 
+    ds.activeInteractiveTurn = {
+      turnId: 'normal-turn',
+      caller: { requestLarkAppId: ds.larkAppId, requestUserOpenId: 'ou_user', senderType: 'user' },
+      userPrompt: 'normal prompt',
+    };
     (ds.worker as any).emit('message', {
       type: 'user_notify', message: 'normal warning', turnId: 'normal-turn',
     } satisfies Extract<WorkerToDaemon, { type: 'user_notify' }>);
@@ -8676,6 +8681,11 @@ describe('Worker turn_terminal routing', () => {
     await Promise.resolve();
     expect(sessionReply).not.toHaveBeenCalled();
 
+    ds.activeInteractiveTurn = {
+      turnId: 'om_normal_after_restart',
+      caller: { requestLarkAppId: ds.larkAppId, requestUserOpenId: 'ou_user', senderType: 'user' },
+      userPrompt: 'ordinary prompt',
+    };
     (ds.worker as any).emit('message', {
       type: 'user_notify', message: 'ordinary notice', turnId: 'om_normal_after_restart',
     } satisfies Extract<WorkerToDaemon, { type: 'user_notify' }>);

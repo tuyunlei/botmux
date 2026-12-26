@@ -150,6 +150,14 @@ function makeDs(sessionId: string, worker: any): DaemonSession {
   } as DaemonSession;
 }
 
+function markHumanTurn(ds: DaemonSession, turnId: string): void {
+  ds.activeInteractiveTurn = {
+    turnId,
+    caller: { requestLarkAppId: ds.larkAppId, requestUserOpenId: 'ou_user', senderType: 'user' },
+    userPrompt: 'test prompt',
+  };
+}
+
 const dnsFailure = () => Object.assign(new Error('getaddrinfo ENOTFOUND open.feishu.cn'), { code: 'ENOTFOUND' });
 const resetMidRequest = () => Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
 const contentAudit = () => Object.assign(new Error('Request failed with status code 400'), {
@@ -193,6 +201,7 @@ describe('durable delivery of failure cards and worker notices', () => {
   it('re-sends a user_notify that could not reach Feishu, once, with the same uuid', async () => {
     const worker = makeFakeWorker();
     const ds = makeDs('sid-notify-dns', worker);
+    markHumanTurn(ds, 'om_turn_1');
     __testOnly_setupWorkerHandlers(ds, worker);
     sessionReplyMock.mockRejectedValueOnce(dnsFailure());
 
@@ -246,6 +255,7 @@ describe('durable delivery of failure cards and worker notices', () => {
   ])('retries a notice whose send hit %s', async (_label, failure) => {
     const worker = makeFakeWorker();
     const ds = makeDs(`sid-notify-${failure.name}`, worker);
+    markHumanTurn(ds, 'om_turn_6');
     __testOnly_setupWorkerHandlers(ds, worker);
     sessionReplyMock.mockRejectedValueOnce(failure());
 
@@ -262,6 +272,7 @@ describe('durable delivery of failure cards and worker notices', () => {
   it('stops at a deterministic rejection from Feishu, on the first send or on a retry', async () => {
     const worker = makeFakeWorker();
     const ds = makeDs('sid-notify-audit', worker);
+    markHumanTurn(ds, 'om_turn_3');
     __testOnly_setupWorkerHandlers(ds, worker);
     sessionReplyMock.mockRejectedValueOnce(contentAudit());
 
@@ -270,6 +281,7 @@ describe('durable delivery of failure cards and worker notices', () => {
     await vi.advanceTimersByTimeAsync(30 * 60_000);
     expect(calls()).toHaveLength(1);
 
+    markHumanTurn(ds, 'om_turn_5');
     sessionReplyMock.mockRejectedValueOnce(dnsFailure()).mockRejectedValueOnce(contentAudit());
     worker.emit('message', { type: 'user_notify', message: 'blocked later', turnId: 'om_turn_5' });
     await vi.advanceTimersByTimeAsync(0);
@@ -282,6 +294,7 @@ describe('durable delivery of failure cards and worker notices', () => {
     // the BLOCKED verdict must survive that and never enter the outbox.
     const worker = makeFakeWorker();
     const ds = makeDs('sid-notify-withdrawn', worker);
+    markHumanTurn(ds, 'om_turn_7');
     __testOnly_setupWorkerHandlers(ds, worker);
     const withdrawnCause = Object.assign(new Error('withdrawn: om_root'), { name: 'MessageWithdrawnError' });
     sessionReplyMock.mockRejectedValueOnce(
@@ -328,6 +341,7 @@ describe('durable delivery of failure cards and worker notices', () => {
     // after that hour: it could post a second copy next to the first.
     const worker = makeFakeWorker();
     const ds = makeDs('sid-notify-maybe-landed', worker);
+    markHumanTurn(ds, 'om_turn_8');
     __testOnly_setupWorkerHandlers(ds, worker);
     const startedAt = Date.now();
     const sentAt: number[] = [];
@@ -348,6 +362,7 @@ describe('durable delivery of failure cards and worker notices', () => {
   it('keeps an owed notice for the next attach instead of sending once the session is closed', async () => {
     const worker = makeFakeWorker();
     const ds = makeDs('sid-notify-closed', worker);
+    markHumanTurn(ds, 'om_turn_9');
     __testOnly_setupWorkerHandlers(ds, worker);
     sessionReplyMock.mockRejectedValueOnce(dnsFailure());
 
@@ -365,6 +380,7 @@ describe('durable delivery of failure cards and worker notices', () => {
     updateSessionMock.mockImplementation((session: any) => { rows.push(structuredClone(session)); });
     const worker = makeFakeWorker();
     const ds = makeDs('sid-notify-persist', worker);
+    markHumanTurn(ds, 'om_turn_10');
     __testOnly_setupWorkerHandlers(ds, worker);
     sessionReplyMock.mockRejectedValueOnce(dnsFailure());
 

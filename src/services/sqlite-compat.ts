@@ -214,7 +214,43 @@ function openBunDatabase(DatabaseCtor: BunDatabaseCtor, path: string, opts: Open
       }
       if ((!hasWal || !hasShm) && !hasNonEmptyFile(`${resolvedPath}-wal`)) {
         const immutableUri = `${pathToFileURL(resolvedPath).href}?mode=ro&immutable=1`;
-        return wrapBunDatabase(new DatabaseCtor(immutableUri, { readonly: true }));
+        try {
+          return wrapBunDatabase(new DatabaseCtor(immutableUri, { readonly: true }));
+        } catch (err) {
+          // On Linux x64, bun:sqlite can reject `file:...?immutable=1` with
+          // SQLITE_CANTOPEN (errno 14) on a readable WAL DB in a 0o555 dir.
+          // Fall back to node:sqlite's DatabaseSync (honors SQLITE_OPEN_URI)
+          // and normalize null-prototype row objects to match bun:sqlite before
+          // failing closed with the original error.
+          try {
+            const require = createRequire(import.meta.url);
+            const { DatabaseSync } = requireNodeSqlite(require) as {
+              DatabaseSync: new (path: string, options?: { readOnly?: boolean }) => DatabaseSyncLike;
+            };
+            const db = new DatabaseSync(immutableUri, { readOnly: true });
+            const normalizeRow = (row: unknown): unknown => (
+              row && typeof row === 'object' && Object.getPrototypeOf(row) === null
+                ? { ...(row as Record<string, unknown>) }
+                : row
+            );
+            return {
+              get isTransaction() { return db.isTransaction; },
+              get inTransaction() { return db.inTransaction; },
+              exec: (sql) => db.exec(sql),
+              prepare: (sql) => {
+                const stmt = db.prepare(sql);
+                return {
+                  get: (...params) => normalizeRow(stmt.get(...params)),
+                  run: (...params) => stmt.run(...params),
+                  all: (...params) => stmt.all(...params).map(normalizeRow),
+                };
+              },
+              close: () => db.close(),
+            };
+          } catch {
+            throw err;
+          }
+        }
       }
     }
   }
