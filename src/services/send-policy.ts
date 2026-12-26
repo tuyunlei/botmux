@@ -733,13 +733,8 @@ export function validateCrossThreadRouteDecision(
     return { ok: true };
   }
 
-  // `--quote` only anchors the reply endpoint in chat-scope sends that go
-  // through the quote-honoring path: resolveQuoteTarget() returns null unless
-  // isChatScope, thread-scope targets drop the quote entirely, and the voice
-  // branch bypasses quote resolution. Counting a quote that cannot route let a
-  // dropped/ignored quote bypass the gate while the message still defaulted to
-  // the session topic (PR #6113 P2). A quote that a later target resolution
-  // still drops is caught by validateCrossThreadAnchorLanded.
+  // A thread-local quote cannot select a destination. Chat scope is
+  // provisional until the frozen per-turn target has been resolved.
   const quoteCounts = args.explicitQuote !== undefined
     && args.sessionScope === 'chat'
     && args.quoteRouteSupported !== false;
@@ -784,21 +779,18 @@ export interface CrossThreadAnchorLandedArgs {
   crossChatOrigin?: CrossThreadRouteOrigin;
   sessionScope?: 'chat' | 'thread';
   sessionRootMessageId?: string;
-  /** Caller passed --to-session / --top-level (explicit session placement). */
+  /** Caller explicitly selected the session, a chat, or a topic. */
   explicitSessionChoice: boolean;
   /** Caller passed --quote. */
   quoteUsed: boolean;
-  /** The resolved quote anchor is the value actually passed to the reply call. */
+  /** The quote survives resolution and selects a destination independently. */
   quoteEffective: boolean;
 }
 
 /**
  * Late precision check for `--quote` the early gate accepted provisionally.
- * Scope/target resolution can drop a quote (thread scope never quotes; a
- * frozen per-turn thread target can supersede it). The exact signal is whether
- * a quote anchor survived to dispatch (`quoteEffective`), NOT a comparison
- * against `session.rootMessageId`, which in chat scope equals the chat id and
- * makes a frozen thread root look like a different destination.
+ * A frozen thread target can confine the quote to the session topic even
+ * when the session itself has chat scope. Its root ID may be a chat ID.
  *
  * `--reply-to` is intentionally not judged here: its routing goes through turn
  * selection and needs separate probe coverage.
