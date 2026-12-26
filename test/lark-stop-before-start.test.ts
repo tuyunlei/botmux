@@ -132,6 +132,7 @@ vi.mock('../src/core/worker-pool.js', async () => {
     stopActiveWorkerTurn: (...args: any[]) => stopActiveWorkerTurnMock(...args),
     interruptCodexAppTurn: (...args: any[]) => interruptCodexAppTurnMock(...args),
     codexAppStopCardTarget: vi.fn(() => undefined),
+    cancelWorkerTurnInputs: vi.fn(),
     cancelQueuedWorkerTurn: vi.fn(async () => 'not_found'),
     killWorker: vi.fn(),
     suspendWorker: vi.fn(),
