@@ -46,14 +46,16 @@ export function codexAppAdmissionPolicy(
   sender?: string,
   trigger?: SubstituteTrigger,
 ): CodexAppSteerPolicy {
+  // Both admission paths already exclude known peer bots from humanSender.
+  const verifiedHuman = facts.humanSender && !facts.isBotSenderType;
   const mixed = facts.codexAppSubstituteSteer === true && facts.codexAppMixedSubstituteSteer === true
-    && facts.humanSender && !facts.isForeignBot && !facts.isBotSenderType && sender
+    && verifiedHuman && sender
     ? 'mixed:' + encodeURIComponent(sender) + ':' : undefined;
   if (!facts.substituteTrigger) {
     if (!computeCodexAppSteerable(facts)) return {};
     return mixed && facts.directGroupBotMention ? { codexAppSubstituteKey: mixed } : { codexAppSteerable: true };
   }
-  if (!facts.humanSender || facts.isBotSenderType) return {};
+  if (!verifiedHuman) return {};
   if (facts.codexAppSubstituteSteer !== true || !trigger || !sender || !eligibleForSteering(facts)) return {};
   // The merge lane is scoped to inputs that actually mention the substitute
   // target, matching the documented "continuous @-mentions" contract. Mention-less
