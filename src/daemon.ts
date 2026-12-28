@@ -31414,6 +31414,7 @@ function releaseOpeningRouteAfterFork(ds: DaemonSession): void {
  * refused start, so a start reaching a topic whose opening is still starting
  * queues behind that opening instead of being refused. */
 export function pluginProposalTriggerOptions(id: string, start: {
+  sourceAppend?: TriggerSessionInternalOptions['sourceAppend'];
   queueAfterActiveTurn?: boolean;
   expectedExecutionKey?: string;
   expectedExecution?: ExpectedExecutionTuple;
@@ -31435,6 +31436,7 @@ export function pluginProposalTriggerOptions(id: string, start: {
     : undefined;
   return {
     stableTurnId: proposalTurnId(id), atMostOnce: true, queueBehindOpening: true,
+    ...(start.sourceAppend ? { sourceAppend: start.sourceAppend } : {}),
     ...(start.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
     ...(expectedHostExecution && Object.keys(expectedHostExecution).length > 0 ? { expectedHostExecution } : {}),
     ...(start.onDispatchPrepared ? { onDispatchPrepared: start.onDispatchPrepared } : {}),
@@ -47874,7 +47876,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           const reaction = event.kind === 'reaction.created';
           const route = reaction ? reactionProposalTarget(event, cfg.larkAppId, activeSessions) : undefined;
           if (reaction && !route) return;
-          const source = event.data as ProposalMessageVersion & { rootId?: string };
+          const source = event.data as ProposalMessageVersion & { rootId?: string; parentId?: string };
           const { rootId } = source;
           const messageId = event.subject.id;
           const sourceRoot = !reaction && event.scope.threadId ? rootId ?? messageId : undefined;
@@ -47896,7 +47898,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           const lockedTarget = route?.session ?? (sessionId ? findActiveBySessionId(sessionId) : undefined);
           if (sessionId && (!lockedTarget || lockedTarget.chatId !== chatId || lockedTarget.larkAppId !== cfg.larkAppId)) return;
           const lockedExec = activeExecution(lockedTarget);
-          const plan = startDeliveryPlan(intent.delivery, lockedExec);
+          const plan = startDeliveryPlan(intent.delivery, lockedExec, intent.target);
           // Persist host append expectations separately from the proposal's own
           // dispatch identity so early native receipts reconcile strictly per scope.
           const persistExpected = (expected: { host?: ExpectedExecutionTuple; self?: ExpectedExecutionTuple }) => {
@@ -47938,6 +47940,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             presentation: { topicMessage: null, ...(quiet ? { thinking: 'hidden' } : {}) },
             ...(quiet ? { options: { suppressFinalOutput: true } } : {}),
           }, { larkAppId: cfg.larkAppId, activeSessions }, pluginProposalTriggerOptions(id, {
+            ...(intent.delivery === 'append' && !sessionId && !rootMessageId ? {
+              sourceAppend: { sender: event.actor?.openId ?? event.actor?.appId, threadId: event.scope.threadId, parentId: source.parentId },
+            } : {}),
             queueAfterActiveTurn: plan.queueAfterActiveTurn,
             ...(plan.expectedExecutionKey ? { expectedExecutionKey: plan.expectedExecutionKey } : {}),
             ...(plan.expectedExecution ? { expectedExecution: plan.expectedExecution } : {}),

@@ -662,7 +662,7 @@ describe('four blocking incident replays', () => {
     }
   });
 
-  it('replays 12-20/21 concurrent items with pluginsActive never coalescing, merging, or reordering FIFO', () => {
+  it('preserves FIFO until plugin preparation admits the full prefix and deduplicates scheduled copies', () => {
     const batches = new PrewriteBatches();
     const head = {
       turnId: 'om_item_a',
@@ -677,12 +677,18 @@ describe('four blocking incident replays', () => {
       plainTextPlacement: '["s","oc","om_root","om_root","ou_a"]',
     };
     const pending = [next];
-    batches.coalesce(head, pending, () => 'thread:om_root', () => true, { pluginsActive: true });
+    const prepared = new Set([head.turnId]);
+    batches.coalesce(head, pending, () => 'thread:om_root', id => prepared.has(id));
     expect(pending).toHaveLength(1);
     expect(head.turnId).toBe('om_item_a');
     expect(pending[0]?.turnId).toBe('om_item_b');
     expect(batches.members('om_item_a')).toEqual([]);
     expect(mergeQueuedCliInput([head], next, { pluginsActive: true })).toBe(false);
+
+    prepared.add(next.turnId);
+    batches.coalesce(head, pending, () => 'thread:om_root', id => prepared.has(id));
+    expect(batches.members(head.turnId)).toEqual([next.turnId]);
+    expect(pending).toHaveLength(0);
 
     // Duplicate automatic scheduled delivery preserves first item's FIFO slot and merges recovery ids.
     const dupTurnId = 'schedule:a1b2c3d4:11111111-1111-4111-8111-111111111111';

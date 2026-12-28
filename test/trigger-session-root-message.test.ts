@@ -86,6 +86,8 @@ vi.mock('../src/core/worker-pool.js', async (importOriginal) => {
       ...(payload.trustedCaller ? { trustedCaller: payload.trustedCaller } : {}),
       ...(turnId && ds.session.replyTargets?.[turnId]?.senderOpenId
         ? { turnCallerOpenId: ds.session.replyTargets[turnId].senderOpenId } : {}),
+      ...(opts.plainTextPlacement ? { plainTextPlacement: opts.plainTextPlacement } : {}),
+      ...(opts.atMostOnce ? { atMostOnce: true } : {}),
       ...(opts.codexAppSteerable ? { codexAppSteerable: true } : {}),
       ...(opts.queueAfterActiveTurn ? { queueAfterActiveTurn: true } : {}),
       ...(opts.dispatchAttempt !== undefined
@@ -766,6 +768,27 @@ describe('triggerSessionTurn rootMessageId target', () => {
       { openId: 'ou_fixture_human', turnId: chat.turnId }, { openId: 'ou_fixture_owner', turnId: turn.turnId },
     ]);
     expect(authority.identity().caller).toEqual(chat.caller);
+  });
+
+  it('routes a source append to the existing group with a frozen topic and steer eligibility', async () => {
+    const send = vi.fn();
+    const ds = existingDs({ worker: { send, killed: false } as any, scope: 'chat' });
+    ds.session.scope = 'chat';
+    ds.session.rootMessageId = CHAT;
+    const result = await triggerSessionTurn({
+      ...request({ rootMessageId: undefined }), presentation: { topicMessage: null },
+    }, { larkAppId: APP, activeSessions: new Map([[sessionKey(CHAT, APP), ds]]) }, {
+      stableTurnId: 'trg_proposal_append', atMostOnce: true,
+      sourceAppend: { sender: 'ou_sender', threadId: 'omt_thread' },
+      delegatedMessage: { messageId: 'om_follow', replyRootId: ROOT, quoteOnly: false },
+    });
+    expect(result).toMatchObject({ ok: true, target: { sessionId: ds.session.sessionId } });
+    expect(send.mock.calls[0][0]).toMatchObject({
+      turnId: 'trg_proposal_append', codexAppSteerable: true, atMostOnce: true,
+      plainTextPlacement: { sessionId: ds.session.sessionId, chatId: CHAT, root: ROOT,
+        threadId: 'omt_thread', sender: 'ou_sender', messageId: 'om_follow' },
+    });
+    expect(send.mock.calls[0][0].queueAfterActiveTurn).toBeUndefined();
   });
 
   it('queues a quiet delegated start with its exact source and reply anchor', async () => {

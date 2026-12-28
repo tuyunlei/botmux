@@ -162,7 +162,8 @@ import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons }
 import { messageMentionsBot, type MessageResource } from '../im/lark/message-parser.js';
 import { getIdentity, type ResolvedSender } from '../im/lark/identity-cache.js';
 import { capabilityOn } from '../services/trigger-user-auth.js';
-import { isOtherSenderSerialGroupInput, isSerialGroupInput } from './trusted-session-controller.js';
+import { codexAppSteerFields } from '../utils/codex-app-steerable.js';
+import { codexAppFollowUpModeState, isOtherSenderSerialGroupInput, isSerialGroupInput } from './trusted-session-controller.js';
 import {
   activeSessionKey,
   sessionKey,
@@ -8503,6 +8504,9 @@ export async function executeScheduledTask(
           turnId: scheduledTurnId,
           trustedCaller: scheduledTrustedCaller,
         });
+        const followUp = codexAppFollowUpModeState(existing);
+        if (followUp?.mode === 'steer') input.codexAppSteerable = true;
+        else if (followUp && !followUp.groupLocked) input.codexAppReceiveSteer = true;
         // A refused fire must not displace the previous input or the button
         // it owns. Live dispatch and its cold fallback share this admission.
         if (!(await persistDispatch(existing))) {
@@ -8561,7 +8565,10 @@ export async function executeScheduledTask(
               existing,
               input,
               scheduledTurnId,
-              scheduledTrustedCaller ? { trustedCaller: scheduledTrustedCaller } : {},
+              {
+                ...(scheduledTrustedCaller ? { trustedCaller: scheduledTrustedCaller } : {}),
+                ...codexAppSteerFields(input),
+              },
             )) {
               noteTurnDispatched(existing, scheduledTurnId);
               settleFollowActiveSession();
@@ -8749,6 +8756,7 @@ export async function executeScheduledTask(
     // Keep the EXACT structured payload (content + trustedCaller/linkRefs) so a
     // refused durable admission can resume the same run/turn without losing the
     // admitted requester provenance.
+    if (codexAppFollowUpModeState(ds, scheduledCliId)?.mode === 'steer') prompt.codexAppSteerable = true;
     ds.scheduledStagedInput = prompt;
     rememberLastCliInput(ds, task.prompt, prompt, scheduledTurnId, { preserveRecoveryCard: silent });
     if (silent) armSilentScheduledTurn(ds, scheduledTurnId);

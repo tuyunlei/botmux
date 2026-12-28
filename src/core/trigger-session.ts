@@ -154,6 +154,7 @@ export interface TriggerSessionInternalOptions {
   dashboardOperator?: { sender?: ResolvedSender; /** Verified ownerless/anonymous Dashboard turn: must not inherit persisted owner identity. */ anonymous?: boolean };
   operatorAttachments?: LarkAttachment[];
   operatorCorrection?: true;
+  sourceAppend?: { sender?: string; threadId?: string; parentId?: string };
   delegatedMessage?: { messageId: string; replyRootId?: string; quoteOnly: boolean; version?: ProposalMessageVersion };
   /** Host-verified requester behind delegatedMessage, separate from its quote author. */
   delegatedMessageCaller?: TrustedCaller;
@@ -1508,7 +1509,7 @@ async function dispatchSessionTurn(
   // turn degrades to an ordinary serial follow-up. Marking a FRESH root
   // steerable is what later allows a follow-up to steer INTO its turn (codex
   // requires both root and head positively authorized).
-  const steerRequested = req.options?.steer === true;
+  const steerRequested = req.options?.steer === true || !!internal?.sourceAppend;
   const delegatedCaller = internal?.delegatedMessage && internal.delegatedMessageCaller;
   const prepareTriggerPresentation = (target: DaemonSession, exactTurn: boolean): void => {
     const delegated = exactTurn ? internal?.delegatedMessage : undefined;
@@ -1526,11 +1527,11 @@ async function dispatchSessionTurn(
       });
       changed = true;
     }
-    if (delegated && internal?.feishuInputFragments) {
+    if (delegated && (internal?.feishuInputFragments || internal?.sourceAppend)) {
       const route = recallRoute(target.chatId, target.scope, target.session.rootMessageId, target.session.projectRouteRevision);
       // Even a legacy unattributed packet must follow the actual trigger's
       // recall and must never bypass the worker via an argv-baked prompt.
-      const sources = [delegated, ...internal.feishuInputFragments];
+      const sources = [delegated, ...(internal.feishuInputFragments ?? [])];
       new LarkTurnRecall(config.session.dataDir, target.larkAppId).stageMany(sources.flatMap(fragment => {
         const source = larkRecallSource(target.chatId, fragment.messageId ?? undefined);
         return source ? [{ ...source, route, sessionId: target.session.sessionId, turnId: triggerId,
@@ -2764,6 +2765,14 @@ async function dispatchSessionTurn(
           ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
           ...(internal?.atMostOnce ? { atMostOnce: true } : {}),
           ...(steerRequested ? { codexAppSteerable: true as const } : {}),
+          ...(internal?.sourceAppend?.sender && internal.delegatedMessage ? {
+            chatPrompt: true as const,
+            plainTextPlacement: {
+              sessionId: target.session.sessionId, chatId, threadId: internal.sourceAppend.threadId,
+              root: internal.delegatedMessage.quoteOnly ? undefined : internal.delegatedMessage.replyRootId,
+              sender: internal.sourceAppend.sender, messageId: internal.delegatedMessage.messageId, parentId: internal.sourceAppend.parentId,
+            },
+          } : {}),
           ...(internal?.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
           ...(internal?.expectedHostExecution ? { expectedHostExecution: internal.expectedHostExecution } : {}),
         });

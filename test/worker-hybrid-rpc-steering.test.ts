@@ -59,6 +59,14 @@ function harness() {
 }
 
 describe('hybrid RPC active-turn steering at the actual worker write edge', () => {
+  it('steers an authorized source proposal while keeping at-most-once delivery', async () => {
+    const h = harness();
+    Object.assign(h.scope.pendingMessages[0], { turnId: 'trg_proposal_extra', noReplay: true, codexAppSteerable: true });
+    await h.flush();
+    expect(h.scope.codexRpcEngine.steerTurn).toHaveBeenCalledOnce();
+    expect(h.scope.codexRpcEngine.sendTurn).not.toHaveBeenCalled();
+  });
+
   it('sends an owner correction to the existing native turn without a second start', async () => {
     const h = harness();
     await h.flush();
