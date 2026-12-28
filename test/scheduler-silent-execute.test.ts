@@ -1822,6 +1822,14 @@ describe('executeScheduledTask — live-session injection', () => {
     }
   });
 
+  it('makes a scheduled follow-up steerable in a live Codex App session', async () => {
+    const existing = liveSession('working');
+    existing.session.cliId = 'codex-app';
+    await executeScheduledTask(baseTask({ rootMessageId: ROOT, scope: 'thread' }),
+      new Map([[sessionKey(ROOT, APP), existing]]), refreshCliVersion);
+    expect(sendWorkerInputMock.mock.calls[0][3]).toMatchObject({ codexAppSteerable: true });
+  });
+
   it('live injection carries the creator identity in OPTS (sendWorkerInput never reads the payload)', async () => {
     // sendWorkerInput reads trustedCaller from its 4th argument only; forkWorker
     // reads payload ?? opts. Putting the identity on the payload type-checks and

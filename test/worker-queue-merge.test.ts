@@ -48,6 +48,17 @@ describe('mergeQueuedCliInput', () => {
     }]);
   });
 
+  it('does not split already admitted text by schedule provenance or change the active credentials', () => {
+    const human = { senderType: 'user' as const, requestUserOpenId: 'ou_sender', requestLarkAppId: 'app' };
+    const scheduled = { ...human, source: 'schedule_creator' as const, taskId: 'task' };
+    for (const [first, second] of [[scheduled, human], [human, scheduled]]) {
+      const head = { content: 'first', turnId: 'trg_first', trustedCaller: first };
+      expect(mergeQueuedCliInput([head], { content: 'next', turnId: 'trg_second', trustedCaller: second })).toBe(true);
+      expect(head.content).toBe('first\n\nnext');
+      expect(head.trustedCaller).toBe(first);
+    }
+  });
+
   it('never merges queue items across trusted caller boundaries', () => {
     const pending = [{
       content: 'first', turnId: 't1',
@@ -265,7 +276,7 @@ describe('sendToPty serial admission', () => {
     });
   });
 
-  it('holds human input behind the scheduler even for the same principal', () => {
+  it('keeps human input steerable during a schedule without changing its caller', () => {
     const activeTurnAuthority = new ActiveTurnAuthority();
     const activeCaller = { source: 'schedule_creator' as const, taskId: 'task0001',
       requestUserOpenId: 'ou_human_a', requestLarkAppId: 'app', senderType: 'user' as const };
@@ -288,9 +299,9 @@ describe('sendToPty serial admission', () => {
 
     expect(sendToPty('follow-up', 'om_followup_b', { trustedCaller: { ...activeCaller, source: undefined } })).toBe(true);
     expect(pendingMessages).toHaveLength(1);
-    expect(pendingMessages[0]).toMatchObject({
-      turnId: 'om_followup_b', queueAfterActiveTurn: true,
-    });
+    expect(pendingMessages[0].queueAfterActiveTurn).toBeUndefined();
+    expect(inputForcesSerialTurn({ trustedCaller: activeCaller }, {})).toBe(false);
+    expect(inputForcesSerialTurn({ queueAfterActiveTurn: true }, activeCaller)).toBe(true);
     expect(activeTurnAuthority.releaseExact({ turnId: 'schedule:task0001:11111111-2222-3333-4444-555555555555' })).toBeTruthy();
     const next = pendingMessages[0];
     expect(activeTurnAuthority.reserve({ turnId: next.turnId, caller: next.trustedCaller })).toBe(true);
