@@ -12,7 +12,7 @@ import { EventJournal, type DeliveryLane, type PendingEvent, type PendingGap } f
 import { createLaneScheduler, type DeliveryOutcome } from './delivery.js';
 import { eventId } from './host-events.js';
 import { deliverPluginEvent, exchangePluginProposals } from './service.js';
-import { canPropose, delegableFor, deliveryDisposition, drainProposals, reactionStartProposers, startProposers, submitProposals, type ProposalHost } from './proposals.js';
+import { canPropose, delegableFor, deliveryDisposition, drainProposals, reactionStartProposers, startProposers, submitProposals, supportsSourceAppend, type ProposalHost } from './proposals.js';
 import { hasProposalStore, ProposalStore, type NativeFacts } from './proposal-store.js';
 import { MAX_LANES_IN_FLIGHT, proposalTtl } from './policy.js';
 import { proposalIdFromTurnId } from './proposal-contract.js';
@@ -541,7 +541,8 @@ export function createEventObserverRuntime(options: RuntimeOptions) {
           (_, index) => proposers[(proposalCursor + index) % proposers.length]!);
         if (proposers.length) proposalCursor = (proposalCursor + batch.length) % proposers.length;
         const receipts = await Promise.allSettled(batch.map(async observer => {
-          const values = await exchangeWith(observer.pluginId, options.appId, abort.signal);
+          const values = await exchangeWith(observer.pluginId, options.appId, abort.signal, undefined,
+            supportsSourceAppend(observer, effects, now()));
           if (!values.length) return;
           const receipts = submitProposals(effects, observer.pluginId, values, now());
           await exchangeWith(observer.pluginId, options.appId, abort.signal, receipts);

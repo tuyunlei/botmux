@@ -29595,7 +29595,7 @@ function sendWorkerInputUnmetered(
     dispatchAttempt?: number;
     durablePrimaryInbox?: true;
     chatPrompt?: true;
-    plainTextPlacement?: string;
+    plainTextPlacement?: import('../types.js').PlainTextPlacement;
     /** A command handler may own its single rejection reply. */
     notifyRejection?: false;
     /** Observe only execution-capacity refusals. Returning true transfers their

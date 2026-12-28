@@ -356,6 +356,21 @@ export class ProposalStore {
       .run(plugin, event.id, JSON.stringify(event), event.receivedAt + ttl);
   }
 
+  /** A pull covers the whole plugin. Only advertise a common capability for
+   * currently delegable message scopes, including after a daemon restart. */
+  pendingMessageScopes(plugin: string, now: number): Array<{ chat: string; type: string }> {
+    return this.db.prepare(`SELECT DISTINCT n.chat AS chat, json_extract(p.body,'$.providerType') AS type
+      FROM permits p JOIN native n ON n.message=json_extract(p.body,'$.subject.id')
+      WHERE p.plugin=? AND p.expires>? AND n.state IN ('eligible','delegated')
+        AND json_extract(p.body,'$.source.kind')='feishu' AND json_extract(p.body,'$.provenance')='live'
+        AND json_extract(p.body,'$.kind') IN ('message.received','message.updated')
+        AND coalesce(json_extract(p.body,'$.data.chatType'),'group')='group'
+        AND n.chat=json_extract(p.body,'$.scope.id') AND n.revision=json_extract(p.body,'$.nativeRevision')
+        AND json_extract(p.body,'$.nativeDisposition')='eligible'
+        AND json_extract(p.body,'$.subject.kind')='message' AND json_extract(p.body,'$.scope.kind')='chat'`)
+      .all(plugin, now) as Array<{ chat: string; type: string }>;
+  }
+
   enqueue(plugin: string, submission: Submission, now: number): ProposalResult {
     const id = digest(JSON.stringify([plugin, submission.eventId, submission.proposal.key]));
     const body = JSON.stringify(submission);
@@ -455,6 +470,17 @@ export class ProposalStore {
 
     if (delivery === 'appended') {
       const host = scopes.host;
+      // Native routing has no fixed host turn. The live worker reports the
+      // actual absorbing turn (also for an idle batch). Require the exact
+      // proposal dispatch and generation; never relax an explicit target.
+      const self = scopes.self;
+      if (!host && self?.turnId === proposalTurnId(proposalId) && self.sessionId && self.workerGeneration !== undefined
+        && actualSessionId === self.sessionId && actualWorkerGen === String(self.workerGeneration)
+        && actualHostTurnId && actualHostTurnId !== self.turnId
+        && this.db.prepare(`SELECT 1 FROM effects WHERE id=?
+          AND json_extract(submission,'$.proposal.kind')='start'
+          AND json_extract(submission,'$.proposal.delivery')='append'
+          AND json_extract(submission,'$.proposal.target')='{}'`).get(proposalId)) return true;
       const expectedHostTurnId = (typeof host?.turnId === 'string' && host.turnId)
         || details.expectedHostTurnId
         || (details.expectedExecutionKey ? details.expectedExecutionKey.split('#')[0] : undefined)

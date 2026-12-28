@@ -200,6 +200,13 @@ describe('generic adapter active-turn steer admission in worker', () => {
     };
   }
 
+  it('steers a source append until final evidence or an outstanding write blocks it', () => {
+    const input = { turnId: 'trg_proposal_source', noReplay: true, content: 'one more detail' };
+    expect(admissionHarness().adapterPromptMaySteer(input)).toBe(true);
+    expect(admissionHarness({ currentTurnHasFinalEvidence: () => true }).adapterPromptMaySteer(input)).toBe(false);
+    expect(admissionHarness({ currentInputDeliveryQuarantine: () => ({}) }).adapterPromptMaySteer(input)).toBe(false);
+  });
+
   it('admits ordinary IM and durable turns while respecting explicit queueAfterActiveTurn', () => {
     const h = admissionHarness();
     expect(h.usesAdapterActiveTurnSteer()).toBe(true);
