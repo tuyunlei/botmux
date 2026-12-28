@@ -50,12 +50,29 @@ describe('mergeQueuedCliInput', () => {
 
   it('does not split already admitted text by schedule provenance or change the active credentials', () => {
     const human = { senderType: 'user' as const, requestUserOpenId: 'ou_sender', requestLarkAppId: 'app' };
-    const scheduled = { ...human, source: 'schedule_creator' as const, taskId: 'task' };
+    const scheduled = Object.freeze({ ...human, source: 'schedule_creator' as const, taskId: 'task' });
     for (const [first, second] of [[scheduled, human], [human, scheduled]]) {
       const head = { content: 'first', turnId: 'trg_first', trustedCaller: first };
       expect(mergeQueuedCliInput([head], { content: 'next', turnId: 'trg_second', trustedCaller: second })).toBe(true);
       expect(head.content).toBe('first\n\nnext');
       expect(head.trustedCaller).toBe(first);
+    }
+  });
+
+  it('keeps schedule merges within one verified caller and outside continuations', () => {
+    const caller = { senderType: 'user' as const, requestUserOpenId: 'ou_a', requestUserUnionId: 'on_a', requestLarkAppId: 'app' };
+    const scheduled = Object.freeze({ ...caller, source: 'schedule_creator' as const, taskId: 'task' });
+    const taskContinuation = { appId: 'app', openId: 'ou_a', sourceSessionId: 'session', sourceTurnId: 'turn' };
+    for (const other of [
+      { requestLarkAppId: 'other' }, { requestUserOpenId: 'ou_b' }, { requestUserUnionId: 'on_b' },
+      { senderType: 'bot' as const }, { senderType: undefined }, { taskContinuation },
+      { source: 'failed_turn_recovery' as const },
+    ]) {
+      const head = { content: 'first', turnId: 'trg_first', trustedCaller: scheduled };
+      expect(mergeQueuedCliInput([head], {
+        content: 'next', turnId: 'trg_second', trustedCaller: { ...caller, ...other },
+      })).toBe(false);
+      expect(head.content).toBe('first');
     }
   });
 
