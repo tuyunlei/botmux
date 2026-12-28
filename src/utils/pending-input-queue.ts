@@ -319,13 +319,16 @@ export function coalesceAutomaticScheduledInputs(pending: PendingCliInput[]): Pe
  * the actual caller used by credential consumers or the schedule write gate. */
 export function sameScheduleSender(a?: TrustedCaller, b?: TrustedCaller): boolean {
   const scheduled = a?.source === 'schedule_creator' ? a : b;
-  const human = scheduled === a ? b : a;
-  return scheduled?.source === 'schedule_creator' && !!human && !human.source
-    && scheduled.senderType === 'user' && human.senderType === 'user'
-    && !!scheduled.requestLarkAppId && scheduled.requestLarkAppId === human.requestLarkAppId
-    && !!scheduled.requestUserOpenId && scheduled.requestUserOpenId === human.requestUserOpenId
-    && (!scheduled.requestUserUnionId || !human.requestUserUnionId || scheduled.requestUserUnionId === human.requestUserUnionId)
-    && !scheduled.taskContinuation && !human.taskContinuation;
+  const interactive = scheduled === a ? b : a;
+  if (scheduled?.source !== 'schedule_creator' || !interactive || interactive.source
+    || scheduled.taskContinuation || interactive.taskContinuation
+    || !scheduled.requestLarkAppId || !scheduled.requestUserOpenId
+    || scheduled.requestUserOpenId !== interactive.requestUserOpenId) return false;
+
+  // Compare the admitted run-as identity without its task envelope. Keep the
+  // app-scoped open ID match above even when both callers also have union IDs.
+  const { source, taskId, ...runAs } = scheduled;
+  return sameTrustedPrincipal(runAs, interactive);
 }
 
 export function mergeQueuedCliInput(
