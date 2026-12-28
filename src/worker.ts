@@ -52557,6 +52557,10 @@ async function flushPending(): Promise<void> {
               restoreReadinessAfterUnwrittenVeto();
               if (!recallVetoedOwnedDraft) continue;
             } else if (item.turnId) {
+              // Deferred beforeSubmit can throw before it releases queue ownership.
+              // Retire only this item before redriving any surviving input.
+              const queuedIndex = pendingMessages.indexOf(item);
+              if (queuedIndex >= 0) pendingMessages.splice(queuedIndex, 1);
               emitTurnTerminal(item.turnId, 'cancelled',
                 recallRouteChanged ? 'lark_recall_route_changed' : 'lark_message_recalled', item.dispatchAttempt);
               log(`Settled CLI input turn=${item.turnId} recalled before its submit boundary`);
