@@ -3,7 +3,7 @@ import type { FeishuInputFragment } from '../../../services/feishu-input-fragmen
 
 /** `append`: deliver the input into the target session's running turn, as a
  * message a person sends mid-turn is (type-ahead or steer, where the session's
- * CLI supports it). Needs `target.sessionId` and the `turn.append` grant. */
+ * CLI supports it). An empty target follows native routing. Requires `turn.append`. */
 export type StartDelivery = 'append';
 
 export class ProposalInputFilteredError extends Error {
@@ -53,7 +53,7 @@ export function parseSubmission(value: unknown): Submission {
       }, input: text(command.input, 92 * 1024),
       ...(command.delivery === undefined ? {} : { delivery: command.delivery as StartDelivery }) };
       if (proposal.target.rootMessageId && proposal.target.sessionId) throw invalid();
-      if (command.delivery !== undefined && (command.delivery !== 'append' || !proposal.target.sessionId)) throw invalid();
+      if (command.delivery !== undefined && (command.delivery !== 'append' || !!proposal.target.rootMessageId)) throw invalid();
       if (command.inputFragments !== undefined) {
         if (!Array.isArray(command.inputFragments) || !command.inputFragments.length
           || command.inputFragments.length > 1024) throw invalid();
@@ -139,8 +139,12 @@ export function startDeliveryPlan(
     turnId?: string;
     dispatchAttempt?: number;
   } | undefined,
+  target?: { sessionId?: string; rootMessageId?: string },
 ): { queueAfterActiveTurn: boolean; expectedExecutionKey?: string; expectedExecution?: ExpectedExecutionTuple } {
   if (delivery !== 'append') return { queueAfterActiveTurn: true };
+  // Source-relative delivery follows the live worker through a turn boundary.
+  // Only an explicit session append pins a particular host execution.
+  if (target && !target.sessionId && !target.rootMessageId) return { queueAfterActiveTurn: false };
   if (sessionExecution === undefined) return { queueAfterActiveTurn: true };
   if (typeof sessionExecution === 'boolean') {
     // Admission is separate from native consumption: never claim `appended`

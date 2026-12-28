@@ -16,7 +16,7 @@ import type { EventObserver } from '../src/core/plugins/events/grants.js';
 import { observeChats } from './helpers/plugin-grant.js';
 import { EventJournal } from '../src/core/plugins/events/journal.js';
 import { createEventObserverRuntime } from '../src/core/plugins/events/runtime.js';
-import { postPluginEvent } from '../src/core/plugins/events/service.js';
+import { postPluginEvent, postPluginProposalExchange } from '../src/core/plugins/events/service.js';
 import type { EventV1 } from '../src/core/plugins/events/contract.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { sweep } from './helpers/plugin-events.js';
@@ -129,4 +129,26 @@ it('classifies a refused connection and 502-504 as unavailable, and other failur
   }
   status = 200;
   await expect(postPluginEvent(port, 'fixture', event, signal)).rejects.toThrow('event_ack_mismatch');
+});
+
+it('places the source append capability at the top level of authorized pulls only', async () => {
+  const bodies: unknown[] = [];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    bodies.push(JSON.parse(body));
+    res.end(JSON.stringify({ schemaVersion: 1, proposals: [] }));
+  });
+  const port = await listen(server);
+  try {
+    const signal = new AbortController().signal;
+    await postPluginProposalExchange(port, 'fixture', appId, signal, undefined, true);
+    await postPluginProposalExchange(port, 'fixture', appId, signal, undefined, false);
+    await postPluginProposalExchange(port, 'fixture', appId, signal, [], true);
+    expect(bodies).toEqual([
+      { schemaVersion: 1, appId, supportsSourceAppend: true },
+      { schemaVersion: 1, appId },
+      { schemaVersion: 1, appId, results: [] },
+    ]);
+  } finally { server.close(); }
 });

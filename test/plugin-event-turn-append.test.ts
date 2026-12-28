@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ProposalStore } from '../src/core/plugins/events/proposal-store.js';
-import { drainProposals, submitProposals, type ProposalHost } from '../src/core/plugins/events/proposals.js';
+import { drainProposals, submitProposals, supportsSourceAppend, type ProposalHost } from '../src/core/plugins/events/proposals.js';
 import { parseSubmission, startDeliveryPlan } from '../src/core/plugins/events/proposal-contract.js';
 import type { EventV1 } from '../src/core/plugins/events/contract.js';
 import type { EventObserver } from '../src/core/plugins/events/grants.js';
@@ -54,10 +54,10 @@ function host() {
   } satisfies ProposalHost;
 }
 
-it('parses an append only with a target session', () => {
+it('accepts native routing and explicit sessions but never a root override', () => {
   expect(parseSubmission(append).proposal).toMatchObject({ kind: 'start', delivery: 'append',
     target: { sessionId: 'session_fixture' } });
-  expect(() => parseSubmission({ ...append, proposal: { ...append.proposal, target: {} } })).toThrow('event_proposal_invalid');
+  expect(parseSubmission({ ...append, proposal: { ...append.proposal, target: {} } }).proposal).toMatchObject({ target: {}, delivery: 'append' });
   expect(() => parseSubmission({ ...append, proposal: { ...append.proposal, target: { rootMessageId: message } } }))
     .toThrow('event_proposal_invalid');
   expect(() => parseSubmission({ ...append, proposal: { ...append.proposal, delivery: 'steer' } })).toThrow('event_proposal_invalid');
@@ -113,4 +113,56 @@ it('plans delivery: an append joins a running turn without claiming native confi
 
 it('accepts turn.append in an operator grant', () => {
   expect(readGrantRule(appendRule, value => value === type)).toEqual(appendRule);
+});
+
+it('allows source append without cross-thread rights and denies an explicit session', async () => {
+  const grants: EventObserver = { ...observer(), grant: [{ ...startRule, capabilities: ['observe', 'turn.start'] }, appendRule] };
+  const proposals = store();
+  const adapter = host();
+  const local = { ...append, proposal: { ...append.proposal, target: {}, key: 'source' } };
+  submitProposals(proposals, pluginId, [append, local], now());
+  await drainProposals(proposals, adapter, () => [grants], now);
+  expect(adapter.start).toHaveBeenCalledOnce();
+  expect(adapter.start.mock.calls[0]![0]).toMatchObject({ target: {}, key: 'source', delivery: 'append' });
+  expect(submitProposals(proposals, pluginId, [append], now())[0]?.state).toBe('denied');
+});
+
+it('does not pin a source append to a running turn that may end during dispatch', () => {
+  for (const execution of [undefined, { phase: 'running' as const, appendable: true, turnId: 'old' },
+    { phase: 'waiting' as const, appendable: false, turnId: 'old' }]) {
+    expect(startDeliveryPlan('append', execution, {})).toEqual({ queueAfterActiveTurn: false });
+  }
+});
+
+it('advertises only for live message permits covered by the current chat grant', () => {
+  const proposals = store();
+  expect(supportsSourceAppend(observer(), proposals, now())).toBe(false);
+  expect(supportsSourceAppend(observer([{ ...appendRule, scope: { chats: ['other'] } }]), proposals, now())).toBe(false);
+  expect(supportsSourceAppend(observer([appendRule]), proposals, now())).toBe(true);
+  const reaction = { ...observer([appendRule]), pluginId: 'reaction' };
+  proposals.permit('reaction', { ...event, providerType: 'im.message.reaction.created_v1', kind: 'reaction.created' }, now());
+  expect(supportsSourceAppend(reaction, proposals, now())).toBe(false);
+});
+
+it.each(['early', 'late'])('binds %s native absorption to the source dispatch generation', async timing => {
+  const proposals = store();
+  const adapter = host();
+  const local = { ...append, proposal: { ...append.proposal, target: {} } };
+  const status = () => submitProposals(proposals, pluginId, [local], now())[0]!;
+  const { id } = status();
+  const receipt = { sessionId: 'session', workerGeneration: '4', hostTurnId: 'om_live' };
+  adapter.start.mockImplementationOnce(async () => {
+    proposals.recordExpectedExecution(id, { self: { ...receipt, turnId: 'trg_proposal_' + id } });
+    proposals.confirmDelivery(id, 'appended', { ...receipt, workerGeneration: '3' });
+    proposals.confirmDelivery(id, 'appended', { ...receipt, sessionId: 'other' });
+    if (timing === 'early') proposals.confirmDelivery(id, 'appended', receipt);
+    return { sessionId: 'session', turnId: 'trg_proposal_' + id };
+  });
+  await drainProposals(proposals, adapter, () => [observer([appendRule])], now);
+  if (timing === 'late') {
+    expect(status().details?.delivery).toBeUndefined();
+    proposals.confirmDelivery(id, 'appended', receipt);
+  }
+  expect(status().details).toMatchObject({ ...receipt, delivery: 'appended' });
+  expect(supportsSourceAppend(observer([appendRule]), proposals, now())).toBe(true);
 });
