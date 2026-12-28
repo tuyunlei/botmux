@@ -1,3 +1,7 @@
+import { LarkTurnRecall, isRecallTurnId } from '../src/services/lark-turn-recall.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
 import { applyTurnInputToStructured } from '../src/core/plugins/turn-input/worker-input.js';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -46,7 +50,7 @@ it('writes an unchanged singleton without advancing the clock', async () => {
   expect(scope.prewriteBatches.members('om_first')).toEqual([]);
 });
 
-it('Antigravity keeps each item separate when pluginTurnContext is enabled', async () => {
+it('Antigravity prepares a message arriving during head preparation before combining it', async () => {
   const { scope, flush } = harness('antigravity', 'prepare');
   let resume!: () => void;
   const started = new Promise<void>(resolve => {
@@ -70,10 +74,10 @@ it('Antigravity keeps each item separate when pluginTurnContext is enabled', asy
   expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
   resume();
   await writing;
-  expect(scope.prepareWorkerTurnInput).toHaveBeenCalledTimes(1);
+  expect(scope.prepareWorkerTurnInput).toHaveBeenCalledTimes(2);
   expect(scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
-  expect(scope.cliAdapter.writeInput.mock.calls[0][1]).toBe('first');
-  expect(scope.pendingMessages.map((m: PendingCliInput) => m.turnId)).toEqual(['om_second']);
+  expect(scope.cliAdapter.writeInput.mock.calls[0][1]).toContain('second');
+  expect(scope.pendingMessages).toEqual([]);
 });
 
 it('stops at the first mismatched sender, authority, placement, route or independent delivery', () => {
@@ -164,14 +168,75 @@ it('commits both deferred Codex receipts on a single successful submit', async (
   expect(scope.acknowledgeTurnInputCommitted.mock.calls.map((c: string[]) => c[0])).toEqual(['om_first', 'om_second']);
 });
 
-it('disables coalescing when turn-input prepare or replay plugin mode is active', () => {
-  for (const _mode of ['prepare', 'replay'] as const) {
-    const head = message('first');
-    const queue = [message('second'), message('third')];
-    new PrewriteBatches().coalesce(head, queue, route, available, { pluginsActive: true });
-    expect(queue).toHaveLength(2);
-    expect(head).toEqual(message('first'));
+function routed(name: string): PendingCliInput {
+  return { ...message(name), turnId: 'trg_proposal_' + name, noReplay: true, codexAppSteerable: true,
+    content: 'packet ' + name + ' [quote-' + name + ']',
+    plainTextPlacement: { sessionId: 'session', chatId: 'room', threadId: 'thread',
+      sender: 'ou_sender', root: 'om_root', messageId: 'om_' + name, parentId: 'om_parent_' + name } };
+}
+
+it.each(['prepare', 'replay'] as const)('combines three quiet routed inputs after independent plugin %s', async mode => {
+  const { scope, flush } = harness('antigravity', mode);
+  scope.turnReplyRoute = () => ({ replyRoute: 'silent' });
+  scope.cliAdapter.writeInputDefersPreparation = true;
+  scope.cliAdapter.writeInput.mockImplementation(async (_pty: unknown, _text: string, context: any) => {
+    expect(context.beforeSubmit()).toBe(true);
+    return { submitted: true };
+  });
+  scope.pendingMessages.splice(0, 1, ...['one', 'two', 'three'].map(routed));
+  scope.prepareWorkerTurnInput.mockImplementation(async (_cfg: unknown, id: string) => ({
+    context: 'context-' + id, replacements: [{ original: 'packet', replacement: 'body-' + id }],
+  }));
+  scope.isPromptReady = false;
+  scope.usesAdapterActiveTurnSteer = () => true;
+  scope.adapterPromptMaySteer = () => false;
+  await flush();
+  expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+  scope.isPromptReady = true;
+  await flush();
+  expect(scope.prepareWorkerTurnInput).toHaveBeenCalledTimes(3);
+  expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  const text = scope.cliAdapter.writeInput.mock.calls[0][1];
+  for (const name of ['one', 'two', 'three']) {
+    expect(text).toContain('context-trg_proposal_' + name);
+    expect(text).toContain('[message_id: om_' + name + '] [sender: ou_sender] [reply_root: om_root]');
+    expect(text).toContain('[reply_to: om_parent_' + name + ']');
+    expect(text).toContain('body-trg_proposal_' + name + ' ' + name + ' [quote-' + name + ']');
   }
+  expect(scope.prewriteBatches.members('trg_proposal_one')).toEqual(['trg_proposal_two', 'trg_proposal_three']);
+  expect(scope.pendingMessages).toHaveLength(0);
+});
+
+it('drops a middle recall during preparation and never writes its context', async () => {
+  const { scope, flush } = harness('antigravity', 'prepare');
+  scope.pendingMessages.splice(0, 1, ...['one', 'two', 'three'].map(routed));
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-prewrite-'));
+  const daemon = new LarkTurnRecall(dir, 'cli_fixture');
+  const worker = new LarkTurnRecall(dir, 'cli_fixture');
+  for (const item of scope.pendingMessages) {
+    daemon.stage({ sessionId: scope.sessionId, chatId: 'oc_fixture', turnId: item.turnId,
+      messageId: item.plainTextPlacement.messageId });
+  }
+  scope.workerLarkRecall = () => worker;
+  scope.isRecallTurnId = isRecallTurnId;
+  scope.finishWorkerRecallWrite = loadWorkerFunction('finishWorkerRecallWrite', scope);
+  scope.removePromptContextForTurn = vi.fn();
+  scope.prepareWorkerTurnInput.mockImplementation(async (_cfg: unknown, id: string) => {
+    if (id.endsWith('three')) daemon.recall('oc_fixture', 'om_two');
+    return { context: 'context-' + id, replacements: [] };
+  });
+  try {
+    await flush();
+    expect(worker.hasConfirmedSubmission(scope.sessionId, 'trg_proposal_one')).toBe(true);
+    expect(worker.hasConfirmedSubmission(scope.sessionId, 'trg_proposal_three')).toBe(true);
+    expect(worker.hasConfirmedSubmission(scope.sessionId, 'trg_proposal_two')).toBe(false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  const text = scope.cliAdapter.writeInput.mock.calls[0][1];
+  expect(text).toContain('om_one');
+  expect(text).toContain('om_three');
+  expect(text).not.toContain('two');
+  expect(scope.emitTurnTerminal).toHaveBeenCalledWith('trg_proposal_two', 'cancelled', 'lark_message_recalled');
 });
 
 it('keeps a message arriving inside writeInput for the next submit', async () => {
@@ -183,4 +248,67 @@ it('keeps a message arriving inside writeInput for the next submit', async () =>
   await flush();
   expect(scope.cliAdapter.writeInput.mock.calls[0][1]).toBe('first');
   expect(scope.pendingMessages).toEqual([message('late')]);
+});
+
+it('vetoes the stale paste and restores the remaining inputs when a member is cancelled during precheck', async () => {
+  const { scope, flush } = harness('antigravity', 'prepare');
+  scope.pendingMessages.splice(0, 1, ...['one', 'two', 'three'].map(routed));
+  Object.assign(scope, {
+    initPromptMaterialized: true, noteCancelledQueuedTurn: (id: string) => scope.cancelledQueuedTurnIds.add(id),
+    turnInputCommitDeferredForMaterialization: new WeakSet(), discardRestoredUnsentInput: vi.fn(),
+    remoteRunnerRecoveredTurnIdentity: undefined, rpcTurnMayHaveBeenSubmitted: () => false, flushPending: vi.fn(),
+  });
+  const cancel = loadWorkerFunction('handleQueuedTurnCancel', scope);
+  const writes: string[] = [];
+  scope.cliAdapter.writeInputDefersPreparation = true;
+  scope.cliAdapter.writeInput.mockImplementation(async (_pty: unknown, text: string, context: any) => {
+    if (text.includes('om_two')) cancel('cancel', 'trg_proposal_two');
+    if (!context.beforeSubmit()) return { submitted: false, submissionDisposition: 'untouched' };
+    writes.push(text);
+    return { submitted: true };
+  });
+  await flush();
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toMatch(/om_one[\s\S]*om_three/);
+  expect(writes[0]).not.toContain('om_two');
+  expect(scope.prewriteBatches.members('trg_proposal_one')).toEqual(['trg_proposal_three']);
+});
+
+it('keeps conflicting reply roots separate even when both proposals suppress automatic replies', () => {
+  const first = routed('first');
+  const next = routed('next');
+  if (typeof next.plainTextPlacement === 'object') next.plainTextPlacement.root = 'om_other';
+  const pending = [next, routed('third')];
+  new PrewriteBatches().coalesce(first, pending, () => 'silent', available);
+  expect(pending).toHaveLength(2);
+  expect(first.content).not.toContain('om_next');
+});
+
+it('keeps a routed input when the active turn closes during the Antigravity precheck', async () => {
+  const { scope, flush } = harness('antigravity', 'prepare');
+  scope.pendingMessages.splice(0, 1, routed('last'));
+  scope.isPromptReady = false;
+  scope.currentBotmuxTurnId = 'om_active';
+  scope.activeTurnAuthority.reserve({ turnId: 'om_active' });
+  scope.activeTurnAuthority.markStarted({ turnId: 'om_active' });
+  scope.usesAdapterActiveTurnSteer = () => true;
+  scope.adapterPromptMaySteer = () => !!scope.currentBotmuxTurnId;
+  scope.appendAbsorbedReplyNote = vi.fn();
+  scope.cliAdapter.writeInputDefersPreparation = true;
+  const writes: string[] = [];
+  scope.cliAdapter.writeInput.mockImplementation(async (_pty: unknown, text: string, context: any) => {
+    scope.activeTurnAuthority.releaseExact({ turnId: 'om_active' });
+    scope.currentBotmuxTurnId = undefined;
+    if (!context.beforeSubmit()) return { submitted: false, submissionDisposition: 'untouched' };
+    writes.push(text);
+    return { submitted: true };
+  });
+  await flush();
+  expect(scope.appendAbsorbedReplyNote).toHaveBeenCalledOnce();
+  expect(writes).toEqual([]);
+  expect(scope.pendingMessages).toHaveLength(1);
+  scope.isPromptReady = true;
+  await flush();
+  expect(writes).toEqual([routed('last').content]);
+  expect(scope.pendingMessages).toHaveLength(0);
 });

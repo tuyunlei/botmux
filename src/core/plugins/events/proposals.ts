@@ -1,6 +1,6 @@
 import type { TrustedCaller } from '../../../types.js';
 import { sessionKey, type DaemonSession } from '../../types.js';
-import { PROPOSAL_CAPABILITIES } from '../grants.js';
+import { grantHasCapability, PROPOSAL_CAPABILITIES } from '../grants.js';
 import type { EventV1 } from './contract.js';
 import { eventAllows, type EventObserver } from './grants.js';
 import type { PluginGrant } from '../grants.js';
@@ -24,6 +24,17 @@ export interface ProposalHost {
 const chatEvent = (type: string, chat: string) => ({
   providerType: type, scope: { kind: 'chat' as const, id: chat }, source: { kind: 'feishu' as const, appId: '' },
 });
+
+export function supportsSourceAppend(observer: EventObserver, store: ProposalStore, now: number): boolean {
+  if (!grantHasCapability(observer.grant, 'turn.append')) return false;
+  const scopes = store.pendingMessageScopes(observer.pluginId, now);
+  return scopes.length > 0 && scopes.every(({ type, chat }) => {
+    const event = chatEvent(type, chat);
+    return (type === MESSAGE_RECEIVED || type === 'im.message.updated_v1')
+      && observer.proposeTypes?.has(type) && eventAllows(observer.grant, 'observe', event)
+      && eventAllows(observer.grant, 'turn.start', event) && eventAllows(observer.grant, 'turn.append', event);
+  });
+}
 
 /** Whether this plugin may answer this event with some proposal. */
 export function canPropose(observer: EventObserver, event: Omit<EventV1, 'seq'>): boolean {
@@ -162,7 +173,8 @@ export async function drainProposals(
       if (!grant || event.scope.kind !== 'chat' || event.receivedAt + proposalTtl() <= now()
         || (reaction && proposal.kind !== 'start')
         // Joining a running turn is its own operator decision, off unless granted.
-        || (appending && (reaction || !eventAllows(grant.grant, 'turn.append', event)))) {
+        || (appending && (reaction || !eventAllows(grant.grant, 'turn.append', event)
+          || (!proposal.target.sessionId && (event.data as { chatType?: string })?.chatType === 'p2p')))) {
         store.denyQueued(id);
         continue;
       }

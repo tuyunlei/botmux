@@ -27780,7 +27780,7 @@ function sendWorkerInputUnmetered(
     dispatchAttempt?: number;
     durablePrimaryInbox?: true;
     chatPrompt?: true;
-    plainTextPlacement?: string;
+    plainTextPlacement?: import('../types.js').PlainTextPlacement;
     /** A command handler may own its single rejection reply. */
     notifyRejection?: false;
     /** Private card text only. Never include this in the worker payload. */

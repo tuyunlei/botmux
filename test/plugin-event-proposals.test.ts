@@ -967,3 +967,35 @@ it('keeps a real mention on the native path when the proposal store cannot answe
   expect(runtime.native!.claim(message)).toBe(true);
   expect(report).toHaveBeenCalledWith(expect.stringMatching(/^coverage_gap reason=native_authority_unavailable total=1 error="/));
 });
+
+it('rechecks source append permission on every pull, including after a grant change', async () => {
+  const { dir } = fixture();
+  const exchange = vi.fn(async () => []);
+  const observer: EventObserver = { ...proposer, grant: [...proposer.grant] };
+  const runtime = createEventObserverRuntime({
+    appId: app, observers: () => [observer], openJournal: () => new EventJournal(':memory:'),
+    report: vi.fn(), now, deliver: vi.fn(), proposals: { dataDir: dir, host: host() }, exchange,
+  });
+  try {
+    await sweep(runtime);
+    observer.grant.push({ events: [type], scope: { chats: [chatId] }, capabilities: ['turn.append'] });
+    await sweep(runtime);
+    observer.grant.pop();
+    await sweep(runtime);
+    expect(exchange.mock.calls.map((args: unknown[]) => args[4])).toEqual([false, true, false]);
+  } finally { await runtime.close(); }
+});
+
+it('refuses an empty-target reaction append even with an explicit reaction grant', async () => {
+  const { store } = fixture();
+  const click = reaction('f'.repeat(64));
+  store.permit(pluginId, click, now());
+  const adapter = host();
+  const observer: EventObserver = { ...reactionObserver, grant: [...reactionObserver.grant,
+    { events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['turn.append'] }] };
+  const command = { eventId: click.id, proposal: { ...start.proposal, delivery: 'append' } };
+  submitProposals(store, pluginId, [command], now());
+  await drainProposals(store, adapter, () => [observer], now, () => true);
+  expect(adapter.start).not.toHaveBeenCalled();
+  expect(submitProposals(store, pluginId, [command], now())[0]?.state).toBe('denied');
+});

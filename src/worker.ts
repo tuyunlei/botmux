@@ -37460,6 +37460,12 @@ function handleQueuedTurnCancel(requestId: string, turnId: string): void {
   noteCancelledQueuedTurn(turnId);
   let removed = 0;
   const removedPendingInputs: PendingCliInput[] = [];
+  for (const item of pendingMessages) {
+    if (!item.plainTextPlacement || !item.mergedInputs?.some(member => member.turnId === turnId)) continue;
+    const originals = prewriteBatches.split(item);
+    if (originals) pendingMessages.splice(pendingMessages.indexOf(item), 1, ...originals);
+    break;
+  }
   for (let index = pendingMessages.length - 1; index >= 0; index--) {
     const item = pendingMessages[index]!;
     if (item.turnId !== turnId) continue;
@@ -47539,8 +47545,7 @@ function hybridRpcTurnBlocksAdministrativeInput(): boolean {
   );
 }
 
-/** Only a fresh authenticated human IM message may enter the active native
- * turn. Preserve the existing XPI control policy and every explicit FIFO fence. */
+/** A granted proposal may steer without becoming replayable. Preserve the existing XPI control policy and every explicit FIFO fence. */
 function hybridRpcInputMaySteer(item: PendingCliInput, expectedTurnId: string): boolean {
   const exp = item.expectedHostExecution;
   if (exp) {
@@ -47557,7 +47562,8 @@ function hybridRpcInputMaySteer(item: PendingCliInput, expectedTurnId: string): 
     && !!item.turnId
     && item.dispatchAttempt === undefined
     && item.queueAfterActiveTurn !== true
-    && item.noReplay !== true
+    && (!item.noReplay || (item.codexAppSteerable === true && item.turnId.startsWith('trg_proposal_')))
+    && !(typeof currentTurnHasFinalEvidence === 'function' && currentTurnHasFinalEvidence())
     && !item.vcMeetingImTurnOrigin
     && !activeTurnBlocks(item)
     && codexRpcEngine?.canSteerTurn?.(expectedTurnId) === true;
@@ -47904,7 +47910,7 @@ function usesAdapterActiveTurnSteer(): boolean {
 function adapterPromptMaySteer(item: PendingCliInput | undefined): boolean {
   if (!usesAdapterActiveTurnSteer()) return false;
   if (!item?.turnId || !currentBotmuxTurnId || item.turnId === currentBotmuxTurnId) return false;
-  if (item.queueAfterActiveTurn) return false;
+  if (item.queueAfterActiveTurn || (item.plainTextPlacement && item.mergedInputs)) return false;
   if (item.expectedHostExecution) {
     const exp = item.expectedHostExecution;
     const snap = activeTurnAuthority.snapshot();
@@ -48676,6 +48682,9 @@ async function flushPending(): Promise<void> {
     claudeSteerReady && candidate === head && !!candidate && claudePromptMaySteer(candidate);
   const adapterSteerReady = adapterActiveTurnSteer && !!head
     && typeof adapterPromptMaySteer === 'function' && adapterPromptMaySteer(head);
+  // A generic type-ahead path must not bypass a live adapter's composer,
+  // final-output or receipt veto.
+  if (adapterActiveTurnSteer && !isPromptReady && !adapterSteerReady && head) return;
   const adapterSteerAdmits = (candidate: PendingCliInput | undefined): boolean =>
     adapterSteerReady && candidate === head && !!candidate
     && typeof adapterPromptMaySteer === 'function' && adapterPromptMaySteer(candidate);
@@ -49246,6 +49255,8 @@ async function flushPending(): Promise<void> {
       if (serialClaude && (itemsWrittenInThisFlush > 0
         || (!promptReadyAtFlushStart && !claudeSteerAdmits(pendingMessages[0])
           && (!foregroundReady || pendingMessages[0] !== head)))) break;
+      if (adapterActiveTurnSteer && (!promptReadyAtFlushStart || itemsWrittenInThisFlush > 0)
+        && !adapterSteerAdmits(pendingMessages[0])) break;
       if (guardTraexFirstAdmission && webTerminalInputGeneration !== firstAdmissionWebInputGeneration) {
         holdFirstAdmissionAfterWebInput();
         break;
@@ -49561,6 +49572,25 @@ async function flushPending(): Promise<void> {
         keepPromptReadyAfterHold();
         break;
       }
+      const batchable = catalogAdmissionHead?.plainTextPlacement && promptReadyAtFlushStart
+        && itemsWrittenInThisFlush === 0 && !adapterSteerReady && !serialClaude && !backend.submitTurn
+        && !codexRpcEngine && !traexAutoModelRuntimeEligible() && !lastInitConfig?.adoptMode
+        && lastInitConfig?.promptInjection !== 'none';
+      const batchInputs = new Map<string, TurnInputResult>();
+      const batchRoute = (id: string) => turnReplyRoute(id)?.replyRoute;
+      const batchAdmission = (id: string): boolean | 'drop' => {
+        if (turnTerminalEmitted(id) || inflightInputs.hasLiveTurn(id) || cancelledQueuedTurnIds.has(id)
+          || (workerSessionEventScope && !workerSessionEventScope.canSubmit(id))) return false;
+        try {
+          const store = workerLarkRecall(lastInitConfig, id);
+          if (!store) return true;
+          if (!sessionId || store.hasAttempt(sessionId, id) || store.hasConfirmedSubmission(sessionId, id)) return false;
+          return store.bindUnwrittenInputToCurrentRoute(sessionId, id) && !store.recalledInput(sessionId, id).length
+            ? true : 'drop';
+        } catch {
+          return false; // The ordinary write still has its mandatory recall gate.
+        }
+      };
       let turnInput: TurnInputResult | undefined;
       if (lastInitConfig?.pluginTurnContext && catalogAdmissionHead?.turnId) {
         const contextBackend: SessionBackend = backend;
@@ -49569,6 +49599,18 @@ async function flushPending(): Promise<void> {
         const webGeneration = webTerminalInputGeneration;
         turnInput = await prepareWorkerTurnInput(lastInitConfig, catalogAdmissionHead.turnId,
           catalogAdmissionHead.dispatchAttempt, catalogAdmissionHead.content);
+        if (batchable && pendingMessages[0] === catalogAdmissionHead) {
+          batchInputs.set(catalogAdmissionHead.turnId, turnInput);
+          const tail = catalogAdmissionHead.mergedInputs?.slice(1)
+            ?? prewriteBatches.prefix(catalogAdmissionHead, pendingMessages.slice(1), batchRoute, batchAdmission);
+          for (const member of tail) {
+            if (closeRequested || backend !== contextBackend || generation !== cliSpawnGeneration
+              || cliRestartInProgress || readiness !== promptReadinessRevision || webGeneration !== webTerminalInputGeneration
+              || pendingMessages[0] !== catalogAdmissionHead) break;
+            if (!member.turnId || batchAdmission(member.turnId) !== true) continue;
+            batchInputs.set(member.turnId, await prepareWorkerTurnInput(lastInitConfig, member.turnId, undefined, member.content));
+          }
+        }
         if (closeRequested || backend !== contextBackend || generation !== cliSpawnGeneration
           || cliRestartInProgress) break;
         if (readiness !== promptReadinessRevision || webGeneration !== webTerminalInputGeneration) {
@@ -49620,6 +49662,7 @@ async function flushPending(): Promise<void> {
         continue;
       }
       if (catalogAdmissionHead?.turnId !== catalogAdmissionTurnId) continue;
+      if ((adapterSteerReady || claudeSteerReady) && !activeSteerAdmits(pendingMessages[0])) break;
       if (claudeOwnerChooserHoldsInput('Flush') || !claudeQuotaCanWrite(pendingMessages[0]!)) {
         // A quota or dialog hold wrote nothing: an open composer stays ready,
         // so the grant that later arrives for it still finds a ready prompt.
@@ -49738,22 +49781,17 @@ async function flushPending(): Promise<void> {
         itemsDroppedInThisFlush++;
         continue;
       }
-      if (item.plainTextPlacement && item === catalogAdmissionHead && pendingMessages.length
-        && !serialClaude && !backend.submitTurn
-        && !codexRpcEngine && !traexAutoModelRuntimeEligible() && !lastInitConfig?.adoptMode
-        && lastInitConfig?.promptInjection !== 'none' && !turnInput?.replacements.length) {
-        prewriteBatches.coalesce(item, pendingMessages, id => turnReplyRoute(id)?.replyRoute, id => {
-          if (turnTerminalEmitted(id) || inflightInputs.hasLiveTurn(id) || cancelledQueuedTurnIds.has(id)
-            || (workerSessionEventScope && !workerSessionEventScope.canSubmit(id))) return false;
-          try {
-            const store = workerLarkRecall(lastInitConfig, id);
-            return !store || (!!sessionId && !store.hasAttempt(sessionId, id)
-              && !store.hasConfirmedSubmission(sessionId, id) && !store.recalledInput(sessionId, id).length);
-          } catch {
-            // The ordinary write still has its own mandatory recall gate.
-            return false;
+      if (batchable && item === catalogAdmissionHead) {
+        prewriteBatches.coalesce(item, pendingMessages, batchRoute, id => {
+          const state = batchAdmission(id);
+          return state === true && lastInitConfig?.pluginTurnContext && !batchInputs.has(id) ? false : state;
+        }, id => {
+          if (sessionId) {
+            workerLarkRecall(lastInitConfig, id)?.deferPlaceholders(sessionId, id);
+            removePromptContextForTurn(sessionId, id);
           }
-        }, { pluginsActive: Boolean(lastInitConfig?.pluginTurnContext) });
+          emitTurnTerminal(id, 'cancelled', 'lark_message_recalled');
+        });
       }
       const enterInputTurn = (): void => {
         if (continuedExecution && item.turnId) workerSessionEventScope?.enterContinuation(item.turnId, continuedExecution);
@@ -49876,14 +49914,26 @@ async function flushPending(): Promise<void> {
       // logical record) the same way, so prompt matching sees what was typed.
       const memberTurnIds = item.mergedInputs?.flatMap(member => member.turnId ?? []);
       const recallTurnIds = memberTurnIds ?? (item.turnId ? [item.turnId] : []);
+      // Keep the raw member texts intact for a veto/retry. Replacements are
+      // scoped to one message, even when two packets contain identical text.
+      let preparedBatch: string | undefined;
+      if (item.plainTextPlacement && item.mergedInputs && batchInputs.size) {
+        preparedBatch = item.mergedInputs.map(member => {
+          const input = member.turnId && batchInputs.get(member.turnId);
+          if (!input) return member.content;
+          return applyTurnInput(member.content, typeof redactWorkerTurnInput === 'function'
+            ? redactWorkerTurnInput(lastInitConfig, input, member.turnId) : input);
+        }).join('\n\n');
+        turnInput = undefined;
+      }
       const opaqueScope = typeof opaqueFeishuInputScope === 'function'
-        ? opaqueFeishuInputScope(lastInitConfig, item.content, turnInput, item.codexAppInput) : undefined;
+        ? opaqueFeishuInputScope(lastInitConfig, preparedBatch ?? item.content, turnInput, item.codexAppInput) : undefined;
       const recallStore = typeof workerLarkRecall === 'function'
         ? recallTurnIds.map(id => workerLarkRecall(lastInitConfig, id, !!opaqueScope)).find(store => store !== undefined) : undefined;
       const recalledContext = recallStore && sessionId
         ? [...new Set(recallTurnIds.flatMap(id => recallStore.recalledContext(sessionId!, id)))] : [];
       const recalledFiles = item.turnId && lastInitConfig && typeof recalledGroupHistoryFiles === 'function'
-        ? recalledGroupHistoryFiles(lastInitConfig, item.turnId, recalledContext) : [];
+        ? recallTurnIds.flatMap(id => recalledGroupHistoryFiles(lastInitConfig!, id, recalledContext)) : [];
       const sourceChat = lastInitConfig?.chatId;
       const omitUnknown = !!(sourceChat && recallStore?.hasRecalls(sourceChat));
       if (turnInput && typeof redactWorkerTurnInput === 'function') turnInput = redactWorkerTurnInput(lastInitConfig, turnInput);
@@ -49899,7 +49949,7 @@ async function flushPending(): Promise<void> {
       const recallWriteAllowed = () => typeof mayWriteWorkerRecall !== 'function'
         || mayWriteWorkerRecall(recallStore, item.turnId, placeholderIds);
       if ((withdrawal || recalledContext.length) && item.turnId && sessionId) removePromptContextForTurn(sessionId, item.turnId);
-      const appliedInput = turnInput ? applyTurnInput(item.content, turnInput) : item.content;
+      const appliedInput = preparedBatch ?? (turnInput ? applyTurnInput(item.content, turnInput) : item.content);
       const turnInputText = withdrawal ?? (typeof redactWorkerGroupHistory === 'function'
         ? redactWorkerGroupHistory(appliedInput, recalledContext, recalledFiles, omitUnknown) : appliedInput);
       // Like the host's other write-edge additions, the rewrite moves this
@@ -49972,6 +50022,7 @@ async function flushPending(): Promise<void> {
       // admission returned allow, before the adapter or any preparation ran.
       let retiredAfterAdmission = false;
       let retiredBeforeSubmit = false;
+      let adapterSteerVetoed = false;
       let antigravitySharedBusyBeforeSubmit = false;
       let webWireWriteRefused = false;
       let waitForOnlyLoopsReady = false;
@@ -51237,6 +51288,19 @@ async function flushPending(): Promise<void> {
                     retiredBeforeSubmit = true;
                     return false;
                   }
+                  if (adapterSteering && (!adapterSteerHost || !activeTurnAuthority.matches(adapterSteerHost)
+                    || !adapterPromptMaySteer(item))) {
+                    adapterSteerVetoed = true;
+                    return false;
+                  }
+                  if (item.plainTextPlacement && memberTurnIds?.some(id => batchAdmission(id) !== true)) {
+                    const originals = prewriteBatches.split(item);
+                    if (originals) {
+                      pendingMessages.splice(pendingIndex, 1, ...originals);
+                      retiredBeforeSubmit = true;
+                      return false;
+                    }
+                  }
                   // TraeX's picker capture can outlive every flush-level Web
                   // generation check. Revalidate the first-admission lease while
                   // this exact item is still queue-owned and before ANY turn,
@@ -51372,6 +51436,10 @@ async function flushPending(): Promise<void> {
           if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
           requeueUnsubmittedQueuedActivation(item);
           keepPromptReadyAfterHold();
+          break;
+        }
+        if (adapterSteerVetoed && writeContinuationIsCurrent()) {
+          if (isPromptReady) queueMicrotask(() => { void flushPending(); });
           break;
         }
         if (retiredBeforeSubmit && writeContinuationIsCurrent()) {
@@ -52786,7 +52854,7 @@ function sendToPty(
     steeredBotInput?: true;
     displayText?: string;
     chatPrompt?: true;
-    plainTextPlacement?: string;
+    plainTextPlacement?: import('./types.js').PlainTextPlacement;
     expectedHostExecution?: PendingCliInput['expectedHostExecution'];
     codexAppInput?: CodexAppTurnInput;
     localImages?: string[];

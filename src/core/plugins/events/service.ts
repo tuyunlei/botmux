@@ -85,15 +85,16 @@ export async function deliverPluginEvent(pluginId: string, event: EventV1, signa
 }
 
 export async function postPluginProposalExchange(
-  port: number, token: string, appId: string, signal: AbortSignal, results?: SubmissionResult[],
+  port: number, token: string, appId: string, signal: AbortSignal, results?: SubmissionResult[], supportsSourceAppend = false,
 ): Promise<unknown[]> {
-  const ack = await postJson(port, token, PROPOSAL_ENDPOINT, { schemaVersion: 1, appId, ...(results ? { results } : {}) },
-    signal, 128 * 1024);
+  const body = { schemaVersion: 1, appId,
+    ...(results ? { results } : supportsSourceAppend ? { supportsSourceAppend: true } : {}) };
+  const ack = await postJson(port, token, PROPOSAL_ENDPOINT, body, signal, 128 * 1024);
   if (ack?.schemaVersion !== 1 || !Array.isArray(ack.proposals)) throw new Error('event_proposal_ack_mismatch');
   return ack.proposals;
 }
 
-export function exchangePluginProposals(pluginId: string, appId: string, signal: AbortSignal, results?: SubmissionResult[]) {
+export function exchangePluginProposals(pluginId: string, appId: string, signal: AbortSignal, results?: SubmissionResult[], supportsSourceAppend = false) {
   const { port, token } = serviceAddress(pluginId);
-  return postPluginProposalExchange(port, token, appId, signal, results);
+  return postPluginProposalExchange(port, token, appId, signal, results, supportsSourceAppend);
 }

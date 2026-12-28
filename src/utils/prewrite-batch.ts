@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { SILENT_REPLY_ROUTE } from '../core/absorbed-reply-route.js';
-import { replaceQueuedCliInputMembers, type PendingCliInput } from './pending-input-queue.js';
+import { replaceQueuedCliInputMembers, sameScheduleSender, type PendingCliInput } from './pending-input-queue.js';
 
 // Only the live ordinary IM ingress can attest text. A rendered prompt cannot
 // distinguish a slash command or failed download from a plain message.
@@ -19,7 +19,9 @@ function ordinary(item: PendingCliInput): item is PendingCliInput & { turnId: st
     && !item.replyTurnId && !item.mergedInputs && !item.structuredSourceTurnIds
     && !item.queueAfterActiveTurn && !item.activeTurnSteer
     && !item.queuedActivationToken && !item.vcMeetingImTurnOrigin && !item.absorbedReplyFollowUp
-    && item.dispatchAttempt === undefined && !item.durablePrimaryInbox && !item.noReplay
+    && item.dispatchAttempt === undefined && !item.durablePrimaryInbox && !item.expectedHostExecution
+    && (!item.noReplay || typeof item.plainTextPlacement === 'object')
+    && !item.localImages?.length && !item.taskContinuation && !item.scheduledRun
     && !item.codexAppDispatchId && !item.codexAppInput && !item.logicalContent
     && !item.nativeSessionTitle && !item.nativeSessionTitlePrompt && !item.mojoLivePatch
     && !item.restartNote && !item.traexAutoModelRecovery && !item.traexSkillCatalog;
@@ -29,28 +31,70 @@ function ordinary(item: PendingCliInput): item is PendingCliInput & { turnId: st
  * reply route. All members already received their own IPC admission ACK. */
 export class PrewriteBatches {
   private readonly groups = new Map<string, string[]>();
+  private readonly originals = new WeakMap<PendingCliInput, PendingCliInput[]>();
+
+  /** A deferred adapter still owns no bytes. Restore distinct objects so its
+   * stale beforeSubmit callback cannot commit a cancelled member's text. */
+  split(item: PendingCliInput): PendingCliInput[] | undefined {
+    const originals = this.originals.get(item);
+    if (!originals || !item.turnId) return;
+    this.originals.delete(item);
+    this.groups.delete(item.turnId);
+    return originals.filter(input => item.mergedInputs?.some(member => member.turnId === input.turnId));
+  }
+
+  /** Inspect the FIFO without taking ownership across asynchronous plugin work.
+   * Re-scan at dequeue so a cancellation or a new head cannot be overtaken. */
+  prefix(head: PendingCliInput, pending: PendingCliInput[], route: (id: string) => string | undefined,
+    unwritten: (id: string) => boolean | 'drop'): Array<PendingCliInput & { turnId: string }> {
+    if (!pending.length || !ordinary(head)) return [];
+    const destination = route(head.turnId);
+    const placement = head.plainTextPlacement;
+    if (!destination || (destination === SILENT_REPLY_ROUTE && typeof placement !== 'object')
+      || unwritten(head.turnId) !== true) return [];
+    const ids = new Set([head.turnId]);
+    const result = [];
+    for (const next of pending) {
+      if (!ordinary(next) || ids.has(next.turnId) || next.noReplay !== head.noReplay
+        || next.linkRefMode !== head.linkRefMode || next.codexAppSteerable !== head.codexAppSteerable
+        || (!isDeepStrictEqual(next.trustedCaller, head.trustedCaller)
+          && !sameScheduleSender(next.trustedCaller, head.trustedCaller))
+        || !isDeepStrictEqual(next.trustedController, head.trustedController)
+        || route(next.turnId) !== destination) break;
+      const other = next.plainTextPlacement;
+      if (typeof placement === 'object' && typeof other === 'object') {
+        if (placement.sessionId !== other.sessionId || placement.chatId !== other.chatId
+          || placement.threadId !== other.threadId || placement.root !== other.root || placement.sender !== other.sender) break;
+      } else if (placement !== other) break;
+      if (unwritten(next.turnId) === false) break;
+      ids.add(next.turnId);
+      result.push(next);
+    }
+    return result;
+  }
 
   coalesce(head: PendingCliInput, pending: PendingCliInput[], route: (id: string) => string | undefined,
-    unwritten: (id: string) => boolean, opts?: { pluginsActive?: boolean }): void {
-    // When turn-input prepare or replay plugins are enabled for this session,
-    // every item must prepare and preserve its own context snapshot separately.
-    if (opts?.pluginsActive) return;
-    if (!pending.length || !ordinary(head)) return;
-    const destination = route(head.turnId);
-    if (!destination || destination === SILENT_REPLY_ROUTE || !unwritten(head.turnId)) return;
-    const ids = new Set([head.turnId]);
-    for (const next of pending) {
-      if (!ordinary(next) || ids.has(next.turnId) || next.plainTextPlacement !== head.plainTextPlacement
-        || next.linkRefMode !== head.linkRefMode || next.codexAppSteerable !== head.codexAppSteerable
-        || !isDeepStrictEqual(next.trustedCaller, head.trustedCaller)
-        || !isDeepStrictEqual(next.trustedController, head.trustedController)
-        || route(next.turnId) !== destination || !unwritten(next.turnId)) break;
-      ids.add(next.turnId);
-    }
-    if (ids.size === 1) return;
-    const members = [head, ...pending.splice(0, ids.size - 1)].map(({ content, turnId }) => ({
-      turnId, content: `[message_id: ${turnId}]\n${content}`,
-    }));
+    unwritten: (id: string) => boolean | 'drop', drop?: (id: string) => void): void {
+    const removed = new Set<string>();
+    const prefix = this.prefix(head, pending, route, id => {
+      const state = unwritten(id);
+      if (state === 'drop') removed.add(id);
+      return state;
+    });
+    if (!prefix.length) return;
+    pending.splice(0, prefix.length);
+    const kept = prefix.filter(next => !removed.has(next.turnId));
+    for (const id of removed) drop?.(id);
+    if (!kept.length) return;
+    this.originals.set(head, [{ ...head }, ...kept]);
+    const members = [head, ...kept].map(({ content, turnId, plainTextPlacement: source }) => {
+      const header = typeof source === 'object'
+        ? `[message_id: ${source.messageId}] [sender: ${source.sender}]`
+          + (source.root ? ` [reply_root: ${source.root}]` : '')
+          + (source.parentId ? ` [reply_to: ${source.parentId}]` : '')
+        : `[message_id: ${turnId}]`;
+      return { turnId, content: header + '\n' + content };
+    });
     this.bind(head, members);
   }
 
@@ -61,6 +105,10 @@ export class PrewriteBatches {
     if (!members.length) return;
     replaceQueuedCliInputMembers(item, members);
     item.turnId = members[0]!.turnId;
+    if (members.length === 1) {
+      this.originals.delete(item);
+      delete item.plainTextPlacement; // already framed; do not wrap it again on retry
+    }
     if (item.turnId && item.structuredSourceTurnIds) this.groups.set(item.turnId, item.structuredSourceTurnIds.slice(1));
   }
 

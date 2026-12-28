@@ -19,7 +19,7 @@ export interface PendingCliInput {
   absorbedReplyFollowUp?: true;
   scheduledRun?: Session['scheduledRun'];
   chatPrompt?: true;
-  plainTextPlacement?: string;
+  plainTextPlacement?: import('../types.js').PlainTextPlacement;
   queueAfterActiveTurn?: true;
   /** Expected active host execution tuple captured when an append proposal was
    *  planned; verified again right before active-turn steer/write. */
@@ -249,27 +249,16 @@ export function dropNoReplayPendingInputsOnBackendExit(
   return dropped;
 }
 
-/** Whether an input must wait for the active turn's real prompt boundary.
- *  The explicit flag marks collaborative/durable serial inputs; a cross-chat
- *  task continuation is serial on its own even when the flag was not carried
- *  (for example an in-worker re-enqueue), because its trustedCaller binds the
- *  input to a bounded source-turn principal that must never splice into the
- *  turn currently owning the CLI. While such a continuation owns the active
- *  turn, callerless/other inputs must also wait: with cross-principal isolation
- *  disabled, their historical envelope adoption would otherwise retain the
- *  active continuation's credentials. Terminal-boundary counterpart of the
- *  daemon gate in sendWorkerInput. */
+/** Serial admission is explicit. Caller provenance remains available for
+ * per-user authorization, but does not change session scheduling. */
 export function inputForcesSerialTurn(
   input: {
     queueAfterActiveTurn?: true;
     trustedCaller?: Pick<TrustedCaller, 'taskContinuation'>;
   },
-  activeCaller?: Pick<TrustedCaller, 'taskContinuation' | 'source'>,
+  _activeCaller?: Pick<TrustedCaller, 'taskContinuation' | 'source'>,
 ): boolean {
-  return input.queueAfterActiveTurn === true
-    // A scheduled creator and a human may have the same open_id, but
-    // their process proofs and turn authority must never be shared.
-    || activeCaller?.source === 'schedule_creator';
+  return input.queueAfterActiveTurn === true;
 }
 
 export function shouldDeferScheduledInitialPrompt(opts: { turnId?: string; adoptMode?: boolean }): boolean {
@@ -326,6 +315,19 @@ export function coalesceAutomaticScheduledInputs(pending: PendingCliInput[]): Pe
   return dropped;
 }
 
+/** For the queue only: provenance is not a different sender. Never replace
+ * the actual caller used by credential consumers or the schedule write gate. */
+export function sameScheduleSender(a?: TrustedCaller, b?: TrustedCaller): boolean {
+  const scheduled = a?.source === 'schedule_creator' ? a : b;
+  const human = scheduled === a ? b : a;
+  return scheduled?.source === 'schedule_creator' && !!human && !human.source
+    && scheduled.senderType === 'user' && human.senderType === 'user'
+    && !!scheduled.requestLarkAppId && scheduled.requestLarkAppId === human.requestLarkAppId
+    && !!scheduled.requestUserOpenId && scheduled.requestUserOpenId === human.requestUserOpenId
+    && (!scheduled.requestUserUnionId || !human.requestUserUnionId || scheduled.requestUserUnionId === human.requestUserUnionId)
+    && !scheduled.taskContinuation && !human.taskContinuation;
+}
+
 export function mergeQueuedCliInput(
   pending: PendingCliInput[],
   next: PendingCliInput,
@@ -349,7 +351,14 @@ export function mergeQueuedCliInput(
   // queued messages and kept only the later turnId while silently retaining no
   // trustworthy sender boundary. New Lark turns carry trustedCaller; unknown
   // legacy callers fail closed and stay as separate turns.
-  if (!sameTrustedPrincipal(tail.trustedCaller, next.trustedCaller) || tail.chatPrompt !== next.chatPrompt
+  // A real run still needs its own write-time admission. Only a pre-admitted
+  // continuation can be folded by this legacy (no per-member callback) path.
+  if (!sameTrustedPrincipal(tail.trustedCaller, next.trustedCaller)) {
+    if (!sameScheduleSender(tail.trustedCaller, next.trustedCaller)
+      || tail.scheduledRun || next.scheduledRun || (tail.turnId && parseScheduledTurnId(tail.turnId))
+      || (next.turnId && parseScheduledTurnId(next.turnId))) return false;
+  }
+  if (tail.chatPrompt !== next.chatPrompt
     || tail.content.trimStart().startsWith('/') || next.content.trimStart().startsWith('/')) return false;
   replaceQueuedCliInputMembers(tail, [
     ...(tail.mergedInputs ?? [{ content: tail.content, turnId: tail.turnId, ...(tail.displayText ? { displayText: tail.displayText } : {}) }]),
