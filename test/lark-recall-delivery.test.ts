@@ -559,6 +559,40 @@ it('a frozen router attachment does not replay withdrawn text in an unrelated tu
   expect(prompt).toContain('unrelated prompt');
 });
 
+it.each([false, true])('retires a consumed placeholder before a deferred write can redrive it (successor=%s)', async successor => {
+  const { scope, flush } = workerSubmitHarness();
+  const { store, input, recall } = staged(scope.sessionId, 'original');
+  recall();
+  const [placeholder] = store.placeholders(input.sessionId, input.turnId);
+  const item = { turnId: placeholder!.id, content: larkRecallNoticeRequest(placeholder!).instruction! };
+  if (!successor) scope.pendingMessages.length = 0;
+  scope.pendingMessages.unshift(item);
+  store.consume(input.sessionId, item.turnId);
+
+  // Intercept microtasks and drive at most one more flush, even on a spinning worker.
+  const redrive = vi.fn();
+  Object.assign(scope, {
+    workerLarkRecall: () => store, bridgeJsonlPath: undefined, removePromptContextForTurn: vi.fn(),
+    queueMicrotask: redrive,
+  });
+  loadRecallHelpers(scope);
+  const written: string[] = [];
+  scope.cliAdapter.writeInputDefersPreparation = true;
+  scope.cliAdapter.writeInput = async (_backend: unknown, content: string, context: { beforeSubmit(): boolean }) => {
+    if (!context.beforeSubmit()) return { submitted: false };
+    written.push(content);
+    return { submitted: true };
+  };
+
+  await flush();
+  if (redrive.mock.calls.length) await flush();
+
+  expect(scope.emitTurnTerminal).toHaveBeenCalledExactlyOnceWith(item.turnId, 'cancelled', 'lark_message_recalled', undefined);
+  expect(scope.pendingMessages).toEqual([]);
+  expect(redrive).toHaveBeenCalledTimes(successor ? 1 : 0);
+  expect(written).toEqual(successor ? ['payload'] : []);
+});
+
 it('settles a notice at the native write and suppresses its replay in a replacement worker', async () => {
   const { scope, flush } = workerSubmitHarness();
   const { store, input, recall } = staged(scope.sessionId, 'original');
