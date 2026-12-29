@@ -107,3 +107,14 @@ describe('context lookup guard baseline', () => {
     expect(demand.isChatBlocked('oc_other')).toBe(true);
   });
 });
+
+it('tracks revocation for copies separately from direct chat lookups', () => {
+  let policy: ContextLookupState['policy'] = 'normal';
+  const guard = createContextLookupGuard({ chatId: 'oc_here',
+    readState: id => ({ policy: id === 'oc_here' ? 'on-demand' : id === 'oc_denied' ? 'strict' : policy }) });
+  expect(guard.isCopyBlocked('oc_dm')).toBe(false);
+  expect(guard.isChatBlocked('oc_dm')).toBe(true);
+  expect(guard.isCopyBlocked('oc_denied')).toBe(true);
+  policy = 'strict';
+  expect(() => guard.checkCurrent()).toThrow();
+});

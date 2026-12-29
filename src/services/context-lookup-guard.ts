@@ -16,6 +16,7 @@ export interface ContextLookupGuard {
   /** Re-read every baseline chat and throw on any policy/generation change. */
   checkCurrent: () => void;
   /** Cross-chat origin gate used while filtering message origins. */
+  isCopyBlocked: (originId: string | undefined) => boolean;
   isChatBlocked: (originId: string | undefined) => boolean;
 }
 
@@ -60,6 +61,14 @@ export function createContextLookupGuard(input: CreateContextLookupGuardInput): 
     return false;
   };
 
+  // A forwarded copy grants no lookup in its source chat. Still honor
+  // explicit strict policy and revalidate the policy before output.
+  const isCopyBlocked = (id: string | undefined): boolean => {
+    if (!id || denied) return true;
+    if (!checked.has(id)) checked.set(id, readState(id));
+    return checked.get(id)!.policy === 'strict';
+  };
+
   const checkCurrent = (): void => {
     for (const [id, previous] of checked) {
       const current = readState(id);
@@ -69,5 +78,5 @@ export function createContextLookupGuard(input: CreateContextLookupGuardInput): 
     }
   };
 
-  return { policy, denied, checkCurrent, isChatBlocked };
+  return { policy, denied, checkCurrent, isChatBlocked, isCopyBlocked };
 }
