@@ -546,3 +546,16 @@ describe('expandMergeForward: failure paths', () => {
     expect(parsed.content).toBe('[合并转发消息]');
   });
 });
+
+it('keeps forwarded cards and resource lookups scoped to the outer response', async () => {
+  getMessageDetailMock.mockReset();
+  const parsed = fakeParsed();
+  const child = { upper_message_id: 'om_root', chat_id: 'oc_dm' };
+  const { extraResources } = await expandMergeForward('app', 'om_root', parsed, createImgNumberer(), { items: [
+    { message_id: 'om_root', chat_id: 'oc_here', msg_type: 'merge_forward' },
+    { ...child, message_id: 'om_card', msg_type: 'interactive', body: { content: '{}' } },
+    { ...child, message_id: 'om_img', msg_type: 'image', body: { content: '{"image_key":"img_copy"}' } },
+  ] }, 'B');
+  expect(getMessageDetailMock).not.toHaveBeenCalled();
+  expect(extraResources).toMatchObject([{ key: 'img_copy', fallbackMessageIds: [] }]);
+});

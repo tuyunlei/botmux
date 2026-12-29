@@ -30,13 +30,13 @@ export async function assertMessageOriginsAllowed(
   const origins = new Set<string>();
   for (const item of items) {
     if (!item || typeof item !== 'object' || !('chat_id' in item) || typeof item.chat_id !== 'string' || !item.chat_id) {
-      throw Object.assign(new Error('Context Sharing: 无法确认消息来源群，拒绝读取原文或附件。请用户补充必要信息。'), { exitCode: 1 });
+      throw Object.assign(new Error('BotMux 本地读取规则限制 (Context Sharing): 无法确认消息来源群，拒绝读取原文或附件。请用户补充必要信息。'), { exitCode: 1 });
     }
     origins.add(item.chat_id);
   }
   for (const chatId of origins) {
     if (await isChatBlocked(chatId)) {
-      throw Object.assign(new Error('Context Sharing: 该消息所在群不允许读取原文或下载附件。请用户补充必要信息。'), { exitCode: 1 });
+      throw Object.assign(new Error('BotMux 本地读取规则限制 (Context Sharing): 该消息所在群不允许读取原文或下载附件。请用户补充必要信息。'), { exitCode: 1 });
     }
   }
 }
@@ -47,6 +47,45 @@ export function currentChatOriginBlocker(
 ): ((chatId: string | undefined) => boolean | Promise<boolean>) | undefined {
   if (currentChatId === undefined) return fallback;
   return async chatId => chatId !== currentChatId || await fallback?.(chatId) === true;
+}
+
+// Only a single GET can vouch for an embedded copy. Never apply this
+// exception to a history page, a batch of requested IDs or an unrelated root.
+export async function authorizeDetail(
+  items: any[], requested: string, chat: string | undefined,
+  block: Parameters<typeof assertMessageOriginsAllowed>[1],
+  blockCopy = block,
+) {
+  const root = items[0];
+  const invalid = () => Object.assign(new Error('BotMux 本地读取规则限制：无法核实合并转发来源。'), { exitCode: 1 });
+  if (root?.message_id !== requested) throw invalid();
+  if (root.msg_type !== 'merge_forward') {
+    await assertMessageOriginsAllowed(items, block);
+    return;
+  }
+  // Preserve direct policy diagnostics before rejecting an unscoped tree.
+  if (!chat || root.chat_id !== chat) await assertMessageOriginsAllowed(items, block);
+  else await assertMessageOriginsAllowed([root], block);
+  if (root.upper_message_id || root.deleted) throw invalid();
+  const byId = new Map<string, any>();
+  for (const row of items) {
+    if (typeof row?.message_id !== 'string' || !row.message_id.trim() || byId.has(row.message_id)
+      || typeof row.chat_id !== 'string' || !row.chat_id.trim() || row.deleted) throw invalid();
+    byId.set(row.message_id, row);
+  }
+  const verified = new Set([requested]);
+  for (const id of byId.keys()) {
+    const path = new Set<string>();
+    let cursor = id;
+    while (!verified.has(cursor)) {
+      if (path.has(cursor)) throw invalid();
+      path.add(cursor);
+      cursor = byId.get(cursor).upper_message_id;
+      if (byId.get(cursor)?.msg_type !== 'merge_forward') throw invalid();
+    }
+    for (const key of path) verified.add(key);
+  }
+  if (chat && root.chat_id === chat) await assertMessageOriginsAllowed(items.slice(1), blockCopy);
 }
 
 export async function readQuotedMessages(
@@ -61,6 +100,7 @@ export async function readQuotedMessages(
     /** Authoritative per-chat policy check. When installed, every message and
      *  every merge-forward descendant must be allowed; a missing/unprovable
      *  real chat id fails closed. */
+    isCopyBlocked?: (chatId: string | undefined) => boolean;
     isChatBlocked?: (chatId: string | undefined) => boolean | Promise<boolean>;
   },
 ) {
@@ -72,13 +112,11 @@ export async function readQuotedMessages(
         const rawMessage = detail?.items?.[0];
         if (!rawMessage) throw new Error(`未找到消息 ${messageId}`);
         if (options.currentChatId !== undefined && rawMessage.chat_id !== options.currentChatId) {
-          throw Object.assign(new Error('botmux quoted refused: message is outside the current session chat'), { exitCode: 2 });
+          throw Object.assign(new Error('BotMux 本地读取规则限制: botmux quoted refused: message is outside the current session chat'), { exitCode: 2 });
         }
-        // Policy must cover the parent AND every merge-forward descendant
-        // (the platform returns the whole flat descendant tree in detail.items)
-        // BEFORE rendering/expansion/download. A descendant whose origin chat
-        // cannot be proven fails closed too.
-        await assertMessageOriginsAllowed(detail.items, currentChatOriginBlocker(options.currentChatId, deps.isChatBlocked));
+        await authorizeDetail(detail.items, messageId, options.currentChatId,
+          currentChatOriginBlocker(options.currentChatId, deps.isChatBlocked),
+          deps.isCopyBlocked ?? deps.isChatBlocked ?? (() => false));
         const message: QuotedReadMessage = await renderQuotedMessage(
           appId, rawMessage, deps.expandMergeForward, deps.resolveMergedCard, detail, undefined, format,
         );
