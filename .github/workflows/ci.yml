@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - master
+      - 'candidate/**'
   workflow_call:
     inputs:
       pr_number:
