@@ -40,7 +40,7 @@ describe('current host interaction context', () => {
   it.each([undefined, { ...session, status: 'closed' }, { ...session, larkAppId: 'other' }, { ...session, sessionId: 'other' }])('rejects missing, closed or misrouted sessions', value => {
     expect(observeInteractionContext(request, { findActive: () => value, canTalk: () => true }).status).toBe(404);
   });
-  it.each([{ ...session, ownerOpenId: '' }, { ...session, scope: undefined }, { ...session, rootMessageId: '' },
+  it.each([{ ...session, ownerOpenId: '', chatType: 'p2p' }, { ...session, scope: undefined }, { ...session, rootMessageId: '' },
     { ...session, vcMeetingReceiver: {} }, { ...session, chatType: 'unknown' }])('does not invent missing origins', value => {
     expect(observeInteractionContext(request, { findActive: () => value, canTalk: () => true }).status).toBe(409);
   });
@@ -69,12 +69,12 @@ describe('current host interaction context', () => {
   });
 });
 
-it('requires an explicit native-authorized actor for an ownerless group without assigning ownership', () => {
+it('checks explicit actors without assigning ownership or granting absent actors', () => {
   const group = { ...session, scope: 'chat', rootMessageId: '', ownerOpenId: undefined };
   let allowed = true;
   const canTalk = vi.fn(() => allowed);
   const deps = { findActive: () => group, canTalk };
-  expect(observeInteractionContext({ ...request, body: { larkAppId: 'app1' } }, deps).status).toBe(409);
+  expect(observeInteractionContext({ ...request, body: { larkAppId: 'app1' } }, deps).body.context).toMatchObject({ actorOpenId: null, canTalk: false });
   expect(canTalk).not.toHaveBeenCalled();
   expect(observeInteractionContext(request, deps).body.context).toMatchObject({
     ownerOpenId: null, actorOpenId: 'ou_owner', rootMessageId: null, canTalk: true,
@@ -84,4 +84,29 @@ it('requires an explicit native-authorized actor for an ownerless group without 
   allowed = false;
   expect(observeInteractionContext(request, deps).body.context).toMatchObject({ canTalk: false });
   expect(observeInteractionContext(request, { ...deps, findActive: () => ({ ...group, chatType: 'p2p' }) }).status).toBe(409);
+});
+
+it.each(['chat', 'thread'])('observes admitted %s regardless of owner or turn source', scope => {
+  for (const ownerOpenId of [undefined, '', 'ou_previous']) {
+    const canTalk = vi.fn(() => false);
+    const deps = { findActive: () => ({ ...session, scope, ownerOpenId }), canTalk };
+    const root = scope === 'chat' ? null : 'om_root';
+    const cmd = parseInteractionContextCommand(['--bot', 'app1', '--session', 's1', '--reply-root', root ?? 'none']);
+    const body = JSON.parse(cmd.init.body);
+    expect(body.replyRootMessageId).toBe(root);
+    expect(observeInteractionContext({ ...request, body }, deps).body.context)
+      .toMatchObject({ actorOpenId: null, canTalk: false, rootMessageId: root });
+    expect(canTalk).not.toHaveBeenCalled();
+    expect(observeInteractionContext({ ...request, body: { ...body, actorOpenId: 'ou_new' } }, deps).body.context)
+      .toMatchObject({ actorOpenId: 'ou_new', canTalk: false });
+    expect(canTalk).toHaveBeenCalledWith('app1', 'oc_chat', 'ou_new', 'group');
+  }
+});
+it('rejects another receiver, invalid group and a missing or foreign thread root', () => {
+  const deps = { findActive: () => session, canTalk: () => true };
+  for (const replyRootMessageId of [null, 'om_other', 'bad']) {
+    expect(observeInteractionContext({ ...request, body: { ...request.body, replyRootMessageId } }, deps).status).toBeGreaterThanOrEqual(400);
+  }
+  expect(observeInteractionContext({ ...request, daemonAppId: 'other' }, deps).status).toBe(409);
+  expect(observeInteractionContext(request, { ...deps, findActive: () => ({ ...session, chatId: 'invalid' }) }).status).toBe(409);
 });

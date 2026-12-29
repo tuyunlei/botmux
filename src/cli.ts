@@ -10698,7 +10698,7 @@ const ASK_HELP_BODY = [
 
 /** `botmux interaction-context` 的帮助正文（单一来源），同上。 */
 const INTERACTION_CONTEXT_HELP_BODY = [
-  '  interaction-context --bot <appId> --session <id> [--actor <openId>]',
+  '  interaction-context --bot <appId> --session <id> [--actor <openId>] [--reply-root <messageId|none>]',
   '              宿主只读查询真实会话来源及当前回答权限（不恢复会话）',
 ].join('\n');
 
