@@ -312,3 +312,86 @@ it('keeps a routed input when the active turn closes during the Antigravity prec
   expect(writes).toEqual([routed('last').content]);
   expect(scope.pendingMessages).toHaveLength(0);
 });
+
+async function finishDuringPreparation(mode: 'idle' | 'other-thread' | 'no-edge' | 'blocked' | 'cancel' | 'recall', cliId = 'antigravity') {
+  const { scope, flush } = harness(cliId, 'prepare');
+  const turnId = 'trg_running';
+  const retry = vi.fn((run: () => void) => {
+    // Bound a broken retry loop so it fails the assertion instead of hanging the suite.
+    if (retry.mock.calls.length > 1) return;
+    if (mode === 'recall') scope.workerLarkRecall = () => ({
+      bindUnwrittenInputToCurrentRoute: () => true, recalledInput: () => ['om_first'],
+    });
+    queueMicrotask(run);
+  });
+  Object.assign(scope, {
+    currentBotmuxTurnId: turnId, isPromptReady: false, promptReadyEdges: 7, promptReadinessRevision: 1,
+    currentTurnHasFinalEvidence: () => false, programStatusBlockedHoldsTypeAhead: () => false,
+    privateTurnBlocksSuccessor: () => false, isDutyTurn: () => false, queueMicrotask: retry,
+    appendAbsorbedReplyNote: vi.fn(),
+  });
+  scope.usesAdapterActiveTurnSteer = loadWorkerFunction('usesAdapterActiveTurnSteer', scope);
+  scope.adapterPromptMaySteer = loadWorkerFunction('adapterPromptMaySteer', scope);
+  scope.activeTurnAuthority.reserve({ turnId });
+  scope.activeTurnAuthority.markStarted({ turnId });
+  scope.prepareWorkerTurnInput.mockImplementationOnce(async () => {
+    expect(scope.isFlushing).toBe(true);
+    scope.activeTurnAuthority.releaseExact({ turnId });
+    scope.currentBotmuxTurnId = undefined;
+    scope.isPromptReady = true;
+    if (mode !== 'no-edge') scope.promptReadyEdges++;
+    await flush();
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    if (mode === 'blocked') scope.hookReviewHoldsQueuedWrite = () => true;
+    if (mode === 'cancel') {
+      Object.assign(scope, {
+        initPromptMaterialized: true, noteCancelledQueuedTurn: (id: string) => scope.cancelledQueuedTurnIds.add(id),
+        turnInputCommitDeferredForMaterialization: new WeakSet(), discardRestoredUnsentInput: vi.fn(),
+        remoteRunnerRecoveredTurnIdentity: undefined, rpcTurnMayHaveBeenSubmitted: () => false,
+      });
+      loadWorkerFunction('handleQueuedTurnCancel', scope)('cancel', 'om_first');
+    }
+    if (mode === 'other-thread') scope.pendingMessages.push({
+      ...message('second'), plainTextPlacement: plainTextPlacement({ ...origin, threadId: 'other' }),
+    });
+    return { context: '', replacements: [] };
+  });
+  await flush();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(scope.prepareWorkerTurnInput).toHaveBeenCalled();
+  expect(scope.isFlushing).toBe(false);
+  return { scope, retry };
+}
+
+it.each(['antigravity', 'generic'])('%s drains a single stranded input on a lost idle edge', async cliId => {
+  const { scope, retry } = await finishDuringPreparation('idle', cliId);
+  expect(scope.cliAdapter.writeInput.mock.calls.map((call: unknown[]) => call[1])).toEqual(['first']);
+  expect(scope.pendingMessages).toEqual([]);
+  expect(retry).toHaveBeenCalledTimes(1);
+});
+
+it('does not merge another thread on idle retry', async () => {
+  const { scope } = await finishDuringPreparation('other-thread');
+  expect(scope.cliAdapter.writeInput.mock.calls.map((call: unknown[]) => call[1])).toEqual(['first']);
+  expect(scope.pendingMessages.map((item: PendingCliInput) => item.turnId)).toEqual(['om_second']);
+});
+
+it.each(['no-edge', 'blocked'] as const)('does not spin after steer admission expires (%s)', async mode => {
+  const { scope, retry } = await finishDuringPreparation(mode);
+  expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+  expect(scope.pendingMessages[0].turnId).toBe('om_first');
+  expect(retry).toHaveBeenCalledTimes(mode === 'blocked' ? 1 : 0);
+});
+
+it('does not resend a turn cancelled during the idle transition', async () => {
+  const { scope } = await finishDuringPreparation('cancel');
+  expect(scope.pendingMessages).toEqual([]);
+  expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+});
+
+it('checks for recall again between unlock and the idle retry', async () => {
+  const { scope } = await finishDuringPreparation('recall');
+  expect(scope.emitTurnTerminal).toHaveBeenCalledWith('om_first', 'cancelled', 'lark_message_recalled', undefined);
+  expect(scope.pendingMessages).toEqual([]);
+  expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+});
