@@ -82,6 +82,9 @@ export async function fetchMergeForwardItems(
   }
   const allItems: any[] = (detail?.items ?? []).map((item: any) => ({ ...item,
     ...(item.body ? { body: { ...item.body } } : {}) }));
+  // Cross-chat copies are limited to the parent response. No card repair
+  // by source ID or second representation, even for upgrade placeholders.
+  if (hasExternalCopies(allItems, rootMessageId)) return allItems;
   const interactiveItems = allItems.filter((m: any) => m?.msg_type === 'interactive');
 
   // card_link is only exposed by Format A. Capture links already present in the
@@ -179,6 +182,7 @@ export async function buildForwardedTree(
   initialDetailFormat?: InitialDetailFormat,
 ): Promise<{ nodes: ForwardedNode[]; extraResources: MessageResource[] }> {
   const allItems = await fetchMergeForwardItems(larkAppId, rootMessageId, initialDetail, initialDetailFormat);
+  const copiesOnly = hasExternalCopies(allItems, rootMessageId);
   const extraResources: MessageResource[] = [];
   const resourcesByKey = new Map<string, MessageResource & { fallbackMessageIds: string[] }>();
 
@@ -222,7 +226,7 @@ export async function buildForwardedTree(
       // the primary download ID: some forwards require it, while others return
       // 234003 until the owning leaf or enclosing forward ID is used.
       const subResources = extractResources(msg.msg_type ?? 'text', msg.body?.content ?? '');
-      const fallbackMessageIds = [...new Set([msg.message_id, parentId, ...ancestors])]
+      const fallbackMessageIds = copiesOnly ? [] : [...new Set([msg.message_id, parentId, ...ancestors])]
         .filter((id): id is string => typeof id === 'string' && !!id && id !== rootMessageId);
       for (const resource of subResources) {
         const key = `${resource.type}:${resource.key}`;
@@ -272,4 +276,9 @@ export async function expandMergeForward(
     logger.warn(`Failed to expand merge_forward ${messageId}: ${describeAxiosErr(err)}`);
     return { extraResources: [] };
   }
+}
+
+function hasExternalCopies(items: any[], rootId: string): boolean {
+  const chat = items.find(item => item?.message_id === rootId)?.chat_id;
+  return items.some(item => item?.chat_id !== chat);
 }

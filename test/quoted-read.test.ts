@@ -112,3 +112,33 @@ describe('quoted read execution', () => {
     expect(d.decorate).not.toHaveBeenCalled();
   });
 });
+
+describe('parent-scoped copies', () => {
+  const root = { message_id: 'om_root', chat_id: 'oc_current', msg_type: 'merge_forward', body: { content: '{}' } };
+  const nested = { ...root, message_id: 'om_nested', chat_id: 'oc_other', upper_message_id: 'om_root' };
+  const leaf = { ...nested, message_id: 'om_leaf', chat_id: 'oc_dm', msg_type: 'text', upper_message_id: 'om_nested' };
+  const options = { messageIds: ['om_root'], currentChatId: 'oc_current', raw: true, download: true, batch: false };
+  function fixture(items: unknown[]) {
+    return { ...deps(), getMessageDetail: vi.fn(async () => ({ items })),
+      isChatBlocked: (chat?: string) => chat !== 'oc_current', isCopyBlocked: (chat?: string) => chat === 'oc_strict' };
+  }
+  it('renders unordered nested copies but never grants a direct lookup', async () => {
+    const d = fixture([root, leaf, nested]);
+    const result = await readQuotedMessages('app', options, d);
+    expect(result.messages).toHaveLength(1);
+    expect(d.expandMergeForward).toHaveBeenCalledOnce();
+    await expect(readQuotedMessages('app', { ...options, messageIds: ['om_leaf'] }, fixture([leaf])))
+      .rejects.toMatchObject({ exitCode: 2 });
+  });
+  it.each([
+    [root, leaf], [root, nested, nested], [root, { ...nested, upper_message_id: 'om_nested' }],
+    [root, { ...nested, msg_type: 'text' }, leaf], [root, { ...nested, chat_id: 'oc_strict' }],
+    [root, { ...nested, chat_id: undefined }], [root, { ...nested, deleted: true }],
+    [{ ...root, message_id: 'om_wrong' }, nested],
+  ])('refuses unverifiable or forbidden copies before rendering', async (...items) => {
+    const d = fixture(items);
+    await expect(readQuotedMessages('app', options, d)).rejects.toMatchObject({ exitCode: 1 });
+    expect(d.expandMergeForward).not.toHaveBeenCalled();
+    expect(d.downloadResources).not.toHaveBeenCalled();
+  });
+});

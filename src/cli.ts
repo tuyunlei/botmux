@@ -85,7 +85,7 @@ import { EXCLUDE_DASHBOARD_HISTORY_ENV } from './core/history-read-options.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { runProtectedHostSessionToolRead } from './services/protected-session-tool-read.js';
-import { assertMessageOriginsAllowed, currentChatOriginBlocker, readQuotedMessages } from './cli/quoted-read.js';
+import { authorizeDetail, assertMessageOriginsAllowed, currentChatOriginBlocker, readQuotedMessages } from './cli/quoted-read.js';
 import { getQuotedMessageDetail } from './cli/quoted-render.js';
 import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir, userInfo } from 'node:os';
@@ -12921,7 +12921,7 @@ async function authorizeContextLookup(sid: string, appId: string, chatId: string
       { includeLegacy: !origin }),
   });
   if (guard.denied) {
-    console.error('Context Sharing: 当前查阅策略不允许读取这些消息。');
+    console.error('BotMux 本地读取规则限制 (Context Sharing): 当前查阅策略不允许读取这些消息。');
     process.exit(1);
   }
   return guard;
@@ -13051,7 +13051,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
         expandMergeForward: async (botId, messageId, parsed, numberer) => {
           const { detail, format } = await getQuotedMessageDetail(botId, messageId, getMessageDetail);
           if (detail?.items?.[0]?.message_id !== messageId) throw new Error('无法确认转发消息来源');
-          await assertMessageOriginsAllowed(detail.items, historyOriginBlocker);
+          await authorizeDetail(detail.items, messageId, s.chatId, historyOriginBlocker, lookup.isCopyBlocked);
           lookup.checkCurrent();
           return expandMergeForward(botId, messageId, parsed, numberer, detail, format);
         },
@@ -13214,6 +13214,7 @@ async function cmdQuoted(rest: string[]): Promise<void> {
         });
       },
       isChatBlocked: lookup.isChatBlocked,
+      isCopyBlocked: lookup.isCopyBlocked,
     });
     const result = await runProtectedHostSessionToolRead({ appId, sessionId: sid, chatId: quotedSession.chatId, work: read });
     lookup.checkCurrent();
