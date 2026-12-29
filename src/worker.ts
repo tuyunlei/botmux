@@ -49447,7 +49447,7 @@ async function flushPending(): Promise<void> {
     try { bridgeIngest(); } catch { /* best-effort */ }
   }
   const foregroundBoundaryAtEntry = serialClaude ? claudeForegroundBoundary : 0;
-  const foregroundReadyEdgesAtEntry = serialClaude ? promptReadyEdges : 0;
+  const readyEdgesAtEntry = promptReadyEdges;
   while (serialClaude && pendingMessages[0]
     && isolatedClaudeSteerAttempts.has(claudeSteerAttemptKey(pendingMessages[0]))) {
     const item = pendingMessages.shift()!;
@@ -53552,19 +53552,21 @@ async function flushPending(): Promise<void> {
     }
     // Dequeued and refused before its write edge (execution reconciliation).
     settleFailedTurnRewindOffQueue('refused before it reached the CLI', false);
-    // A fast provider final can restore readiness while the flush mutex is
-    // held. Consume that terminal edge after release, once, so the next exact
-    // FIFO turn cannot be stranded. A blocked flush writes zero items and never
-    // schedules itself again.
-    if (!flushRedriveQueued && pendingMessages.length > 0 && (redriveAfterUnwrittenVeto
-      || (((serialRemoteTurns || serialClaude)
-      && itemsWrittenInThisFlush > 0 && isPromptReady)
+    // An idle edge during async admission can retire the turn we meant to
+    // steer. Its nested flush hit the mutex. Re-enter normal FIFO admission
+    // once for that edge, never replay a write or manufacture readiness.
+    const missedReadyEdge = isPromptReady && readyEdgesAtEntry !== promptReadyEdges
+      && (serialClaude || (adapterSteerReady && !writeStartedInThisFlush
+        && !closeRequested && !cliRestartInProgress && backend === backendAtFlushStart
+        && cliSpawnGeneration === generationAtFlushStart));
+    if (!flushRedriveQueued && pendingMessages.length > 0 && (
+      redriveAfterUnwrittenVeto || missedReadyEdge
+      || ((serialRemoteTurns || serialClaude) && itemsWrittenInThisFlush > 0 && isPromptReady)
       || (serialClaude && (
         claudeForegroundBoundary !== foregroundBoundaryAtEntry
-        || (isPromptReady && foregroundReadyEdgesAtEntry !== promptReadyEdges)
         || (itemsWrittenInThisFlush > 0 && claudeSteerReceipts.every(receipt => receipt.status === 'held') && claudePromptMaySteer(pendingMessages[0]!))
         || (itemsDroppedInThisFlush > 0 && (foregroundReady || isPromptReady))
-      ))))) {
+      )))) {
       queueMicrotask(() => { void flushPending(); });
     }
     // A write that failed or stopped the batch skipped the post-write re-drive.
