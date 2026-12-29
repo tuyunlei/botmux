@@ -3651,14 +3651,39 @@ ipcRoute('POST', '/api/sessions/:sessionId/interaction-context', async (req, res
   const { observeInteractionContext } = await import('./interaction-context.js');
   const { evaluateAskAnswerTalk } = await import('../im/lark/event-dispatcher.js');
   try {
-    const result = observeInteractionContext({ trustedHost: true, daemonAppId: cachedLarkAppId, sessionId: params.sessionId, body }, {
+    const app = cachedLarkAppId;
+    const observe = () => observeInteractionContext({ trustedHost: true, daemonAppId: app, sessionId: params.sessionId, body }, {
       findActive(id) {
         const ds = findActiveBySessionId(id);
-        return ds ? { ...ds.session, larkAppId: ds.larkAppId, chatType: ds.chatType } : undefined;
+        return ds && ds.larkAppId === app && (!ds.chatId || ds.chatId === ds.session.chatId)
+          ? { ...ds.session, chatType: ds.chatType } : undefined;
       },
       canTalk: evaluateAskAnswerTalk,
     });
-    return jsonRes(res, result.status, result.body);
+    const result = observe();
+    const origin = result.body.context;
+    if (origin?.chatType !== 'group') return jsonRes(res, result.status, result.body);
+    const member = await groupsStore.botInChat(app, origin.chatId);
+    if (member === undefined) throw new Error('unknown membership');
+    if (!member) return jsonRes(res, 403, { ok: false, error: 'bot_not_in_chat' });
+    // A chat session has no fixed root. Check the requested reply address
+    // against Feishu instead of treating the empty session root as a wildcard.
+    const root = (body as { replyRootMessageId?: string | null }).replyRootMessageId;
+    if (origin.scope === 'chat' && root) {
+      const detail = await getMessageDetail(app, root, { userCardContent: false, timeoutMs: 10_000 });
+      const item = detail?.items?.[0];
+      if (item?.message_id !== root || item.chat_id !== origin.chatId || item.deleted
+        || item.parent_id || (item.root_id && item.root_id !== root)) {
+        return jsonRes(res, 409, { ok: false, error: 'reply_root_mismatch' });
+      }
+    }
+    const current = observe();
+    const now = current.body.context;
+    if (!now || now.chatType !== origin.chatType || now.chatId !== origin.chatId
+      || now.scope !== origin.scope || now.rootMessageId !== origin.rootMessageId) {
+      return jsonRes(res, 409, { ok: false, error: 'interaction_origin_unavailable' });
+    }
+    return jsonRes(res, current.status, { ...current.body, context: { ...now, replyRootMessageId: root } });
   } catch {
     return jsonRes(res, 503, { ok: false, error: 'interaction_context_unavailable' });
   }

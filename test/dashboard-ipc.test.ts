@@ -16748,6 +16748,8 @@ describe('PUT /api/bot-card-prefs — unified card tool visibility', () => {
 
 describe('host interaction context observation', () => {
   it('authenticates the real IPC route and reads current native talk policy', async () => {
+    const membership = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
+    const detail = vi.spyOn(larkClient, 'getMessageDetail');
     const app = 'cli_interaction_test';
     const sessionId = 'interaction-session';
     registerBot({ larkAppId: app, larkAppSecret: 'fixture-secret', allowedUsers: ['ou_owner'] });
@@ -16762,7 +16764,7 @@ describe('host interaction context observation', () => {
       setLarkAppId(app); setIpcAuthSecret(TEST_IPC_SECRET);
       handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
       const path = `/api/sessions/${sessionId}/interaction-context`;
-      const body = JSON.stringify({ larkAppId: app, chatId: 'oc_forged', ownerOpenId: 'ou_forged' });
+      let body = JSON.stringify({ larkAppId: app, chatId: 'oc_forged', ownerOpenId: 'ou_forged' });
       const denied = await requestJson(handle.port, path, { method: 'POST', body });
       expect(denied.status).toBe(401);
       const query = () => requestJson(handle!.port, path, { method: 'POST', body,
@@ -16775,7 +16777,30 @@ describe('host interaction context observation', () => {
       getBot(app).resolvedAllowedUsers = ['ou_other'];
       expect((await query()).json.context.canTalk).toBe(false);
       expect(permitted.bodyText).not.toContain('forged');
-    } finally { workerPool.setActiveSessionsRegistry(previous ?? new Map()); }
+      const ds = workerPool.findActiveBySessionId(sessionId)!;
+      delete ds.session.ownerOpenId;
+      expect((await query()).json.context).toMatchObject({ ownerOpenId: null, actorOpenId: null, canTalk: false });
+      expect(membership).toHaveBeenCalledWith(app, 'oc_origin');
+      membership.mockResolvedValueOnce(false).mockResolvedValueOnce(undefined);
+      expect((await query()).status).toBe(403);
+      expect((await query()).status).toBe(503);
+      ds.session.scope = 'chat';
+      body = JSON.stringify({ larkAppId: app, replyRootMessageId: 'om_topic' });
+      const root = { message_id: 'om_topic', chat_id: 'oc_origin' };
+      for (const change of [{ chat_id: 'oc_wrong' }, { message_id: 'om_wrong' }, { root_id: 'om_parent' },
+        { parent_id: 'om_parent' }, { deleted: true }]) {
+        detail.mockResolvedValueOnce({ items: [{ ...root, ...change }] });
+        expect((await query()).status).toBe(409);
+      }
+      detail.mockResolvedValueOnce({ items: [root] });
+      expect((await query()).json.context).toMatchObject({ rootMessageId: null, replyRootMessageId: 'om_topic' });
+      membership.mockImplementationOnce(async () => { ds.session.chatId = 'oc_changed'; return true; });
+      body = JSON.stringify({ larkAppId: app });
+      expect((await query()).status).toBe(409);
+    } finally {
+      membership.mockRestore(); detail.mockRestore();
+      workerPool.setActiveSessionsRegistry(previous ?? new Map());
+    }
   });
 });
 
