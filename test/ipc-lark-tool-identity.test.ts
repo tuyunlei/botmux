@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import * as workerPool from '../src/core/worker-pool.js';
+import * as peerProcesses from '../src/core/loopback-peer-process.js';
 import * as attestation from '../src/core/current-actor-attestation.js';
 import * as bots from '../src/bot-registry.js';
 import * as identities from '../src/im/lark/identity-cache.js';
@@ -65,13 +66,14 @@ beforeEach(async () => {
   platformAuthorizationContinuation.resetForTest();
   dir = mkdtempSync(join(tmpdir(), 'ipc-lark-tool-')); previousDataDir = config.session.dataDir; config.session.dataDir = dir;
   binding = prepareLarkToolEnv({ env: { PATH: '/usr/bin:/bin' }, dataDir: dir, sessionId: 'tool-session', appId: 'cli_bound' });
+  const birth = readAttestedProcessStartIdentity(process.pid);
   session = {
     session: { sessionId: 'tool-session', status: 'active', replyTargets: { om_turn: { senderOpenId: 'ou_sender' } } },
     larkAppId: 'cli_bound', chatId: 'oc_chat', chatType: 'p2p', worker: { pid: process.pid, killed: false }, workerGeneration: 1,
     localProcessAttestation: { backendType: 'pty', workerGeneration: 1,
-      cliPid: process.pid, cliProcStart: readProcessStartIdentity(process.pid) },
+      cliPid: process.pid, cliProcStart: birth },
     managedTurnOrigin: { turnId: 'om_turn', capability: 'cap', callerOpenId: 'ou_sender',
-      preexistingProcessIdentities: [`${process.pid}:${readProcessStartIdentity(process.pid)}`] },
+      preexistingProcessIdentities: [`${process.pid}:${birth}`] },
   };
   // This fixture names the current process as its attested CLI root. Resolve
   // that peer directly; the cross-process cases below restore the real scan.
@@ -99,6 +101,14 @@ async function request(mode: string, accessKey = binding.accessKey) {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': accessKey },
     body: JSON.stringify({ mode }),
   });
+}
+function useSchedulePlatform(platform: 'linux' | 'darwin') {
+  // Switching process.platform does not install procfs or libproc. Keep the
+  // real test process birth identity when simulating the other OS.
+  if (platform === process.platform) return;
+  const birth = readAttestedProcessStartIdentity(process.pid);
+  vi.spyOn(peerProcesses, 'readProcStart').mockImplementation(pid => pid === process.pid ? birth : undefined);
+  vi.spyOn(process, 'platform', 'get').mockReturnValue(platform);
 }
 function useCurrentProcessPeerFixture() {
   const procStart = readAttestedProcessStartIdentity(process.pid);
@@ -639,14 +649,14 @@ describe('session application identity route', () => {
     ['linux', 'schedule-private:a1b2c3d4:run'], ['darwin', 'schedule-private:a1b2c3d4:run'],
   ] as const)(
     'serves an ownerless schedule child through its exact-turn tool actor on %s at %s', async (platform, chatId) => {
-    vi.spyOn(process, 'platform', 'get').mockReturnValue(platform);
+    useSchedulePlatform(platform);
     session.chatId = chatId;
     session.session.chatId = chatId;
     const turnId = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
     session.managedTurnOrigin = {
       ...session.managedTurnOrigin,
       turnId,
-      preexistingProcessIdentities: [`${process.pid}:${readProcessStartIdentity(process.pid)}`],
+      preexistingProcessIdentities: [`${process.pid}:${session.localProcessAttestation.cliProcStart}`],
     };
     delete session.managedTurnOrigin.callerOpenId;
     session.scheduledTurnCallers = undefined;
@@ -665,12 +675,12 @@ describe('session application identity route', () => {
   });
   it.each(['linux', 'darwin'] as const)(
     'rejects when an ownerless child tool actor changes during credential resolution on %s', async platform => {
-    vi.spyOn(process, 'platform', 'get').mockReturnValue(platform);
+    useSchedulePlatform(platform);
     const turnId = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
     session.managedTurnOrigin = {
       ...session.managedTurnOrigin,
       turnId,
-      preexistingProcessIdentities: [`${process.pid}:${readProcessStartIdentity(process.pid)}`],
+      preexistingProcessIdentities: [`${process.pid}:${session.localProcessAttestation.cliProcStart}`],
     };
     delete session.managedTurnOrigin.callerOpenId;
     session.scheduledToolActors = new Map([[turnId, {
@@ -850,6 +860,13 @@ describe('session application identity route', () => {
       ['sheets:spreadsheet:read'], 'ou_sender', expect.any(Function), undefined);
     const ready = await post('auth-status', { requestId: request.requestId });
     expect(await ready.json()).toEqual({ ok: true, status: 'ready' });
+  });
+  it.each(['chat', 'thread'])('does not grant personal credentials to an ownerless group %s without a caller', async scope => {
+    session.chatType = 'group';
+    Object.assign(session.session, { scope, chatId: session.chatId, rootMessageId: scope === 'thread' ? 'om_root' : '' });
+    delete session.managedTurnOrigin.callerOpenId;
+    expect((await request('user')).status).toBe(403);
+    expect(tokens.resolveUserToken).not.toHaveBeenCalled();
   });
   it('requires the current user’s grant and never uses the machine account', async () => {
     vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
