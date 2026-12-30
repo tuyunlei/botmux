@@ -126,6 +126,15 @@ function accessTurns<Result>(
         payload TEXT NOT NULL,
         PRIMARY KEY (session_id, turn_id)
       );
+      CREATE TABLE IF NOT EXISTS sent_replies (
+        app_id TEXT NOT NULL, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL, chat_id TEXT NOT NULL, root_id TEXT NOT NULL,
+        sent_at INTEGER NOT NULL, format TEXT NOT NULL, kind TEXT NOT NULL,
+        editable INTEGER NOT NULL, feedback INTEGER NOT NULL, custom INTEGER NOT NULL,
+        recalled INTEGER NOT NULL DEFAULT 0, edited_text TEXT,
+        PRIMARY KEY(app_id,message_id)
+      );
+      CREATE INDEX IF NOT EXISTS sent_replies_session ON sent_replies(session_id,message_id);
       CREATE TABLE IF NOT EXISTS closed_sessions (session_id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS pending_native (
         session_id TEXT NOT NULL,
@@ -139,6 +148,45 @@ function accessTurns<Result>(
   } finally {
     db.close();
   }
+}
+
+export interface SentReply {
+  appId: string; messageId: string; sessionId: string; turnId: string; chatId: string;
+  rootId: string; sentAt: number; format: 'card' | 'text' | 'post'; kind: TurnSendKind;
+  editable: boolean; feedback: boolean; custom: boolean;
+}
+
+export function recordSentReply(dir: string, r: SentReply): void {
+  accessTurns(dir, true, db => db.prepare(`
+    INSERT INTO sent_replies(app_id,message_id,session_id,turn_id,chat_id,root_id,sent_at,format,kind,editable,feedback,custom)
+    SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM closed_sessions WHERE session_id=?)
+    ON CONFLICT(app_id,message_id) DO UPDATE SET kind='final',editable=excluded.editable,feedback=excluded.feedback
+    WHERE session_id=excluded.session_id AND turn_id=excluded.turn_id AND chat_id=excluded.chat_id
+      AND root_id=excluded.root_id AND format=excluded.format AND custom=excluded.custom
+      AND kind='progress' AND excluded.kind='final' AND recalled=0`)
+    .run(r.appId,r.messageId,r.sessionId,r.turnId,r.chatId,r.rootId,r.sentAt,r.format,r.kind, +r.editable, +r.feedback, +r.custom, r.sessionId));
+}
+
+export function sentReply(dir: string, appId: string, messageId: string) {
+  if (!existsSync(databasePath(dir))) return;
+  return accessTurns(dir, false, db => {
+    if (!hasSentReplies(db)) return;
+    const row = db.prepare(`SELECT session_id AS sessionId,turn_id AS turnId,chat_id AS chatId,root_id AS rootId,
+      format,kind,editable,feedback,custom,recalled,edited_text IS NOT NULL AS edited FROM sent_replies WHERE app_id=? AND message_id=?`)
+      .get(appId,messageId) as (Omit<SentReply,'appId'|'messageId'|'sentAt'|'feedback'|'editable'|'custom'> &
+        { editable: number; feedback: number; custom: number; edited: number; recalled: number }) | undefined;
+    return row;
+  });
+}
+
+function hasSentReplies(db: DatabaseSyncLike) {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sent_replies'").get();
+}
+
+// Keep the original event and final delivery evidence immutable.
+export function correctSentReply(dir: string, appId: string, messageId: string, text: string | null): void {
+  accessTurns(dir, true, db => db.prepare(`UPDATE sent_replies SET recalled=?, edited_text=?
+    WHERE app_id=? AND message_id=? AND recalled=0`).run(+(text === null),text === null ? null : publicMessageText(text),appId,messageId));
 }
 
 function inTransaction(db: DatabaseSyncLike, operation: () => void): void {
@@ -613,6 +661,8 @@ export function cleanupSessionTurns(dataDir: string, sessionId: string): void {
 
 function purgeClosedSession(db: DatabaseSyncLike, sessionId: string): void {
   db.prepare('INSERT OR IGNORE INTO closed_sessions VALUES (?)').run(sessionId);
+  // Keep tombstones to reject late feedback after session cleanup.
+  db.prepare('DELETE FROM sent_replies WHERE session_id=? AND recalled=0').run(sessionId);
   db.prepare('DELETE FROM events WHERE session_id = ?').run(sessionId);
   db.prepare('DELETE FROM pending_inbound WHERE session_id = ?').run(sessionId);
   db.prepare('DELETE FROM pending_native WHERE session_id = ?').run(sessionId);
@@ -627,6 +677,8 @@ export function reconcileClosedSessionTurns(dataDir: string, closedIds: Readonly
       SELECT DISTINCT session_id FROM events
       UNION
       SELECT DISTINCT session_id FROM pending_native
+      UNION
+      SELECT DISTINCT session_id FROM sent_replies WHERE recalled=0
     `).all() as { session_id: string }[];
     for (const { session_id: sessionId } of sessions) {
       if (closedIds.has(sessionId)) purgeClosedSession(db, sessionId);
@@ -716,6 +768,8 @@ export function readSessionTurns(dataDir: string, sessionId: string, since: numb
       FROM page JOIN events ON events.session_id = ? AND events.turn_id = page.turn_id
       ORDER BY page.last_seq, events.seq
     `).all(sessionId, since, limit, sessionId) as StoredEvent[];
+    const correction = hasSentReplies(db) ? db.prepare(`SELECT recalled,edited_text FROM sent_replies
+      WHERE session_id=? AND message_id=? AND turn_id=? AND (recalled=1 OR edited_text IS NOT NULL)`) : undefined;
     for (const row of rows) {
       let turn = turns.at(-1);
       if (turn?.turnId !== row.turn_id) {
@@ -728,7 +782,11 @@ export function readSessionTurns(dataDir: string, sessionId: string, since: numb
         if (!turn.inbound.length) turn.at = row.at;
         turn.inbound.push(event.inbound);
       }
-      else if ('reply' in event) turn.replies.push(event.reply);
+      else if ('reply' in event) {
+        const display = correction?.get(sessionId,event.reply.messageId,row.turn_id) as { recalled: number; edited_text: string } | undefined;
+        if (display) event.reply.text = display.recalled ? '[已撤回]' : display.edited_text;
+        turn.replies.push(event.reply);
+      }
       else turn.anchor = event.anchor;
     }
   });

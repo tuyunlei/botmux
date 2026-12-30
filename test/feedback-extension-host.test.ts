@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, unlinkSync } from 'node:fs';
+import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -48,7 +48,9 @@ async function fixture() {
   const extensions = await FeedbackExtensionStore.open(directory);
   dispose.push(() => { source.close(); extensions.close(); rmSync(directory, { recursive: true, force: true }); });
   mock.source = source;
-  const initial = await readFeedbackExtensionConfig(directory);
+  // A macOS hostname may contain dots, which are not hook identifiers.
+  const initial = { ...await readFeedbackExtensionConfig(directory), hostId: 'fixture-host' };
+  writeFileSync(join(directory, 'feedback-extensions.json'), JSON.stringify(initial));
   await saveFeedbackExtensionConfig(directory, initial.version, {
     ...initial, actions: [{ id: 'help', label: 'Help', hookId: 'hook' }],
     hooks: [{ id: 'hook', version: 1, protocolVersion: 1, hostId: initial.hostId, command: ['/bin/echo'],

@@ -25,7 +25,7 @@ const TURN = 'om_turn_1';
 
 interface Run { msgType: string; content: any; path: string; stdout: any; stderr: string; raw: string }
 
-function runSend(input: { args: string[]; bot?: Record<string, unknown>; expectStatus?: number; env?: Record<string, string>; dataFiles?: Record<string, unknown> }): Run {
+function runSend(input: { args: string[]; correct?: boolean; bot?: Record<string, unknown>; expectStatus?: number; env?: Record<string, string>; dataFiles?: Record<string, unknown> }): Run {
   const root = mkdtempSync(join(tmpdir(), 'botmux-send-format-'));
   const dataDir = join(root, 'data');
   try {
@@ -59,7 +59,7 @@ function runSend(input: { args: string[]; bot?: Record<string, unknown>; expectS
         },
       },
     });
-    const result = spawnSyncTsScript(fixture, ['send', ...input.args], {
+    const options = {
       cwd: repoRoot,
       env: {
         PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir,
@@ -68,8 +68,9 @@ function runSend(input: { args: string[]; bot?: Record<string, unknown>; expectS
         BOTMUX_TEST_CAPTURE_HTTP: '1',
         ...input.env,
       },
-      encoding: 'utf8', timeout: 60_000,
-    });
+      encoding: 'utf8' as const, timeout: 60_000,
+    };
+    const result = spawnSyncTsScript(fixture, ['send', ...input.args], options);
     const stdout = String(result.stdout);
     expect(result.status, String(result.stderr) + stdout).toBe(input.expectStatus ?? 0);
     if ((input.expectStatus ?? 0) !== 0) {
@@ -80,6 +81,24 @@ function runSend(input: { args: string[]; bot?: Record<string, unknown>; expectS
     expect(captured.length, stdout).toBe(1);
     const { body, path } = captured[0];
     const json = stdout.split('\n').reverse().find(line => line.startsWith('{"success"'));
+    if (input.correct) {
+      const { messageId } = JSON.parse(json!);
+      const env = { ...options.env, BOTMUX_TEST_MESSAGE_PLACEMENTS: JSON.stringify({
+        [messageId]: { chat_id: CHAT, msg_type: body.msg_type, deleted: false, sender: { id: APP, sender_type: 'app' },
+          body: { content: body.content } },
+      }) };
+      const invoke = (args: string[], stdin?: string) => spawnSyncTsScript(fixture, args, { ...options, env, input: stdin });
+      const edited = invoke(['message', 'edit', '--message-id', messageId], 'corrected text');
+      expect(edited.status, String(edited.stderr)).toBe(0);
+      expect(edited.stdout).toContain('"method":"PUT"');
+      expect(edited.stdout).toContain('corrected text');
+      const withdrawn = invoke(['message', 'recall', '--message-id', messageId]);
+      expect(withdrawn.status, String(withdrawn.stderr)).toBe(0);
+      expect(withdrawn.stdout).toContain('"method":"DELETE"');
+      const late = invoke(['message', 'edit', '--message-id', messageId, 'late']);
+      expect(late.status).not.toBe(0);
+      expect(late.stdout).not.toContain('"method":"PUT"');
+    }
     return {
       msgType: body.msg_type, content: JSON.parse(body.content), path,
       stdout: json ? JSON.parse(json) : undefined, stderr: String(result.stderr), raw: stdout,
@@ -92,6 +111,10 @@ function runSend(input: { args: string[]; bot?: Record<string, unknown>; expectS
 const AUTO = { chatSendFormat: { [CHAT]: 'auto' } };
 
 describe('botmux send with sendFormat auto', () => {
+  it('edits a real send via stdin and recalls it across CLI restarts', () => {
+    runSend({ args: ['--no-mention', '--no-quote', '--format', 'text', 'first'], env: { BOTMUX_TEST_ECHO_SEND: '1' }, correct: true });
+  }, 60000);
+
   it('keeps the card by default', () => {
     const run = runSend({ args: ['--no-mention', '好，我查一下。'] });
     expect(run.msgType).toBe('interactive');

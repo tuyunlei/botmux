@@ -9,8 +9,8 @@ import { effectiveWebhookDestinations, type FeedbackEventEnvelope, type Feedback
 import { validateFeedbackEventCursor, type FeedbackEventCursor, type SequencedFeedbackEvent } from './feedback-event-stream.js';
 import { feedbackDeliveryContext } from './feedback-extension-store.js';
 
-type Input<Method extends keyof FeedbackStore> = Parameters<FeedbackStore[Method]>[0];
-type Output<Method extends keyof FeedbackStore> = Awaited<ReturnType<FeedbackStore[Method]>>;
+type Input<Method extends keyof FeedbackStore> = Parameters<NonNullable<FeedbackStore[Method]>>[0];
+type Output<Method extends keyof FeedbackStore> = Awaited<ReturnType<NonNullable<FeedbackStore[Method]>>>;
 type Row = QueryResultRow;
 const stableId = (prefix: string, ...parts: string[]) => `${prefix}_${createHash('sha256').update(JSON.stringify(parts)).digest('hex')}`;
 const hash = (content: string) => `sha256:${createHash('sha256').update(content).digest('hex')}`;
@@ -274,6 +274,9 @@ class PostgresFeedbackStore implements FeedbackStore {
       await this.event(client, { eventId: stableId('evt', 'feedback.revised', row.feedback_id), type: 'feedback.revised', version: 1, time: row.created_at, data }, row.feedback_id, input.webhookDestinations ?? decode(delivery.webhook_destinations_json) ?? []);
       return { status: previous ? 'revised' : 'accepted', feedback: feedback(row)! };
     });
+  }
+  async hasFeedbackForDelivery(deliveryId: string): Promise<boolean> {
+    return (await this.pool.query('SELECT 1 FROM feedback_revisions WHERE delivery_id=$1 LIMIT 1', [deliveryId])).rows.length > 0;
   }
   async listFeedbackRevisions(deliveryId: string, operator: string): Promise<Output<'listFeedbackRevisions'>> {
     return (await this.pool.query('SELECT * FROM feedback_revisions WHERE delivery_id=$1 AND operator_subject_id=$2 ORDER BY revision', [deliveryId, operator])).rows.map(row => feedback(row)!);

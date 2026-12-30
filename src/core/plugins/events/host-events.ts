@@ -27,7 +27,7 @@ export type HostEventRequest =
     turnId: string; dispatchAttempt?: number; status?: string; completedAtMs?: number; sourceMessageId?: string;
   }
   | {
-    op: 'delivery'; appId: string; operation: 'send' | 'update'; messageId: string;
+    op: 'delivery'; appId: string; operation: 'send' | 'update' | 'recall'; messageId: string;
     chatId?: string; threadId?: string; parentId?: string; operationId?: string;
     revision?: string | number; messageType?: string; content?: string;
     needsAttentionFrom?: string; responseKind?: TurnSendKind; correlation?: Correlation;
@@ -144,7 +144,7 @@ export function parseHostEventRequest(raw: unknown): HostEventRequest | undefine
     return raw as HostEventRequest;
   }
   if (raw.op === 'delivery') {
-    if (!['send', 'update'].includes(raw.operation as string) || !text(raw.messageId)
+    if (!['send', 'update', 'recall'].includes(raw.operation as string) || !text(raw.messageId)
       || !optional(raw.chatId, text) || !optional(raw.threadId, text) || !optional(raw.parentId, text)
       || !optional(raw.operationId, text) || !optional(raw.messageType, text)
       || !optional(raw.revision, value => text(value) || count(value))

@@ -78,6 +78,14 @@ describe('transport observer', () => {
     expect(order).toEqual(['record:send:oc_fixture_chat', 'written', 'caller']);
   });
 
+  it('routes a confirmed DELETE to mirrors with the original message id', async () => {
+    const { base } = fakeAxios(() => ({ status: 200, data: { code: 0 } }));
+    const records: LarkExchange[] = [];
+    cleanup.push(onLarkExchange(record => { records.push(record); }));
+    await wrapLarkHttpInstance(appId, base).request({ method: 'delete', url: '/open-apis/im/v1/messages/om_reply' });
+    expect(records).toMatchObject([{ operation: 'recall', messageId: 'om_reply' }]);
+  });
+
   it('does not record a write Feishu refused, and still throws it to the caller', async () => {
     const { base } = fakeAxios(() => ({ status: 400, data: { code: 230011, msg: 'recalled' } }));
     const records: LarkExchange[] = [];

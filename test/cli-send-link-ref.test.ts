@@ -1,3 +1,4 @@
+import { recordSentReply } from '../src/services/session-turns.js';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -76,6 +77,9 @@ function fixtureRoot(options: {
       },
     } : {}),
   } });
+  recordSentReply(dataDir, { appId: 'cli_test', sessionId: sessionId, chatId: 'oc_test', rootId: 'om_root',
+    messageId: 'om_existing', turnId: 'previous', sentAt: Date.now(), kind: 'progress', format: 'card',
+    editable: false, feedback: false, custom: true });
   return { root, dataDir, relayDir, sessionId, turnId };
 }
 

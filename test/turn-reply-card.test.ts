@@ -1,3 +1,4 @@
+import { correctSentReply, recordSentReply } from '../src/services/session-turns.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -75,6 +76,22 @@ describe('one reply card per turn', () => {
     await store.prepare(key, input);
   });
   afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  it.each(['corrected', null])('never replays the original final after a display change %s', async text => {
+    const { messageId } = await store.update(key, finalEvent(), io);
+    recordSentReply(dir, { ...key, appId: key.larkAppId, ...input, messageId: messageId!,
+      sentAt: Date.now(), kind: 'final', format: 'card', editable: true, feedback: false, custom: false });
+    correctSentReply(dir, key.larkAppId, messageId!, text);
+    const patch = vi.fn();
+    const reopened = new TurnReplyCardStore(dir);
+    await reopened.settleProcess(key, 'strip', { ...io, render: () => 'stale', patch, recall: vi.fn() });
+    expect(patch).not.toHaveBeenCalled();
+    const final = reopened.read(key);
+    expect(final?.finalDelivered).toBe(true);
+    expect(final?.finalCard).toBe(finalEvent().card);
+    await reopened.update(key, finalEvent(), io);
+    expect(io.send).toHaveBeenCalledTimes(1);
+  });
 
   it('only repaints a live card on quiet transitions, never creates or reopens one', async () => {
     const quiet = { kind: 'phase', phase: 'waiting', existingOnly: true } as const;
