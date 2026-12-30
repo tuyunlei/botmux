@@ -626,6 +626,11 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // out at durable-wait and at normal child exit under shard contention.
   // Keep both deadlines intact and let the parallel pool drain first.
   'test/guard-adequacy-224a.test.ts',
+  // Run 52744400389: under parallel load the first Codex worker missed
+  // its IPC deadline and the four-worker env suite missed its CLI launch.
+  // Keep the latter's internal concurrency and both 30s deadlines intact.
+  'test/worker-codex-startup-readiness.integration.test.ts',
+  'test/worker-trigger-env.integration.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))
