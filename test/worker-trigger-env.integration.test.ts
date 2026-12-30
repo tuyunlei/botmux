@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,6 +11,14 @@ import type { DaemonToWorker } from '../src/types.js';
 
 it('injects separate request keys into concurrent harnesses and keeps the default for ordinary sessions', async () => {
   const root = mkdtempSync(join(tmpdir(), 'botmux-trigger-env-worker-'));
+  // Start the private server before concurrent pane probes. It must inherit
+  // the same platform default as a server started by one of these workers.
+  const socket = 'env-' + randomUUID().slice(0, 8);
+  const platformEnv = { ...process.env, BOTMUX_TMUX_SOCKET: socket, PROVIDER_API_KEY: 'fixture-platform' };
+  const tmux = (...args: string[]) => execFileSync('tmux', ['-L', socket, ...args], {
+    stdio: 'ignore', env: platformEnv,
+  });
+  tmux('new-session', '-d', '-s', 'keepalive', 'sleep 90');
   const fixtures = ([
     ['codex', 'fixture-tenant-a'],
     ['codex', 'fixture-tenant-b'],
@@ -31,8 +40,8 @@ setInterval(() => {}, 1000);
 `, { mode: 0o700 });
     const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
       cwd: resolve('.'), stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      env: { ...process.env, HOME: home, CODEX_HOME: join(home, '.codex'), SESSION_DATA_DIR: home,
-        PROVIDER_API_KEY: 'fixture-platform', BOTMUX_TIME_SCALE: '0.05' },
+      env: { ...platformEnv, HOME: home, CODEX_HOME: join(home, '.codex'), SESSION_DATA_DIR: home,
+        BOTMUX_TIME_SCALE: '0.05' },
     });
     const logs: string[] = [];
     child.on('message', message => logs.push(JSON.stringify(message)));
@@ -55,7 +64,7 @@ setInterval(() => {}, 1000);
         await new Promise(done => setTimeout(done, 50));
       }
       const launch = invocations()[0];
-      expect(launch, logs.join('\n')).toBeDefined();
+      expect(launch, [`exit=${child.exitCode} signal=${child.signalCode}`, ...logs].join('\n')).toBeDefined();
       expect(launch?.key).toBe(key ?? 'fixture-platform');
       if (key) {
         expect(launch?.argv.join('\n')).not.toContain(key);
@@ -68,6 +77,7 @@ setInterval(() => {}, 1000);
       const timer = setTimeout(() => { void killProcessTree(child); }, 3000);
       try { await exited; } finally { clearTimeout(timer); }
     }));
+    tmux('kill-server');
     rmSync(root, { recursive: true, force: true });
   }
 }, 45_000);
