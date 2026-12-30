@@ -9,6 +9,7 @@
  * one canary while the server is down, bounded backoff, a few restarts at a
  * time once it is up, one card per topic patched in place, one owner summary.
  */
+import { restartInterruptionNotice } from '../src/services/restart-interruption.js';
 import { describe, expect, it } from 'vitest';
 import {
   BackendOutageCoordinator,
@@ -354,16 +355,17 @@ describe('BackendOutageCoordinator', () => {
   });
 
   it('folds notices into the card and absorbs start failures of members still recovering', async () => {
+    const notice = restartInterruptionNotice({ turnOpen: true, tasks: [] }, { cliName: 'Codex', noteDelivered: true });
     const h = harness({ serverUp: true });
     h.lose('s1', { turnInFlight: true });
     expect(h.coordinator.onStartupFailure('s1', 'tmux new-session failed: no server running')).toBe(true);
     await h.clock.advance(3_000);
-    expect(h.coordinator.absorbNotice('s1', '⚠️ 会话刚刚重启，重启前的工作被中断：上一轮还没做完。已提醒 Codex 检查后继续。')).toBe(true);
+    expect(h.coordinator.absorbNotice('s1', notice)).toBe(true);
     h.settleRestart('s1', 'succeeded');
     await h.clock.advance(0);
     await h.coordinator.cardsSettled();
     expect(h.view('s1').state).toBe('recovered');
-    expect(h.view('s1').notices).toEqual(['⚠️ 会话刚刚重启，重启前的工作被中断：上一轮还没做完。已提醒 Codex 检查后继续。']);
+    expect(h.view('s1').notices).toEqual([notice]);
     expect(h.cardsPerSession().get('s1')).toBe(1);
     // Not a member: nothing absorbed.
     expect(h.coordinator.absorbNotice('s9', 'x')).toBe(false);

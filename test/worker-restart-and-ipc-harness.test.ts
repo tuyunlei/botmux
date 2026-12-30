@@ -149,6 +149,7 @@ describe('Worker TraeX restart interruption scan', () => {
     expect(live.events.filter(event => event.kind === 'user').map(event => event.sourceTurnId)).toEqual(['first', 'next']);
     f.scan();
     expect(f.scope.pendingRestartInterruption).toEqual({ turnOpen: true, tasks: [] });
+    expect(f.scope.log).toHaveBeenCalledWith('Resume scan results: turnOpen=true, backgroundTasks=[]');
     expect(f.scope.restartInterruptionScanBeforeMs).toBeUndefined();
   });
 

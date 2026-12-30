@@ -22,6 +22,9 @@ import {
   hasDeliveredFinalBridgeMarker,
   type BridgeSendMarker,
 } from '../src/services/bridge-fallback-gate.js';
+import { createAntigravityAdapter } from '../src/adapters/cli/antigravity.js';
+import { IdleDetector } from '../src/utils/idle-detector.js';
+import { ProgramStatusFramingStream } from '../src/utils/program-status-parser.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { clearAntigravityTranscriptTurnState } from '../src/services/antigravity-transcript.js';
 import { isProviderRecoveryCli } from '../src/services/provider-recovery-policy.js';
@@ -899,6 +902,122 @@ describe('worker quiet tick Antigravity executor error integration', () => {
     const maybeFlush = loadWorkerFunction<() => void>('maybeFlushAntigravityTrailingFinalOnQuietTick', scope);
     return { scope, queue, consumedKeys, drainedTerminals, maybeFlush };
   }
+
+  function rootHarness(logContent = '', pendingWork = false) {
+    const h = buildQuietTickHarness({
+      sessionId: 'root', turnId: 'turn-A', inputText: 'private request', markTimeMs: 1_700_000_000_000,
+      logContent, pendingWork,
+    });
+    const detector = new IdleDetector(createAntigravityAdapter('/bin/agy'));
+    detector.reset({ inputCycle: true });
+    const { scope } = h;
+    Object.assign(scope, {
+      idleDetector: detector, programStatusStream: new ProgramStatusFramingStream(),
+      lastStructuredDrainReadKind: 'read',
+      isPiSubmitReadyEvent: () => false, traexQuestionBlockReported: () => false,
+      noteAntigravityWorkingOwner: loadWorkerFunction('noteAntigravityWorkingOwner', scope),
+      noteAntigravityRootStatus: loadWorkerFunction('noteAntigravityRootStatus', scope),
+      holdStructuredStartLeasesWhileProgramStatusBusy: () => {},
+      turnTerminalEmitted: () => false, currentTurnHasFinalEvidence: () => false,
+      captureBackendScreen: () => '>\n? for shortcuts',
+    });
+    const onData = loadWorkerFunction<(chunk: string) => void>('onPtyData', scope);
+    const feed = (...states: string[]) => onData(states.map(state => `\x1b]7501;state=${state}\x07`).join(''));
+    return { ...h, feed, detector };
+  }
+
+  it.each(['error', 'error → idle'])('settles working → %s only after drain, once without retry', sequence => {
+    const h = rootHarness();
+    h.feed('working', 'error:msg=' + Buffer.from('private error').toString('base64'));
+    if (sequence.endsWith('idle')) h.feed('idle');
+    expect(h.drainedTerminals).toEqual([]);
+    h.scope.lastStructuredDrainReadKind = 'skip';
+    h.maybeFlush();
+    expect(h.drainedTerminals).toEqual([]);
+    h.scope.lastStructuredDrainReadKind = 'idle';
+    h.scope.codexBridgePendingTail = '{';
+    h.maybeFlush();
+    expect(h.drainedTerminals).toEqual([]);
+    h.scope.codexBridgePendingTail = '';
+    h.maybeFlush();
+    h.maybeFlush();
+    expect(h.drainedTerminals).toEqual([expect.objectContaining({
+      turnId: 'turn-A', status: 'failed', errorCode: 'antigravity_root_error', retryable: false,
+    })]);
+    expect(h.scope.log).toHaveBeenCalledWith(expect.stringContaining('turn=turn-A attempt=0 state=error executorMatched=false'));
+    expect(JSON.stringify((h.scope.log as ReturnType<typeof vi.fn>).mock.calls)).not.toMatch(/private|404/);
+    h.detector.dispose();
+  });
+
+  it.each(['idle', 'done', 'child'])('does not fail a silent turn on %s', end => {
+    const h = rootHarness();
+    h.feed('working');
+    if (end === 'child') h.feed('working:id=child', 'error:id=child');
+    h.feed(end === 'idle' ? 'idle' : 'done', 'idle');
+    h.maybeFlush();
+    expect(h.drainedTerminals).toEqual([]);
+    expect(h.scope.log).not.toHaveBeenCalledWith(expect.stringContaining('state=error'));
+    h.detector.dispose();
+  });
+
+  it('ignores a folded predecessor error when the hold is released', () => {
+    const h = rootHarness();
+    h.feed('working');
+    h.detector.noteClaudePtyWrite(() => true);
+    h.feed('error', 'idle');
+    h.detector.releasePredecessorHold();
+    h.maybeFlush();
+    expect(h.drainedTerminals).toEqual([]);
+    expect(h.scope.log).not.toHaveBeenCalledWith(expect.stringContaining('state=error'));
+    h.detector.dispose();
+  });
+
+  it.each(['background', 'new input', 'raw write', 'already settled', 'cancel', '429', 'quota'])('leaves %s to the existing handler', reason => {
+    const line = reason === 'cancel' ? EXECUTOR_CANCEL_LINE()
+      : reason === '429' ? EXECUTOR_GENERIC_429_LINE() : reason === 'quota' ? EXECUTOR_QUOTA_LINE() : '';
+    const h = rootHarness(INPUT_LINE('private request') + '\n' + (line + '\n').repeat(3), reason === 'background');
+    h.feed('working', 'error', 'idle');
+    if (reason === 'new input') h.scope.lastWrittenCliInput = { turnId: 'B', content: 'next' };
+    if (reason === 'raw write') h.scope.rawInputWriteGeneration = 1;
+    if (reason === 'already settled') h.scope.turnTerminalEmitted = () => true;
+    h.maybeFlush();
+    expect(h.drainedTerminals).toEqual([]);
+    h.detector.dispose();
+  });
+
+  it('keeps three consecutive OSC 429 reports out of generic failure without a native log', () => {
+    const h = rootHarness();
+    const msg = Buffer.from('HTTP 429').toString('base64');
+    for (let i = 0; i < 3; i++) {
+      h.feed('working', 'error:msg=' + msg, 'idle');
+      h.maybeFlush();
+      expect(h.drainedTerminals).toEqual([]);
+    }
+    expect(h.queue.peek()).toHaveLength(1);
+    h.detector.dispose();
+  });
+
+  it('does not fail a root error after an explicit final was delivered', () => {
+    const h = rootHarness();
+    h.scope.readSendMarkers = () => [{
+      sessionId: 'root', turnId: 'turn-A', sentAtMs: 1_700_000_000_500,
+      deliveryKind: 'current_session_send', responseKind: 'final', messageId: 'om_final',
+      targetChatId: 'oc_chat', targetRootMessageId: 'om_root', targetSessionId: 'root',
+      deliveryReceipt: { status: 'delivered', messages: [{ messageId: 'om_final', kind: 'primary' }] },
+    }];
+    h.feed('working', 'error');
+    h.maybeFlush();
+    expect(h.drainedTerminals).toEqual([]);
+    h.detector.dispose();
+  });
+
+  it('prefers the correlated executor error over generic OSC error', () => {
+    const h = rootHarness(INPUT_LINE('private request') + '\n' + EXECUTOR_404_LINE() + '\n');
+    h.feed('working', 'error', 'idle');
+    h.maybeFlush();
+    expect(h.drainedTerminals).toEqual([expect.objectContaining({ errorCode: 'provider_server_error', retryable: true })]);
+    h.detector.dispose();
+  });
 
   it('settles a stalled 404 turn once with retryable=true and never replays after restart without a new write', () => {
     const { scope, consumedKeys, drainedTerminals, maybeFlush } = buildQuietTickHarness({
