@@ -10,6 +10,7 @@
  * place), one canary restart while the server is down, the rest once it is
  * up, and one summary to the owner.
  */
+import { restartInterruptionNotice } from '../src/services/restart-interruption.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
@@ -299,6 +300,7 @@ describe('daemon: a lost tmux server is one backend outage', () => {
   });
 
   it('folds the resumed CLI\'s interruption notice and a start failure into the card', async () => {
+    const notice = restartInterruptionNotice({ turnOpen: true, tasks: [] }, { cliName: 'Codex', noteDelivered: true });
     const [{ ds, worker }] = sessions;
     serverUp = true;
     worker.emit('message', lostServer);
@@ -309,12 +311,12 @@ describe('daemon: a lost tmux server is one backend outage', () => {
     expect(ds.startupAutoRetry).toBeUndefined();
     worker.emit('message', {
       type: 'user_notify', kind: 'restart_interruption',
-      message: '⚠️ 会话刚刚重启（Codex 进程中途退出），重启前的工作被中断：上一轮还没做完。已提醒 Codex 检查后继续。',
+      message: notice,
     });
     worker.emit('message', {
       type: 'restart_result', attemptId: restartsOf(worker)[0].attemptId, status: 'succeeded', category: 'prompt_ready',
     });
-    await waitFor(() => vi.mocked(updateMessage).mock.calls.some(c => String(c[2]).includes('已提醒 Codex 检查后继续')), 'notice in card');
+    await waitFor(() => vi.mocked(updateMessage).mock.calls.some(c => String(c[2]).includes(notice)), 'notice in card');
     expect(textReplies()).toEqual([]);
     expect(repliesTo(ds.session.sessionId)).toHaveLength(1);
   });
