@@ -48,9 +48,9 @@ export type FeedbackStore = AsyncMethods<Pick<SkillFeedbackStore,
   | 'settleFeedbackOutboxDelivered' | 'trySettleFeedbackOutboxDelivered'
   | 'rescheduleFeedbackOutbox' | 'tryRescheduleFeedbackOutbox'
   | 'resetExpiredFeedbackOutboxClaims' | 'tryResetExpiredFeedbackOutboxClaims'
->>;
+>> & { hasFeedbackForDelivery?(deliveryId: string): Promise<boolean> };
 export type FeedbackAnalytics = AsyncMethods<FeedbackAnalyticsService>;
 export type CompatibleFeedbackStore = {
-  [Method in keyof FeedbackStore]: FeedbackStore[Method] extends (...args: infer Args) => Promise<infer Result>
+  [Method in keyof FeedbackStore]: NonNullable<FeedbackStore[Method]> extends (...args: infer Args) => Promise<infer Result>
     ? (...args: Args) => Result | Promise<Result> : never;
 };

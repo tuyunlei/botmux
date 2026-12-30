@@ -1195,7 +1195,8 @@ export async function replyMessage(
         : typeof replyChatId === 'string' ? replyChatId : undefined;
       noteLarkDeliveryTarget(larkAppId, replyId, replyInThread
         ? { mode: 'thread', rootMessageId: replyRootId ?? messageId, ...(actualChatId ? { chatId: actualChatId } : {}) }
-        : { mode: 'quote', rootMessageId: effectiveTargetId, ...(actualChatId ? { chatId: actualChatId } : {}) });
+        : { mode: 'quote', rootMessageId: effectiveTargetId, ...(actualChatId ? { chatId: actualChatId } : {}),
+            ...(replyRootId ? { providerRootId: replyRootId } : {}) });
     }
     if (msgType === 'interactive' && replyVerdict.accept && replyVerdict.writeCard) {
       recordCardSnapshot(replyId, replyVerdict.content, {
@@ -2660,29 +2661,36 @@ export function createChatModeEventAttempt(larkAppId: string, chatId: string): C
  * fall back instead of assuming success. Recovery callers can accept an explicit
  * already-withdrawn response or supply a fallback when the recall window expires.
  */
+export type RecallOutcome = 'recalled' | 'already_recalled' | 'expired' | 'unknown';
+
 export async function deleteMessage(
-  larkAppId: string,
-  messageId: string,
+  larkAppId: string, messageId: string,
   options?: Pick<OutboundMessageOptions, 'beforeWrite'> & { acceptWithdrawn?: boolean; onRecallExpired?: () => Promise<void> },
 ): Promise<boolean> {
+  const result = await recallMessage(larkAppId, messageId, options, true);
+  if (result === 'expired' && options?.onRecallExpired) {
+    await options.onRecallExpired();
+    return true;
+  }
+  return result === 'recalled' || (result === 'already_recalled' && !!options?.acceptWithdrawn);
+}
+
+export async function recallMessage(
+  larkAppId: string,
+  messageId: string,
+  options?: Pick<OutboundMessageOptions, 'beforeWrite'>,
+  legacy = false,
+): Promise<RecallOutcome> {
   assertLarkTransport(larkAppId, 'deleteMessage');
   const withdrawalConfirmed = (code: number | undefined) => code === LARK_CODE_MESSAGE_WITHDRAWN
     || code === LARK_CODE_MESSAGE_DELETED;
-  // The return contract is governed by acceptWithdrawn; but the provider's
-  // withdrawn/deleted code is itself proof the message is gone, so the cache
-  // tombstone must be written even when the caller keeps receiving `false`.
-  const outcomeFor = (code: number | undefined) => {
+  const outcomeFor = (code: number | undefined): RecallOutcome => {
     if (code === LARK_CODE_MESSAGE_RECALL_EXPIRED) return 'expired';
-    return withdrawalConfirmed(code) && !!options?.acceptWithdrawn;
+    return withdrawalConfirmed(code) ? 'already_recalled' : 'unknown';
   };
-  // A provider-confirmed already-withdrawn/deleted outcome is still a recall for
-  // cache warming: the local snapshot must be marked deleted even though the
-  // delete call itself did not succeed with code 0. Recall-expired must not emit.
-  const emitRecallTombstone = () => {
-    deleteCardSnapshot(messageId);
-    observeSessionHistoryLive({ kind: 'recall', larkAppId, messageId });
-  };
-  const outcome = await executeWithLarkGate(larkAppId, 'deleteMessage', async (gateCtx) => {
+  const emitRecallTombstone = () => observeConfirmedRecall(larkAppId, messageId);
+  return executeWithLarkGate(larkAppId, 'deleteMessage', async (gateCtx): Promise<RecallOutcome> => {
+    if (!legacy) await assertMessageWriteAllowed(larkAppId, messageId);
     const c = getBotClient(larkAppId);
     try {
       if (options?.beforeWrite) await options.beforeWrite();
@@ -2690,23 +2698,28 @@ export async function deleteMessage(
       if (res && typeof res.code === 'number' && res.code !== 0) {
         gateCtx.observeQuotaError(larkApiError('delete message', res), { op: 'deleteMessage' });
         logger.debug(`Delete message ${messageId} returned non-zero code: ${res.code} ${res.msg ?? ''}`);
-        if (withdrawalConfirmed(res.code)) emitRecallTombstone();
+        if (withdrawalConfirmed(res.code)) await emitRecallTombstone();
         return outcomeFor(res.code);
       }
-      emitRecallTombstone();
-      return true;
+      if (!legacy && res?.code !== 0) return 'unknown';
+      await emitRecallTombstone();
+      return 'recalled';
     } catch (err) {
       gateCtx.observeQuotaError(err, { op: 'deleteMessage' });
       logger.debug(`Failed to delete message ${messageId}: ${err}`);
       const code = getLarkErrorCode(err);
-      if (withdrawalConfirmed(code)) emitRecallTombstone();
+      if (withdrawalConfirmed(code)) await emitRecallTombstone();
       return outcomeFor(code);
     }
-  });
-  if (outcome !== 'expired') return outcome;
-  if (!options?.onRecallExpired) return false;
-  await options.onRecallExpired();
-  return true;
+  }, legacy ? undefined : { retryMaxAttempts: 0 });
+}
+
+// A readback or an already-withdrawn response is also authoritative after a lost ACK.
+export async function observeConfirmedRecall(larkAppId: string, messageId: string): Promise<void> {
+  deleteCardSnapshot(messageId);
+  observeSessionHistoryLive({ kind: 'recall', larkAppId, messageId });
+  await publishDeliveryConfirmed({ appId: larkAppId, operation: 'recall', messageId })
+    .catch(error => logger.warn(`Cannot publish recall receipt for ${messageId}: ${error}`));
 }
 
 export interface LarkPinRecord {
@@ -2898,6 +2911,28 @@ export async function deleteEphemeralCard(larkAppId: string, messageId: string, 
       return false;
     }
   });
+}
+
+export async function updateReplyBody(
+  appId: string, messageId: string, type: 'text' | 'post', body: string, chatId: string, rootId: string,
+): Promise<void> {
+  assertLarkTransport(appId, 'updateReplyBody');
+  body = prepareLocalAddressContent(body, type, linkFieldContext(appId));
+  body = prepareLarkMentionContent(appId, body, type);
+  const content = type === 'text' ? JSON.stringify({ text: body }) : body;
+  if (Buffer.byteLength(content) > (type === 'text' ? 150000 : 30000)) throw new Error('正文超过飞书限制');
+  await executeWithLarkGate(appId, 'updateMessage', async () => {
+    await assertMessageWriteAllowed(appId, messageId);
+    const res = await getBotClient(appId).im.v1.message.update({
+      path: { message_id: messageId }, data: { msg_type: type, content },
+    });
+    if (res.code !== 0) throw larkApiError('edit message', res);
+    observeSessionHistoryLive({ kind: 'message', source: 'outbound', larkAppId: appId, chatId,
+      rootMessageId: rootId || undefined, message: { ...res.data, message_id: messageId, chat_id: chatId,
+        msg_type: type, body: { content }, sender: { id: appId, sender_type: 'app' }, updated: true } });
+    await publishDeliveryConfirmed({ appId, operation: 'update', messageId, chatId,
+      operationId: randomUUID(), messageType: type, ...await deliveryContent(content, type, res.data?.update_time) });
+  }, { retryMaxAttempts: 0 });
 }
 
 export interface MessageUpdateAcknowledgement { update_time?: string | number }

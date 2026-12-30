@@ -130,7 +130,7 @@ let providerPatchSequence = 0;
       mutatePersistedSessionRow(process.env.SESSION_DATA_DIR!, flip[0]!, flip[1]!, row => { row.status = flip[2]; });
     }
     data = { code: 0, data: { image_key: 'img_test_upload' } };
-  } else if (url.pathname.includes('/im/v1/messages') && ['POST', 'PATCH'].includes(method)) {
+  } else if (url.pathname.includes('/im/v1/messages') && ['POST', 'PATCH', 'PUT', 'DELETE'].includes(method)) {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
     // BOTMUX_TEST_UUID_STORE: a file standing in for Feishu's uuid
     // deduplication across processes (uuid → message_id). A repeated uuid
@@ -190,7 +190,8 @@ let providerPatchSequence = 0;
         console.log('CAPTURE_FAULT=' + JSON.stringify({ fault, uuid }));
         throw connectionReset();
       }
-      data = { code: 0, data: { message_id: messageId, ...placement } };
+      data = { code: 0, data: { message_id: messageId, ...placement,
+        ...(process.env.BOTMUX_TEST_ECHO_SEND ? { chat_id: 'oc_test', body: { content: body.content } } : {}) } };
     }
   } else if (url.pathname.includes('/cardkit/') && process.env.BOTMUX_TEST_CARD_COMMAND === '1') {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
@@ -205,7 +206,7 @@ let providerPatchSequence = 0;
     && process.env.BOTMUX_TEST_CARD_COMMAND === '1') {
     const messageId = url.pathname.split('/').at(-1)!;
     data = { code: 0, data: { items: [{ message_id: messageId, chat_id: 'oc_card', root_id: 'om_root',
-      msg_type: 'interactive', deleted: false, body: { content: '{}' } }] } };
+      msg_type: 'interactive', deleted: false, sender: { sender_type: 'app', id: process.env.BOTMUX_LARK_APP_ID }, body: { content: '{}' } }] } };
   } else if (url.pathname.includes('/cardkit/v1/cards/') && method === 'PUT') {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
     console.log('CAPTURE_REPLY=' + JSON.stringify({ method, path: url.pathname, body }));
@@ -213,9 +214,12 @@ let providerPatchSequence = 0;
   } else if (url.pathname.includes('/im/v1/messages/') && method === 'PATCH' && process.env.BOTMUX_TEST_HOST_RECEIPTS === '1') {
     console.log('CAPTURE_REPLY=' + JSON.stringify({ method, path: url.pathname }));
     data = { code: 0, data: { update_time: '1700000000000' } };
+  } else if (url.pathname.endsWith('/im/v1/messages/om_existing') && method === 'GET') {
+    data = { code: 0, data: { items: [{ message_id: 'om_existing', chat_id: 'oc_test', root_id: 'om_root',
+      msg_type: 'interactive', deleted: false, sender: { sender_type: 'app', id: 'cli_test' } }] } };
   } else if (url.pathname.includes('/im/v1/messages/') && process.env.BOTMUX_TEST_PATCH_CHAT_ID) {
     const chatId = process.env.BOTMUX_TEST_PATCH_CHAT_ID;
-    data = { code: 0, data: { items: [{ message_id: 'om_patch',
+    data = { code: 0, data: { items: [{ message_id: 'om_patch', root_id: 'om_root', deleted: false, msg_type: 'interactive', sender: { sender_type: 'app', id: 'cli_test' },
       ...(chatId === '__missing__' ? {} : { chat_id: chatId }), body: { content: '{}' } }] } };
   } else if (url.pathname.includes('/im/v1/messages/') && process.env.BOTMUX_TEST_TOPIC_STATE) {
     const state = process.env.BOTMUX_TEST_TOPIC_STATE;
