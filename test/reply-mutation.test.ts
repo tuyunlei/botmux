@@ -25,6 +25,28 @@ const policy = normalizeFeedbackPolicy({ enabled: true, audience: 'everyone' });
 const card = (feedback = false) => createReplyCard([{ tag: 'markdown', content: 'original' },
   ...(feedback ? [buildFeedbackElement(policy)] : [])]);
 
+// Shape observed in user_card_content for the isolated chat's ordinary reply.
+function readback() {
+  return { schema: '2.0', config: { enable_forward_interaction: false, streaming_mode: false, width_mode: 'fill' },
+    body: { elements: [{ tag: 'markdown', element_id: '_2', content: 'original' }] as Record<string, any>[] } };
+}
+
+function feedbackReadback() {
+  const live = readback();
+  const row = buildFeedbackElement(policy) as Record<string, any>;
+  let id = 3;
+  for (const column of row.columns) {
+    column.element_id = '_' + id++;
+    for (const button of column.elements) {
+      button.element_id = '_' + id++;
+      delete button.behaviors;
+    }
+  }
+  live.body.elements.push(row, { tag: 'hr', element_id: '_' + id },
+    { tag: 'markdown', element_id: 'botmux_reply_footer', content: 'footer' });
+  return live;
+}
+
 function fixture(overrides: Partial<Parameters<typeof rememberReply>[1]> = {}) {
   const input = { ...origin, turnId, sentAt: Date.now(), kind: 'final' as const, format: 'card' as const,
     custom: false, feedback: false, live: false, ...overrides };
@@ -51,6 +73,52 @@ beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'reply-mutation-')); });
 afterEach(async () => { await __testOnly_closeSkillFeedbackStores(); rmSync(dir, { recursive: true, force: true }); });
 
 describe('message command', () => {
+  it('edits and recalls an owned shared card when GET omits update_multi and assigns IDs', async () => {
+    const { item, api, run } = fixture({ kind: 'auxiliary' });
+    item.body.content = JSON.stringify(readback());
+    expect(await run(edit)).toBe('edited');
+    const patched = JSON.parse(api.updateMessage.mock.calls[0][2]);
+    expect(patched.config.update_multi).toBe(true);
+    expect(patched.body.elements[0].content).toContain('replacement');
+    expect(await run(recall)).toBe('recalled');
+    expect(api.recallMessage).toHaveBeenCalledOnce();
+  });
+  it.each([
+    { config: { update_multi: false } },
+    { body: { elements: [{ tag: 'button', element_id: '_2' }] } },
+    { body: { elements: [{ tag: 'markdown', element_id: '_2x' }] } },
+    { body: { elements: [{ tag: 'collapsible_panel', element_id: '_3', elements: [{ tag: 'form' }] }] } },
+    { body: { elements: [{ tag: 'markdown', element_id: 'botmux_feedback_status' }] } },
+  ])('refuses unsafe readback for both mutations %j', async change => {
+    const { item, api, run } = fixture();
+    item.body.content = JSON.stringify({ ...readback(), ...change });
+    for (const req of [edit, recall]) await expect(run(req)).rejects.toThrow();
+    expect(api.updateMessage).not.toHaveBeenCalled();
+    expect(api.recallMessage).not.toHaveBeenCalled();
+  });
+  it('rebuilds callbacks from frozen feedback and keeps the final footer despite generated IDs', async () => {
+    const { item, api, run } = fixture({ feedback: true });
+    await withFeedback();
+    const live = feedbackReadback();
+    item.body.content = JSON.stringify(live);
+    await run(edit);
+    const patched = JSON.parse(api.updateMessage.mock.calls[0][2]);
+    expect(patched.config.update_multi).toBe(true);
+    expect(patched.body.elements).toContainEqual(buildFeedbackElement(policy));
+    expect(patched.body.elements.at(-1)).toEqual(live.body.elements.at(-1));
+    await run(recall);
+    expect(api.recallMessage).toHaveBeenCalledOnce();
+  });
+  it('rejects a foreign control even with the same feedback column count and generated ID', async () => {
+    const { item, api, run } = fixture({ feedback: true });
+    await withFeedback();
+    const live = feedbackReadback();
+    live.body.elements[1].columns[0].elements[0].tag = 'select_static';
+    item.body.content = JSON.stringify(live);
+    for (const req of [edit, recall]) await expect(run(req)).rejects.toThrow();
+    expect(api.updateMessage).not.toHaveBeenCalled();
+    expect(api.recallMessage).not.toHaveBeenCalled();
+  });
   it('requires an explicit id and rejects routing overrides', async () => {
     for (const args of [['edit','body'], ['recall','--message-id',messageId,'body'],
       ['edit','--message-id',messageId,'--session-id','other'], ['edit','--message-id',messageId,'--bot','other']]) {
