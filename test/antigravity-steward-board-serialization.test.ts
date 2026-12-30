@@ -556,8 +556,17 @@ describe('Antigravity steward Decision Board turn serialization and failure-card
       },
     );
     await hBoardBg.scope.flushPending();
+    // A serial head blocks all later input under the fork's FIFO policy.
+    expect(hBoardBg.writtenTurns).toEqual([]);
+    expect(hBoardBg.scope.pendingMessages.map((m: PendingCliInput) => m.turnId)).toEqual([
+      'schedule:patrol:run-2', 'om_urgent_human',
+    ]);
+    // Withdraw the serial head while still busy. A stale board context would
+    // now incorrectly block the remaining type-ahead input.
+    hBoardBg.scope.pendingMessages.shift();
+    await hBoardBg.scope.flushPending();
     expect(hBoardBg.writtenTurns).toEqual(['urgent-human-interrupt']);
-    expect(hBoardBg.scope.pendingMessages.map((m: PendingCliInput) => m.turnId)).toEqual(['schedule:patrol:run-2']);
+    expect(hBoardBg.scope.pendingMessages).toEqual([]);
   });
 
   it('stops Antigravity PTY batching at board:* boundaries while preserving om_*->om_* batching, ACP framed input, and Claude/Codex hint transparency', async () => {

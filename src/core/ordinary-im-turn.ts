@@ -20,7 +20,11 @@ export function isOrdinaryImTurnId(turnId: string | undefined | null): turnId is
   return !!turnId
     && (turnId.startsWith('om_')
       || turnId.startsWith('bmx-recovery-')
-      || turnId.startsWith('board:')
+      || isDecisionBoardTurnId(turnId)
       || turnId.startsWith('handoff:')
       || turnId.startsWith('sa-'));
+}
+
+export function isDecisionBoardTurnId(turnId: string | undefined | null): boolean {
+  return typeof turnId === 'string' && turnId.startsWith('board:');
 }
