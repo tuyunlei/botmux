@@ -50,7 +50,7 @@ export const CARD_PATCH_USAGE = `botmux card patch — 原地更新之前发出�
   --message-id <om_xxx>  要更新的消息 id（必填，om_ 开头）
   --card-file <path>     替换卡片 JSON 文件路径（与 --card-json 二选一）
   --card-json <json>     替换卡片 JSON 字符串（与 --card-file 二选一）
-  --session-id <sid>     手动指定会话（默认从会话上下文自动推断）`;
+  --session-id <sid>     仅用于核对当前会话，不能切换会话`;
 
 /** Usage for `botmux card` (printed by `card --help` / `card` with no
  *  subcommand). */
@@ -60,7 +60,7 @@ export const CARD_COMMAND_USAGE = `botmux card — 卡片相关命令
   botmux card patch --message-id <om_xxx> (--card-file <path> | --card-json <json>) [--session-id <sid>]
       原地更新之前用 send --card-file/--card-json 发出的自定义卡片
       （不发新消息、不换群/话题）；messageId 取自 send 成功输出的 .messageId，
-      卡片安全校验与 send 相同；[--session-id <sid>] 可手动指定会话
+      卡片安全校验与 send 相同；[--session-id <sid>] 仅可核对当前会话
 
   botmux card stream open|write|snapshot|reanchor|finish ...
       使用 CardKit 原生文本流式更新（打字机效果）；运行

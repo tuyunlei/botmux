@@ -1,3 +1,5 @@
+import { sentReply } from './session-turns.js';
+import { withReplyWrite } from './reply-mutation.js';
 import type { TurnSendKind } from './turn-send-ledger.js';
 import { createHash } from 'node:crypto';
 import { getLarkGatePriorAttemptErrors } from '../im/lark/api-gate.js';
@@ -349,7 +351,18 @@ function rememberImageFallback(record: TurnReplyCardRecord, state: ReturnType<ty
  * in worker-pool's `recallFrozenCards`. */
 export class TurnReplyCardStore {
   readonly directory: string;
-  constructor(dataDir: string) { this.directory = join(dataDir, 'turn-reply-cards'); }
+  constructor(private readonly dataDir: string) { this.directory = join(dataDir, 'turn-reply-cards'); }
+
+  // A terminal repaint (including process stripping or pending PATCH replay)
+  // must never put the original answer back after a user-visible correction.
+  private async repaint(record: TurnReplyCardRecord, write: () => Promise<void>): Promise<void> {
+    const { larkAppId, messageId } = record;
+    if (!messageId || !record.finalDelivered) return write();
+    return withReplyWrite(this.dataDir, larkAppId, messageId, async () => {
+      const display = sentReply(this.dataDir, larkAppId, messageId);
+      if (!display?.edited && !display?.recalled) await write();
+    });
+  }
 
   id(key: TurnReplyCardKey): string {
     return createHash('sha256').update(JSON.stringify([
@@ -1214,7 +1227,7 @@ export class TurnReplyCardStore {
             ...(patchOwner ? { senderPluginId: patchOwner } : {}),
           };
           this.write(key, record);
-          await publish(card, body => io.patch(messageId, body, ...(responseKind === undefined ? [] : [responseKind])));
+          await publish(card, body => this.repaint(record, () => io.patch(messageId, body, ...(responseKind === undefined ? [] : [responseKind]))));
           record.lastCard = card;
           // Only a genuinely new authoritative final with an explicit publisher
           // may replace the owner. Terminal/progress/recovery PATCHes retain the
@@ -1335,7 +1348,7 @@ export class TurnReplyCardStore {
       record.processStripped = true;
       const card = io.render(record);
       if (card !== record.lastCard) {
-        try { await io.patch(messageId, card); } catch (error) {
+        try { await this.repaint(record, () => io.patch(messageId, card)); } catch (error) {
           if (io.isWithdrawn(error)) {
             record.withdrawn = true;
             this.write(key, record);
@@ -1364,7 +1377,7 @@ export class TurnReplyCardStore {
         if (rememberImageFallback(record, imageFallback)) this.write(key, record);
         await io.beforeEffect();
         const responseKind = pending.final ? 'final' : pending.responseKind;
-        await io.patch(record.messageId!, content, ...(responseKind === undefined ? [] : [responseKind]));
+        await this.repaint(record, () => io.patch(record.messageId!, content, ...(responseKind === undefined ? [] : [responseKind])));
       }, imageFallback);
       record.lastCard = pending.content;
       if (contentChanged) {

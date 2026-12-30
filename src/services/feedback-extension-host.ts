@@ -1,3 +1,6 @@
+import { withLiveLarkRead } from '../im/lark/transport/hooks.js';
+import { sentReply } from './session-turns.js';
+import { withFeedbackWrite } from './reply-mutation.js';
 import { existsSync, readFileSync, openSync, closeSync, fstatSync, constants } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -24,7 +27,12 @@ import type { FeedbackHookRegistration } from './feedback-extension-types.js';
 
 function configured(dataDir: string): boolean { return existsSync(join(dataDir, 'feedback-extensions.json')); }
 async function removeInlineFeedback(dataDir: string, appId: string, messageId: string, signal?: AbortSignal): Promise<void> {
-  const detail = await getMessageDetail(appId, messageId, { signal });
+  return withFeedbackWrite(dataDir, appId, messageId, () => removeInlineLocked(dataDir, appId, messageId, signal));
+}
+
+async function removeInlineLocked(dataDir: string, appId: string, messageId: string, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  const detail = await withLiveLarkRead(() => getMessageDetail(appId, messageId, { signal }));
   const content = detail?.items?.[0]?.body?.content ?? detail?.body?.content;
   if (typeof content !== 'string') throw new Error('feedback_refresh_target_missing');
   const card = JSON.parse(content);
@@ -149,11 +157,12 @@ export async function tickFeedbackExtensions(dataDir: string, appId: string, lan
       const binding = extensions.surface(appId, dirty.messageId);
       if (!binding) {
         await refreshFeedbackMessage({ store: extensions, appId, messageId: dirty.messageId, kind: 'dirty',
-          revision: dirty.revision, budget: refreshBudget, run: async signal => {
+          revision: dirty.revision, budget: refreshBudget, run: signal => withFeedbackWrite(dataDir, appId, dirty.messageId, async () => {
+          signal.throwIfAborted();
           const original = await source.findDeliveryByPlatformMessage('lark', appId, dirty.messageId);
           signal.throwIfAborted();
           if (!original?.policy) throw new Error('feedback_refresh_target_missing');
-          const detail = await getMessageDetail(appId, dirty.messageId, { signal });
+          const detail = await withLiveLarkRead(() => getMessageDetail(appId, dirty.messageId, { signal }));
           const content = detail?.items?.[0]?.body?.content ?? detail?.body?.content;
           if (typeof content !== 'string') throw new Error('feedback_refresh_target_missing');
           const card = renderFeedbackCard(JSON.parse(content), original.policy, dirty.state);
@@ -161,11 +170,12 @@ export async function tickFeedbackExtensions(dataDir: string, appId: string, lan
             signal.throwIfAborted();
             if (!configured(dataDir) && !getBot(appId).config.feedbackPresentation) throw new Error('feedback_presentation_disabled');
           } });
-        } });
+        }) });
         continue;
       }
       await refreshFeedbackMessage({ store: extensions, appId, messageId: dirty.messageId, kind: 'dirty',
-        revision: dirty.revision, budget: refreshBudget, run: async signal => {
+        revision: dirty.revision, budget: refreshBudget, run: signal => withFeedbackWrite(dataDir, appId, String(binding.answerMessageId), async () => {
+          signal.throwIfAborted();
           const delivery = await source.findDeliveryById(String(binding.deliveryId));
           signal.throwIfAborted();
           if (!delivery?.policy) throw new Error('feedback_refresh_target_missing');
@@ -175,7 +185,7 @@ export async function tickFeedbackExtensions(dataDir: string, appId: string, lan
               if (!configured(dataDir) && !getBot(appId).config.feedbackPresentation) throw new Error('feedback_presentation_disabled');
             },
           });
-        } });
+        }) });
     }
     const currentConfig = await readFeedbackExtensionConfig(dataDir);
     // The bot-config presentation is functionally equivalent to one stored in
@@ -233,9 +243,14 @@ export async function handleFeedbackExtensionCard(input: unknown, appId: string,
     if (!binding) return undefined;
     const source = await getSkillFeedbackStore(dataDir);
     if (data.action?.value?.action !== 'feedback_custom_action') {
-      return handleSkillFeedbackCardAction(input, appId, { store: surfaceFeedbackStore(source, {
+      return handleSkillFeedbackCardAction(input, appId, {
+        binding: { dataDir, answerMessageId: String(binding.answerMessageId) },
+        store: surfaceFeedbackStore(source, {
         appId, surfaceMessageId: messageId, answerMessageId: String(binding.answerMessageId), card: binding.card as Record<string, unknown>,
       }), renderCard: (policy, state) => renderFeedbackSurfaceState(binding, policy, state) });
+    }
+    if (sentReply(dataDir, appId, String(binding.answerMessageId))?.recalled) {
+      return { toast: { type: 'error', content: '答复已撤回' } };
     }
     const identity = await resolveCardOperatorUnionId(data, appId);
     const delivery = await source.findDeliveryByPlatformMessage('lark', appId, String(binding.answerMessageId));

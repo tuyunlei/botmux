@@ -22,9 +22,9 @@ export function adaptiveBubble(text: string, format?: string, recipients: string
   if (rich) {
     const mentions = ids.map(user_id => ({ tag: 'at', user_id }));
     const content = JSON.stringify({ zh_cn: { content: [...(mentions.length ? [mentions] : []), [{ tag: 'md', text }]] } });
-    if (Buffer.byteLength(content) <= 24_000) return { msgType: 'post', content };
+    if (Buffer.byteLength(content) <= 24_000) return { msgType: 'post' as const, content };
   } else {
     const content = ids.map(id => `<at user_id="${id}"></at> `).join('') + text;
-    if (Buffer.byteLength(JSON.stringify({ text: content })) <= 24_000) return { msgType: 'text', content };
+    if (Buffer.byteLength(JSON.stringify({ text: content })) <= 24_000) return { msgType: 'text' as const, content };
   }
 }

@@ -77,6 +77,7 @@ const SPECS: Record<string, { sub?: string[]; values?: string; bools?: string; f
     values: '--into --dispatch-root --dispatch-kickoff --recipient-root --delivery --publish-to --status --progress --remaining --milestone --shared-run --shared-row --report-id',
     bools: '--top-level --legacy-dispatch', files: '--content-file --result-file',
   },
+  message: { sub: ['edit', 'recall'], values: '--message-id', files: '--content-file' },
   card: { sub: ['patch'], values: '--message-id --card-json --plugin-card-action', files: '--card-file' },
   'card.stream': { sub: ['open', 'write', 'finish', 'snapshot', 'reanchor'], values: '--message-id --stream-id --element-id --summary --content', files: '--content-file', bools: '--json' },
   whiteboard: { sub: ['status'], bools: '--json' },
@@ -90,7 +91,7 @@ function words(value?: string): Set<string> { return new Set(value?.split(' ') ?
  * separate from SPECS: SPECS is the much wider Riff capability surface. */
 export function allowsLocalHostedHostToolRelay(argv: string[]): boolean {
   const command = argv[0] ?? '';
-  if (['tabs', 'top-notice', 'card', 'report'].includes(command)) return true;
+  if (['tabs', 'top-notice', 'message', 'card', 'report'].includes(command)) return true;
   if (command === 'bots') return argv[1] === 'list';
   if (command === 'chat') return ['create', 'members'].includes(argv[1] ?? '');
   if (command === 'workflow') return ['list', 'show', 'run'].includes(argv[1] ?? '');

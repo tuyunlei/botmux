@@ -1,3 +1,4 @@
+import { recordSentReply } from '../src/services/session-turns.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -48,6 +49,12 @@ function cardFixture(hideLocalAddresses: boolean) {
     chatType: 'group',
     workingDir: root,
   } });
+  recordSentReply(dataDir, { appId: APP_ID, sessionId: SESSION_ID, chatId: 'oc_card', rootId: 'om_root',
+    messageId: 'om_card_patch', turnId: 'previous', sentAt: Date.now(), kind: 'progress', format: 'card',
+    editable: false, feedback: false, custom: true });
+  recordSentReply(dataDir, { appId: APP_ID, sessionId: SESSION_ID, chatId: 'oc_card', rootId: 'om_root',
+    messageId: 'om_card_ref_patch', turnId: 'previous', sentAt: Date.now(), kind: 'progress', format: 'card',
+    editable: false, feedback: false, custom: true });
   return { root, dataDir, botsPath };
 }
 

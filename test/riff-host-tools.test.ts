@@ -1,3 +1,4 @@
+import { recordSentReply } from '../src/services/session-turns.js';
 import { createServer, type Server } from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -77,6 +78,15 @@ describe('Riff host boundary', () => {
     ]);
   });
 
+  it('relays edit stdin without allowing session or host file selection', async () => {
+    const edit = ['message', 'edit', '--message-id', 'om_reply'];
+    const requestBody = await prepareRiffHostRequest(edit, async () => 'updated');
+    expect(parseRiffHostRequest(requestBody).stdin).toBe('updated');
+    for (const extra of [['--session-id', 'other'], ['--content-file', '/etc/passwd']]) {
+      expect(() => parseRiffHostRequest(request([...edit, ...extra]))).toThrow();
+    }
+  });
+
   it.each(['oc_test', 'oc_elsewhere', '__missing__'])('enforces the chat boundary in the real card patch CLI: %s', async chatId => {
     const directory = root(), app = 'cli_test';
     mkdirSync(join(directory, '.botmux-cli-pids'), { recursive: true });
@@ -89,6 +99,9 @@ describe('Riff host boundary', () => {
       sessionId: 'session-1', larkAppId: app, status: 'active', pid: process.pid, cliId: 'riff', backendType: 'riff',
       chatId: 'oc_test', rootMessageId: 'om_root', chatType: 'group', scope: 'thread', workingDir: directory,
     } });
+    recordSentReply(directory, { appId: app, sessionId: 'session-1', chatId: 'oc_test', rootId: 'om_root',
+      messageId: 'om_patch', turnId: 'previous', sentAt: Date.now(), kind: 'progress', format: 'card',
+      editable: false, feedback: false, custom: true });
     const result = await executeRiffHostTool(request(['card', 'patch', '--message-id', 'om_patch', '--card-json',
       JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'updated' }] } })]),
     context(directory, { cliPath: fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url)),
