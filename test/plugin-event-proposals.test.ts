@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { ProposalStore } from '../src/core/plugins/events/proposal-store.js';
-import { canPropose, drainProposals, reactionProposalTarget, submitProposals, verifiedProposalCaller, type ProposalHost } from '../src/core/plugins/events/proposals.js';
+import { canPropose, drainProposals, reactionProposalTarget, submitProposals, supportsReactionAppend, verifiedProposalCaller, type ProposalHost } from '../src/core/plugins/events/proposals.js';
 import type { EventV1 } from '../src/core/plugins/events/contract.js';
 import type { EventObserver } from '../src/core/plugins/events/grants.js';
 import { REACTION_CREATED, REACTION_DELETED } from '../src/core/plugins/events/feishu.js';
@@ -161,6 +161,9 @@ const reactionObserver = {
     { events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['turn.start' as const] },
   ],
 };
+
+const reactionAppendObserver: EventObserver = { ...reactionObserver, grant: [...reactionObserver.grant,
+  { events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['turn.append'] }] };
 
 it('requires an empty location target and admits one wake per reaction event', async () => {
   const { store } = fixture();
@@ -415,7 +418,9 @@ it.each([
     : { state: 'accepted', details: { delivery: 'started', ...identity } });
 });
 
-it.each(['recalled', 'reaction_revoked'] as const)('reports %s consistently before any write', async reason => {
+it.each(['recalled', 'reaction_revoked', 'append_revoked'] as const)('reports %s consistently before any write', async scenario => {
+  const append = scenario === 'append_revoked';
+  const reason = append ? 'reaction_revoked' : scenario;
   for (const timing of ['queued', 'returned', 'thrown', 'switch']) {
     const { store, restart } = fixture();
     const journal = new EventJournal(':memory:');
@@ -423,7 +428,7 @@ it.each(['recalled', 'reaction_revoked'] as const)('reports %s consistently befo
     const input = reason === 'recalled' ? event : reaction('d'.repeat(64));
     journal.append(input, []);
     store.permit(pluginId, input, now());
-    const command = { ...start, eventId: input.id };
+    const command = { ...start, eventId: input.id, proposal: append ? { ...start.proposal, delivery: 'append' } : start.proposal };
     submitProposals(store, pluginId, [command], now());
     const revoke = () => reason === 'recalled' ? store.recall(message, chatId, now())
       : journal.append({ ...input, id: 'e'.repeat(64), providerType: REACTION_DELETED, kind: 'reaction.deleted' }, []);
@@ -440,7 +445,7 @@ it.each(['recalled', 'reaction_revoked'] as const)('reports %s consistently befo
       writes++;
       return { sessionId: 's' };
     });
-    await drainProposals(store, adapter, () => [reactionObserver], now, item => journal.reactionActive(item));
+    await drainProposals(store, adapter, () => [append ? reactionAppendObserver : reactionObserver], now, item => journal.reactionActive(item));
     expect(adapter.start, timing).toHaveBeenCalledTimes(timing === 'queued' ? 0 : 1);
     expect(writes, timing).toBe(0);
     expect(submitProposals(restart(), pluginId, [command], now())[0], timing)
@@ -986,16 +991,23 @@ it('rechecks source append permission on every pull, including after a grant cha
   } finally { await runtime.close(); }
 });
 
-it('refuses an empty-target reaction append even with an explicit reaction grant', async () => {
-  const { store } = fixture();
-  const click = reaction('f'.repeat(64));
-  store.permit(pluginId, click, now());
-  const adapter = host();
-  const observer: EventObserver = { ...reactionObserver, grant: [...reactionObserver.grant,
-    { events: [REACTION_CREATED], scope: { chats: [chatId] }, capabilities: ['turn.append'] }] };
-  const command = { eventId: click.id, proposal: { ...start.proposal, delivery: 'append' } };
-  submitProposals(store, pluginId, [command], now());
-  await drainProposals(store, adapter, () => [observer], now, () => true);
-  expect(adapter.start).not.toHaveBeenCalled();
-  expect(submitProposals(store, pluginId, [command], now())[0]?.state).toBe('denied');
-});
+it.each(['allowed', 'no grant', 'private', 'talk denied', 'redirect'] as const)(
+  'checks reaction-only append at its original location (%s)', async mode => {
+    const { store } = fixture();
+    const click = reaction('f'.repeat(64), 'THUMBSUP');
+    if (mode === 'private') click.data = { messageId: message, emoji: 'THUMBSUP', target: { chatType: 'p2p' } };
+    store.permit(pluginId, click, now());
+    const adapter = { ...host(), canStart: () => mode !== 'talk denied' };
+    const observer = mode === 'no grant' ? reactionObserver : reactionAppendObserver;
+    expect(supportsReactionAppend(observer, store, now())).toBe(mode !== 'no grant' && mode !== 'private');
+    const target = mode === 'redirect' ? { sessionId: 'other' } : {};
+    const command = { eventId: click.id, proposal: { ...start.proposal, target, delivery: 'append' } };
+    submitProposals(store, pluginId, [command], now());
+    await drainProposals(store, adapter, () => [observer], now, () => true);
+    expect(adapter.start).toHaveBeenCalledTimes(mode === 'allowed' ? 1 : 0);
+    if (mode === 'allowed') {
+      expect(adapter.start.mock.calls[0]![0]).toMatchObject({ delivery: 'append', target: {} });
+      expect(adapter.start.mock.calls[0]![1]).toMatchObject({ actor: click.actor, data: click.data });
+    }
+    expect(submitProposals(store, pluginId, [command], now())[0]?.state).toBe(mode === 'allowed' ? 'accepted' : 'denied');
+  });
