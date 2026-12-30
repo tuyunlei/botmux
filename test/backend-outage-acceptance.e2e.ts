@@ -233,7 +233,7 @@ describe.skipIf(!realTmux)('acceptance: a lost shared tmux server is one backend
     // No crash-loop / start-failure / interruption texts: the card says it all.
     for (const lab of labs) {
       const texts = textsOf(lab).map(t => t.content);
-      expect(texts.filter(t => /崩溃|启动失败|停止自动重启|会话刚刚重启/.test(t)), lab.logs()).toEqual([]);
+      expect(texts.filter(t => /崩溃|启动失败|停止自动重启|会话已恢复/.test(t)), lab.logs()).toEqual([]);
     }
 
     // The interrupted turn's card states its outcome.
@@ -243,7 +243,7 @@ describe.skipIf(!realTmux)('acceptance: a lost shared tmux server is one backend
     // The interrupted turn's card states its outcome. The recovery-queue
     // wording is the honest "moved to the recovery queue, reconciliation
     // still required" result of the restart-reconciliation change.
-    expect(busyFinal).toMatch(/已重新提交给|中断时这一轮还在执行|重启前的工作被中断|恢复队列|仍需核对是否可提交/);
+    expect(busyFinal).toMatch(/已重新提交给|中断时这一轮还在执行|上一轮没有完成记录|恢复队列|仍需核对是否可提交/);
 
     // What happened to the cut turn: handed to the recovered CLI again, or
     // (if not) at least spelled out on the card (asserted above).
