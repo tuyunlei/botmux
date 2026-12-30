@@ -137,6 +137,27 @@ const PREFIX_METHODS = new Set(['startsWith', 'match', 'split', 'slice', 'includ
 
 const PRODUCTION_ALLOWLIST: readonly GuardAllowlistEntry[] = [
   {
+    file: 'src/utils/pending-input-queue.ts',
+    rule: 'P3',
+    symbol: 'isDecisionBoardTurnId',
+    functionName: 'antigravityPtyBoardTurnBlocksTypeAhead',
+    reason: 'Antigravity PTY lacks turn IDs across board and IM destinations. Serialize writes at prompt boundaries.',
+  },
+  {
+    file: 'src/utils/pending-input-queue.ts',
+    rule: 'P3',
+    symbol: 'isDecisionBoardTurnId',
+    functionName: 'mergeQueuedCliInput',
+    reason: 'Keep the board batch receipt separate from an IM delivery envelope.',
+  },
+  {
+    file: 'src/core/turn-reply-card.ts',
+    rule: 'P3',
+    symbol: 'isDecisionBoardTurnId',
+    functionName: 'isEligibleReplyCardTurn',
+    reason: 'Board status has its own publisher and no group reply anchor.',
+  },
+  {
     file: 'src/core/schedule-ipc-errors.ts',
     rule: 'P2',
     symbol: 'DEPRECATED_TIERED_CODES',
@@ -1135,6 +1156,22 @@ describe('single-turn human parity AST guard (P1-P5)', () => {
         allowlist: [],
       });
       expect(violations.some(v => v.rule === 'P3' && v.symbol === 'isHumanId')).toBe(true);
+    });
+
+    it('rejects board-based priority and direct prefix checks even with delivery exceptions', () => {
+      const { violations } = scanSourceProject({
+        files: baseFiles({
+          'src/core/ordinary-im-turn.ts': "export function isDecisionBoardTurnId(id: string) { return id.startsWith('board:'); }",
+          'src/utils/pending-input-queue.ts': [
+            "import { isDecisionBoardTurnId } from '../core/ordinary-im-turn.js';",
+            "export function priority(id: string) { return isDecisionBoardTurnId(id); }",
+            "export function mergeQueuedCliInput(id: string) { return id.startsWith('board:'); }",
+          ].join('\n'),
+        }),
+      });
+      expect(violations.filter(v => v.rule === 'P3').map(v => v.symbol)).toEqual(
+        expect.arrayContaining(['isDecisionBoardTurnId', 'board:']),
+      );
     });
 
     it('rejects regex prefix classification inside an ordinary module', () => {

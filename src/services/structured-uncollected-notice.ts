@@ -1,5 +1,5 @@
 import type { CodexPendingTurn } from './codex-bridge-queue.js';
-import { isDecisionBoardTurnId } from '../utils/pending-input-queue.js';
+import { isDecisionBoardTurnId } from '../core/ordinary-im-turn.js';
 
 /** Which pre-start heads dropped by lease expiry still need the thread told
  *  that their reply cannot be collected.

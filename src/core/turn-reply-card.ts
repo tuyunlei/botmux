@@ -1,3 +1,4 @@
+import { isDecisionBoardTurnId } from './ordinary-im-turn.js';
 import { codexAppExecutionLine } from './stream-card-activity.js';
 import { attachOncallGroupButton, prepareNativeOncallCard, recordOncallGroupDelivery } from '../im/lark/oncall-group.js';
 import { oncallSourceEnabled, OncallGroupStore } from '../services/oncall-group-store.js';
@@ -149,6 +150,9 @@ export function isEligibleReplyCardTurn(
   ds: DaemonSession,
   turnId: string,
 ): boolean {
+  // The board owns batch status. A plain group target must not create an
+  // unanchored interruption card for that independent publisher.
+  if (isDecisionBoardTurnId(turnId)) return false;
   if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return false;
   if (turnId.startsWith('trg_runas_internal_') || isWebhookCredentialTurn(turnId)) return false;
   if (ds.pendingWaitPromises?.has(turnId) || ds.asyncTriggerResults?.has(turnId)) return false;
