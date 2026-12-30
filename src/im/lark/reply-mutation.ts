@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { withLiveLarkRead } from './transport/hooks.js';
 import { sentReply, correctSentReply } from '../../services/session-turns.js';
 import { withReplyWrite } from '../../services/reply-mutation.js';
@@ -12,13 +13,46 @@ type Request = { action: 'edit'; text: string } | { action: 'recall' } | { actio
 type Card = Record<string, any>;
 const transport = { getMessageDetail, recallMessage, updateMessage, updateReplyBody };
 
+// Lark assigns IDs to anonymous elements. An ID alone never identifies a safe tag.
+function anonymous(element: Card): boolean {
+  return element.element_id === undefined
+    || (typeof element.element_id === 'string' && /^_\d+$/.test(element.element_id));
+}
+
+function displayOnly(element: Card): boolean {
+  return ['markdown','hr','table','code_block','collapsible_panel','plain_text'].includes(element?.tag)
+    && !element.behaviors?.length
+    && (element.elements === undefined || (Array.isArray(element.elements) && element.elements.every(displayOnly)));
+}
+
+function matchesFeedback(live: Card, frozen: Card): boolean {
+  return live.tag === 'column_set' && frozen.tag === 'column_set'
+    && Array.isArray(live.columns) && Array.isArray(frozen.columns)
+    && live.columns.length === frozen.columns.length && live.columns.length > 0
+    && live.columns.every((column: Card, i: number) => {
+      const original = frozen.columns[i];
+      if (column?.tag !== 'column' || !anonymous(column) || original?.tag !== 'column'
+        || !anonymous(original) || !Array.isArray(column.elements) || !Array.isArray(original.elements)
+        || !column.elements.length || column.elements.length !== original.elements.length) return false;
+      return column.elements.every((button: Card, j: number) => {
+        const expected = original.elements[j];
+        return button?.tag === 'button' && anonymous(button) && expected?.tag === 'button'
+          && button.text?.content === expected.text?.content && !button.disabled
+          && (!button.behaviors?.length || isDeepStrictEqual(button.behaviors, expected.behaviors));
+      });
+    });
+}
+
 async function replacementCard(dir: string, origin: Origin, row: NonNullable<ReturnType<typeof sentReply>>,
   content: string, text?: string) {
   const unsupported = () => new Error('无法完整保留原卡控件，请另发更正');
   let live: Card;
   try { live = JSON.parse(content); } catch { throw unsupported(); }
   const elements: Card[] = live?.body?.elements;
-  if (live?.schema !== '2.0' || live.config?.update_multi !== true || !Array.isArray(elements)) {
+  // Only reached for an owned, editable, non-custom sent_replies card. The
+  // shared reply builder sets update_multi, but user_card_content can omit it.
+  if (live?.schema !== '2.0' || !live.config || typeof live.config !== 'object' || Array.isArray(live.config)
+    || (live.config.update_multi !== undefined && live.config.update_multi !== true) || !Array.isArray(elements)) {
     throw new Error('无法验证共享卡片格式');
   }
   const feedback = elements.filter(e => e.element_id === 'botmux_feedback');
@@ -36,8 +70,8 @@ async function replacementCard(dir: string, origin: Origin, row: NonNullable<Ret
     if (e.element_id === 'botmux_turn_status') body.unshift(e);
     else if (['botmux_reply_footer', 'botmux_turn_process', 'botmux_turn_usage'].includes(e.element_id)) {
       body.push({ tag: 'hr' }, e);
-    } else if (e.element_id && !/^botmux_md_h[12]_\d+$/.test(e.element_id)) throw unsupported();
-    if (!['markdown','hr','table','code_block','collapsible_panel','plain_text'].includes(e.tag)) throw unsupported();
+    } else if (!anonymous(e) && !/^botmux_md_h[12]_\d+$/.test(e.element_id)) throw unsupported();
+    if (!displayOnly(e)) throw unsupported();
   }
   if (!row.feedback) return card;
   const store = await getSkillFeedbackStore(dir);
@@ -52,9 +86,7 @@ async function replacementCard(dir: string, origin: Origin, row: NonNullable<Ret
   }
   const template = delivery.baseCard as Card;
   const control = template.body?.elements?.[0];
-  if (control?.element_id !== 'botmux_feedback' || !Array.isArray(control.columns)
-    || control.columns.some((c: Card) => c.element_id === 'botmux_oncall_group_column')
-    || feedback[0].columns?.length !== control.columns.length) throw unsupported();
+  if (control?.element_id !== 'botmux_feedback' || !matchesFeedback(feedback[0], control)) throw unsupported();
   body[body.indexOf(feedback[0])] = control;
   const { renderFeedbackCard } = await import('./skill-feedback-card.js');
   return renderFeedbackCard(card, delivery.policy);
