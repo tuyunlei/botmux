@@ -1193,6 +1193,7 @@ import {
   IdleDetector,
   stripAnsiScreenText,
   type IdleEvidenceSource,
+  type ProgramStatusEvent,
 } from './utils/idle-detector.js';
 import { ProgramStatusFramingStream } from './utils/program-status-parser.js';
 import { programStatusRelayLaunch, type ProgramStatusRelayLaunchReceipt } from './core/program-status-relay-launch.js';
@@ -17719,6 +17720,7 @@ function readAntigravityNativeExecutorSnapshot(): {
    *  WRITTEN input (a newer type-ahead write whose HandleUserInput is not yet
    *  flushed). Routed to an owner-scoped ambiguous closure, never a strict fail. */
   unverifiedExecutorError?: AntigravityNativeExecutorError;
+  recoveryFenced?: boolean;
   quota?: AntigravityNativeQuotaRefusal;
   observedAtMs: number;
 } {
@@ -17736,7 +17738,9 @@ function readAntigravityNativeExecutorSnapshot(): {
     && !isRemoteBackendType(effectiveBackendType)
     && supportsAntigravityReadyFooterQuota(lastInitConfig?.cliVersion);
   const quota = quotaSupported ? currentAntigravityNativeQuota(state, writtenInput) : undefined;
-  return { executorError, unverifiedExecutorError, quota, observedAtMs };
+  const recoveryFenced = !!state.recoveryFence
+    && state.latestInput?.text.replace(/\r\n?/g, '\n') === writtenInput.replace(/\r\n?/g, '\n');
+  return { executorError, unverifiedExecutorError, quota, observedAtMs, recoveryFenced };
 }
 
 /** Resolve the live Antigravity transcript strictly through double-birth-checked
@@ -19265,7 +19269,7 @@ function scanRestartInterruption(path: string, family: 'claude' | 'structured'):
   if (!hasInterruptedWork(work)) return;
   pendingRestartInterruption = work;
   log(
-    `Previous CLI process left work unfinished: turnOpen=${work.turnOpen}, `
+    `Resume scan results: turnOpen=${work.turnOpen}, `
     + `backgroundTasks=[${work.tasks.map(task => task.taskId).join(', ')}]`,
   );
 }
@@ -22011,6 +22015,7 @@ function noteCliInputWritten(
 ): void {
   // This input now owns the CLI: a held scheduled write is no longer its writer.
   heldScheduledWrite = undefined;
+  antigravityRootCycle = undefined;
   lastWrittenCliInput = item;
   lastWrittenCliInputWebSubmitGen = webTerminalSubmitGeneration;
   lastWrittenCliInputRawGen = rawInputWriteGeneration;
@@ -32434,6 +32439,37 @@ function maybeUpgradeAntigravityBridgeToFull(): void {
   }
 }
 
+// OSC has no turn id. Only a root working edge for this physical write can
+// arm failure. A trailing idle must not erase the preceding error.
+let antigravityRootCycle: {
+  input: PendingCliInput;
+  interruptGen: number;
+  state: 'working' | 'error' | 'done' | 'idle' | 'handled';
+} | undefined;
+
+function noteAntigravityRootStatus({ state, msg }: ProgramStatusEvent): void {
+  const input = lastWrittenCliInput;
+  if (state === 'working') {
+    antigravityRootCycle = input?.turnId && currentAntigravityWrittenInput() !== undefined
+      ? { input, interruptGen: antigravityEligibilityInterruptGen, state } : undefined;
+    return;
+  }
+  if (state !== 'error' && state !== 'done' && state !== 'idle') return;
+  const cycle = antigravityRootCycle;
+  const snapshot = readAntigravityNativeExecutorSnapshot();
+  const matched = !!snapshot.executorError;
+  log(`[program-status] Antigravity root turn=${cycle?.input.turnId ?? '-'}`
+    + ` attempt=${cycle?.input.dispatchAttempt ?? 0} state=${state} executorMatched=${matched}`);
+  if (!cycle || cycle.state !== 'working' || cycle.input !== input) return;
+  // Quota and cancellation have their own handling even without a native log.
+  if (matched || snapshot.recoveryFenced
+    || (state === 'error' && /\b(?:429|resource_?exhausted|quota|rate limit|cancell?ed)\b/i.test(msg ?? ''))) {
+    cycle.state = 'handled';
+    return;
+  }
+  cycle.state = state;
+}
+
 /** Bind working evidence to the queue owner that exists AT THE EVENT, not to
  *  whichever turn a later viewport tick happens to find. An unstarted head is
  *  retained by object identity when its USER_INPUT subsequently starts it. */
@@ -32816,12 +32852,18 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
       const strictExecutorError = logSnapshot.executorError;
       const executorError = strictExecutorError ?? logSnapshot.unverifiedExecutorError;
       const episodeTextExact = Boolean(strictExecutorError);
-      if (executorError) {
+      const cycle = antigravityRootCycle;
+      const rootError = !executorError && !logSnapshot.recoveryFenced && cycle?.state === 'error'
+        && cycle.input === lastWrittenCliInput && cycle.interruptGen === antigravityEligibilityInterruptGen
+        && antigravityExecutorErrorLogEligible() && currentAntigravityWrittenInput() !== undefined
+        && (lastStructuredDrainReadKind === 'read' || lastStructuredDrainReadKind === 'idle')
+        && !codexBridgePendingTail && idleDetector?.isIdleNow();
+      if (executorError || rootError) {
         const adoptMode = lastInitConfig?.adoptMode === true;
         const ownerMatchesWrittenTurn = typeof lastWrittenCliInput !== 'undefined'
           && lastWrittenCliInput?.turnId === owner.turnId
           && lastWrittenCliInput.dispatchAttempt === owner.dispatchAttempt
-          && episodeTextExact;
+          && (episodeTextExact || !!rootError);
         // Use the HEAD owner's own per-turn write boundary, not the global
         // latest-write watermark (which a type-ahead successor may have
         // overwritten). Fall back to the globals for harnesses/restored rows.
@@ -32919,6 +32961,13 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
           backgroundActivityObserved,
           newerOpenTurnAhead,
         });
+        const failRoot = rootError && ownerMatchesWrittenTurn && !owner.restoredFromJournal
+          && !owner.passedBySuccessor && !owner.terminalStatus && !newerOpenTurnAhead
+          && !turnTerminalEmitted(owner.turnId, owner.dispatchAttempt)
+          && !hasQuotaRefusal && !hasDeliveredFinalMarker && !backgroundWorkHolds
+          && !(owner.turnId === currentBotmuxTurnId && owner.dispatchAttempt === currentBotmuxDispatchAttempt
+            && currentTurnHasFinalEvidence())
+          && !busy && !programStatusBlocked && !programStatusHeldWorking && idleObserved;
         if (decision.settle === 'completed_delivered') {
           rememberConsumedAntigravityExecutorErrorKey(decision.error.nativeEpisodeKey);
           structuredBridgeDriverState = clearAntigravityTranscriptTurnState(state);
@@ -32938,26 +32987,31 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
             terminalStatus: 'completed',
           }]);
           emitReadyCodexTurns();
-        } else if (decision.settle === 'failed') {
-          rememberConsumedAntigravityExecutorErrorKey(decision.error.nativeEpisodeKey);
+        } else if (decision.settle === 'failed' || failRoot) {
+          const error = decision.settle === 'failed' ? decision.error : {
+            nativeEpisodeKey: 'root-error', errorCode: 'antigravity_root_error',
+            retryable: false, summary: 'Antigravity reported a root task error.', occurredAtMs: Date.now(),
+          };
+          if (decision.settle === 'failed') rememberConsumedAntigravityExecutorErrorKey(error.nativeEpisodeKey);
+          antigravityRootCycle = undefined;
           structuredBridgeDriverState = clearAntigravityTranscriptTurnState(state);
           antigravityObservedWorkingOwner = undefined;
           antigravityInterruptedFallbackWatchdog.observe(undefined);
           antigravityFooterSubagents = 0;
           antigravityHeldForFooterSubagents = false;
-          log(`Settling Antigravity turn ${owner.turnId.substring(0, 8)} as failed from native executor error `
-            + `(${decision.error.errorCode}, retryable=${decision.error.retryable}, episode=${decision.error.nativeEpisodeKey})`);
+          log(`Settling Antigravity turn ${owner.turnId.substring(0, 8)} as failed from ${failRoot ? 'root status' : 'native executor error'} `
+            + `(${error.errorCode}, retryable=${error.retryable}, episode=${error.nativeEpisodeKey})`);
           codexBridgeQueue.ingest([{
-            uuid: `${owner.turnId}:${owner.dispatchAttempt ?? 0}:${decision.error.nativeEpisodeKey}`,
-            timestampMs: decision.error.occurredAtMs ?? Date.now(),
+            uuid: `${owner.turnId}:${owner.dispatchAttempt ?? 0}:${error.nativeEpisodeKey}`,
+            timestampMs: error.occurredAtMs ?? Date.now(),
             kind: 'turn_aborted',
             text: '',
             sourceSessionId: owner.sourceSessionId,
             sourceTurnId: owner.sourceTurnId,
             terminalStatus: 'failed',
-            terminalErrorCode: decision.error.errorCode,
-            terminalRetryable: decision.error.retryable,
-            terminalErrorSummary: decision.error.summary,
+            terminalErrorCode: error.errorCode,
+            terminalRetryable: error.retryable,
+            terminalErrorSummary: error.summary,
           }]);
           emitReadyCodexTurns();
         } else if (decision.settle === 'ambiguous_unverified') {
@@ -45130,7 +45184,8 @@ function onPtyData(data: string, isLiveStream = true): void {
       }
       const wasPromptReady = isPromptReady;
       const wasAuthoritative = idleDetector?.programStatusActive() ?? false;
-      idleDetector?.observeProgramStatus(statusEvent);
+      idleDetector?.observeProgramStatus(statusEvent,
+        lastInitConfig?.cliId === 'antigravity' ? noteAntigravityRootStatus : undefined);
       if (lastInitConfig?.cliId === 'traex' && (statusEvent.state === 'working' || statusEvent.state === 'blocked')) {
         if (statusEvent.id === undefined) traexRetiredOwnerIdleGate.invalidate(cliSpawnGeneration);
         else traexRetiredOwnerIdleGate.holdForChild(cliSpawnGeneration);
@@ -46656,6 +46711,19 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
       && typeof activeTurnAuthority?.snapshot === 'function'
       ? activeTurnAuthority.snapshot()
       : undefined;
+    const cycle = antigravityRootCycle;
+    if (cycle?.state === 'idle' && cycle.input === lastWrittenCliInput
+      && cycle.interruptGen === antigravityEligibilityInterruptGen
+      && activeBeforeRelease?.started && activeBeforeRelease.turnId
+      && cycle.input.turnId === activeBeforeRelease.turnId
+      && cycle.input.dispatchAttempt === activeBeforeRelease.dispatchAttempt
+      && !antigravityPendingTasks && !antigravityBridgeState().provisionalFinal
+      && !turnTerminalEmitted(activeBeforeRelease.turnId, activeBeforeRelease.dispatchAttempt)
+      && currentAntigravityWrittenInput() !== undefined && !currentTurnHasFinalEvidence()
+      && !readSendMarkers().some(marker => marker.turnId === activeBeforeRelease.turnId
+        && marker.dispatchAttempt === activeBeforeRelease.dispatchAttempt)) {
+      log(`Antigravity turn=${activeBeforeRelease.turnId} attempt=${activeBeforeRelease.dispatchAttempt ?? 0} 未见结束记录`);
+    }
     if (releaseActiveTurnAuthority('prompt_ready')
       && !wasAwaitingFirstPrompt
       && activeBeforeRelease?.started
