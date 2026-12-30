@@ -64,7 +64,7 @@ describe('Lark outbound hook provider replay suppression', () => {
     mocks.reply.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_reply' } });
     mocks.delete.mockReset().mockResolvedValue({ code: 0 });
     mocks.patch.mockReset().mockResolvedValue({ code: 0, data: { update_time: '1234' } });
-    mocks.publishDelivery.mockReset();
+    mocks.publishDelivery.mockReset().mockResolvedValue(undefined);
     mocks.request.mockReset().mockResolvedValue({ code: 0 });
     mocks.emitHookEvent.mockReset();
     mocks.sharing = false;
@@ -431,6 +431,9 @@ describe('Lark outbound hook provider replay suppression', () => {
     mocks.delete.mockResolvedValueOnce({ code: 230011, msg: 'message already recalled' });
     const accepted = await deleteMessage('app', 'om_already', { acceptWithdrawn: true });
     expect(accepted).toBe(true);
+    expect(mocks.publishDelivery).toHaveBeenCalledExactlyOnceWith({
+      appId: 'app', operation: 'recall', messageId: 'om_already',
+    });
     expect(observations).toEqual([
       expect.objectContaining({ kind: 'recall', larkAppId: 'app', messageId: 'om_already' }),
     ]);
