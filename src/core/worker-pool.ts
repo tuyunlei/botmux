@@ -528,7 +528,7 @@ import {
 } from './superseded-turn-origin.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
 import { replyCardAnswerGoesApart, ReplyCardWithdrawnError, replyCardIsTerminal, TurnReplyCardStore } from '../services/turn-reply-card.js';
-import { takeLarkDeliveryTarget } from '../im/lark/delivery-target.js';
+import { rememberReply, takeLarkDeliveryTarget } from '../im/lark/delivery-target.js';
 import { groupContextSharingStatus, type GroupContextSharingStatus } from '../services/group-context-settings-store.js';
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, readPreparedGroupContext, hasPreparedGroupContext, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
@@ -53833,11 +53833,22 @@ function deliverFinalOutput(
         }
         if (!sendReplyFile && !substituteOwnerDelivery && !nonCardReply) placeReplyCardRowsOnLateFinal(ds, msg.turnId, messageId);
       }
+      const observedReplyTarget = takeLarkDeliveryTarget(ds.larkAppId, messageId) ?? unifiedReply?.record.deliveredTarget;
+      if (messageId && !explicit && !managedReceiver && !staticOwnerReply && !sendReplyFile && !substituteOwnerDelivery
+        && (!unifiedReply || (unifiedReply.delivered && unifiedReply.messageId === messageId))
+        && !msg.turnFailed && !msg.emptyCompletedNotice && !privateIntake && !nativeLink
+        && !unifiedReply?.record.overflowMessageId && !activePlainTextFallback?.overflowMessageId) {
+        rememberReply(config.session.dataDir, {
+          appId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, chatId: ds.chatId,
+          messageId, target: observedReplyTarget, format: deliveredAsPlainText ? 'text' : bubble ? (bubble.msgType === 'post' ? 'post' : 'text') : 'card', kind: 'final',
+          sentAt: Date.now(), live: false, custom: false, feedback: !nonCardReply && !!feedback,
+        });
+      }
       if (!managedReceiver && !staticOwnerReply && !sendReplyFile && !nonCardReply) {
         recordOncallGroupDelivery(config.session.dataDir, {
           appId: ds.larkAppId, chatId: ds.chatId, messageId, sessionId: ds.session.sessionId, rootId: sessionAnchorId(ds),
           questionId: msg.replyTurnId ?? msg.turnId,
-          deliveredTarget: takeLarkDeliveryTarget(ds.larkAppId, messageId) ?? unifiedReply?.record.deliveredTarget ?? frozenReplyTarget,
+          deliveredTarget: observedReplyTarget ?? frozenReplyTarget,
           answer: privateIntake ? '' : explicit?.finalText ?? safeAssistantText,
           card: JSON.parse(explicit?.finalCard ?? cardJson), nativeLink, privateIntake,
         });

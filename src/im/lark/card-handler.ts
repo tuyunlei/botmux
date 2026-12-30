@@ -3803,9 +3803,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (extension !== undefined) return extension;
     if (value?.action === 'feedback_custom_action') return { toast: { type: 'error', content: '动作不存在或已失效' } };
     const result = await handleSkillFeedbackCardAction(data, larkAppId, {
+      binding: { dataDir: config.session.dataDir, answerMessageId: data.context?.open_message_id ?? '' },
       store: await getSkillFeedbackStore(config.session.dataDir),
       loadBaseCard: async (platformMessageId) => {
-        const detail = await getMessageDetail(larkAppId, platformMessageId);
+        const { withLiveLarkRead } = await import('./transport/hooks.js');
+        const detail = await withLiveLarkRead(() => getMessageDetail(larkAppId, platformMessageId, { signal: AbortSignal.timeout(5000) }));
         const content = detail?.items?.[0]?.body?.content ?? detail?.body?.content;
         if (typeof content !== 'string') return undefined;
         try {

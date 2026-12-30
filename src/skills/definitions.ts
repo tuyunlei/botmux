@@ -403,6 +403,8 @@ description: 向飞书发送消息、附件和卡片，支持跨群、@mention�
 
 **话题不可用时遵循机器人配置**：默认保持原有发送和兜底行为。返回 \`TOPIC_SEND_BLOCKED\` 时停止发送，不得改用其他位置绕过；返回 \`TOPIC_SEND_CHECK_FAILED\` 表示查询失败，不代表话题已失效，可以重试原话题查询。
 
+**修正本会话刚发的答复**。先读同话题前后消息，确认补充指向。用发送回执的 \`.messageId\` 或历史里的消息号，不猜最新一条。部分过时且无人接话时，执行 \`botmux message edit --message-id om_xxx '完整新正文'\`（也支持 stdin 或 \`--content-file\`）。编辑不能收回已推送的提醒。整条重复、发错或已多余，且无人引用、回应或据此行动时，才用 \`botmux message recall --message-id om_xxx\`，撤回会留痕。已有讨论、评分、执行或变化影响行动时保留原文，另发更正，需通知新接收者时正常发送并 @。拒绝、超时或结果未知先回读，不连续改撤或补发。修正已完整回答本轮时只输出 \`BOTMUX_NOTHING_TO_SEND\`，另有新问题仍要答。
+
 **发送成功判定 & 不要重发**：\`botmux send\` 退出码为 0（返回 \`{"success":true,...}\`）代表本条消息已送达，不要重复发送。默认（send）模式下，**消息送达不等于任务完成**：只发了确认或阶段进度时，progress / auxiliary 的成功回执不能代替最终交付。需要回复的请求，须先用 \`--response-kind final\` 交付完整结果或具体阻碍并核验成功，再让最终回复只输出 \`BOTMUX_NOTHING_TO_SEND\`，不要留空 final。完整答复已经用普通发送发出的，不要再补发 final 或总结，直接让最终回复只输出 \`BOTMUX_NOTHING_TO_SEND\`。自动转发最终回复会话里，若刚发出的消息已经是完整答复，同样让最终回复只输出 \`BOTMUX_NOTHING_TO_SEND\`，避免重复。整条消息不是发给你，或只是明确无需答复/确认且没有新任务、问题或待决事项的机器人结果回执时，也让最终回复只输出 \`BOTMUX_NOTHING_TO_SEND\`，不要留空 final。需要处理的新请求仍须交付完整结果或具体阻碍，不能用静默标记省略。禁止重发仅针对已成功交付的答复；发送结果未知先核对，明确未送达才重试，不因“无可见输出”提示重发已交付的答案。
 
 **格式自动处理**：普通回复统一用飞书卡片（schema 2.0）发送；单句纯文本仍保持轻量正文，Markdown 标题和表格转换为独立组件，代码块由富文本组件原生渲染。**该用 md 就用 md**——结构化内容不要手撸成纯文本或 ASCII 表格。`;
@@ -687,7 +689,7 @@ botmux card patch --message-id "$MID" --card-json '{"schema":"2.0","body":{"dire
 |---|---|
 | \`--message-id <om_xxx>\` | 必填。目标卡片的 messageId，取自 \`botmux send\` 成功输出的 \`.messageId\` |
 | \`--card-file <path>\` / \`--card-json <json>\` | 新卡片 JSON，二选一 |
-| \`--session-id <id>\` | 手动指定 session（通常自动推断，不需要传） |
+| \`--session-id <id>\` | 仅用于核对当前会话，不能切换会话 |
 
 安全边界与上面的 \`send --card-file/--card-json\` **完全相同**：只允许纯展示元素 + open_url 按钮，任何回调控件都会被拒绝。Bot 身份从会话上下文解析，不提供 \`--bot\` 类显式指定；飞书本身也禁止跨应用 patch 别人的卡片。
 

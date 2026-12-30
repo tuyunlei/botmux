@@ -300,11 +300,28 @@ export function renderFeedbackCard(baseCard: Record<string, any>, policy: Feedba
 
 function callbackKey(input: Record<string, unknown>): string { return createHash('sha256').update(JSON.stringify(input)).digest('hex'); }
 
-export async function handleSkillFeedbackCardAction(input: unknown, larkAppId: string, deps: {
+interface FeedbackActionDeps {
+  binding?: { dataDir: string; answerMessageId: string };
   store: CompatibleFeedbackStore;
   loadBaseCard?: (platformMessageId: string) => Promise<Record<string, unknown> | undefined>;
   renderCard?: (policy: FeedbackPolicy, state: FeedbackCardState) => Record<string, unknown>;
-}): Promise<any> {
+}
+
+export async function handleSkillFeedbackCardAction(input: unknown, larkAppId: string, deps: FeedbackActionDeps): Promise<any> {
+  if (!deps.binding) return applyFeedback(input, larkAppId, deps);
+  const { withFeedbackWrite } = await import('../../services/reply-mutation.js');
+  try {
+    return await withFeedbackWrite(deps.binding.dataDir, larkAppId, deps.binding.answerMessageId,
+      edited => applyFeedback(input, larkAppId, deps, edited));
+  } catch (error) {
+    if (error instanceof Error && error.message === 'feedback_refresh_target_missing') {
+      return { toast: { type: 'error', content: '答复已撤回' } };
+    }
+    throw error;
+  }
+}
+
+async function applyFeedback(input: unknown, larkAppId: string, deps: FeedbackActionDeps, edited = false): Promise<any> {
   const data = normalizeCardActionData(input);
   const platformMessageId = data.context?.open_message_id;
   const verifiedOperator = await resolveCardOperatorUnionId(data, larkAppId);
@@ -316,6 +333,10 @@ export async function handleSkillFeedbackCardAction(input: unknown, larkAppId: s
   let baseCard = delivery.baseCard;
   try { baseCard = await deps.loadBaseCard?.(platformMessageId) ?? baseCard; }
   catch { /* platform fetch is best-effort; the content-free template remains usable */ }
+  // A content-free template would erase the correction on a failed read.
+  if (edited && !deps.renderCard && baseCard === delivery.baseCard) {
+    return { toast: { type: 'error', content: '无法读取已更正的答复，请刷新后重试' } };
+  }
   // Identity gate. `reviewers` matches the platform-verified operator against
   // the delivery's frozen allowlist (a per-delivery snapshot of already-resolved
   // ids, so later config changes never re-gate an old card and no network call

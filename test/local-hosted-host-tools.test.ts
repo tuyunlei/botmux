@@ -78,8 +78,10 @@ describe('local hosted host-tool command boundary', () => {
 });
 
 describe('local hosted Unix-socket transport', () => {
+  // Leave room for the socket name under macOS's long per-user temp path.
+  const socketFixture = () => mkdtempSync(join(tmpdir(), 'lh-'));
   it('uses durable receipts across replay and rejects an old-turn capability', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'local-hosted-tools-'));
+    const root = socketFixture();
     const outbox = join(root, 'outbox'), dataDir = join(root, 'data');
     const bindingPath = join(outbox, LOCAL_HOST_TOOLS_BINDING_FILE);
     mkdirSync(outbox, { recursive: true, mode: 0o700 });
@@ -130,7 +132,7 @@ describe('local hosted Unix-socket transport', () => {
   });
 
   it('keeps a successor socket usable when an old watcher closes during overlap', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'local-hosted-handover-'));
+    const root = socketFixture();
     const outbox = join(root, 'outbox');
     mkdirSync(outbox, { recursive: true, mode: 0o700 });
     const stops: Array<() => void> = [];
@@ -183,7 +185,7 @@ describe('local hosted Unix-socket transport', () => {
   });
 
   it('enforces the relay-only surface on raw socket requests before execution or receipts', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'local-hosted-surface-'));
+    const root = socketFixture();
     const outbox = join(root, 'outbox'), dataDir = join(root, 'data');
     mkdirSync(outbox, { recursive: true, mode: 0o700 });
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -218,6 +220,7 @@ describe('local hosted Unix-socket transport', () => {
     expect(readdirSync(join(dataDir, 'sessions', 'session-local', 'riff-host-operations'))).toEqual([]);
 
     const allowed: string[][] = [
+      ['message', 'edit', '--message-id', 'om_reply', 'updated'], ['message', 'recall', '--message-id', 'om_reply'],
       ['tabs', 'list'], ['top-notice', 'set'],
       ['card', 'patch', '--message-id', 'om_card', '--card-json', '{}'],
       ['card', 'stream', 'open', '--message-id', 'om_card', '--stream-id', 'cs_stream', '--element-id', 'progress'],
@@ -232,7 +235,7 @@ describe('local hosted Unix-socket transport', () => {
   });
 
   it('starts worker hosting without a turn and binds after the first adopted turn', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'local-hosted-idle-restore-'));
+    const root = socketFixture();
     const outbox = join(root, 'outbox'), dataDir = join(root, 'data');
     const bindingPath = join(outbox, LOCAL_HOST_TOOLS_BINDING_FILE);
     mkdirSync(outbox, { recursive: true, mode: 0o700 });

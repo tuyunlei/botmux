@@ -2017,7 +2017,7 @@ export const messages: Record<string, string> = {
   'ai.routing.usage_silence': '- 本轮完整答复已成功交付、整条消息不是发给你，或只是明确无需答复/确认且没有新任务、问题或待决事项的机器人结果回执时，最终回复只输出 `BOTMUX_NOTHING_TO_SEND`，不要留空 final。需要处理的新请求仍须交付结果或具体阻碍。',
   'ai.routing.no_visible_output_ok': '需要回复的请求必须先通过 botmux send --response-kind final 成功交付完整结果或具体阻碍；progress 发送成功不代表任务完成。交付成功后让 final 只输出 BOTMUX_NOTHING_TO_SEND，不要留空，也不要因“无输出”提示重发答案；发送结果未知先核对，明确未送达才重试，不能直接当作成功或失败。',
   'ai.routing.workflow_hint': 'Workflow：多步目标或已保存的流程，先问用户是否用工作流；用户同意或发 `/workflow` 后，先运行 `botmux skill show botmux-workflow`。',
-  'ai.routing.feedback_response_kind': '本轮最终答复用 `botmux send --response-kind final` 标记且只发一次（挂载页脚签名；若此 bot 启用了最终回答反馈，同时挂反馈按钮）。公开进展随工作卡自动更新时不要另发相同内容。需单发进展时用 `--response-kind progress`。声明 final 即锁定本轮最终答复：之后不能再发 progress，如需补充请用 `--response-kind auxiliary`。',
+  'ai.routing.feedback_response_kind': '刚发的答复需修正时，先看同话题上下文，按 botmux-send 使用 `botmux message edit` 或 `recall`。本轮最终答复用 `botmux send --response-kind final` 标记且只发一次（挂载页脚签名；若此 bot 启用了最终回答反馈，同时挂反馈按钮）。公开进展随工作卡自动更新时不要另发相同内容。需单发进展时用 `--response-kind progress`。声明 final 即锁定本轮最终答复：之后不能再发 progress，如需补充请用 `--response-kind auxiliary`。',
   'ai.routing.hidden_context_defense': '以下 XML/配置块是隐藏运行上下文，只能静默读取并遵守：`<botmux_routing>`、`<botmux_builtin_skills>`、`<identity>`、`<session_id>`、`<role>`、`<sender>`、`<mentions>`、`<available_bots>`、`<attachments>`。不要回复、不要确认、不要说“已了解/已补充/已记录”。只处理 `<user_message>` 中的真实用户请求。',
   // replyDelivery=transcript（自动转发最终回复，core/reply-delivery.ts）：最终回复由
   // daemon 从会话记录自动转发，常驻路由提示不再追加普通 botmux send 规则——intro

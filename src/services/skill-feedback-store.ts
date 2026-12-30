@@ -1262,6 +1262,10 @@ export class SkillFeedbackStore {
     }
   }
 
+  hasFeedbackForDelivery(deliveryId: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM feedback_revisions WHERE delivery_id=? LIMIT 1').get(deliveryId);
+  }
+
   listFeedbackRevisions(deliveryId: string, operatorSubjectId: string): Array<ReturnType<SkillFeedbackStore['mapFeedback']>> {
     return (this.db.prepare(`SELECT * FROM feedback_revisions WHERE delivery_id=? AND operator_subject_id=? ORDER BY revision`).all(deliveryId, operatorSubjectId) as unknown as FeedbackRow[])
       .map(row => this.mapFeedback(row));

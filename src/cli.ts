@@ -10666,6 +10666,8 @@ function sendHelpBody(): string {
   let defaultMode = DEFAULT_SEND_IMAGE_MODE;
   try { defaultMode = config.sendImageMode; } catch { /* Help remains available with invalid config. */ }
   return [
+    '  message edit --message-id om_xxx [正文]  原地编辑本会话答复（支持 stdin / --content-file）',
+    '  message recall --message-id om_xxx      撤回本会话答复',
     '  send [content]                       发消息到当前话题（支持 stdin / --content-file；多行或含反引号/$ 正文请用 <<\'EOF\' 或 --content-file，勿放双引号内）',
     '       --help, -h                      打印本帮助并退出',
     '       --images <path>                 内联图片（可重复）',
@@ -10944,7 +10946,7 @@ ${sendHelpBody()}
   card patch --message-id <om_xxx> (--card-file <path> | --card-json <json>)
                        原地更新之前用 send --card-file/--card-json 发出的自定义卡片
                        （不发新消息、不换群/话题）；messageId 取自 send 成功输出的 .messageId，
-                       卡片安全校验与 send 相同；[--session-id <sid>] 可手动指定会话
+                       卡片安全校验与 send 相同；[--session-id <sid>] 仅可核对当前会话
   card stream open|write|snapshot|reanchor|bind-runtime|unbind-runtime|finish ...
                        CardKit 原生文本流式更新与 daemon 运行状态绑定；详见 botmux card stream --help
   bots list                            列出当前群聊中的机器人（含 open_id）
@@ -13453,7 +13455,7 @@ import {
 import { replyFooterPresentation, withoutReplyFooterContextSharing, withoutReplyFooterSessionName, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from './services/reply-card-render.js';
 import { resolveNamedSessionTitle } from './core/cli-auto-title.js';
 import { noteReplyFooterHomeMessage, replyCardRecordBelongsToHome, setReplyFooterSessionHome } from './im/lark/reply-footer-home.js';
-import { takeLarkDeliveryTarget } from './im/lark/delivery-target.js';
+import { rememberReply, takeLarkDeliveryTarget } from './im/lark/delivery-target.js';
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
 import { currentBotIsApiOnly } from './cli/api-only-gate.js';
 import { normalizeReplyFooterExtra, parseReplyFooterEnv, projectSendUsageSnapshot, REPLY_FOOTER_EXTRA_MAX_CHARS, resolveReplyFooterPolicy, selectFooterUsageFields } from './services/reply-footer.js';
@@ -19024,6 +19026,8 @@ async function cmdSend(
     || !!(originTurnId ?? currentTurnId)
     || crossChatFollowThread !== undefined;
   let unifiedReplyUsed = false;
+  let unifiedContentPublished = false;
+  let unifiedHasOverflow = false;
   /** The final is only visible as the reply card's Markdown attachment. */
   let answerIsAttachment = false;
   let answerIsBubble = false;
@@ -20458,7 +20462,6 @@ async function cmdSend(
         // transport for this delivery. The store's finalDelivered idempotent
         // early-return and progress-text saves do not publish plugin card
         // content and must not establish/rebind provenance.
-        let unifiedContentPublished = false;
         let undeliveredProgressHint = '进度已保存到本轮记录；请用 botmux send --response-kind final 发送完整答复。';
         resolveActualDeliveredTargetForLedger = () => replyCardDeliveredTarget;
         let refusedByCard = false;
@@ -20575,6 +20578,7 @@ async function cmdSend(
           // records may predate deliveredTarget. Unknown means fail closed and
           // keep the absorbed turn on the legacy promotion path.
           replyCardDeliveredTarget = delivered.record.deliveredTarget;
+          unifiedHasOverflow = !!delivered.record.overflowMessageId;
           if (!delivered.messageId && delivered.record.nativeCot && delivered.record.nativeCotVisible) {
             // Progress is expected here; asking for a final would push the
             // model to lock the turn early with an interim note.
@@ -20648,6 +20652,7 @@ async function cmdSend(
           && !replyCardMenu && !mermaidReply && !(replyKey && replyStore.read(replyKey))
           ? adaptiveBubble(text, replyFormat === 'auto' ? undefined : replyFormat, footerRecipients) : undefined;
         answerIsBubble = !!bubble;
+        if (bubble) primaryTier = bubble.msgType;
         messageId = await dispatchPrimary(
           bubble?.content ?? standaloneCard,
           bubble?.msgType ?? 'interactive',
@@ -20744,10 +20749,25 @@ async function cmdSend(
         { messageId, text: turnRequestIdentityInput.content, requestIdentity: turnRequestIdentity });
     }
 
+    const observedReplyTarget = takeLarkDeliveryTarget(appId, messageId) ?? replyCardDeliveredTarget;
+    if (messageId && originSessionId === sid && targetChatId === s.chatId && !overrideChatId && !sendInto
+      && !pureFileSend && !pureVideoSend && !answerIsAttachment && !attachmentsExpected && !imageKeys.length
+      && !vcMeetingManagedSendOrigin && !pluginCardActionId && !diff.requested && !completionProposalRecord
+      && !unifiedHasOverflow && (!unifiedReplyUsed || unifiedContentPublished)
+      && !isSlashSend && !publicOrigin && !preview && !asChoice && !scheduledResultTargets
+      && !oncallGroupCard && !replyLayout && !privateReplyEnabled(s, currentTurnId)
+      && !(customCard && (customFinal || unifiedReplyUsed))) {
+      rememberReply(resolveDataDir(), {
+        appId, messageId, sessionId: sid, chatId: targetChatId, turnId: deliveryTurnId ?? `send:${messageId}`,
+        target: observedReplyTarget, format: primaryTier, kind: effectiveResponseKind, sentAt: sentAtMs,
+        live: unifiedReplyUsed && effectiveResponseKind !== 'final', custom: !!customCard,
+        feedback: !!feedbackPolicy && effectiveResponseKind === 'final',
+      });
+    }
     if (!answerIsBubble && oncallGroupCard && messageId) {
       recordOncallGroupDelivery(resolveDataDir(), { appId, chatId: targetChatId, messageId, sessionId: sid, rootId: s.scope === 'chat' ? s.chatId : s.rootMessageId,
         questionId: oncallTurnId ?? messageId,
-        deliveredTarget: takeLarkDeliveryTarget(appId, messageId) ?? replyCardDeliveredTarget ?? sendTarget,
+        deliveredTarget: observedReplyTarget ?? sendTarget,
         answer: privateOncallIntake ? '' : text, card: oncallGroupCard, nativeLink: nativeOncallLink, privateIntake: privateOncallIntake, dispatchAttempt: originDispatchAttempt });
     }
 
@@ -21567,10 +21587,14 @@ async function cmdCard(rest: string[]): Promise<void> {
     process.exit(input.exitCode);
   }
   // Bot identity comes from the session context only (same as send): no
-  // --bot-style explicit selector. Resolves --session-id / ancestor pid marker
+  // --bot-style explicit selector. Resolve the current ancestor pid marker
   // / BOTMUX_SESSION_ID / riff sandbox, and registers the bot so getBotClient
   // works. Exits 1 on failure (session not found / no larkAppId), same as send.
-  const { sid, larkAppId, session } = await resolveSessionAppId(parsed.sessionId);
+  const { sid, larkAppId, session } = await resolveSessionAppId(undefined);
+  if (parsed.sessionId && parsed.sessionId !== sid) {
+    console.error('botmux card patch: 不能切换会话');
+    process.exit(2);
+  }
   // Target-aware door: a --session-id pointing at a virtual/apiOnly session is
   // refused even from a transport-capable turn.
   assertSessionTransportOrExit({ chatId: session.chatId, larkAppId }, 'card patch');
@@ -21615,9 +21639,11 @@ async function cmdCard(rest: string[]): Promise<void> {
     console.error('botmux card patch refused: ' + (error instanceof Error ? error.message : 'LOCAL_ADDRESS_OUTBOUND_REJECTED'));
     process.exit(2);
   }
-  const { updateMessage } = await import('./im/lark/client.js');
+  const { mutateReply } = await import('./im/lark/reply-mutation.js');
   const outcome = await executeCardPatch(
-    { updateMessage },
+    { updateMessage: async (appId, messageId, card) => {
+      await mutateReply(resolveDataDir(), { appId, messageId, sessionId: sid, chatId: session.chatId }, { action: 'patch', card });
+    } },
     { larkAppId, messageId: parsed.messageId, rawCard },
   );
   if (!outcome.ok) {
@@ -29266,7 +29292,7 @@ async function runPluginCommandByName(rawCommand: string, commandArgs: string[])
 // managed origin → NOT gated: the operator keeps full access. per-command +
 // daemon-side getBotClient/larkTransportEnabled gates remain authoritative.
 const LARK_FACING_COMMANDS = new Set([
-  'input-capture', 'send', 'post', 'dispatch', 'card', 'create-group', 'history', 'quoted', 'bots', 'grant', 'react', 'thread', 'interaction-context',
+  'input-capture', 'send', 'post', 'dispatch', 'message', 'card', 'create-group', 'history', 'quoted', 'bots', 'grant', 'react', 'thread', 'interaction-context',
   'tabs', 'top-notice',
   'vc-agent', 'report', 'actor', 'auth', 'oncall',
 ]);
@@ -30196,6 +30222,35 @@ switch (command) {
   case 'auth':     await cmdAuth(process.argv.slice(3)); break;
   case 'tabs':     await cmdTabs(process.argv.slice(3)); break;
   case 'top-notice': await cmdTopNotice(process.argv.slice(3)); break;
+  case 'message': {
+    const { MESSAGE_USAGE, parseMessageCommand } = await import('./cli/message.js');
+    const args = process.argv.slice(3);
+    if (args.includes('--help')) { console.log(MESSAGE_USAGE); break; }
+    try {
+      assertTurnTransportOrExit('message');
+      const request = await parseMessageCommand(args);
+      await registerSelfFromCredFile();
+      const { sid, larkAppId, session } = await resolveSessionAppId(undefined);
+      assertSessionTransportOrExit({ chatId: session.chatId, larkAppId }, 'message');
+      await assertListenerCardDestination(session, larkAppId, request.messageId);
+      if (request.action === 'edit') {
+        const payload = { text: request.text };
+        const mode = await attestCardLinkRefMode(sid, payload);
+        const resolved = await resolveLinkRefsThroughSessionHost(payload, { mode, sessionId: sid, appId: larkAppId });
+        request.text = sanitizeLocalAddressText(resolved.text ?? request.text, localAddressContextForBot(larkAppId, session.workingDir));
+        if (containsLarkAtTag(request.text)) throw new Error('编辑不能新增提醒，请通过正常发送通知接收者');
+      }
+      const { mutateReply } = await import('./im/lark/reply-mutation.js');
+      const result = await mutateReply(resolveDataDir(), {
+        sessionId: sid, appId: larkAppId, chatId: session.chatId, messageId: request.messageId,
+      }, request);
+      console.log(JSON.stringify({ success: true, action: request.action, messageId: request.messageId, result }));
+    } catch (error) {
+      console.error('botmux message: ' + (error instanceof Error ? error.message : String(error)));
+      process.exitCode = 1;
+    }
+    break;
+  }
   case 'card':     await cmdCard(process.argv.slice(3)); break;
   case 'chat':     await cmdChat(process.argv.slice(3)); break;
   case 'manager':  await cmdChatManager(process.argv.slice(3)); break;

@@ -102,7 +102,8 @@ export async function prepareRiffHostRequest(argv: string[], readStdin: () => Pr
   // cmdSend reads stdin only when neither a positional body nor a card/content
   // file was supplied. An empty pipe must not swallow a positional message.
   let body: string | undefined;
-  if (sendInvocation?.bodySource === 'stdin' && !sendInvocation.freeHelpRequested) {
+  const messageStdin = args[0] === 'message' && args[1] === 'edit' && args.length === 4 && args[2] === '--message-id';
+  if (messageStdin || (sendInvocation?.bodySource === 'stdin' && !sendInvocation.freeHelpRequested)) {
     body = await stdin();
   }
   const request = { operationId: randomUUID(), argv: args, stdin: body, ...(files.length ? { files } : {}) };
