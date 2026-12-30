@@ -3448,9 +3448,10 @@ type DaemonToWorkerBase =
     dispatchAttempt?: number;
   };
 
-/** Native text has an opaque placement key. A routed append also carries
- * the original source identity, independent of its synthetic turn id. */
+/** Older native IPC used a JSON tuple. New inputs keep per-message attribution
+ * separate from the fields that identify their common destination. */
 export type PlainTextPlacement = string | {
+  native?: true;
   sessionId: string; chatId: string; threadId?: string; root?: string; sender: string; messageId: string; parentId?: string;
 };
 
