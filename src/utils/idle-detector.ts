@@ -585,7 +585,7 @@ export class IdleDetector {
    * `blocked` never completes the turn — that would flush queued input into
    * a permission or question prompt.
    */
-  observeProgramStatus(event: ProgramStatusEvent): void {
+  observeProgramStatus(event: ProgramStatusEvent, onAcceptedRoot?: (event: ProgramStatusEvent) => void): void {
     if (!PROGRAM_STATUS_STATES.has(event.state)) return;
     if (event.id !== undefined && !isProgramStatusId(event.id)) return;
     // A terminal report the CLI sends before its composer accepts input
@@ -742,6 +742,8 @@ export class IdleDetector {
     this.programStatusRecords.set(id, this.programStatusRecordFrom(event));
     if (event.state === 'working' || event.state === 'blocked') this.submitBusyDeadlineMs = 0;
     this.evictProgramStatusRecords();
+    // Record the accepted root before applyProgramStatus can synchronously release its turn.
+    if (!id) onAcceptedRoot?.(event);
     this.programStatusAuthority = true;
     this.clearProgramStatusFallback();
     this.applyProgramStatus();

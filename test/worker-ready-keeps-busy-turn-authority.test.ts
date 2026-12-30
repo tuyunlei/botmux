@@ -117,6 +117,24 @@ function harness(opts: {
 describe('a prompt-ready edge that is not the turn boundary keeps the turn authority', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it.each(['idle', 'done', 'error', 'visible reply'] as const)('checks for a missing Antigravity terminal before release (%s)', state => {
+    const h = harness({ cliId: 'antigravity' });
+    h.lastWrittenCliInput = { turnId: 'turn-a', content: 'private' };
+    h.currentAntigravityWrittenInput = () => h.lastWrittenCliInput.content;
+    h.currentTurnHasFinalEvidence = h.turnTerminalEmitted = () => false;
+    h.readAntigravityNativeExecutorSnapshot = () => ({});
+    h.readSendMarkers = () => state === 'visible reply' ? [{ turnId: 'turn-a' }] : [];
+    const observe = loadWorkerFunction('noteAntigravityRootStatus', h);
+    observe({ state: 'working' });
+    if (state !== 'visible reply') observe({ state });
+    observe({ state: 'idle' });
+    loadWorkerFunction('markPromptReady', h)('program-status');
+    const index = h.log.mock.calls.findIndex(([line]: string[]) => line.includes('未见结束记录'));
+    expect(index >= 0).toBe(state === 'idle');
+    if (index >= 0) expect(h.log.mock.invocationCallOrder[index]).toBeLessThan(h.releaseActiveTurnAuthority.mock.invocationCallOrder[0]);
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+  });
+
   it('does not authorize a standalone restart note on a timeout-forced ready edge', () => {
     const h = harness();
     h.awaitingFirstPrompt = false;

@@ -508,6 +508,26 @@ describe('note and notice text', () => {
     }));
   });
 
+  it.each(['zh', 'en'] as const)('reports only observed resume facts in %s', locale => {
+    setDefaultLocale(locale);
+    try {
+      const work = { turnOpen: true, tasks: [{ taskId: 'b1', kind: 'shell' as const, description: 'poll CI' }] };
+      const note = restartInterruptionNote(work);
+      for (const noteDelivered of [true, false]) {
+        const notice = restartInterruptionNotice(work, { cliName: 'Codex', noteDelivered });
+        expect(notice).toContain('Codex');
+        for (const text of [note, notice]) {
+          expect(text).toContain('poll CI');
+          expect(text).toMatch(locale === 'zh' ? /没有完成记录/ : /no completion record/i);
+          expect(text).toMatch(locale === 'zh' ? /未核实/ : /unverified/i);
+          expect(text).not.toMatch(/进程中途退出|随旧进程|已停止|exited mid-way|terminated with|tasks stopped/i);
+        }
+      }
+    } finally {
+      setDefaultLocale('zh');
+    }
+  });
+
   it('follows the bot locale', () => {
     const work = { turnOpen: true, tasks: [{ taskId: 'b1', kind: 'shell' as const, description: 'poll CI' }] };
     setDefaultLocale('zh');
