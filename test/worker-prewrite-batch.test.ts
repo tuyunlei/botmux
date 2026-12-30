@@ -14,11 +14,11 @@ import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const origin = {
-  sessionId: 'test-session', chatId: 'room', rootMessageId: 'root', threadId: 'thread',
+  messageId: 'om_fixture', sessionId: 'test-session', chatId: 'room', rootMessageId: 'root', threadId: 'thread',
   senderOpenId: 'sender', text: 'plain', msgType: 'text', resources: 0, attachments: 0,
 };
 const message = (name: string): PendingCliInput => ({
-  content: name, turnId: 'om_' + name, chatPrompt: true, plainTextPlacement: plainTextPlacement(origin),
+  content: name, turnId: 'om_' + name, chatPrompt: true, plainTextPlacement: plainTextPlacement({ ...origin, messageId: 'om_' + name }),
   trustedCaller: { senderType: 'user', requestUserOpenId: 'sender' }, turnCallerOpenId: 'sender',
 });
 const route = () => 'thread:root';
@@ -174,6 +174,86 @@ function routed(name: string): PendingCliInput {
     plainTextPlacement: { sessionId: 'session', chatId: 'room', threadId: 'thread',
       sender: 'ou_sender', root: 'om_root', messageId: 'om_' + name, parentId: 'om_parent_' + name } };
 }
+
+function mixedInputs() {
+  const click = routed('click');
+  click.content = 'sender THUMBSUP';
+  click.plainTextPlacement = { sessionId: origin.sessionId, chatId: origin.chatId, threadId: origin.threadId,
+    root: origin.rootMessageId, sender: origin.senderOpenId, messageId: 'om_answer' };
+  const mention = { ...message('mention'), codexAppSteerable: true as const,
+    plainTextPlacement: plainTextPlacement({ ...origin, messageId: 'om_mention', parentId: 'om_question' }) };
+  return { click, mention };
+}
+
+it('steers a reaction followed by a mention in FIFO order while busy', async () => {
+  const { scope, flush } = harness('antigravity', 'prepare');
+  const { click, mention } = mixedInputs();
+  scope.pendingMessages.splice(0, 1, click, mention);
+  const turnId = 'om_running';
+  Object.assign(scope, { currentBotmuxTurnId: turnId, isPromptReady: false,
+    currentTurnHasFinalEvidence: () => false, programStatusBlockedHoldsTypeAhead: () => false,
+    privateTurnBlocksSuccessor: () => false, isDutyTurn: () => false, appendAbsorbedReplyNote: vi.fn(),
+    inputForcesSerialTurn });
+  scope.activeTurnAuthority.reserve({ turnId });
+  scope.activeTurnAuthority.markStarted({ turnId });
+  scope.usesAdapterActiveTurnSteer = loadWorkerFunction('usesAdapterActiveTurnSteer', scope);
+  scope.adapterPromptMaySteer = loadWorkerFunction('adapterPromptMaySteer', scope);
+  await flush();
+  await new Promise<void>(resolve => setImmediate(resolve)); // one steer per flush, then a microtask
+  expect(scope.cliAdapter.writeInput.mock.calls.map((call: unknown[]) => call[1])).toEqual([click.content, mention.content]);
+});
+
+it.each([true, false])('combines waiting native and routed inputs on idle (reaction first: %s)', async first => {
+  const { scope, flush } = harness('antigravity', 'prepare');
+  const { click, mention } = mixedInputs();
+  if (!first) click.content = 'routed text';
+  const items = first ? [click, mention] : [mention, click];
+  scope.pendingMessages.splice(0, 1, ...items);
+  scope.isPromptReady = false;
+  scope.usesAdapterActiveTurnSteer = () => true;
+  scope.adapterPromptMaySteer = () => false;
+  await flush();
+  expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+  scope.isPromptReady = true;
+  await flush();
+  expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  const text = scope.cliAdapter.writeInput.mock.calls[0][1];
+  expect(text).toContain('[message_id: om_answer] [sender: sender] [reply_root: root]');
+  expect(text).toContain('[message_id: om_mention] [sender: sender] [reply_root: root] [reply_to: om_question]');
+  expect(text).toMatch(first ? /THUMBSUP[\s\S]*om_mention/ : /om_mention[\s\S]*routed text/);
+  expect(items[0].noReplay).toBe(true);
+  expect(scope.prewriteBatches.members(items[0].turnId)).toEqual([items[1].turnId]);
+});
+
+it('matches legacy native tuples and restores replay policies on a split', () => {
+  const { click, mention } = mixedInputs();
+  mention.plainTextPlacement = JSON.stringify(['test-session', 'room', 'thread', 'root', 'sender']);
+  const batches = new PrewriteBatches();
+  batches.coalesce(mention, [click], route, available);
+  expect(mention.noReplay).toBe(true);
+  expect(batches.split(mention)?.map(item => item.noReplay)).toEqual([undefined, true]);
+});
+
+it('restores native replay when the routed head is recalled before writing', () => {
+  const { click, mention } = mixedInputs();
+  const batches = new PrewriteBatches();
+  batches.coalesce(click, [mention], route, available);
+  batches.bind(click, click.mergedInputs!.slice(1));
+  expect(click.turnId).toBe(mention.turnId);
+  expect(click.noReplay).toBeUndefined();
+  expect(click.content).not.toContain('THUMBSUP');
+});
+
+it('keeps mixed inputs separate across caller, controller and reply boundaries', () => {
+  for (const patch of [{ trustedCaller: undefined }, { trustedCaller: { senderType: 'user', requestUserOpenId: 'other' } },
+    { trustedController: { requestUserOpenId: 'other' } }, { trustedCaller: { ...message('x').trustedCaller, source: 'schedule_creator' } }]) {
+    const { click, mention } = mixedInputs();
+    Object.assign(click, patch);
+    expect(new PrewriteBatches().prefix(click, [mention], route, available)).toEqual([]);
+  }
+  const { click, mention } = mixedInputs();
+  expect(new PrewriteBatches().prefix(click, [mention], id => id === click.turnId ? 'silent' : route(), available)).toEqual([]);
+});
 
 it.each(['prepare', 'replay'] as const)('combines three quiet routed inputs after independent plugin %s', async mode => {
   const { scope, flush } = harness('antigravity', mode);

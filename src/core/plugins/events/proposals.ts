@@ -36,6 +36,15 @@ export function supportsSourceAppend(observer: EventObserver, store: ProposalSto
   });
 }
 
+// Older hosts advertise source append for messages only. Negotiate reactions
+// separately so a mixed pull cannot grant one event type the other's rights.
+export function supportsReactionAppend(observer: EventObserver, store: ProposalStore, now: number): boolean {
+  if (!observer.proposeTypes?.has(REACTION_CREATED) || !grantHasCapability(observer.grant, 'turn.append')) return false;
+  const chats = store.pendingReactionChats(observer.pluginId, now);
+  return chats.length > 0 && chats.every(chat => reactionStartProposers([observer], chat).length === 1
+    && eventAllows(observer.grant, 'turn.append', chatEvent(REACTION_CREATED, chat)));
+}
+
 /** Whether this plugin may answer this event with some proposal. */
 export function canPropose(observer: EventObserver, event: Omit<EventV1, 'seq'>): boolean {
   const reaction = event.providerType === REACTION_CREATED;
@@ -169,12 +178,13 @@ export async function drainProposals(
     let refusal: ReturnType<typeof sourceRefusal>;
     try {
       const grant = findGrant();
+      const data = event.data as { chatType?: string; target?: { chatType?: string } };
       const appending = proposal.kind === 'start' && proposal.delivery === 'append';
       if (!grant || event.scope.kind !== 'chat' || event.receivedAt + proposalTtl() <= now()
         || (reaction && proposal.kind !== 'start')
         // Joining a running turn is its own operator decision, off unless granted.
-        || (appending && (reaction || !eventAllows(grant.grant, 'turn.append', event)
-          || (!proposal.target.sessionId && (event.data as { chatType?: string })?.chatType === 'p2p')))) {
+        || (appending && (!eventAllows(grant.grant, 'turn.append', event)
+          || (!proposal.target.sessionId && (reaction ? data?.target?.chatType : data?.chatType) === 'p2p')))) {
         store.denyQueued(id);
         continue;
       }

@@ -371,6 +371,17 @@ export class ProposalStore {
       .all(plugin, now) as Array<{ chat: string; type: string }>;
   }
 
+  // A reaction permit names the clicked message, which need not have gone
+  // through native admission (it may even be the bot's own answer).
+  pendingReactionChats(plugin: string, now: number): string[] {
+    return (this.db.prepare(`SELECT DISTINCT json_extract(body,'$.scope.id') AS chat FROM permits
+      WHERE plugin=? AND expires>? AND json_extract(body,'$.kind')='reaction.created'
+        AND json_extract(body,'$.scope.kind')='chat' AND json_extract(body,'$.reactionStartEligible')=1
+        AND json_extract(body,'$.reactionTargetMode')='location'
+        AND coalesce(json_extract(body,'$.data.target.chatType'),'group')='group'`)
+      .all(plugin, now) as Array<{ chat: string }>).map(row => row.chat);
+  }
+
   enqueue(plugin: string, submission: Submission, now: number): ProposalResult {
     const id = digest(JSON.stringify([plugin, submission.eventId, submission.proposal.key]));
     const body = JSON.stringify(submission);

@@ -140,11 +140,11 @@ export function startDeliveryPlan(
     dispatchAttempt?: number;
   } | undefined,
   target?: { sessionId?: string; rootMessageId?: string },
-): { queueAfterActiveTurn: boolean; expectedExecutionKey?: string; expectedExecution?: ExpectedExecutionTuple } {
+): { queueAfterActiveTurn: boolean; sourceAppend?: true; expectedExecutionKey?: string; expectedExecution?: ExpectedExecutionTuple } {
   if (delivery !== 'append') return { queueAfterActiveTurn: true };
   // Source-relative delivery follows the live worker through a turn boundary.
   // Only an explicit session append pins a particular host execution.
-  if (target && !target.sessionId && !target.rootMessageId) return { queueAfterActiveTurn: false };
+  if (target && !target.sessionId && !target.rootMessageId) return { queueAfterActiveTurn: false, sourceAppend: true };
   if (sessionExecution === undefined) return { queueAfterActiveTurn: true };
   if (typeof sessionExecution === 'boolean') {
     // Admission is separate from native consumption: never claim `appended`

@@ -130,7 +130,7 @@ it('allows source append without cross-thread rights and denies an explicit sess
 it('does not pin a source append to a running turn that may end during dispatch', () => {
   for (const execution of [undefined, { phase: 'running' as const, appendable: true, turnId: 'old' },
     { phase: 'waiting' as const, appendable: false, turnId: 'old' }]) {
-    expect(startDeliveryPlan('append', execution, {})).toEqual({ queueAfterActiveTurn: false });
+    expect(startDeliveryPlan('append', execution, {})).toEqual({ queueAfterActiveTurn: false, sourceAppend: true });
   }
 });
 
