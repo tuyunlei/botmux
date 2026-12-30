@@ -577,6 +577,11 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // the serial tail; the runner integration also remains the #6225 subject.
   'test/tmux-process-reaper.test.ts',
   'test/bun-runner-process-reaper.integration.test.ts',
+  // Run 52744400389: under parallel load the first Codex worker missed
+  // its IPC deadline and the four-worker env suite missed its CLI launch.
+  // Keep the latter's internal concurrency and both 30s deadlines intact.
+  'test/worker-codex-startup-readiness.integration.test.ts',
+  'test/worker-trigger-env.integration.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))
