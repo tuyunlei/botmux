@@ -9,7 +9,7 @@ import type { GroupSerialInput } from './group-serial-input.js';
 /** The inbound talk gate has already authenticated this caller. Configured
  * groups accept their input as a later turn, regardless of how the session began. */
 export function isSerialGroupInput(ds: DaemonSession, _caller?: TrustedCaller): boolean {
-  return getBot(ds.larkAppId).config.groupSerialInput?.[ds.chatId] === true;
+  return groupSerialInputFor(ds) === true;
 }
 
 /** The group queues only messages from someone other than the running turn's
@@ -22,7 +22,8 @@ export function isOtherSenderSerialGroupInput(
   input: { foreignBotSender?: true; botSteerRequested?: true } = {},
 ): boolean {
   if (input.foreignBotSender && input.botSteerRequested) return false;
-  return groupSerialInputFor(ds, caller) === 'others';
+  if (!caller || caller.requestLarkAppId !== ds.larkAppId || caller.source === 'schedule_creator') return false;
+  return groupSerialInputFor(ds) === 'others';
 }
 
 /** The daemon-side marker is only for ordinary deliveries that the existing
@@ -44,10 +45,8 @@ export function shouldMarkQueueIfOtherSender(
     && isOtherSenderSerialGroupInput(ds, caller, input);
 }
 
-function groupSerialInputFor(ds: DaemonSession, caller?: TrustedCaller): GroupSerialInput {
-  if (!caller || caller.requestLarkAppId !== ds.larkAppId
-    || caller.source === 'schedule_creator' || ds.adoptedFrom
-    || ds.chatType !== 'group') return false;
+function groupSerialInputFor(ds: DaemonSession): GroupSerialInput {
+  if (ds.adoptedFrom || ds.chatType !== 'group') return false;
   return getBot(ds.larkAppId).config.groupSerialInput?.[ds.chatId] ?? false;
 }
 

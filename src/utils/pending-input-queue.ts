@@ -1,3 +1,4 @@
+import { isDecisionBoardTurnId } from '../core/ordinary-im-turn.js';
 import type {
   CodexAppTurnInput,
   TaskContinuationDispatchMarker,
@@ -319,10 +320,6 @@ export function coalesceAutomaticScheduledInputs(pending: PendingCliInput[]): Pe
   return dropped;
 }
 
-export function isDecisionBoardTurnId(turnId: string | undefined | null): boolean {
-  return typeof turnId === 'string' && turnId.startsWith('board:');
-}
-
 export interface PendingInputTypeAheadContext {
   cliId?: string;
   runnerFramedInput?: boolean;
@@ -633,10 +630,9 @@ export function shouldStopPendingBatch(
   allowBackToBackWrites = true,
   context?: Pick<PendingInputTypeAheadContext, 'cliId' | 'runnerFramedInput'>,
 ): boolean {
-  const antigravityBoardBoundary = context?.cliId === 'antigravity'
-    && context.runnerFramedInput !== true
-    && written.turnId !== next?.turnId
-    && (isDecisionBoardTurnId(written.turnId) || isDecisionBoardTurnId(next?.turnId));
+  const antigravityBoardBoundary = antigravityPtyBoardTurnBlocksTypeAhead(
+    { ...context, activeTurnId: written.turnId }, next?.turnId,
+  );
   return !allowBackToBackWrites
     || antigravityBoardBoundary
     || written.dispatchAttempt !== undefined
