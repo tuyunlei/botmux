@@ -221,6 +221,8 @@ function screenReady(queue: CodexBridgeQueue, cliId = 'traex', quotaPending: unk
     // it at the top of markPromptReady; undefined keeps the `hold && ...` guard
     // false and short-circuits before the retain helper is referenced.
     antigravityFoldedBackgroundHold: undefined,
+    // TRAE and Codex release authority without an active Antigravity root task.
+    antigravityRootCycle: undefined,
     // Shared-thread attach ACK/retry state (worker.ts module-level let).
     // markPromptReady reads it unconditionally at the top; this fixture never
     // sets sharedThreadDefaults, so the retry block stays inert, but the
