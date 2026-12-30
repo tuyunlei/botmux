@@ -1,16 +1,27 @@
 import { isDeepStrictEqual } from 'node:util';
 import { SILENT_REPLY_ROUTE } from '../core/absorbed-reply-route.js';
-import { replaceQueuedCliInputMembers, sameScheduleSender, type PendingCliInput } from './pending-input-queue.js';
+import { replaceQueuedCliInputMembers, type PendingCliInput } from './pending-input-queue.js';
 
 // Only the live ordinary IM ingress can attest text. A rendered prompt cannot
 // distinguish a slash command or failed download from a plain message.
 export function plainTextPlacement(input: {
   sessionId: string; chatId: string; threadId?: string; rootMessageId?: string;
-  senderOpenId?: string; msgType?: string; text: string; attachments: number; resources: number;
-}): string | undefined {
+  messageId: string; parentId?: string; senderOpenId?: string; msgType?: string; text: string; attachments: number; resources: number;
+}): PendingCliInput['plainTextPlacement'] {
   if (input.msgType !== 'text' || input.attachments || input.resources || !input.text.trim()
     || input.text.trimStart().startsWith('/') || !input.senderOpenId || !input.sessionId || !input.chatId) return;
-  return JSON.stringify([input.sessionId, input.chatId, input.threadId, input.rootMessageId, input.senderOpenId]);
+  return { native: true, sessionId: input.sessionId, chatId: input.chatId, threadId: input.threadId,
+    root: input.rootMessageId, sender: input.senderOpenId, messageId: input.messageId, parentId: input.parentId };
+}
+
+function placementKey(source: PendingCliInput['plainTextPlacement']) {
+  return typeof source === 'object'
+    ? JSON.stringify([source.sessionId, source.chatId, source.threadId, source.root, source.sender])
+    : source;
+}
+
+function routed(source: PendingCliInput['plainTextPlacement']) {
+  return typeof source === 'object' && !source.native;
 }
 
 function ordinary(item: PendingCliInput): item is PendingCliInput & { turnId: string } {
@@ -20,7 +31,7 @@ function ordinary(item: PendingCliInput): item is PendingCliInput & { turnId: st
     && !item.queueAfterActiveTurn && !item.activeTurnSteer
     && !item.queuedActivationToken && !item.vcMeetingImTurnOrigin && !item.absorbedReplyFollowUp
     && item.dispatchAttempt === undefined && !item.durablePrimaryInbox && !item.expectedHostExecution
-    && (!item.noReplay || typeof item.plainTextPlacement === 'object')
+    && (!item.noReplay || routed(item.plainTextPlacement))
     && !item.localImages?.length && !item.taskContinuation && !item.scheduledRun
     && !item.codexAppDispatchId && !item.codexAppInput && !item.logicalContent
     && !item.nativeSessionTitle && !item.nativeSessionTitlePrompt && !item.mojoLivePatch
@@ -49,23 +60,19 @@ export class PrewriteBatches {
     unwritten: (id: string) => boolean | 'drop'): Array<PendingCliInput & { turnId: string }> {
     if (!pending.length || !ordinary(head)) return [];
     const destination = route(head.turnId);
-    const placement = head.plainTextPlacement;
-    if (!destination || (destination === SILENT_REPLY_ROUTE && typeof placement !== 'object')
+    const placement = placementKey(head.plainTextPlacement);
+    if (!destination || (destination === SILENT_REPLY_ROUTE && !routed(head.plainTextPlacement))
       || unwritten(head.turnId) !== true) return [];
     const ids = new Set([head.turnId]);
     const result = [];
     for (const next of pending) {
-      if (!ordinary(next) || ids.has(next.turnId) || next.noReplay !== head.noReplay
+      if (!ordinary(next) || ids.has(next.turnId)
+        || (destination === SILENT_REPLY_ROUTE && !routed(next.plainTextPlacement))
         || next.linkRefMode !== head.linkRefMode || next.codexAppSteerable !== head.codexAppSteerable
-        || (!isDeepStrictEqual(next.trustedCaller, head.trustedCaller)
-          && !sameScheduleSender(next.trustedCaller, head.trustedCaller))
+        || !isDeepStrictEqual(next.trustedCaller, head.trustedCaller)
         || !isDeepStrictEqual(next.trustedController, head.trustedController)
         || route(next.turnId) !== destination) break;
-      const other = next.plainTextPlacement;
-      if (typeof placement === 'object' && typeof other === 'object') {
-        if (placement.sessionId !== other.sessionId || placement.chatId !== other.chatId
-          || placement.threadId !== other.threadId || placement.root !== other.root || placement.sender !== other.sender) break;
-      } else if (placement !== other) break;
+      if (placement !== placementKey(next.plainTextPlacement)) break;
       if (unwritten(next.turnId) === false) break;
       ids.add(next.turnId);
       result.push(next);
@@ -103,6 +110,14 @@ export class PrewriteBatches {
   bind(item: PendingCliInput, members: NonNullable<PendingCliInput['mergedInputs']>): void {
     if (item.turnId) this.groups.delete(item.turnId);
     if (!members.length) return;
+    // Never replay an at-most-once member. Recompute after recall so a
+    // surviving native message regains its own retry policy.
+    const originals = this.originals.get(item);
+    if (originals) {
+      const ids = new Set(members.map(member => member.turnId));
+      if (originals.some(input => input.noReplay && ids.has(input.turnId))) item.noReplay = true;
+      else delete item.noReplay;
+    }
     replaceQueuedCliInputMembers(item, members);
     item.turnId = members[0]!.turnId;
     if (members.length === 1) {

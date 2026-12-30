@@ -41384,6 +41384,7 @@ async function handleThreadReplyAdmittedInner(
         ? plainTextPlacement({
           sessionId: ds.session.sessionId, chatId: ds.chatId, threadId: parsed.threadId,
           rootMessageId: parsed.rootId || ctx.recoveredThreadRootId || replyRootId || undefined,
+          messageId: parsed.messageId, parentId: parsed.parentId,
           senderOpenId: inboundSenderOpenId, msgType: parsed.msgType, text: parsed.content,
           attachments: attachments.length, resources: resources.length,
         }) : undefined;
@@ -47940,7 +47941,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             presentation: { topicMessage: null, ...(quiet ? { thinking: 'hidden' } : {}) },
             ...(quiet ? { options: { suppressFinalOutput: true } } : {}),
           }, { larkAppId: cfg.larkAppId, activeSessions }, pluginProposalTriggerOptions(id, {
-            ...(intent.delivery === 'append' && !sessionId && !rootMessageId ? {
+            ...(plan.sourceAppend ? {
               sourceAppend: { sender: event.actor?.openId ?? event.actor?.appId, threadId: event.scope.threadId, parentId: source.parentId },
             } : {}),
             queueAfterActiveTurn: plan.queueAfterActiveTurn,
