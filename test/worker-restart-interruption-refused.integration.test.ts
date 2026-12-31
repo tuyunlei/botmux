@@ -20,7 +20,7 @@ import * as bots from '../src/bot-registry.js';
 import * as sessionStore from '../src/services/session-store.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { controllerForSession } from '../src/core/session-controller.js';
-import { restartInterruptionNote } from '../src/services/restart-interruption.js';
+import { restartInterruptionNote, restartInterruptionNotice } from '../src/services/restart-interruption.js';
 import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { setDefaultLocale } from '../src/i18n/index.js';
 import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
@@ -73,6 +73,8 @@ it.each<[number, string, Case]>([
   const inputLog = join(root, 'input.log');
   const crashFlag = join(root, 'crash');
   const dieOnNoteFlag = join(root, 'die-on-note');
+  const interrupted = { turnOpen: true, tasks: [] };
+  const note = restartInterruptionNote(interrupted);
   const fakePi = join(root, 'fake-pi');
   writeFileSync(fakePi, `#!/usr/bin/env node
 import('node:fs').then(fs => {
@@ -92,7 +94,7 @@ process.stdin.on('data', chunk => {
   typed = '';
   const now = new Date().toISOString();
   const row = message => JSON.stringify({ type: 'message', timestamp: now, message });
-  if (prompt.includes('botmux 提示') && fs.existsSync(${JSON.stringify(dieOnNoteFlag)})) {
+  if (prompt.includes(${JSON.stringify(note)}) && fs.existsSync(${JSON.stringify(dieOnNoteFlag)})) {
     // It closes the turn it restored, so nothing in the transcript tells the next CLI about that work.
     fs.appendFileSync(${JSON.stringify(transcript)}, row({ role: 'assistant', stopReason: 'aborted', content: [] }) + '\\n');
     fs.unlinkSync(${JSON.stringify(dieOnNoteFlag)});
@@ -195,7 +197,7 @@ setInterval(() => {
   if (diesOnNote) {
     say('any news?', NEXT);
     await until(() => processInput(2) !== undefined, 'the CLI after the one that died on the note');
-    expect(processInput(1)).toContain(restartInterruptionNote({ turnOpen: true, tasks: [] }));
+    expect(processInput(1)).toContain(note);
   }
   if (nextInterrupted) {
     say('any news?', NEXT, { durablePrimaryInbox: true, dispatchAttempt: 1 });
@@ -209,10 +211,11 @@ setInterval(() => {
   await until(() => asked().length > 0, 'the worker asks for someone to continue');
   const last = diesOnNote || nextInterrupted ? 2 : exits;
   expect(processInput(last)).toBeDefined();
-  expect(processInput(last)).not.toContain(restartInterruptionNote({ turnOpen: true, tasks: [] }));
+  expect(processInput(last)).not.toContain(note);
   // One notice, also when the note had counted as delivered before.
   await sleep(6_000);
-  const posted = topic.filter(text => text.includes('会话刚刚重启'));
-  expect(posted).toHaveLength(notices);
-  for (const text of posted) expect(text).toContain('如需继续');
+  const refused = restartInterruptionNotice(interrupted, { cliName: 'Pi', noteDelivered: false });
+  const delivered = restartInterruptionNotice(interrupted, { cliName: 'Pi', noteDelivered: true });
+  expect(topic.filter(text => text.includes(refused))).toHaveLength(notices);
+  expect(topic.some(text => text.includes(delivered))).toBe(false);
 }, 200_000);
