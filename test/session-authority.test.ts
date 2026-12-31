@@ -49,6 +49,15 @@ function makeSession(overrides: Partial<DaemonSession> = {}): {
 }
 
 describe('session-authority', () => {
+  it('refuses an in-process CLI timer between turns even with the previous peer attestation', () => {
+    const { registry, ds } = makeSession();
+    const peerAttestation = { sessionId: 'sess-1', workerGeneration: 3, ...ds.managedTurnOrigin! };
+    ds.managedTurnOrigin = undefined;
+    expect(() => requireSessionAuthority(
+      { pathSessionId: 'sess-1', peerAttestation }, registry, { appId: 'cli_bot_a' },
+    )).toThrowError(expect.objectContaining({ status: 403, code: 'origin_unproven' }));
+  });
+
   it('mints an unserializable, secret-free SessionAuthority and revalidates it', () => {
     const { registry } = makeSession();
     const auth = requireSessionAuthority(
