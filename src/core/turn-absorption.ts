@@ -348,6 +348,9 @@ export function sameChatReplyDestination(
   memberTurnId: string,
   options: { hostDispatchAttempt?: number; memberDispatchAttempt?: number } = {},
 ): boolean {
+  // The virtual session is itself the destination. A cold host may have
+  // already lost its in-memory sink while its members are still pending.
+  if (isHttpVirtualSession(ds.chatId ?? ds.session?.chatId)) return true;
   const hostSink = resolveTurnDeliverySink(ds, hostTurnId, options.hostDispatchAttempt);
   const memberSink = resolveTurnDeliverySink(ds, memberTurnId, options.memberDispatchAttempt);
   const sinkCompatible = (a: CodexAppDeliverySink | 'unknown', b: CodexAppDeliverySink | 'unknown'): boolean => {
@@ -376,7 +379,6 @@ export function sameChatReplyDestination(
     if (hostCtx?.crossChatOrigin?.sourceChatId !== memberCtx?.crossChatOrigin?.sourceChatId) return false;
     return replyTargetKey(hostTarget) === replyTargetKey(memberTarget);
   }
-  if (isHttpVirtualSession(ds.chatId ?? ds.session?.chatId)) return true;
   if (ds.scope === 'thread' && !hostProgramOnly && !memberProgramOnly) return true;
   const host = resolveTurnDestination(ds, hostTurnId);
   const member = resolveTurnDestination(ds, memberTurnId);

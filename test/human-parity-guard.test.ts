@@ -137,6 +137,13 @@ const PREFIX_METHODS = new Set(['startsWith', 'match', 'split', 'slice', 'includ
 
 const PRODUCTION_ALLOWLIST: readonly GuardAllowlistEntry[] = [
   {
+    file: 'src/core/turn-absorption.ts',
+    rule: 'P3',
+    symbol: 'trg_',
+    functionName: 'sameChatReplyDestination',
+    reason: 'Only live daemon triggers without retained reply targets default to the public chat. Missing IM targets must fail closed.',
+  },
+  {
     file: 'src/utils/pending-input-queue.ts',
     rule: 'P3',
     symbol: 'isDecisionBoardTurnId',

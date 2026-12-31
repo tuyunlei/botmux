@@ -857,7 +857,8 @@ describe('silentTurnRecheck', () => {
     it('定时任务准备自己的身份时，还没提交的补问让路', async () => {
       const { ds, settle } = await slowRecheckIdentity();
       const scheduled = loadDaemonFunction<(ds: DaemonSession, turnId: string) => Promise<void>>('prepareScheduledTurnCliIdentity', {
-        identityPublicationConflicted: () => false, parseScheduledTurnId: () => 'task', scheduleAuthorityStore: undefined,
+        identityPublicationConflicted: () => false, parseScheduledTurnId: () => 'task',
+        scheduleAuthorityStore: { getRecord: () => ({ kind: 'delegated', state: 'active' }) },
         prepareDelegatedScheduledTurnIdentity: async () => true, noteSessionPrincipal: () => {},
       });
       await scheduled(ds, 'schedule:task');
