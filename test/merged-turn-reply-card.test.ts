@@ -344,6 +344,8 @@ describe('merged/absorbed turn membership and deterministic coverage rules', () 
       } as any,
     };
     expect(sameChatReplyDestination(httpDs, 't1', 't2')).toBe(true);
+    const coldHost = { ...httpDs, asyncTriggerResults: new Map([['t2', { status: 'pending' as const, createdAt: 1 }]]) };
+    expect(sameChatReplyDestination(coldHost, 't1', 't2')).toBe(true);
     const waitDs = { scope: 'chat', session: { chatId: 'http_wait_xyz' } as any };
     expect(sameChatReplyDestination(waitDs, 't1', 't2')).toBe(true);
     const headlessDs = { scope: 'chat', session: { chatId: 'headless_run1' } as any };

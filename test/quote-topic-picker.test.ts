@@ -396,7 +396,8 @@ describe('renderQuoteTranscript', () => {
       '长话题',
       undefined,
       false,
-      undefined,
+      undefined, // timeZone
+      undefined, // larkAppId
       {
         partial: true,
         failedPage: 2,
@@ -429,7 +430,8 @@ describe('renderQuoteTranscript', () => {
       '120条长话题',
       undefined,
       false,
-      undefined,
+      undefined, // timeZone
+      undefined, // larkAppId
       {
         partial: true,
         failedPage: 4,

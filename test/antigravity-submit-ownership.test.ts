@@ -843,9 +843,15 @@ describe('antigravity writeInput — truncated display in a pane-private history
 
     const result = await adapter.writeInput(makePty(() => {
       appendFileSync(history, historyLine(tooShort, cid));
-      privateUserInput(stateDir, cid, content);
     }), content);
     expect(result).toMatchObject({ submitted: false });
+    expect((result as { recheck: () => unknown }).recheck()).toBe(false);
+    // The short display remains insufficient, but #7040 independently
+    // confirms a matching full USER_INPUT in this pane's own transcript.
+    privateUserInput(stateDir, cid, content);
+    expect(plain((result as { recheck: () => unknown }).recheck())).toEqual({
+      submitted: true, ownershipProven: true, cliSessionId: cid,
+    });
   });
 
   it('does not let a lost literal-ellipsis prompt at 8,192 bytes claim another longer prompt via the exact fast path', async () => {

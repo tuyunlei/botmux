@@ -36,7 +36,6 @@ import {
   scopeCodexAppSteerPolicyForSession,
 } from '../src/core/superseded-turn-origin.js';
 import { samePrivateReplySender, syncTurnDeliverySinkFromLedger } from '../src/core/turn-absorption.js';
-import { inheritTriggerReplyAnchor } from '../src/core/trigger-final-suppression.js';
 import { replyCardKey, updateTurnReplyCard } from '../src/core/turn-reply-card.js';
 import { TurnReplyCardStore, type ReplyCardPhase } from '../src/services/turn-reply-card.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
@@ -1274,15 +1273,16 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
     expect(postedReplies.filter(r => r.turnId === 'trg_a' && r.msgType === 'interactive')).toHaveLength(0);
   });
 
-  it('replyTargets-only topic anchors (inheritTriggerReplyAnchor) keep failure card across topics', async () => {
+  it('persisted replyTargets-only topic anchors keep failure card across topics', async () => {
     const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_webhook_topics' });
     const worker = bootSession(ds, 'trg_a', 'codex');
     await drainAsync();
     postedReplies.length = 0;
-    ds.currentReplyTarget = { mode: 'thread', rootMessageId: 'om_topic_a', turnId: 'om_seed_a' } as any;
-    inheritTriggerReplyAnchor(ds as any, 'trg_a');
-    ds.currentReplyTarget = { mode: 'thread', rootMessageId: 'om_topic_b', turnId: 'om_seed_b' } as any;
-    inheritTriggerReplyAnchor(ds as any, 'trg_b');
+    const updatedAt = new Date().toISOString();
+    ds.session.replyTargets = {
+      trg_a: { rootMessageId: 'om_topic_a', updatedAt },
+      trg_b: { rootMessageId: 'om_topic_b', updatedAt },
+    };
     expect(ds.session.turnReplyContexts?.trg_a).toBeUndefined();
     expect(ds.session.turnReplyContexts?.trg_b).toBeUndefined();
     expect(sameTurnConversation(ds, 'trg_a', 'trg_b')).toBe(false);
