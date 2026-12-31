@@ -185,6 +185,31 @@ function mixedInputs() {
   return { click, mention };
 }
 
+it('writes a human request exactly once on its own turn after an Antigravity proposal', async () => {
+  const { scope, flush } = harness();
+  const turnId = 'trg_proposal_running';
+  Object.assign(scope, {
+    currentBotmuxTurnId: turnId, isPromptReady: false, currentTurnHasFinalEvidence: () => false,
+    inputForcesSerialTurn, appendAbsorbedReplyNote: vi.fn(), crossPrincipalIsolationOn: () => false,
+  });
+  for (const name of ['usesAdapterActiveTurnSteer', 'adapterPromptMaySteer', 'activeTurnBlocks',
+    'turnAuthorityIdentity', 'markActiveTurnStarted']) scope[name] = loadWorkerFunction(name, scope);
+  scope.markActiveTurnStarted({ turnId });
+  expect(scope.adapterPromptMaySteer({ ...message('bot'), trustedCaller: { senderType: 'bot' } })).toBe(true);
+  expect(scope.activeTurnBlocks(message('first'))).toBe(true);
+  await flush();
+  expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+  expect(scope.pendingMessages.map((item: PendingCliInput) => item.turnId)).toEqual(['om_first']);
+  scope.activeTurnAuthority.releaseExact({ turnId });
+  scope.turnTerminalEmitted = (id: string) => id === turnId;
+  scope.markTurnRetired = (id: string) => scope.retiredTurnIds.add(id);
+  scope.isPromptReady = true;
+  await flush();
+  expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  expect(scope.activeTurnAuthority.snapshot()?.turnId).toBe('om_first');
+  expect(scope.pendingMessages).toHaveLength(0);
+});
+
 it('steers a reaction followed by a mention in FIFO order while busy', async () => {
   const { scope, flush } = harness('antigravity', 'prepare');
   const { click, mention } = mixedInputs();

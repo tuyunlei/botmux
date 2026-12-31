@@ -15,6 +15,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js';
+import { requireSessionAuthority } from '../src/core/session-authority.js';
 import * as botRegistry from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { ActiveTurnAuthority, sameTrustedPrincipal } from '../src/core/active-turn-authority.js';
@@ -40,7 +42,7 @@ import { sameRuntime, sameWorker } from '../src/services/session-contract.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { TurnExecutionClock } from '../src/services/turn-execution-clock.js';
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
-import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { CodexAppFlushPromptReplay } from '../src/utils/codex-app-turn-liveness.js';
 import * as tokens from '../src/utils/user-token.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
@@ -564,6 +566,55 @@ async function createEndToEndHarness(opts: {
 }
 
 describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send & --as user)', () => {
+  it('gives a human schedule request its own proof after an auxiliary-only Router proposal', async () => {
+    const h = await createEndToEndHarness();
+    const { env, ds, sessionId } = h;
+    const host = 'trg_proposal_review';
+    const request = { turnId: 'om_turn_b', content: '加个定时任务到时候看下', trustedCaller: USER_B };
+    env.lastInitConfig.cliId = 'antigravity';
+    Object.assign(env, {
+      usesAdapterActiveTurnSteer: () => true,
+      currentTurnHasFinalMarker: () => false,
+      TurnSendLedger: class { read() { return { auxiliary: [{ responseKind: 'auxiliary' }] }; } },
+      runtimePtyInputPolicy: () => ({ supportsTypeAhead: true }),
+      directRpcTurnBlocksTypeAhead: () => false, programStatusBlockedHoldsTypeAhead: () => false,
+    });
+    env.process.env.SESSION_DATA_DIR = h.root;
+    for (const name of ['currentTurnHasFinalEvidence', 'adapterPromptMaySteer',
+      'markReplyInputConsumed', 'scheduleConsumedQueuedTurnAdvance']) env[name] = loadWorkerFunction(name, env);
+    // macOS peer attestation uses the kernel start time, not the display timestamp.
+    ds.localProcessAttestation.cliProcStart = readAttestedProcessStartIdentity(process.pid);
+    const currentExecution = () => resolveDaemonCurrentExecution({
+      sessionId, findSession: () => ds,
+      peer: { pid: process.pid, procStart: ds.localProcessAttestation.cliProcStart },
+    });
+    const scheduleAuthority = () => requireSessionAuthority(
+      { bodySessionId: sessionId, originClaim: ds.managedTurnOrigin?.turnId ? ds.managedTurnOrigin : undefined },
+      { findActiveBySessionId: () => ds, activeSessions: new Map([[sessionId, ds]]), activeSessionKey: () => sessionId },
+      { appId: ds.larkAppId },
+    );
+    const exec = await h.startManagedTurn(host, USER_A);
+    expect(env.currentTurnHasFinalEvidence()).toBe(false);
+    const absorbed = env.adapterPromptMaySteer(request);
+    if (absorbed) {
+      env.queuedTypeAheadTurns.push(request);
+      env.markReplyInputConsumed(request.turnId, undefined, { hostTurnId: host });
+      await Promise.resolve();
+    }
+    expect(scheduleAuthority().turnId).toBe(host);
+    expect(currentExecution()?.turnId).toBe(host);
+    h.scope.run(h.runtimeBinding, () => env.emitTurnTerminal(host, 'completed'), exec);
+    await h.drainIpc();
+    // A CLI timer waking between turns has no authority, even with the worker still alive.
+    expect(currentExecution()).toBeNull();
+    expect(() => scheduleAuthority()).toThrowError(expect.objectContaining({ status: 403, code: 'origin_unproven' }));
+    // Only input left in the worker FIFO gets an independent start at prompt readiness.
+    if (!absorbed) await h.startManagedTurn(request.turnId, USER_B);
+    expect(scheduleAuthority().turnId).toBe(request.turnId);
+    expect(currentExecution()?.turnId).toBe(request.turnId);
+    expect(ds.managedTurnOrigin.callerOpenId).toBe(USER_B.requestUserOpenId);
+  });
+
   it('defers the real worker terminal and prompt retirement until protected MCP work settles', async () => {
     const h = await createEndToEndHarness();
     const exec = await h.startManagedTurn('om_turn_a', USER_A);

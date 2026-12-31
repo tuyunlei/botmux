@@ -13671,11 +13671,16 @@ function crossPrincipalIsolationOn(): boolean {
   return isCrossPrincipalInterruptionEnabled();
 }
 
-function privateTurnBlocksSuccessor(turnId?: string): boolean {
-  // Text CLIs can absorb a successor before the private final is attributed.
-  // Codex App controls steering in its native runner.
+function privateTurnBlocksSuccessor(input: { turnId?: string; trustedCaller?: TrustedCaller }): boolean {
   const activeTurnId = activeTurnAuthority.identity().turnId;
-  return activeTurnId !== turnId && isDutyTurn(activeTurnId) && !isCodexAppCliId(lastInitConfig?.cliId);
+  // Text CLIs can fold a successor into a private duty turn or a Router
+  // proposal. A human request needs its own execution after the proposal
+  // ends, even when the CLI reports consumption before the host terminal.
+  // Codex App controls steering in its native runner.
+  const humanAfterProposal = activeTurnId?.startsWith('trg_proposal_')
+    && input.turnId?.startsWith('om_') && input.trustedCaller?.senderType !== 'bot';
+  return activeTurnId !== input.turnId && (isDutyTurn(activeTurnId) || !!humanAfterProposal)
+    && !isCodexAppCliId(lastInitConfig?.cliId);
 }
 
 function activeTurnBlocks(input: {
@@ -13686,7 +13691,7 @@ function activeTurnBlocks(input: {
   trustedCaller?: TrustedCaller;
   trustedController?: TrustedCaller;
 }): boolean {
-  if (privateTurnBlocksSuccessor(input.turnId)) return true;
+  if (privateTurnBlocksSuccessor(input)) return true;
   // Group FIFO and its conditional mode are independent of the experimental
   // cross-principal question gate. Re-evaluate the conditional marker against
   // the principal that owns the actual write edge (including after recovery).
@@ -49789,7 +49794,7 @@ function claudePromptMaySteer(item: PendingCliInput): boolean {
     && !item.queueAfterActiveTurn
     && !(typeof inputForcesSerialTurn === 'function' && inputForcesSerialTurn(item, activeTurnAuthority.snapshot()?.caller))
     && !item.absorbedReplyFollowUp
-    && !isDutyTurn(item.turnId) && !privateTurnBlocksSuccessor(item.turnId)
+    && !isDutyTurn(item.turnId) && !privateTurnBlocksSuccessor(item)
     && !item.content.trimStart().startsWith('/') && lastInitConfig?.claudeSteer !== false
     && runtimePtyInputPolicy().supportsTypeAhead
     && backgroundTaskTracker.hasOpenForegroundTurn() && activeTurnAuthority.snapshot()?.started === true
@@ -49829,7 +49834,7 @@ function adapterPromptMaySteer(item: PendingCliInput | undefined): boolean {
   }
   if (typeof inputForcesSerialTurn === 'function' && inputForcesSerialTurn(item, activeTurnAuthority.snapshot()?.caller)) return false;
   if (item.absorbedReplyFollowUp) return false;
-  if (isDutyTurn(item.turnId) || isDutyTurn(currentBotmuxTurnId) || privateTurnBlocksSuccessor(item.turnId)) return false;
+  if (isDutyTurn(item.turnId) || isDutyTurn(currentBotmuxTurnId) || privateTurnBlocksSuccessor(item)) return false;
   if (item.content.trimStart().startsWith('/')) return false;
   if (!runtimePtyInputPolicy().supportsTypeAhead) return false;
   if (activeTurnAuthority.snapshot()?.started !== true) return false;
@@ -76281,7 +76286,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         trustedController: msg.trustedController,
       });
       const activeTurnSnapshotForMessage = activeTurnAuthority.snapshot();
-      const queueAfterActiveTurn = msg.queueAfterActiveTurn === true || privateTurnBlocksSuccessor(msg.turnId);
+      const queueAfterActiveTurn = msg.queueAfterActiveTurn === true || privateTurnBlocksSuccessor(msg);
       const promotedActivationDecision = typeof decidePromotedActivationMessageHandling === 'function'
         ? decidePromotedActivationMessageHandling({
             hasQueuedActivationToken: !!msg.queuedActivationToken,
