@@ -1011,6 +1011,60 @@ describe('worker quiet tick Antigravity executor error integration', () => {
     h.detector.dispose();
   });
 
+  const preparedText = '<plugin_context trust="untrusted">recall</plugin_context>\n\nprivate request';
+
+  it.each(['404', 'quota'])('correlates the prepared PTY input with native %s', kind => {
+    const h = rootHarness();
+    const { scope } = h;
+    const reader = scope.antigravityNativeQuotaLog as AntigravityNativeQuotaLog;
+    Object.assign(scope, {
+      supportsAntigravityReadyFooterQuota: () => true, currentAntigravityNativeQuota,
+      bindPromptContextToWrittenText: vi.fn(), writtenInputs: { noteWritten: vi.fn() },
+      restoredUnsentInputs: new Set(),
+    });
+    const write = loadWorkerFunction<(item: unknown, anchor?: undefined, text?: string) => void>('noteCliInputWritten', scope);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(new Date(2026, 11, 21, 7, 57, 36).getTime());
+    try {
+      write(scope.lastWrittenCliInput, undefined, preparedText);
+      now.mockReturnValue(new Date(2026, 11, 21, 8, 3).getTime());
+      writeFileSync(reader.path, INPUT_LINE(preparedText) + '\n'
+        + (kind === '404' ? EXECUTOR_404_LINE() : EXECUTOR_QUOTA_LINE()) + '\n');
+      h.feed('working', 'error', 'idle');
+      const written = (scope.currentAntigravityWrittenInput as () => string)();
+      if (kind === '404') {
+        expect(currentAntigravityNativeExecutorEpisode(reader.read(), written)?.exact).toBe(true);
+      } else {
+        expect((scope.readAntigravityNativeExecutorSnapshot as () => unknown)()).toMatchObject({
+          quota: { inputSequence: 1 }, recoveryFenced: true,
+        });
+      }
+      h.maybeFlush();
+      expect(h.drainedTerminals).toEqual(kind === '404' ? [expect.objectContaining({
+        turnId: 'turn-A', status: 'failed', errorCode: 'provider_server_error', retryable: true,
+      })] : []);
+      write({ turnId: 'turn-B', content: 'next' });
+      expect((scope.currentAntigravityWrittenInput as () => string)()).toBe('next');
+    } finally {
+      now.mockRestore();
+      h.detector.dispose();
+    }
+  });
+
+  it('falls back to root failure without retrying an unverified 404 when no successor exists', () => {
+    const h = rootHarness(INPUT_LINE(preparedText) + '\n' + EXECUTOR_404_LINE() + '\n');
+    h.feed('working', 'error', 'idle');
+    expect((h.scope.readAntigravityNativeExecutorSnapshot as () => unknown)()).toMatchObject({
+      unverifiedExecutorError: { errorCode: 'provider_server_error' },
+    });
+    h.maybeFlush();
+    h.maybeFlush();
+    expect(h.drainedTerminals).toEqual([expect.objectContaining({
+      turnId: 'turn-A', status: 'failed', errorCode: 'antigravity_root_error', retryable: false,
+    })]);
+    expect(h.consumedKeys.size).toBe(0);
+    h.detector.dispose();
+  });
+
   it('prefers the correlated executor error over generic OSC error', () => {
     const h = rootHarness(INPUT_LINE('private request') + '\n' + EXECUTOR_404_LINE() + '\n');
     h.feed('working', 'error', 'idle');

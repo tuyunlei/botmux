@@ -17679,7 +17679,7 @@ function currentAntigravityWrittenInput(): string | undefined {
   if (webTerminalSubmitGeneration > lastWrittenCliInputWebSubmitGen) return undefined;
   if (rawInputWriteGeneration > lastWrittenCliInputRawGen) return undefined;
   if (lastWrittenCliInputSpawnGen !== cliSpawnGeneration) return undefined;
-  return lastWrittenCliInput.content;
+  return lastWrittenCliInputText ?? lastWrittenCliInput.content;
 }
 
 function readAntigravityNativeQuota(): AntigravityNativeQuotaRefusal | undefined {
@@ -19179,6 +19179,8 @@ let restartCarryRetireGeneration: number | undefined;
 /** The last input written to the CLI: the turn a standalone restart note
  *  continues when nothing else is queued. */
 let lastWrittenCliInput: PendingCliInput | undefined;
+// Keep the queued item intact for identity checks and replay. Native logs see plugin-prepared text.
+let lastWrittenCliInputText: string | undefined;
 /** Turns written to the CLI, until its prompt hook reports submitting one. */
 const writtenInputs = new WrittenInputLedger();
 let restoredDeploymentTurnId: string | undefined;
@@ -19727,6 +19729,7 @@ function prepareDeploymentContinuationForSpawn(
   });
   if (restored && !lastWrittenCliInput) {
     lastWrittenCliInput = restored;
+    lastWrittenCliInputText = undefined;
     restoredDeploymentTurnId = restored.turnId;
   }
 }
@@ -19742,6 +19745,7 @@ function discardDeploymentContinuation(): void {
   }
   if (lastInitConfig) lastInitConfig.deploymentContinuation = undefined;
   lastWrittenCliInput = undefined;
+  lastWrittenCliInputText = undefined;
   lastWrittenAntigravityTranscriptAnchor = undefined;
   restoredDeploymentTurnId = undefined;
   deploymentNote = undefined;
@@ -21899,6 +21903,7 @@ function noteCliInputWritten(
   heldScheduledWrite = undefined;
   antigravityRootCycle = undefined;
   lastWrittenCliInput = item;
+  lastWrittenCliInputText = writtenText;
   lastWrittenCliInputWebSubmitGen = webTerminalSubmitGeneration;
   lastWrittenCliInputRawGen = rawInputWriteGeneration;
   lastWrittenCliInputSpawnGen = cliSpawnGeneration;
@@ -32735,7 +32740,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
       const executorError = strictExecutorError ?? logSnapshot.unverifiedExecutorError;
       const episodeTextExact = Boolean(strictExecutorError);
       const cycle = antigravityRootCycle;
-      const rootError = !executorError && !logSnapshot.recoveryFenced && cycle?.state === 'error'
+      const rootError = !logSnapshot.recoveryFenced && cycle?.state === 'error'
         && cycle.input === lastWrittenCliInput && cycle.interruptGen === antigravityEligibilityInterruptGen
         && antigravityExecutorErrorLogEligible() && currentAntigravityWrittenInput() !== undefined
         && (lastStructuredDrainReadKind === 'read' || lastStructuredDrainReadKind === 'idle')
@@ -32744,8 +32749,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
         const adoptMode = lastInitConfig?.adoptMode === true;
         const ownerMatchesWrittenTurn = typeof lastWrittenCliInput !== 'undefined'
           && lastWrittenCliInput?.turnId === owner.turnId
-          && lastWrittenCliInput.dispatchAttempt === owner.dispatchAttempt
-          && (episodeTextExact || !!rootError);
+          && lastWrittenCliInput.dispatchAttempt === owner.dispatchAttempt;
         // Use the HEAD owner's own per-turn write boundary, not the global
         // latest-write watermark (which a type-ahead successor may have
         // overwritten). Fall back to the globals for harnesses/restored rows.
@@ -32822,7 +32826,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
           hasQuotaRefusal,
           adoptMode,
           restoredFromJournal: owner.restoredFromJournal === true,
-          ownerMatchesWrittenTurn,
+          ownerMatchesWrittenTurn: ownerMatchesWrittenTurn && episodeTextExact,
           ...(ownerMinInputSequence !== undefined
             ? { minInputSequence: ownerMinInputSequence }
             : {}),
@@ -32843,7 +32847,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
           backgroundActivityObserved,
           newerOpenTurnAhead,
         });
-        const failRoot = rootError && ownerMatchesWrittenTurn && !owner.restoredFromJournal
+        // A rejected log episode cannot veto independent root evidence or borrow its attribution.
+        const failRoot = decision.settle === 'none' && rootError && ownerMatchesWrittenTurn && !owner.restoredFromJournal
           && !owner.passedBySuccessor && !owner.terminalStatus && !newerOpenTurnAhead
           && !turnTerminalEmitted(owner.turnId, owner.dispatchAttempt)
           && !hasQuotaRefusal && !hasDeliveredFinalMarker && !backgroundWorkHolds
