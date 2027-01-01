@@ -2779,6 +2779,7 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
 
   /** Show per-turn waiting and native execution time on final reply cards. Default off. */
   showReplyTiming?: boolean;
+  /** @deprecated 历史上用于 `botmux slash` 的白名单限制；现已移除拦阻，仅为兼容存量 `bots.json` 保留解析。 */
   tuiSlashAllow?: string[];
   /**
    * When true, suppress the live streaming session card entirely. The web
@@ -4886,15 +4887,6 @@ export function resolveReplyStyleConfig(larkAppId: string): ReplyStyleConfig | u
 }
 
 /**
- * 只读 accessor：该 bot 配置的 tuiSlashAllow allowlist（TUI 通用 slash 注入用）。
- * 仅读内存态注册表，daemon 进程内使用；无需 bots.json 磁盘回退（不同于
- * resolveBrandLabel——`botmux send` 等一次性 CLI 进程不消费此 accessor）。
- */
-export function getBotTuiSlashAllow(larkAppId: string): string[] | undefined {
-  return bots.get(larkAppId)?.config.tuiSlashAllow;
-}
-
-/**
  * 该 bot 是否接受**其他 bot** 发来的原生斜杠命令（--slash）。默认开：只有
  * 配置里显式 `acceptSlashFromBots: false` 才关。未知 bot（无注册项）→ 默认开
  * （与其它 default-on 开关一致，缺配置不 fail-closed 成"全拒"）。
@@ -4961,7 +4953,6 @@ function maybeSynthesizeCoreOnlyConfig(env: NodeJS.ProcessEnv = process.env): Bo
     larkAppId,
     apiOnly: true,
     cliId,
-    ...(profile.customPassthroughCommands ? { tuiSlashAllow: profile.customPassthroughCommands } : {}),
   };
   if (env.BOTMUX_CORE_WORKING_DIR) entry.workingDir = env.BOTMUX_CORE_WORKING_DIR;
   // Core-only keeps tmux as the default. A host may select any backend in
@@ -5882,19 +5873,16 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       if (uniq.length > 0) canTalkDaemonCommands = uniq;
     }
 
-    // tuiSlashAllow：botmux 通用 slash 注入通道（inject_command，见
-    // core/slash-inject.ts）的 CLI 原生命令 allowlist。归一化规则与
-    // customPassthroughCommands 同款：转小写、自动补前导 `/`、按
-    // /^\/[a-z0-9][a-z0-9:_-]*$/ 过滤非法项、去重。非法/缺省/空 → undefined
-    // （= 通用注入关闭，默认拒绝）。/cd 即使写在这里也会被
-    // validateSlashInjection 的固定黑名单挡住，这里不重复过滤。
+    // tuiSlashAllow：历史兼容字段（`botmux slash` 已移除白名单限制，见
+    // core/slash-inject.ts）。保留解析与归一化，确保旧 `bots.json` 含该字段时
+    // 不报错，不再参与路由拦截。
     let tuiSlashAllow: string[] | undefined;
     if (Array.isArray(entry.tuiSlashAllow)) {
       const normalized = entry.tuiSlashAllow
         .filter((x: any): x is string => typeof x === 'string')
         .map((x: string) => x.trim().toLowerCase())
         .map((x: string) => (x.startsWith('/') ? x : `/${x}`))
-        .filter((x: string) => /^\/[a-z0-9][a-z0-9:_-]*$/.test(x));
+        .filter((x: string) => SLASH_COMMAND_SHAPE.test(x));
       const uniq = [...new Set<string>(normalized)];
       if (uniq.length > 0) tuiSlashAllow = uniq;
     }

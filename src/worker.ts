@@ -39422,7 +39422,7 @@ async function handleTuiKeys(keys: string[], isFinal: boolean): Promise<boolean>
 // 防止 restart 后残留命令重放进新 CLI——新增清理状态时记得同步那里。
 // barrier 语义：barrier=true 的注入必须先于本次 pending 用户消息落地。历史上
 // 唯一的 barrier 来源是 cwd-move 的 /cd 注入；角色切换改为 restart respawn 后
-// 现存发送方（/slash 白名单注入）全部 barrier=false，机制保留供未来有顺序
+// 现存发送方（/slash 通用注入）全部 barrier=false，机制保留供未来有顺序
 // 依赖的注入复用。排队策略判定收敛到 core/inject-queue-policy.ts
 // （shouldDeferUserFlush / shouldFlushInjectionsFirst）以获得可单测的纯函数
 // 单元——本文件只持有队列状态。
@@ -77618,7 +77618,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
 
     case 'inject_command': {
       discardDeploymentContinuation();
-      // 唯一发送方是 /slash 路由的白名单 TUI 命令注入。cwd 移动不再走注入
+      // 唯一发送方是 /slash 路由的通用 TUI 命令注入。cwd 移动不再走注入
       // （角色切换已改为 restart+updateWorkingDir 的 respawn），这里不接受
       // 任何 workingDir 改写——那会绕过 cd 路由的角色库硬校验。
       pendingInjections.push({ command: msg.command, barrier: false });

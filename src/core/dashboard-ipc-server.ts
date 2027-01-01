@@ -973,7 +973,7 @@ import { isDormantCleanupCandidate, isIdleCleanupCandidate } from '../dashboard/
 import { normalizeReplyFooterCost } from '../services/reply-turn-cost.js';
 import { applyModelPriceEdit, parseModelPriceEdit } from '../services/model-price-edit.js';
 import { isCostDisplayMode, normalizePricingOverrides } from '../services/model-pricing.js';
-import { getBotBrand, getBot, getBotClient, getBotUploadClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, loadBotConfigsCached, createDetachedLarkClient, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, reloadBotOpenApiBaseUrl, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type CostDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
+import { getBotBrand, getBot, getBotClient, getBotUploadClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, loadBotConfigsCached, createDetachedLarkClient, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, reloadBotOpenApiBaseUrl, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type CostDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
 import {
   HOSTED_LARK_CARD_EVENT_TYPE,
   HOSTED_LARK_DELIVERY_IPC_PATH,
@@ -10441,9 +10441,10 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
   });
 }
 
-/** 向本会话 CLI 注入一条 allowlist 内的原生斜杠命令（idle 后生效）。
+/** 向本会话 CLI 注入一条原生斜杠命令（idle 后生效）。
  *  鉴权双路径（见 sessionCliIpcAuth）：trusted-host 签名或本会话 rotating
- *  capability；命令面由 allowlist（默认空=全拒）承担。 */
+ *  capability；命令校验仅做单行合法斜杠格式检查与 `/cd` 固定禁止，不做
+ *  `tuiSlashAllow` 白名单拦阻。 */
 ipcRoute('POST', '/api/sessions/:sessionId/slash', async (req, res, params) => {
   const body = await readJsonBody<{ command?: string } & Record<string, unknown>>(req)
     .catch(() => ({} as { command?: string } & Record<string, unknown>));
@@ -10459,7 +10460,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/slash', async (req, res, params) => {
   // Remote backends (riff / mojo) have no TUI to inject a slash line into. For mojo
   // the injection does not no-op either: MojoBackend.write() starts a REAL remote
   // turn, and this IPC carries no credential snapshot (unlike message / raw_input),
-  // so an allowlisted slash sent after a JWT rotation or clear would run the turn
+  // so a slash sent after a JWT rotation or clear would run the turn
   // on the worker's stale token. Refused rather than wired up: this is a TUI-only
   // channel, and the same reasoning already hides the PTY quick-action keys for
   // these backends.
@@ -10470,8 +10471,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/slash', async (req, res, params) => {
   if ((!ds.worker || ds.worker.killed) && !isSessionTransferring(ds)) {
     return jsonRes(res, 409, { ok: false, error: 'no_live_worker' });
   }
-  const allow = getBotTuiSlashAllow(ds.larkAppId);
-  const v = validateSlashInjection(body?.command ?? '', allow);
+  const v = validateSlashInjection(typeof body?.command === 'string' ? body.command : '');
   if (!v.ok) return jsonRes(res, 403, { ok: false, error: v.error });
   try {
     if (!sendWorkerSessionInput(ds, { type: 'inject_command', command: v.command })) {

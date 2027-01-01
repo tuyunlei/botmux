@@ -3591,7 +3591,7 @@ type DaemonToWorkerBase =
       cardMessageId?: string;
       selectedText?: string;
     }
-  // 白名单 TUI 命令注入（/slash 路由）。cwd 移动不走注入——角色切换用
+  // 通用 TUI 斜杠命令注入（/slash 路由）。cwd 移动不走注入——角色切换用
   // restart+updateWorkingDir 的 respawn，避免绕过 cd 路由的角色库硬校验。
   | { type: 'inject_command'; command: string }
   // Claude Code prompt-cache keep-alive (core/prompt-cache-keepalive.ts): type

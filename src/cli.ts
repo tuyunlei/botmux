@@ -9797,7 +9797,7 @@ async function cmdProject(argv: string[]): Promise<void> {
 }
 
 /** botmux slash "<斜杠命令>"：请求 daemon 在本会话 idle 后把命令敲入自己的 CLI。
- *  自识别当前会话（pid marker → BOTMUX_SESSION_ID env），allowlist 由 daemon 侧校验。 */
+ *  自识别当前会话（pid marker → BOTMUX_SESSION_ID env），单行斜杠格式与 `/cd` 禁止由 daemon 侧校验。 */
 async function cmdSlash(): Promise<void> {
   const argv = process.argv.slice(3);
   const sIdx = argv.indexOf('--session');
@@ -11087,7 +11087,7 @@ ${INTERACTION_CONTEXT_HELP_BODY}
        --dry-run       只列出目标，不执行
   maintenance suspend-idle [--older-than 7d] --dry-run|--yes
                        从各 daemon 权威状态预览或批量休眠长期无活动会话；默认 7 天
-  slash "<斜杠命令>"   会话空闲后向本会话 CLI 注入一条原生斜杠命令（需 bots.json 配 tuiSlashAllow；/cd 恒被拒）
+  slash "<斜杠命令>"   会话空闲后向本会话 CLI 注入一条原生斜杠命令（仅接受单行斜杠命令；/cd 恒被拒）
   role switch <目录>  （会话内）切换本话题到角色库内的角色目录——角色切换用；
                    目录必须位于 ~/botmux-roles 之下
   term-link [id]   获取活跃会话的「可操作终端」（带写 token）。不回显链接，改由

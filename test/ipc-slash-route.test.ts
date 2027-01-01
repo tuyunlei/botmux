@@ -4,9 +4,9 @@
 //
 // 手法沿用 test/ipc-cd-route.test.ts：起真实 IPC server（port 0）+ fetch，
 // 依赖经 vi.spyOn(模块命名空间) 打桩（vitest 的 vite 转换让被测模块的具名
-// import 走命名空间访问，spy 即时生效）。allowlist 依赖 getBotTuiSlashAllow
-// （bot-registry 内存态注册表的只读 accessor）——同样用 vi.spyOn(bot-registry
-// 命名空间) 打桩，避免真的注册 bot / 构造 Lark client。
+// import 走命名空间访问，spy 即时生效）。该路由不再受 `tuiSlashAllow` 白名单
+// 限制，但保留单行合法斜杠格式、`/cd` 固定禁止、会话 IPC 鉴权及 adopt/远端
+// 后端保护。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { setIpcAuthSecret, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
@@ -22,9 +22,9 @@ let handle: IpcServerHandle | null = null;
 beforeEach(() => {
   // sendWorkerSessionInput resolves the session CLI through the owning bot
   // before it dispatches worker IPC. Keep this route fixture representative of
-  // an active registered bot so success cases reach worker.send, and the
-  // worker-send failure case tests the intended error instead of a registry
-  // lookup failure.
+  // an active registered bot (with NO tuiSlashAllow configured) so success
+  // cases reach worker.send, and the worker-send failure case tests the
+  // intended error instead of a registry lookup failure.
   vi.spyOn(botRegistry, 'getBot').mockReturnValue({
     config: { cliId: 'claude-code' },
   } as any);
@@ -39,7 +39,7 @@ afterEach(async () => {
 
 /** auth 三态：capability（默认，沙箱/读隔离 CLI 姿势）/ signed（trusted-host
  *  HMAC，需 authRequired 服务器）/ none（未证明身份的裸调用）。 */
-async function postSlash(sessionId: string, command?: string, opts: {
+async function postSlash(sessionId: string, command?: unknown, opts: {
   auth?: 'capability' | 'signed' | 'none';
   authRequired?: boolean;
 } = {}): Promise<Response> {
@@ -67,20 +67,58 @@ describe('POST /api/sessions/:sessionId/slash', () => {
     expect(await res.json()).toMatchObject({ ok: false, error: 'session_not_active' });
   });
 
-  it('409s adopt sessions (adoptedFrom set) — machine injection would collide with the user typing in their own pane', async () => {
+  it('409s adopt sessions (adoptedFrom or adoptMode) — machine injection would collide with the user typing in their own pane', async () => {
     const send = vi.fn();
-    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValueOnce({
       session: { sessionId: 's-adopt', cliId: 'claude-code' },
       managedTurnOrigin: { capability: CAP },
       larkAppId: 'app-1',
       worker: { send, killed: false },
       adoptedFrom: { source: 'tmux', tmuxTarget: '0:1.0', cwd: '/x' },
+    } as any).mockReturnValueOnce({
+      session: { sessionId: 's-adopt-mode', cliId: 'claude-code' },
+      managedTurnOrigin: { capability: CAP },
+      larkAppId: 'app-1',
+      worker: { send, killed: false },
+      initConfig: { adoptMode: true },
     } as any);
 
-    const res = await postSlash('s-adopt', '/status');
+    const res1 = await postSlash('s-adopt', '/status');
+    expect(res1.status).toBe(409);
+    expect(await res1.json()).toMatchObject({ ok: false, error: 'adopt_inject_unsupported' });
 
-    expect(res.status).toBe(409);
-    expect(await res.json()).toMatchObject({ ok: false, error: 'adopt_inject_unsupported' });
+    const res2 = await postSlash('s-adopt-mode', '/status');
+    expect(res2.status).toBe(409);
+    expect(await res2.json()).toMatchObject({ ok: false, error: 'adopt_inject_unsupported' });
+
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('409s remote backends (mojo / riff) — no TUI to inject into', async () => {
+    const send = vi.fn();
+    vi.spyOn(workerPool, 'findActiveBySessionId')
+      .mockReturnValueOnce({
+        session: { sessionId: 's-mojo', cliId: 'mojo' },
+        initConfig: { backendType: 'mojo' },
+        managedTurnOrigin: { capability: CAP },
+        larkAppId: 'app-1',
+        worker: { send, killed: false },
+      } as any)
+      .mockReturnValueOnce({
+        session: { sessionId: 's-riff', cliId: 'riff', backendType: 'riff' },
+        managedTurnOrigin: { capability: CAP },
+        larkAppId: 'app-1',
+        worker: { send, killed: false },
+      } as any);
+
+    const resMojo = await postSlash('s-mojo', '/status');
+    expect(resMojo.status).toBe(409);
+    expect(await resMojo.json()).toMatchObject({ ok: false, error: 'remote_backend_inject_unsupported' });
+
+    const resRiff = await postSlash('s-riff', '/status');
+    expect(resRiff.status).toBe(409);
+    expect(await resRiff.json()).toMatchObject({ ok: false, error: 'remote_backend_inject_unsupported' });
+
     expect(send).not.toHaveBeenCalled();
   });
 
@@ -99,7 +137,7 @@ describe('POST /api/sessions/:sessionId/slash', () => {
     expect(await res.json()).toMatchObject({ ok: false, error: 'no_live_worker' });
   });
 
-  it('403s: empty/unconfigured allowlist denies by default, and /cd stays forbidden even when allowlisted', async () => {
+  it('403s on structural violations: /cd forbidden, non-slash, missing/non-string, multiline, control chars, invalid shape', async () => {
     const send = vi.fn();
     vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
       session: { sessionId: 's-403', cliId: 'claude-code' },
@@ -108,24 +146,29 @@ describe('POST /api/sessions/:sessionId/slash', () => {
       worker: { send, killed: false },
       adoptedFrom: undefined,
     } as any);
-    const allowSpy = vi.spyOn(botRegistry, 'getBotTuiSlashAllow');
 
-    // 未配置 allowlist（undefined）→ 默认全拒。
-    allowSpy.mockReturnValue(undefined);
-    const resEmpty = await postSlash('s-403', '/status');
-    expect(resEmpty.status).toBe(403);
-    expect(await resEmpty.json()).toMatchObject({ ok: false, error: 'allowlist_empty' });
+    const cases: Array<[unknown, string]> = [
+      ['/cd /tmp', 'command_forbidden'],
+      ['/CD /tmp', 'command_forbidden'],
+      ['rm -rf /', 'not_slash_command'],
+      [undefined, 'not_slash_command'],
+      [123, 'not_slash_command'],
+      ['/compact\n/status', 'multiline_rejected'],
+      ['/model opus\x1b[A', 'invalid_control_chars'],
+      ['/', 'invalid_slash_command'],
+      ['/etc/passwd', 'invalid_slash_command'],
+    ];
 
-    // /cd 即使出现在 allowlist 里也被固定黑名单拒绝——它必须走专用 cd 路由。
-    allowSpy.mockReturnValue(['/cd', '/status']);
-    const resForbidden = await postSlash('s-403', '/cd /tmp');
-    expect(resForbidden.status).toBe(403);
-    expect(await resForbidden.json()).toMatchObject({ ok: false, error: 'command_forbidden' });
+    for (const [cmd, expectedError] of cases) {
+      const res = await postSlash('s-403', cmd);
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ ok: false, error: expectedError });
+    }
 
     expect(send).not.toHaveBeenCalled();
   });
 
-  it('200 queues an allowlisted command — worker.send gets a bare inject_command (no updateWorkingDir)', async () => {
+  it('200 queues any valid single-line slash command without tuiSlashAllow configured — worker.send gets a bare inject_command (no updateWorkingDir)', async () => {
     const send = vi.fn();
     vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
       session: { sessionId: 's-ok', cliId: 'claude-code' },
@@ -134,15 +177,22 @@ describe('POST /api/sessions/:sessionId/slash', () => {
       worker: { send, killed: false },
       adoptedFrom: undefined,
     } as any);
-    vi.spyOn(botRegistry, 'getBotTuiSlashAllow').mockReturnValue(['/status']);
 
-    const res = await postSlash('s-ok', '/status');
-
-    expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ ok: true, sessionId: 's-ok', queued: '/status' });
+    const res1 = await postSlash('s-ok', '/status');
+    expect(res1.status).toBe(200);
+    expect(await res1.json()).toMatchObject({ ok: true, sessionId: 's-ok', queued: '/status' });
     // 与 cd 路由的区别：通用 slash 注入不带 workingDir 更新（只有 cd 路由才带）。
     expect(send).toHaveBeenCalledWith({ type: 'inject_command', command: '/status' });
     expect(send.mock.calls[0][0]).not.toHaveProperty('updateWorkingDir');
+
+    // 即使旧 bots.json 里配置了窄 tuiSlashAllow，也不再拦阻其他合法斜杠命令。
+    vi.spyOn(botRegistry, 'getBot').mockReturnValue({
+      config: { cliId: 'claude-code', tuiSlashAllow: ['/compact'] },
+    } as any);
+    const res2 = await postSlash('s-ok', '/model opus');
+    expect(res2.status).toBe(200);
+    expect(await res2.json()).toMatchObject({ ok: true, sessionId: 's-ok', queued: '/model opus' });
+    expect(send).toHaveBeenLastCalledWith({ type: 'inject_command', command: '/model opus' });
   });
 
   it('403s origin_unproven: no capability presented (active session, untrusted caller)', async () => {
@@ -154,7 +204,6 @@ describe('POST /api/sessions/:sessionId/slash', () => {
       worker: { send, killed: false },
       adoptedFrom: undefined,
     } as any);
-    vi.spyOn(botRegistry, 'getBotTuiSlashAllow').mockReturnValue(['/status']);
 
     const res = await postSlash('s-noauth', '/status', { auth: 'none' });
 
@@ -172,7 +221,6 @@ describe('POST /api/sessions/:sessionId/slash', () => {
       worker: { send, killed: false },
       adoptedFrom: undefined,
     } as any);
-    vi.spyOn(botRegistry, 'getBotTuiSlashAllow').mockReturnValue(['/status']);
 
     const res = await postSlash('s-wrongcap', '/status');  // CAP != live capability
 
@@ -199,7 +247,6 @@ describe('POST /api/sessions/:sessionId/slash', () => {
       worker: { send, killed: false },
       adoptedFrom: undefined,
     } as any);
-    vi.spyOn(botRegistry, 'getBotTuiSlashAllow').mockReturnValue(['/status']);
 
     // 生产形态（authRequired: true）下，路由在 routeHasNarrowUntrustedAuth 白名单内：
     // 未签名请求不会在外层 gate 被 401，而是进 handler 验 capability。
@@ -235,7 +282,6 @@ describe('POST /api/sessions/:sessionId/slash', () => {
       worker: { send, killed: false },
       adoptedFrom: undefined,
     } as any);
-    vi.spyOn(botRegistry, 'getBotTuiSlashAllow').mockReturnValue(['/status']);
     const killSpy = vi.spyOn(workerPool, 'killWorker').mockImplementation(() => {});
 
     const res = await postSlash('s-send-throws', '/status');

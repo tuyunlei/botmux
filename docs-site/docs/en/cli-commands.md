@@ -343,10 +343,10 @@ When run inside a botmux session, these commands detect the current session and 
 | `botmux role switch <role dir>` | Switch the current topic to a role (the directory must be under `~/botmux-roles`); see [Roles](/en/roles) |
 | `botmux skill list [--json]` / `skill show <name>` | List (optionally as JSON) / read available skill instructions |
 
-`botmux slash` **rejects everything by default**. First set `tuiSlashAllow` for the bot in [bots.json](/en/bots-json), listing the command names allowed, for example `["/compact"]` (case-insensitive; the leading `/` is optional). Also:
+`botmux slash` validates the command shape and queues it for injection into the current session's CLI (no `tuiSlashAllow` configuration in [bots.json](/en/bots-json) is required; existing `tuiSlashAllow` entries remain accepted for backward compatibility):
 
-- Only single-line commands starting with `/` are accepted; arguments may follow, and the command name is matched against the list.
-- `/cd` is always rejected, even if listed: it changes the session directory the daemon tracks, so it must go through a dedicated command.
+- Only single-line commands without control characters and starting with a valid `/command` name are accepted; arguments may follow.
+- `/cd` is always rejected: it changes the session directory the daemon tracks, so it must go through a dedicated command.
 - The command is queued until the CLI is idle; if the CLI process restarts before then, the command is dropped.
 
 ### Lark authorization

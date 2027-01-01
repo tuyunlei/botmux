@@ -3,39 +3,70 @@ import { validateSlashInjection } from '../src/core/slash-inject.js';
 import { parseBotConfigsFromText } from '../src/bot-registry.js';
 
 describe('validateSlashInjection', () => {
-  const allow = ['/compact', '/model'];
-  it('放行 allowlist 内的单行斜杠命令（带参数）', () => {
-    expect(validateSlashInjection('/model opus', allow)).toEqual({ ok: true, command: '/model opus' });
+  it('无需白名单即可放行任意合法单行斜杠命令（含参数、命名空间、保留大小写）', () => {
+    expect(validateSlashInjection('/compact')).toEqual({ ok: true, command: '/compact' });
+    expect(validateSlashInjection('/model opus')).toEqual({ ok: true, command: '/model opus' });
+    expect(validateSlashInjection('/Model opus')).toEqual({ ok: true, command: '/Model opus' });
+    expect(validateSlashInjection('/logout')).toEqual({ ok: true, command: '/logout' });
+    expect(validateSlashInjection('/plugin:skill --flag value')).toEqual({ ok: true, command: '/plugin:skill --flag value' });
+    expect(validateSlashInjection('/mcp__srv__tool arg')).toEqual({ ok: true, command: '/mcp__srv__tool arg' });
+    expect(validateSlashInjection('  /compact 保留上下文  ')).toEqual({ ok: true, command: '/compact 保留上下文' });
   });
-  it('拒绝非斜杠开头 / 多行 / 空串', () => {
-    expect(validateSlashInjection('rm -rf /', allow).ok).toBe(false);
-    expect(validateSlashInjection('/compact\n恶意第二行', allow).ok).toBe(false);
-    expect(validateSlashInjection('  ', allow).ok).toBe(false);
+
+  it('拒绝非斜杠开头 / 空串 / 非字符串', () => {
+    expect(validateSlashInjection('rm -rf /')).toEqual({ ok: false, error: 'not_slash_command' });
+    expect(validateSlashInjection('compact')).toEqual({ ok: false, error: 'not_slash_command' });
+    expect(validateSlashInjection('')).toEqual({ ok: false, error: 'not_slash_command' });
+    expect(validateSlashInjection('  ')).toEqual({ ok: false, error: 'not_slash_command' });
+    expect(validateSlashInjection(undefined as any)).toEqual({ ok: false, error: 'not_slash_command' });
+    expect(validateSlashInjection(123 as any)).toEqual({ ok: false, error: 'not_slash_command' });
   });
-  it('/cd 固定禁止——即使在 allowlist 里', () => {
-    const r = validateSlashInjection('/cd /tmp', ['/cd']);
-    expect(r).toEqual({ ok: false, error: 'command_forbidden' });
+
+  it('拒绝多行输入（含 LF / CR / Unicode 行分隔符）', () => {
+    expect(validateSlashInjection('/compact\n恶意第二行')).toEqual({ ok: false, error: 'multiline_rejected' });
+    expect(validateSlashInjection('/compact\r/status')).toEqual({ ok: false, error: 'multiline_rejected' });
+    expect(validateSlashInjection('/compact\r\n/status')).toEqual({ ok: false, error: 'multiline_rejected' });
+    expect(validateSlashInjection('/compact\u2028/status')).toEqual({ ok: false, error: 'multiline_rejected' });
+    expect(validateSlashInjection('/compact\u2029/status')).toEqual({ ok: false, error: 'multiline_rejected' });
   });
-  it('allowlist 缺省/为空 → 全拒（默认关闭）', () => {
-    expect(validateSlashInjection('/compact', undefined).ok).toBe(false);
-    expect(validateSlashInjection('/compact', []).ok).toBe(false);
+
+  it('拒绝内嵌控制字符（ESC / NUL / TAB / Ctrl-C / DEL）', () => {
+    expect(validateSlashInjection('/model opus\x1b[A')).toEqual({ ok: false, error: 'invalid_control_chars' });
+    expect(validateSlashInjection('/compact\x00')).toEqual({ ok: false, error: 'invalid_control_chars' });
+    expect(validateSlashInjection('/model\topus')).toEqual({ ok: false, error: 'invalid_control_chars' });
+    expect(validateSlashInjection('/compact\x03')).toEqual({ ok: false, error: 'invalid_control_chars' });
+    expect(validateSlashInjection('/compact\x7f')).toEqual({ ok: false, error: 'invalid_control_chars' });
   });
-  it('不在 allowlist 内 → 拒绝', () => {
-    expect(validateSlashInjection('/logout', allow)).toEqual({ ok: false, error: 'not_in_allowlist' });
+
+  it('拒绝不合法的斜杠命令名格式（裸 /、路径、非法字符）', () => {
+    expect(validateSlashInjection('/')).toEqual({ ok: false, error: 'invalid_slash_command' });
+    expect(validateSlashInjection('/ foo')).toEqual({ ok: false, error: 'invalid_slash_command' });
+    expect(validateSlashInjection('/etc/passwd')).toEqual({ ok: false, error: 'invalid_slash_command' });
+    expect(validateSlashInjection('//comment')).toEqual({ ok: false, error: 'invalid_slash_command' });
+    expect(validateSlashInjection('/bad!cmd')).toEqual({ ok: false, error: 'invalid_slash_command' });
+    expect(validateSlashInjection('/-flag')).toEqual({ ok: false, error: 'invalid_slash_command' });
+    expect(validateSlashInjection('/.hidden')).toEqual({ ok: false, error: 'invalid_slash_command' });
+  });
+
+  it('/cd 固定禁止（忽略大小写、无论是否带参数）', () => {
+    expect(validateSlashInjection('/cd')).toEqual({ ok: false, error: 'command_forbidden' });
+    expect(validateSlashInjection('/cd /tmp')).toEqual({ ok: false, error: 'command_forbidden' });
+    expect(validateSlashInjection('/CD /tmp')).toEqual({ ok: false, error: 'command_forbidden' });
   });
 });
 
-describe('bots.json tuiSlashAllow 解析', () => {
-  it('归一化：补斜杠、去重、丢弃非法项', () => {
+describe('bots.json tuiSlashAllow 解析（向后兼容）', () => {
+  it('存量配置含 tuiSlashAllow 时继续兼容解析且不报错', () => {
     const cfgs = parseBotConfigsFromText(JSON.stringify([{
       larkAppId: 'cli_test', larkAppSecret: 's',
       tuiSlashAllow: ['compact', '/Model', '/compact', 'bad name!', 42],
     }]));
     expect(cfgs[0].tuiSlashAllow).toEqual(['/compact', '/model']);
   });
-  it('缺省为 undefined', () => {
-    const cfgs = parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'cli_test', larkAppSecret: 's' }]));
-    expect(cfgs[0].tuiSlashAllow).toBeUndefined();
+  it('缺省、空数组或非数组均不报错且解析为 undefined', () => {
+    expect(parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'cli_test', larkAppSecret: 's' }]))[0].tuiSlashAllow).toBeUndefined();
+    expect(parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'cli_test', larkAppSecret: 's', tuiSlashAllow: [] }]))[0].tuiSlashAllow).toBeUndefined();
+    expect(parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'cli_test', larkAppSecret: 's', tuiSlashAllow: '/compact' }]))[0].tuiSlashAllow).toBeUndefined();
   });
 });
 

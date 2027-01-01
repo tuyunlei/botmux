@@ -496,10 +496,9 @@ describe('slash injection on remote backends', () => {
   it.each([
     ['live mojo worker', { initConfig: { backendType: 'mojo' }, session: { sessionId: 's-remote', cliId: 'mojo' } }],
     ['frozen riff session', { session: { sessionId: 's-remote', cliId: 'riff', backendType: 'riff' } }],
-  ])('refuses an allowlisted slash before any worker send (%s)', async (_label, shape) => {
+  ])('refuses a slash injection before any worker send (%s)', async (_label, shape) => {
     const send = vi.fn();
     vi.spyOn(botRegistry, 'getBot').mockReturnValue({ config: { cliId: 'claude-code' } } as never);
-    vi.spyOn(botRegistry, 'getBotTuiSlashAllow').mockReturnValue(['/status']);
     vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
       ...shape, managedTurnOrigin: { capability: CAP }, larkAppId: 'app-1', worker: { send, killed: false },
     } as never);

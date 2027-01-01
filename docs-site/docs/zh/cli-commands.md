@@ -349,10 +349,10 @@ botmux autostart status   # 查看状态
 | `botmux role switch <角色目录>` | 把当前话题切换到某个角色（目录必须在 `~/botmux-roles` 下），见 [角色](/roles) |
 | `botmux skill list [--json]` / `skill show <名称>` | 列出（可输出 JSON）/ 读取可用的技能说明 |
 
-`botmux slash` 默认**全部拒绝**，要先在 [bots.json](/bots-json) 里给该机器人配 `tuiSlashAllow`，列出允许注入的命令名，例如 `["/compact"]`（不区分大小写，可省略开头的 `/`）。另外：
+`botmux slash` 会校验命令格式并排队注入到当前会话的 CLI（无需在 [bots.json](/bots-json) 配置 `tuiSlashAllow`；旧配置里保留该字段也会向后兼容不报错）：
 
-- 只接受单行、以 `/` 开头的命令；参数可以跟在后面，按命令名匹配名单。
-- `/cd` 永远拒绝，即使写进名单：它会改变 daemon 记录的会话目录，只能走专用命令。
+- 只接受单行、不含控制字符且以合法 `/` 斜杠命令开头的输入；参数可以跟在后面。
+- `/cd` 永远拒绝：它会改变 daemon 记录的会话目录，只能走专用命令。
 - 命令会排队到 CLI 空闲时才执行；执行前 CLI 进程重启的话，这条命令会被丢弃。
 
 ### 飞书授权

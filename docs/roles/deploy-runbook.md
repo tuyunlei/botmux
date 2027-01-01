@@ -80,15 +80,14 @@ bot 自己的子树**：切到别的 bot 的角色目录会被拒（`outside_own
 ```jsonc
 {
   "defaultWorkingDir": "~/botmux-roles/<appId>/shared/default",
-  "brandLabel": "[{cwdName}]({cwdUrl})",
-  "tuiSlashAllow": ["/compact"]   // 可选，默认空＝通用 slash 注入通道关闭
+  "brandLabel": "[{cwdName}]({cwdUrl})"
 }
 ```
 
 字段核对（均为已实现字段，见 `src/bot-registry.ts`）：`defaultWorkingDir`（新话题启动目录，
 「仅默认目录」模式）、`brandLabel`（回复卡与 `botmux send` 脚注模板，支持
-`{cwdName}`/`{cwd}`/`{cwdUrl}` 变量替换）、`tuiSlashAllow`（`botmux slash` allowlist，
-`getBotTuiSlashAllow()` 读取；`/cd` 固定被排除在可注入范围之外，不受此 allowlist 影响）。
+`{cwdName}`/`{cwd}`/`{cwdUrl}` 变量替换）。`botmux slash` 已移除 `tuiSlashAllow` 白名单限制
+（存量 `bots.json` 保留该字段仍兼容不报错；`/cd` 仍固定被排除在可注入范围之外）。
 
 ## 4. 信任预置
 
