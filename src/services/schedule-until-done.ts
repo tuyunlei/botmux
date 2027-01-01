@@ -237,13 +237,18 @@ export function settleUntilDoneRun(
   if (isUntilDoneFinalRun(task, input.runId)) {
     const finalFailures = input.success ? state.finalFailures ?? 0 : (state.finalFailures ?? 0) + 1;
     if (input.success || finalFailures >= SCHEDULE_FAILING_THRESHOLD) {
-      const { finalRunId: _final, finalRetryAt: _retry, ...rest } = state;
+      const { finalRunId, finalRetryAt: _retry, ...rest } = state;
       return {
         ...task,
         enabled: false,
         disabledReason: 'once_completed',
         nextRunAt: undefined,
-        untilDone: { ...rest, status: 'expired', attempts, finalFailures, expiredAt: nowIso },
+        untilDone: {
+          ...rest, status: 'expired', attempts, finalFailures, expiredAt: nowIso,
+          // Dispatch can settle before the worker checks admission at the PTY.
+          // Only the successfully queued, unpaused closing run may still start.
+          ...(input.success && !manualPaused ? { finalRunId } : {}),
+        },
       };
     }
     const { finalRunId: _final, ...rest } = state;

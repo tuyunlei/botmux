@@ -867,6 +867,24 @@ describe('durable schedule lifecycle settlement', () => {
     expect(triggers).toEqual(['scheduler', 'dashboard', 'scheduler']);
   });
 
+  it('republishes expiry after restart without sharing the local closing run permit', async () => {
+    const expired = task({
+      enabled: false, disabledReason: 'once_completed', nextRunAt: undefined,
+      lastRunId: 'local-run', lastStatus: 'ok',
+      untilDone: { status: 'expired', attempts: 1, finalRunId: 'local-run',
+        deadline: new Date(START - 5_000).toISOString(), expiredAt: new Date(START).toISOString() },
+    });
+    installBoth(expired);
+    useReplica('a');
+    scheduler.startScheduler();
+    await scheduler.flushDurableScheduleSettlements({ awaitAdmissions: true });
+
+    const terminal = await store.readAuxiliaryState(durableUntilDoneTerminalKey(APP, expired.id));
+    expect(terminal?.value).toMatchObject({ untilDone: { status: 'expired' } });
+    expect(terminal?.value).not.toHaveProperty('untilDone.finalRunId');
+    expect(local('a')?.untilDone?.finalRunId).toBe('local-run');
+  });
+
   it('publishes a newer operator done behind an in-flight expired write', async () => {
     const expired = task({
       enabled: false,

@@ -212,10 +212,11 @@ function publishDurableUntilDoneTerminal(
   if (!durableScheduleGate?.publishUntilDoneTerminal || !untilDone || untilDone.status === 'open') return;
   const larkAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
   if (!larkAppId) return;
+  const { finalRunId: _final, ...remoteState } = untilDone;
   startDurableTerminalPublication(durableScheduleGate, {
     task,
     larkAppId,
-    untilDone: untilDone as DurableTerminalInput['untilDone'],
+    untilDone: remoteState as DurableTerminalInput['untilDone'],
   });
 }
 

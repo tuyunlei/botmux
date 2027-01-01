@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
+import { admitScheduledInput } from '../src/core/scheduled-input-admission.js';
+import { readScheduledTaskFromAuthority } from '../src/core/scheduled-turn-provenance.js';
 import * as scheduler from '../src/core/scheduler.js';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
@@ -12,7 +14,7 @@ import {
   SCHEDULE_FAILING_THRESHOLD,
   UNTIL_DONE_ERROR_RETRY_MINUTES,
 } from '../src/services/schedule-until-done.js';
-import type { ScheduledTask, ScheduleNotifyEvent } from '../src/types.js';
+import type { ScheduledTask, ScheduleNotifyEvent, Session } from '../src/types.js';
 
 vi.mock('../src/services/hook-runner.js', () => ({ emitHookEvent: vi.fn() }));
 
@@ -485,6 +487,48 @@ describe('calendar error notifications', () => {
 });
 
 describe('deadline', () => {
+  function admit({ task, context }: Fire) {
+    const turnId = `schedule:${task.id}:12345678-1234-1234-1234-123456789abc`;
+    const session = { scheduledRun: { taskId: task.id, runId: context.runId, turnId, trigger: 'scheduler' } } as Session;
+    return admitScheduledInput(session, APP, turnId, (app, id) => readScheduledTaskFromAuthority(store, app, id));
+  }
+
+  it('admits only the queued closing run after dispatch settles and before the worker writes', async () => {
+    const deadline = new Date(START + 90_000).toISOString();
+    const task = add({ schedule: 'every 1m', silent: true, untilDone: { deadline } });
+    scheduler.startScheduler();
+    await minutes(3);
+    expect(fires).toHaveLength(2);
+    expect(current(task.id)).toMatchObject({ enabled: false, untilDone: { status: 'expired', attempts: 2 } });
+    expect(admit(fires[0])).toBe('reject');
+    expect(admit(fires[1])).toBe('allow');
+    scheduler.completeTask(task.id);
+    expect(admit(fires[1])).toBe('reject');
+  });
+
+  it('does not admit a closing run paused before dispatch settled', async () => {
+    const deadline = new Date(START + 10_000).toISOString();
+    const task = add({ schedule: 'every 1m', untilDone: { deadline } });
+    scheduler.setExecuteCallback(async (task, context) => {
+      fires.push({ task, context });
+      scheduler.disableTask(task.id);
+    });
+    scheduler.startScheduler();
+    await minutes(1);
+    expect(current(task.id).untilDone?.status).toBe('expired');
+    expect(admit(fires[0])).toBe('reject');
+  });
+
+  it('does not admit the last failed attempt when closing retries are exhausted', async () => {
+    const deadline = new Date(START + 10_000).toISOString();
+    const task = add({ schedule: 'every 1m', untilDone: { deadline } });
+    failNext = SCHEDULE_FAILING_THRESHOLD;
+    scheduler.startScheduler();
+    await minutes(1 + (SCHEDULE_FAILING_THRESHOLD - 1) * UNTIL_DONE_ERROR_RETRY_MINUTES);
+    expect(current(task.id).untilDone?.status).toBe('expired');
+    expect(admit(fires.at(-1)!)).toBe('reject');
+  });
+
   it('runs one closing run at the deadline, tells the run so, then expires and notifies', async () => {
     const deadline = new Date(START + 90 * MIN).toISOString();
     const task = add({ schedule: 'every 1d', untilDone: { deadline }, notify: ['expired'] });

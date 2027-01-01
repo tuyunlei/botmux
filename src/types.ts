@@ -2655,7 +2655,7 @@ export interface ScheduleUntilDone {
   retryMinutes?: number;
   /** Runs dispatched while open. */
   attempts: number;
-  /** Run id of the in-flight deadline closing run. */
+  /** Local closing run claim while open, retained on expiry for queued input admission. */
   finalRunId?: string;
   finalFailures?: number;
   /** While set and in the future, the closing retry owns the task: the
